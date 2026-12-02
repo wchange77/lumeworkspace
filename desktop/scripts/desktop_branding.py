@@ -71,7 +71,7 @@ def branded_string(value: str, config: dict, *, preserve_wire: bool = False) -> 
         return value
     if value.startswith(("apps/desktop/resources/", "../../../resources/")):
         return value
-    if value in {"crossdesk_ui.h", "crossdesk.icns.h", "crossdesk.rc"}:
+    if value in {"crossdesk_ui.h", "crossdesk.icns.h"} or value.endswith((".rc", ".manifest")):
         return value
     value = re.sub(
         r"https://github\.com/kunkundi/crossdesk/issues(/[^\s]*)?", home + "/issues",

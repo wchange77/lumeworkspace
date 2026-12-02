@@ -177,6 +177,8 @@ def window_capture(p: Seams) -> None:
     p.after(SRC + session, "    if (hdr_changed) hdr_tone_mapper_.reset();\n",
             "    if (target_.is_window) frame.Close();\n")
     targets = "apps/desktop/xmake/targets.lua"
+    p.after(targets, '            add_deps("privacy", "windows_hdr_capture")\n',
+            '            add_includedirs("apps/desktop/src")\n')
     p.after(targets, '        target("wgc_plugin")\n            set_kind("shared")\n',
             '            add_syslinks("Dwmapi")\n')
     p.replace(targets, '        target("crossdesk_service")\n',

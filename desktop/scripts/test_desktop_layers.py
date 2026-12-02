@@ -32,6 +32,13 @@ class DesktopLayersTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "upstream branding seam moved"):
             replace_once("moved", "old", "new", "fixture")
 
+    def test_resource_compiler_keeps_manifest_reference(self):
+        path = "apps/desktop/resources/windows/crossdesk_updater.rc"
+        original = '1 24 "crossdesk_updater.manifest"\n#define CROSSDESK_ORIGINAL_FILENAME "crossdesk_updater.exe"\n'
+        transformed = transform(path, original, self.config)
+        self.assertIn('"crossdesk_updater.manifest"', transformed)
+        self.assertIn('"lumeworkspace_updater.exe"', transformed)
+
     def test_binary_payload_audit_detects_split_utf16_host(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

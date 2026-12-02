@@ -78,3 +78,11 @@ jobs:
           name: lumeworkspace-desktop-${{ matrix.os }}
           path: ${{ runner.temp }}/lume/dist/*
           if-no-files-found: error
+      - name: Verify service registration on a clean Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $installer = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/lume/dist" -Filter '*.exe'
+          if (@($installer).Count -ne 1) { throw 'Expected one installer.' }
+          ./desktop/scripts/smoke_windows_service.ps1 -Installer $installer.FullName

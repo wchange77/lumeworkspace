@@ -3,7 +3,7 @@ use std::io::{BufReader, Cursor, ErrorKind};
 use lume_pose::{LumePoseSample, Quat, SyntheticMotion, SyntheticPoseProvider, Vec3};
 use lume_render::{Compositor, FramePacer};
 use lume_scene::tile_bus::{write_pointer, write_qos, PointerAction, TileUpdates};
-use lume_scene::{ArcLayoutConfig, QosPolicy, Ray, SpatialScene, TileKind};
+use lume_scene::{ArcLayoutConfig, QosPolicy, Ray, SpatialScene, TileDescriptor, TileKind};
 
 const WATCH_UPDATE: &str = r#"{"v":1,"type":"tile.upsert","tile_id":1,"kind":"android","label":"Sample \u00e9","width":1600,"height":900,"online":true,"audio_active":false,"single_window":true}"#;
 
@@ -104,6 +104,62 @@ fn applies_mobile_rotation_and_reconnect_and_writes_go_compatible_commands() {
         r#"{"v":1,"type":"input.event","tile_id":1,"kind":"pointer_abs","nx":0.5,"ny":0.5,"code":0,"down":false}"#, "\n",
         r#"{"v":1,"type":"input.event","tile_id":1,"kind":"mouse_btn","nx":0.5,"ny":0.5,"code":1,"down":true}"#, "\n",
     ).as_bytes());
+}
+
+#[test]
+fn releases_mouse_button_in_sticky_focus_gap_while_tile_is_online() {
+    let mut scene = SpatialScene::default();
+    let left = TileDescriptor::desktop(1, "Left", 1600, 900);
+    scene.upsert_tile(left.clone()).unwrap();
+    scene
+        .upsert_tile(TileDescriptor::desktop(2, "Right", 1600, 900))
+        .unwrap();
+    let mut pose = LumePoseSample::identity(0, 0);
+    let placement = scene.evaluate(&pose).placements[0];
+    pose.quat_xyzw = Quat::from_axis_angle(Vec3::Y, placement.center_yaw_rad).to_xyzw();
+    assert_eq!(scene.evaluate(&pose).focused_tile_id, Some(1));
+
+    let mut commands = Vec::new();
+    let press = PointerAction::Button {
+        code: 1,
+        down: true,
+    };
+    assert!(write_pointer(&mut commands, &scene, Ray::from_head_pose(&pose), press).unwrap());
+    commands.clear();
+
+    let gap_yaw = placement.center_yaw_rad
+        - placement.angular_width_rad * 0.5
+        - scene.config().gap_rad * 0.25;
+    pose.quat_xyzw = Quat::from_axis_angle(Vec3::Y, gap_yaw).to_xyzw();
+    let in_gap = scene.evaluate(&pose);
+    assert_eq!(in_gap.focused_tile_id, Some(1));
+    assert!(in_gap.gaze_hit.is_none());
+
+    let gap = Ray::from_head_pose(&pose);
+    assert!(!write_pointer(&mut commands, &scene, gap, PointerAction::Move).unwrap());
+    assert!(!write_pointer(&mut commands, &scene, gap, press).unwrap());
+    let release = PointerAction::Button {
+        code: 1,
+        down: false,
+    };
+    assert!(write_pointer(&mut commands, &scene, gap, release).unwrap());
+
+    scene
+        .upsert_tile(TileDescriptor {
+            online: false,
+            ..left
+        })
+        .unwrap();
+    assert_eq!(scene.focused_tile_id(), Some(1));
+    assert!(!write_pointer(&mut commands, &scene, gap, release).unwrap());
+    assert_eq!(
+        commands,
+        concat!(
+            r#"{"v":1,"type":"input.event","tile_id":1,"kind":"mouse_btn","nx":0,"ny":0,"code":1,"down":false}"#,
+            "\n"
+        )
+        .as_bytes()
+    );
 }
 
 #[test]

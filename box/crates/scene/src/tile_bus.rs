@@ -132,20 +132,34 @@ pub enum PointerAction {
     Button { code: u32, down: bool },
 }
 
-/// Writes a pointer or gaze hit for the focused tile. A miss sends no command.
+/// Writes a pointer or gaze hit for the focused tile. On a miss, a button
+/// release still reaches an online tile that retains focus.
 pub fn write_pointer(
     writer: &mut impl Write,
     scene: &SpatialScene,
     ray: Ray,
     action: PointerAction,
 ) -> io::Result<bool> {
-    let Some(hit) = scene.raycast(ray).filter(|hit| {
-        hit.tile_id != 0
-            && Some(hit.tile_id) == scene.focused_tile_id()
-            && (0.0..=1.0).contains(&hit.nx)
-            && (0.0..=1.0).contains(&hit.ny)
-    }) else {
+    let Some(tile_id) = scene.focused_tile_id().filter(|&id| id != 0) else {
         return Ok(false);
+    };
+    let (nx, ny) = match (scene.raycast(ray), action) {
+        (Some(hit), _)
+            if hit.tile_id == tile_id
+                && (0.0..=1.0).contains(&hit.nx)
+                && (0.0..=1.0).contains(&hit.ny) =>
+        {
+            (hit.nx, hit.ny)
+        }
+        (None, PointerAction::Button { down: false, .. })
+            if scene
+                .tiles()
+                .iter()
+                .any(|tile| tile.tile_id == tile_id && tile.online) =>
+        {
+            (0.0, 0.0)
+        }
+        _ => return Ok(false),
     };
     let (kind, code, down) = match action {
         PointerAction::Move => ("pointer_abs", 0, false),
@@ -155,10 +169,10 @@ pub fn write_pointer(
         writer,
         "{{\"v\":{},\"type\":\"input.event\",\"tile_id\":{},\"kind\":\"{}\",\"nx\":{},\"ny\":{},\"code\":{},\"down\":{}}}",
         TILE_CONTROL_BUS_VERSION,
-        hit.tile_id,
+        tile_id,
         kind,
-        Coordinate(hit.nx),
-        Coordinate(hit.ny),
+        Coordinate(nx),
+        Coordinate(ny),
         code,
         down,
     )?;

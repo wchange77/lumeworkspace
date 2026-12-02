@@ -92,7 +92,7 @@ A presentation includes the latest predicted pose and scene even when a tile has
 
 `VulkanCompositor` turns each `PreparedFrame` into visible tile meshes using `TilePlacement::point_at_uv`, the same cylinder used by pointer hit-testing. Each eye gets a view from the late-latched quaternion and externally supplied eye offset. The projection uses Vulkan's zero-to-one depth and a viewport for each eye in the packed output. Both SBS modes split the declared output width in half.
 
-The backend borrows ready descriptors and imports their memory without a staging copy. Imports are cached per tile by allocation identity and layout metadata. A file descriptor number or pointer alone cannot establish identity. The backend can request a fresh import when identity is unavailable. Cache hits still synchronize each producer handoff before sampling.
+The backend borrows ready descriptors and imports their memory without a staging copy. Each tile caches up to four imports by allocation identity and layout metadata and evicts the least recently used entry when full. Going offline, becoming hidden, or removing the tile clears its cache. A file descriptor number or pointer alone cannot establish identity. The backend can request a fresh import when identity is unavailable. Cache hits still synchronize each producer handoff before sampling.
 
 The driver returns a fence for all GPU reads. `VulkanCompositor` pins the import and frame lease through that fence, including after cache eviction. An import failure or rejected submission cancels the prepared frame. The backend settles any uncertain submission before returning an error. Shutdown quiesces outstanding work before releasing leases.
 
@@ -115,7 +115,7 @@ Open-source crates (`lume-pose`, `lume-scene`, `lume-render`, `lume-glasses`) **
 ### B3.2 Runtime profiles and pose drivers
 
 - `lume_glasses::DisplayProfile::read` accepts [external display geometry](README.md#runtime-display-profiles). The platform loads private optical warp and calibration parameters through its external profile or out-of-tree backend.
-- `lume_glasses::Glasses::attach` can own a Contract 2 `PoseProvider` or borrow it through `&mut P`. Hardware backends normalize private IMU reports and calibration into `LumePoseSample`. An Android backend uses the [Android USB Host API](https://developer.android.com/develop/connectivity/usb/host) to enumerate devices and obtain permission. Device selection and packet decoding live in the out-of-tree backend.
+- `lume_glasses::Glasses::attach` can own a Contract 2 `PoseProvider`, including a `Box<dyn PoseProvider>`, or borrow it through `&mut P`. Hardware backends normalize private IMU reports and calibration into `LumePoseSample`. An Android backend uses the [Android USB Host API](https://developer.android.com/develop/connectivity/usb/host) to enumerate devices and obtain permission. Device selection and packet decoding live in the out-of-tree backend.
 - A local pose service or runtime plugin can implement the same contract. `lume_pose::SyntheticPoseProvider` supplies deterministic input for the public tests.
 
 ### B3.3 Native shell targets
@@ -129,7 +129,7 @@ The `native-vulkan` feature exposes live surface creation through the host's Vul
 | **macOS (Direct-Plug)** | MoltenVK with `VK_EXT_metal_surface` and `CAMetalLayer` | `LUME_HANDLE_IOSURFACE` (`3`), via Metal/MoltenVK | Display link |
 | **Linux ARM64 (optional)** | DRM/KMS with Vulkan display extensions | `LUME_HANDLE_DMABUF_FD` (`1`), via Vulkan DMA-BUF import | Hardware CRTC VBlank |
 
-For Android, query `AHardwareBuffer` allocation size, memory types and format properties before creating and binding the sampled image. For an external format, use its token in the image and the sampler conversion. The query helper builds conversion parameters from the returned color model, range, swizzles and chroma offsets. Enable `samplerYcbcrConversion` when needed and use the same conversion on the sampler and image view. The shell waits for the producer's acquire fence before reading the buffer.
+For Android, enable `VK_ANDROID_external_memory_android_hardware_buffer` and `VK_EXT_queue_family_foreign`. Query `AHardwareBuffer` allocation size, memory types and format properties before creating and binding the sampled image. For an external format, use its nonzero token in the image and the sampler conversion. The query helper builds conversion parameters from the returned color model, range, swizzles and chroma offsets. Enable `samplerYcbcrConversion` when needed and use the same conversion on the sampler and image view. The shell waits for the producer's acquire fence before reading the buffer.
 
 Windows imports the shared DXGI handle with its producer's Win32 external-memory handle type. MoltenVK uses the IOSurface through Metal objects. Linux duplicates the lease's file descriptor before Vulkan takes ownership and uses modifier support when the buffer is non-linear. `LUME_HANDLE_CPU_SHM` (`4`) is available for headless tests and the low-FPS fallback allowed by Contract 1.
 
@@ -141,7 +141,7 @@ Windows imports the shared DXGI handle with its producer's Win32 external-memory
 
 `TileUpdates` reads the authenticated `tile.watch` stream after the Hub acknowledges subscription. It enforces the v1 schema and 64 KiB line limit. The shell applies each `tile.upsert` through the compositor. A mobile rotation changes the existing tile's width and height. An offline update discards pending video and resets the frame sequence for reconnect.
 
-On the authenticated command connection, send `tile.qos` from the frame's changed directives before forwarding input for its focus. Derive a gaze ray from the late-latched pose or pass a pointer ray. A focused hit becomes a `pointer_abs` or `mouse_btn` event with normalized tile coordinates. The shell owns transport, response handling and resubscription.
+On the authenticated command connection, send `tile.qos` from the frame's changed directives before forwarding input for its focus. Derive a gaze ray from the late-latched pose or pass a pointer ray. A focused hit becomes a `pointer_abs` or `mouse_btn` event with normalized tile coordinates. A button release in the gap still goes to the online tile that retains focus, with both coordinates set to zero. The shell owns transport, response handling and resubscription.
 
 ## Consequences & Trade-Offs
 

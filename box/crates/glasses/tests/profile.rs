@@ -50,7 +50,8 @@ fn attaches_an_external_profile_and_contract_two_provider() {
     assert_eq!(predicted.predicted_for_ns, 8000);
     assert_eq!(predicted.seq, 2);
 
-    let mut owned = Glasses::attach(profile, ReplayPose(500)).unwrap();
+    let provider: Box<dyn PoseProvider> = Box::new(ReplayPose(500));
+    let mut owned = Glasses::attach(profile, provider).unwrap();
     assert_eq!(owned.pose_provider().nominal_rate_hz(), 500);
     assert_eq!(owned.pose_provider().predicted_pose(8000).unwrap().seq, 2);
 

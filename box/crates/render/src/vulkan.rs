@@ -92,6 +92,9 @@ struct ImageKey {
     modifier: u64,
 }
 
+const MAX_CACHED_IMAGES_PER_TILE: usize = 4;
+type ImageCache<I> = BTreeMap<u32, Vec<(ImageKey, Rc<I>)>>;
+
 struct Flight<F, I> {
     vsync_ns: u64,
     fence: F,
@@ -115,7 +118,7 @@ pub enum RenderError<E> {
 
 pub struct VulkanCompositor<B: VulkanBackend> {
     flights: Vec<Flight<B::Fence, B::Image>>,
-    images: BTreeMap<u32, (ImageKey, Rc<B::Image>)>,
+    images: ImageCache<B::Image>,
     compositor: Compositor,
     projection: StereoProjection,
     backend: B,
@@ -231,7 +234,7 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
 
     fn draw(
         backend: &mut B,
-        cache: &mut BTreeMap<u32, (ImageKey, Rc<B::Image>)>,
+        cache: &mut ImageCache<B::Image>,
         projection: &StereoProjection,
         frame: &PreparedFrame<'_>,
     ) -> Result<Flight<B::Fence, B::Image>, B::Error> {
@@ -281,7 +284,7 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
 
     fn image(
         backend: &mut B,
-        cache: &mut BTreeMap<u32, (ImageKey, Rc<B::Image>)>,
+        cache: &mut ImageCache<B::Image>,
         descriptor: &LumeFrameDescriptor,
     ) -> Result<Rc<B::Image>, B::Error> {
         let key = backend.image_identity(descriptor).map(|identity| ImageKey {
@@ -293,12 +296,15 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
             offset: descriptor.offset,
             modifier: descriptor.modifier,
         });
-        if let Some((current, image)) = cache.get(&descriptor.tile_id) {
-            if key.as_ref() == Some(current) {
-                return Ok(Rc::clone(image));
-            }
+        let entries = cache.entry(descriptor.tile_id).or_default();
+        if let Some(index) = entries
+            .iter()
+            .position(|(cached, _)| key.as_ref() == Some(cached))
+        {
+            let (key, image) = entries.remove(index);
+            entries.push((key, Rc::clone(&image)));
+            return Ok(image);
         }
-        cache.remove(&descriptor.tile_id);
         let sampling = match descriptor.format {
             LUME_FMT_NV12 | LUME_FMT_P010 => Sampling::Ycbcr,
             _ => Sampling::Rgba,
@@ -308,7 +314,10 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
             sampling,
         })?);
         if let Some(key) = key {
-            cache.insert(descriptor.tile_id, (key, Rc::clone(&image)));
+            if entries.len() == MAX_CACHED_IMAGES_PER_TILE {
+                entries.remove(0);
+            }
+            entries.push((key, Rc::clone(&image)));
         }
         Ok(image)
     }

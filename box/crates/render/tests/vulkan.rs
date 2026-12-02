@@ -247,6 +247,36 @@ fn draw(
 }
 
 #[test]
+fn reuses_rotating_allocations_and_evicts_the_least_recently_used() {
+    let device = Rc::new(RefCell::new(Device::default()));
+    let (mut renderer, mut provider) = runtime(&device);
+    for (tick, (identity, serial, imports)) in (1..).zip([
+        (1, 1, 1),
+        (2, 2, 2),
+        (3, 3, 3),
+        (1, 1, 3),
+        (2, 2, 3),
+        (3, 3, 3),
+        (4, 4, 4),
+        // Touch allocation 1 before adding a fifth so allocation 2 is evicted.
+        (1, 1, 4),
+        (5, 5, 5),
+        (2, 6, 6),
+    ]) {
+        device.borrow_mut().identity = Some(identity);
+        renderer.submit_video(lease(&device, tick, 17)).unwrap();
+        draw(&mut renderer, &mut provider, tick).unwrap().unwrap();
+        let mut device = device.borrow_mut();
+        assert_eq!(
+            device.imported, imports,
+            "allocation {identity} at frame {tick}"
+        );
+        assert_eq!(device.events.last(), Some(&Event::Read(vec![serial])));
+        *device.fences.last_mut().unwrap() = true;
+    }
+}
+
+#[test]
 fn reuses_allocation_identity_and_retires_evicted_images_after_their_fences() {
     let device = Rc::new(RefCell::new(Device {
         identity: Some(1),
@@ -281,10 +311,8 @@ fn reuses_allocation_identity_and_retires_evicted_images_after_their_fences() {
     assert!(!device.borrow().events.contains(&Event::Destroy(1)));
     device.borrow_mut().fences[0] = true;
     assert_eq!(renderer.retire_completed(), Ok(1));
-    assert!(device
-        .borrow()
-        .events
-        .ends_with(&[Event::Destroy(1), Event::Release(1)]));
+    assert_eq!(device.borrow().events.last(), Some(&Event::Release(1)));
+    assert!(!device.borrow().events.contains(&Event::Destroy(1)));
 
     renderer.set_pacer(FramePacer::new(11_111_111, BUDGET).unwrap());
     let repeated = draw(&mut renderer, &mut provider, 4).unwrap().unwrap();
@@ -295,6 +323,7 @@ fn reuses_allocation_identity_and_retires_evicted_images_after_their_fences() {
     assert_eq!(device.borrow().events.last(), Some(&Event::Read(vec![])));
     assert_eq!(renderer.scene().tiles().len(), 1);
     assert!(renderer.remove_tile(1));
+    assert_eq!(device.borrow().events.last(), Some(&Event::Destroy(1)));
     assert!(!device.borrow().events.contains(&Event::Destroy(2)));
     drop(renderer);
     assert!(device
@@ -342,10 +371,18 @@ fn native_feature_preserves_platform_handle_kinds_and_android_conversion() {
     use lume_render::{LUME_HANDLE_DMABUF_FD, LUME_HANDLE_DXGI_SHARED, LUME_HANDLE_IOSURFACE};
     use std::ptr::NonNull;
 
+    let android = NativeSurface::Android(NonNull::dangling());
+    assert_eq!(
+        android.external_memory().1,
+        [
+            ash::android::external_memory_android_hardware_buffer::NAME,
+            ash::ext::queue_family_foreign::NAME,
+        ]
+    );
     let display = vk::DisplaySurfaceCreateInfoKHR::default();
     let pairs = [
         (
-            NativeSurface::Android(NonNull::dangling()),
+            android,
             ash::khr::android_surface::NAME,
             LUME_HANDLE_AHARDWAREBUFFER,
         ),
@@ -374,7 +411,7 @@ fn native_feature_preserves_platform_handle_kinds_and_android_conversion() {
         assert!(!surface.external_memory().1.is_empty());
     }
 
-    let properties = AndroidBufferProperties {
+    let mut properties = AndroidBufferProperties {
         allocation_size: 4096,
         memory_type_bits: 1,
         format: vk::AndroidHardwareBufferFormatPropertiesANDROID {
@@ -393,4 +430,9 @@ fn native_feature_preserves_platform_handle_kinds_and_android_conversion() {
     assert!(conversion.ycbcr_model == vk::SamplerYcbcrModelConversion::YCBCR_709);
     assert!(!conversion.p_next.is_null());
     assert_eq!(chain.external_format, 47);
+
+    properties.format.external_format = 0;
+    assert!(properties.external_format().is_none());
+    let conversion = properties.ycbcr_conversion_info(&mut chain);
+    assert!(conversion.p_next.is_null());
 }

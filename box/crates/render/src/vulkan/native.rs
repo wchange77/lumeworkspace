@@ -30,12 +30,15 @@ impl NativeSurface<'_> {
         }
     }
 
-    /// The preferred Contract 1 handle and corresponding external-memory extensions.
+    /// The preferred Contract 1 handle and device extensions for importing it.
     pub fn external_memory(&self) -> (u32, &'static [&'static CStr]) {
         match self {
             Self::Android(_) => (
                 LUME_HANDLE_AHARDWAREBUFFER,
-                &[ash::android::external_memory_android_hardware_buffer::NAME],
+                &[
+                    ash::android::external_memory_android_hardware_buffer::NAME,
+                    ash::ext::queue_family_foreign::NAME,
+                ],
             ),
             Self::Win32 { .. } => (
                 LUME_HANDLE_DXGI_SHARED,
@@ -101,9 +104,9 @@ pub struct AndroidBufferProperties {
 impl AndroidBufferProperties {
     /// Chain the same external format to image creation and sampler conversion.
     pub fn external_format(&self) -> Option<vk::ExternalFormatANDROID<'static>> {
-        (self.format.format == vk::Format::UNDEFINED).then(|| {
-            vk::ExternalFormatANDROID::default().external_format(self.format.external_format)
-        })
+        (self.format.format == vk::Format::UNDEFINED && self.format.external_format != 0).then(
+            || vk::ExternalFormatANDROID::default().external_format(self.format.external_format),
+        )
     }
 
     /// Uses the driver's component swizzles, color model, range and chroma offsets.

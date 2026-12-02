@@ -28,7 +28,7 @@ func TestDisabledBridgeDoesNotRequireAnIdentityOrBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := run(context.Background(), c, io.Discard); err != nil {
+	if err := run(context.Background(), c, io.Discard, nil); err != nil {
 		t.Fatal(err)
 	}
 }

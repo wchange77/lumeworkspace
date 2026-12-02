@@ -84,7 +84,7 @@ func TestLocalBridgeEndToEnd(t *testing.T) {
 	sourceDone := make(chan struct{})
 	var sourceErr error
 	go func() {
-		sourceErr = runSource(sourceCtx, c, p)
+		sourceErr = runSource(sourceCtx, c, p, nil)
 		p.close()
 		close(sourceDone)
 	}()
@@ -166,7 +166,13 @@ func TestWireBackendProcess(t *testing.T) {
 	if trace == "" {
 		return
 	}
-	f, err := os.Create(trace)
+	var f *os.File
+	var err error
+	if info, statErr := os.Stat(trace); statErr == nil && info.IsDir() {
+		f, err = os.CreateTemp(trace, "backend-*.ndjson")
+	} else {
+		f, err = os.Create(trace)
+	}
 	checkTestError(t, err)
 	lines := bufio.NewScanner(os.Stdin)
 	ack := json.NewEncoder(os.Stdout)

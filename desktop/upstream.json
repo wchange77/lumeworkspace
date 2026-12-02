@@ -1,0 +1,7 @@
+{
+  "url": "https://github.com/kunkundi/crossdesk.git",
+  "branch": "mcp",
+  "revision": "57208a4504188303925b49df5c755a87143f752b",
+  "minirtc_revision": "3eff9f0f739b5ee453b071d1a676098a8ecd9497",
+  "xmake_version": "3.1.1"
+}

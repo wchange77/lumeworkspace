@@ -1,50 +1,56 @@
-# `desktop/` — LumeWorkspace Desktop Host & Client
+# LumeWorkspace Desktop
 
-Rebranded desktop host and client based on [CrossDesk](https://github.com/kunkundi/crossdesk) (`mcp` branch, `GPL-3.0-only`), following [../docs/BRANDING_SPEC.md](../docs/BRANDING_SPEC.md) and preserving upstream copyright notices ([../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
+桌面端以 CrossDesk 的 `mcp` 分支为基础，按[品牌规范](../docs/BRANDING_SPEC.md)生成 LumeWorkspace。关于页保留 CrossDesk 的 GPL-3.0-only 归属和原作者版权。
 
-## Key Extensions Over Upstream
+## 构建安装包
 
-- Single-window capture on Windows via WGC `HWND` targeting (stream individual application windows into AR space)
-- Input coexistence with third-party mouse/keyboard sharing tools
-- Multi-NIC resilience (wired-first with automatic Wi-Fi fallback)
-- Integrated Windows virtual multi-display toggle (`usbmmidd_v2`) and macOS stable local self-signing workflow
+使用 Python 3.9+、Git 和 [upstream.json](upstream.json) 指定的 Xmake。`--work-dir` 指向数据盘上的专用构建目录。
 
-See [ENHANCEMENTS.md](./ENHANCEMENTS.md) for the concrete patch and upstream merge-seam specification.
-
-## Directory Layout
-
-- [`branding.json`](./branding.json) — Single source of truth for all `LumeWorkspace` rebranding constants (product/CLI names, bundle IDs, config directories, Windows service name, local default signaling host, release update feed, license, and upstream attribution).
-- [`scripts/apply_branding.py`](./scripts/apply_branding.py) — Idempotent Python 3 (stdlib-only) script that generates `apps/desktop/src/branding/lume_branding.h`, parameterizes upstream CrossDesk touchpoints, strips hardcoded `crossdesk.cn` production endpoints and SignPath attribution, and verifies GPL-3.0 + upstream copyright preservation.
-- [`scripts/test_apply_branding.py`](./scripts/test_apply_branding.py) — Isolated `unittest` suite using `tempfile.TemporaryDirectory()`.
-- [`ENHANCEMENTS.md`](./ENHANCEMENTS.md) — Patch specification for desktop extensions layered atop `upstream/mcp`.
-
-## Rebranding Usage
-
-Given a local checkout of `kunkundi/crossdesk` (`mcp` branch) at `<CROSSDESK_SRC>`:
-
-```bash
-# 1. Preview planned file creations/modifications without touching disk
-python3 desktop/scripts/apply_branding.py --source <CROSSDESK_SRC> --dry-run
-
-# 2. Apply LumeWorkspace branding (idempotent; safe to re-run after upstream merges)
-python3 desktop/scripts/apply_branding.py --source <CROSSDESK_SRC>
-
-# 3. Verify zero leaked upstream crossdesk.cn endpoints and intact GPL-3.0 / copyright notices
-python3 desktop/scripts/apply_branding.py --source <CROSSDESK_SRC> --verify
+```sh
+python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR"
 ```
 
-Pass `--config <PATH>` to override the default `desktop/branding.json`.
+| 系统 | 构建工具与产物 |
+| --- | --- |
+| Windows x64 | MSVC 和 Windows SDK、LLVM `clang-cl`、CMake、Ninja、NSIS 3.11、7-Zip。管理员安装时启动 `LumeWorkspaceService`，服务随后随系统开机。无人值守连接需要管理员在设置里显式开启。桌面启动及虚拟屏命令使用当前用户权限。 |
+| macOS arm64 / x86_64 | Xcode 26 或更新版本。产物是拖放式 `.dmg`，首次启动在系统设置里授予屏幕录制和辅助功能权限。 |
+| Ubuntu 24.04 | C++ 工具链和 [CI 所列系统依赖](../.github/workflows/desktop-packages.yml)。产物是标准 `.deb` 和带 Xfce 虚拟桌面依赖的 `.deb`。Wayland 采集构建加 `--wayland`。 |
 
-## Running Tests & Public Audit
+macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeWorkspace Local Development`。重建和升级沿用同一身份与应用 ID `io.lumeworkspace.desktop`。`APPLE_DEVELOPER_ID` 可选用 Developer ID，`--adhoc-mac-test` 生成带 `adhoc-test` 后缀的 CI 验证镜像。后者只用于载入和启动检查。
 
-Run the branding unit test suite (runs strictly inside temporary directories):
+构建完成后自动解包、审计域名和品牌标记并运行包内程序。单独检查已有包时运行 `python3 desktop/scripts/smoke_desktop.py "$INSTALLER"`。产物默认写到构建目录的 `dist/`。
 
-```bash
+## 连接与输入
+
+- 首次启动选择局域网直连，默认信令地址为 `wss://localhost:9090`。在设置中的「自托管服务器」填写局域网信令地址和端口。信令服务器需要客户端信任的 TLS 证书。后台更新查询关闭，手动检查打开 LumeWorkspace Releases。
+- 在 `LumeWorkspace/config.ini` 的 `[Settings]` 中设置 `input_coexistence_mode = view_only` 可让其他键鼠共享程序独立接管。`coexist_yield` 使用已聚焦远端窗口的键盘事件，失焦沿用现有的按键释放流程。`native` 保持原生输入功能。修改配置后重新启动。
+- 配置根目录在 Windows 的 `%APPDATA%`，macOS 和 Linux 的默认根目录是 `~/.config`。临时文件与日志使用各系统的本地缓存目录。
+
+## Windows 窗口与虚拟屏
+
+```powershell
+.\lumeworkspace.exe --list-windows
+.\lumeworkspace.exe --capture-window 0x1203A
+.\lumeworkspace.exe --virtual-displays status
+.\lumeworkspace.exe --virtual-displays 3
+.\lumeworkspace.exe --virtual-displays 0
+```
+
+窗口采集前先退出已运行的桌面端，并关闭无人值守共享。选择列表返回的 HWND。WGC 绑定指定窗口，最小化期间暂停传帧，窗口关闭后停流。该模式提供单路只读视频。
+
+在 Windows 交互会话中，从生成的 `source/` 目录运行 `xmake run lume_wgc_smoke`，测试窗口缩放、最小化、恢复和关闭。
+
+虚拟屏由已安装服务的会话助手处理。由管理员将正规驱动包放在 `%ProgramFiles%\LumeWorkspace\usbmmidd_v2`，保留安装目录的默认权限。用 `--virtual-displays 1..4` 设置数量。命令输出 JSON，发现已有虚拟屏时会保护现有布局。显式执行 `--virtual-displays 0` 可关闭本次添加的显示器，或在会话助手重启后清理遗留的 usbmmidd 显示器。自动显示任务运行期间会拒绝手动切换。模式与位置可在 Windows 显示设置中调整。
+
+## 跟进上游与验收
+
+[branding.json](branding.json) 集中定义品牌。构建脚本在专用的 `source/` 下按 [upstream.json](upstream.json) 拉取上游和 MiniRTC，再应用品牌生成器及 [桌面功能接点](scripts/desktop_extensions.py)。上游更新时在纯上游工作树执行 `git fetch upstream` 和 `git merge upstream/mcp`，更新锁定 SHA，再用新的构建目录运行 `--prepare-only`。接点移动会报出文件和锚点，便于单独修补。
+
+```sh
 python3 -m unittest discover -s desktop/scripts -v
-```
-
-Run the repository-wide public hygiene & compliance audit:
-
-```bash
 bash ./tools/audit-public.sh
 ```
+
+真机验收使用独立测试账号和实际自托管信令。运行 `python3 desktop/scripts/smoke_signal_startup.py --application "$APP" --log "$LOG"` 验证首次连接在 30 秒内完成。可加 `--capture "$PCAP"` 检查该次运行的 DNS、TLS SNI 和 HTTP Host。
+
+Windows 在有驱动的机器上验证窗口遮挡、缩放、最小化、关闭和虚拟屏 `0 → 3 → 0`。macOS 用同一签名身份打包两个版本，在系统授予权限后覆盖安装并再次验证。独立 AR 悬浮窗仍需通过 Hub 的 Windows 命名管道联测挂接、暂停、恢复和下线。[Hub 源协议](../hub/SOURCE_PROTOCOL.md)

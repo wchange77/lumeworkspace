@@ -20,6 +20,7 @@ import (
 
 	"github.com/wchange77/lumeworkspace/hub/internal/bus"
 	"github.com/wchange77/lumeworkspace/hub/internal/control"
+	"github.com/wchange77/lumeworkspace/hub/internal/esphid"
 	"github.com/wchange77/lumeworkspace/hub/internal/pairing"
 	"github.com/wchange77/lumeworkspace/hub/source"
 )
@@ -52,12 +53,13 @@ func testSystem(t *testing.T) system {
 	return system{dir: dir, sock: sock}
 }
 
-func (s *system) start(t *testing.T) func() {
+func (s *system) start(t *testing.T, extra ...string) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(chan daemonReady, 1)
 	done := make(chan error, 1)
 	args := []string{"-socket", s.sock, "-trust-store", filepath.Join(s.dir, "trust.json"), "-listen", "127.0.0.1:0"}
+	args = append(args, extra...)
 	go func() { done <- run(ctx, args, io.Discard, io.Discard, func(r daemonReady) { ready <- r }) }()
 	select {
 	case info := <-ready:
@@ -157,6 +159,7 @@ func httpStatus(t *testing.T, p *source.Peer, addr, path string) int {
 }
 
 type testAdapter struct {
+	source.Geometry
 	mu      sync.Mutex
 	path    string
 	up      bool
@@ -214,12 +217,12 @@ func (a *testAdapter) active(path string) bool {
 	return a.path == path && a.up
 }
 
-func startSource(t *testing.T, p *source.Peer, tile source.Tile, a *testAdapter, paths ...source.Path) {
+func startSource(t *testing.T, p *source.Peer, tile source.Tile, a *testAdapter, paths ...source.Path) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- p.Run(ctx, tile, a, paths, nil) }()
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		select {
 		case err := <-done:
@@ -230,6 +233,8 @@ func startSource(t *testing.T, p *source.Peer, tile source.Tile, a *testAdapter,
 			t.Error("source did not close")
 		}
 	})
+	t.Cleanup(stop)
+	return stop
 }
 
 func tile(id uint32, kind bus.TileKind) source.Tile {
@@ -256,8 +261,33 @@ func focus(ctx context.Context, c *bus.Client, id uint32) error {
 
 func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 	s := testSystem(t)
-	s.start(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ios, err := pairing.LoadIdentity(filepath.Join(s.dir, "ios.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hidListener.Close() })
+	s.start(t, "-hid", "3@"+ios.Pin()+"=tcp:"+hidListener.Addr().String())
+	_ = hidListener.SetDeadline(time.Now().Add(3 * time.Second))
+	hid, err := hidListener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hid.Close() })
+	hidFrame := func(want byte) []byte {
+		t.Helper()
+		_ = hid.SetReadDeadline(time.Now().Add(2 * time.Second))
+		got, err := esphid.Read(hid)
+		if err != nil || got.Command != want {
+			t.Fatalf("HID command = %x, want %x: %v", got.Command, want, err)
+		}
+		return got.Payload
+	}
+	hidFrame(esphid.CmdReleaseAll)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	win := s.admin(t, control.OwnerRequest{Action: "open"})
@@ -275,6 +305,7 @@ func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 	updates := make(chan bus.TileUpsert, 20)
 	go func() { _ = watcher.ReadTileUpdates(ctx, func(tile bus.TileUpsert) { updates <- tile }) }()
 	adapters := make([]*testAdapter, 0, 4)
+	var stopIOS func()
 	var desktop *source.Peer
 	for i, kind := range []bus.TileKind{bus.TileKindDesktop, bus.TileKindAndroid, bus.TileKindIOS, bus.TileKindMiracast} {
 		p, _, _ := s.pair(t, string(kind))
@@ -283,7 +314,10 @@ func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 		}
 		a := &testAdapter{}
 		adapters = append(adapters, a)
-		startSource(t, p, tile(uint32(i+1), kind), a, source.Path{ID: "wire", Address: s.addr, Transport: source.Wired})
+		stop := startSource(t, p, tile(uint32(i+1), kind), a, source.Path{ID: "wire", Address: s.addr, Transport: source.Wired})
+		if kind == bus.TileKindIOS {
+			stopIOS = stop
+		}
 	}
 	seen := make(map[bus.TileKind]bool)
 	for len(seen) < 4 {
@@ -307,6 +341,29 @@ func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 	}
 	if err := focus(ctx, c, 2); err != nil {
 		t.Fatal(err)
+	}
+	var rotated sync.WaitGroup
+	for _, adapter := range adapters[1:] {
+		rotated.Add(1)
+		go func() {
+			defer rotated.Done()
+			adapter.SetSize(1080, 1920)
+		}()
+	}
+	rotated.Wait()
+	rotationCtx, stopRotation := context.WithTimeout(ctx, 2*time.Second)
+	defer stopRotation()
+	rotations := make(map[uint32]bool)
+	for len(rotations) < 3 {
+		select {
+		case update := <-updates:
+			if !update.Online || update.TileID < 2 || update.TileID > 4 || update.Width != 1080 || update.Height != 1920 {
+				t.Fatalf("unexpected rotation update: %+v", update)
+			}
+			rotations[update.TileID] = true
+		case <-rotationCtx.Done():
+			t.Fatalf("mobile sources did not publish an in-place rotation: %v", rotations)
+		}
 	}
 	adapters[0].mu.Lock()
 	safelyDemoted := !adapters[0].pressed && adapters[0].resets == 1 &&
@@ -358,6 +415,59 @@ func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 	var delivery *bus.RemoteError
 	if err := c.SendInputEvent(ctx, bus.InputEvent{TileID: 2, Kind: bus.InputKindPointerAbs, NX: .5, NY: .5}); !errors.As(err, &delivery) || delivery.Code != bus.ErrCodeSourceUnavailable {
 		t.Fatalf("adapter rejection was not reported: %v", err)
+	}
+
+	if err := focus(ctx, c, 3); err != nil {
+		t.Fatal(err)
+	}
+	press := func(code uint32) []byte {
+		t.Helper()
+		if err := c.SendInputEvent(ctx, bus.InputEvent{TileID: 3, Kind: bus.InputKindKey, Code: code, Down: true}); err != nil {
+			t.Fatal(err)
+		}
+		return hidFrame(esphid.CmdKeyboard)
+	}
+	press(4)
+	adapters[2].SetSize(1920, 1080)
+	for landscape := false; !landscape; {
+		select {
+		case update := <-updates:
+			if update.TileID == 3 {
+				if !update.Online || update.Width != 1920 || update.Height != 1080 {
+					t.Fatalf("iOS was not updated in place: %+v", update)
+				}
+				landscape = true
+			}
+		case <-ctx.Done():
+			t.Fatal("missing landscape update")
+		}
+	}
+	if got := press(5); !bytes.Equal(got, []byte{0, 0, 4, 5, 0, 0, 0, 0}) {
+		t.Fatalf("rotating the focused iOS source reset its pressed keys: %x", got)
+	}
+	if err := focus(ctx, c, 4); err != nil {
+		t.Fatal(err)
+	}
+	hidFrame(esphid.CmdReleaseAll)
+	if err := c.SendInputEvent(ctx, bus.InputEvent{TileID: 3, Kind: bus.InputKindKey, Code: 6, Down: true}); err == nil {
+		t.Fatal("unfocused iOS tile still received input")
+	}
+	if err := c.SendInputEvent(ctx, bus.InputEvent{TileID: 4, Kind: bus.InputKindPointerAbs, NX: .5, NY: .5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := focus(ctx, c, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got := press(6); !bytes.Equal(got, []byte{0, 0, 6, 0, 0, 0, 0, 0}) {
+		t.Fatalf("refocus replayed held keys: %x", got)
+	}
+	stopIOS()
+	hidFrame(esphid.CmdReleaseAll)
+	adapters[2].mu.Lock()
+	iosSoftwareInputs := len(adapters[2].inputs)
+	adapters[2].mu.Unlock()
+	if iosSoftwareInputs != 0 {
+		t.Fatal("iOS HID events also reached the software source")
 	}
 
 	s.admin(t, control.OwnerRequest{Action: "revoke", DeviceID: desktop.ID()})

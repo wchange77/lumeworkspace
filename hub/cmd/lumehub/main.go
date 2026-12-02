@@ -79,6 +79,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	backendCA := fs.String("crossdesk-ca", "", "trusted CrossDesk CA file or generated certificate directory")
 	discoveryIfaces := fs.String("discover", "", "comma-separated interfaces for paired LAN discovery (requires -listen)")
 	showVersion := fs.Bool("version", false, "print version and exit")
+	var hidBindings []string
+	fs.Func("hid", "physical input: TILE_ID@DEVICE_ID=serial:DEVICE or tcp:LOOPBACK:PORT (repeatable)", func(spec string) error {
+		hidBindings = append(hidBindings, spec)
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -147,6 +152,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		func() error { return b.Serve(runCtx, busLn) },
 		func() error { return bus.ServeOwner(runCtx, adminLn, g.Owner) },
 	}
+	hid, err := hidJobs(runCtx, b, hidBindings)
+	if err != nil {
+		return err
+	}
+	jobs = append(jobs, hid...)
 	if network != nil {
 		jobs = append(jobs, func() error { return web.Serve(tls.NewListener(network, web.TLSConfig)) })
 	}

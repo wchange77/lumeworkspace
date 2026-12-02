@@ -32,7 +32,7 @@ lumehub -listen :9443 -hid '3@DEVICE_ID=tcp:127.0.0.1:9240'
 
 `DEVICE_ID` is the source's paired fingerprint or the provisioned local adapter ID. A different paired identity cannot claim the bound tile. iOS without a physical binding remains view-only; a failed HID write does not fall back to software input. Use one dedicated dongle/endpoint per binding.
 
-Serial uses a Linux raw TTY at 115200 baud, 8N1 and no flow control. TCP works on all supported hub platforms but only to a literal loopback address; do not expose the unauthenticated HID wire to the LAN. The endpoint is a dongle or a trusted local serial forwarder. Input uses USB HID usages for keys and button codes 0–2. Text is not translated into keystrokes.
+Serial uses a Linux raw TTY at 115200 baud, 8N1 and no flow control. Opening it discards queued input left over before raw mode. TCP works on all supported hub platforms but only to a literal loopback address; do not expose the unauthenticated HID wire to the LAN. The endpoint is a dongle or a trusted local serial forwarder. Input uses USB HID usages for keys and button codes 0–2. Text is not translated into keystrokes.
 
 The hub sends `RELEASE_ALL` on focus loss and video source loss, clears held inputs on a HID transport failure, and sends `RELEASE_ALL` first after every HID reconnect. A physically disconnected link cannot carry a release frame; dongle firmware must also clear its reports on loss of the host link. A successful bus acknowledgment means the entire frame was written, not that a USB/BLE recipient acknowledged it.
 
@@ -56,3 +56,7 @@ bash ../tools/audit-public.sh
 The failover integration test drops all traffic on an existing path and new dials to it, then measures until the same focused tile applies input on the next path. This is a simulated network fault, not a physical cable test.
 
 On Linux the HID tests also use a temporary pseudo-terminal for binary serial I/O and a local TCP dongle fixture. With a C11 compiler (`cc`) available, Go tests compile the repository's `hw/esp-hid` reference and compare emitted wire bytes.
+
+`TestMixedSourcesControlPlaneEndToEnd` runs the real Hub, its local NDJSON bus and paired source sessions, with a self-hosted WSS protocol fixture, four source adapters and a virtual HID endpoint. It measures recovery through the first applied input, not just a TCP handshake. This does not run the native desktop or mobile capture apps.
+
+The E2E feeds the scene's NDJSON wire fixture directly to the bus. To compare that fixture with the current Rust renderer, point `LUME_TEST_RUSTC` at an installed compiler binary and run `go test ./cmd/lumehub -run TestSceneQoSFixtureMatchesRust`. The Go E2E itself does not require Rust.

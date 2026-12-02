@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"time"
+)
+
+type backend struct {
+	cmd       *exec.Cmd
+	input     *os.File
+	output    *os.File
+	responses *bufio.Reader
+	exited    chan struct{}
+	failed    error
+}
+
+func startBackend(command []string, stderr io.Writer) (*backend, error) {
+	childIn, input, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer childIn.Close()
+	output, childOut, err := os.Pipe()
+	if err != nil {
+		input.Close()
+		return nil, err
+	}
+	defer childOut.Close()
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = childIn, childOut, stderr
+	cmd.WaitDelay = backendDeadline
+	if err := cmd.Start(); err != nil {
+		input.Close()
+		output.Close()
+		return nil, err
+	}
+	p := &backend{cmd: cmd, input: input, output: output,
+		responses: bufio.NewReaderSize(output, 4096), exited: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(p.exited)
+	}()
+	return p, nil
+}
+
+// Hub serializes adapter callbacks. A failed exchange poisons the stream,
+// since a late reply cannot be associated with the next command.
+func (p *backend) exchange(ctx context.Context, message any) error {
+	if p.failed != nil {
+		return p.failed
+	}
+	if err := ctx.Err(); err != nil {
+		p.failed = err
+		return err
+	}
+	result := make(chan error, 1)
+	go func() {
+		if err := json.NewEncoder(p.input).Encode(message); err != nil {
+			result <- errors.New("desktop backend command write failed")
+			return
+		}
+		line, err := p.responses.ReadSlice('\n')
+		if err != nil {
+			result <- errors.New("desktop backend acknowledgment missing or oversized")
+			return
+		}
+		var ack struct {
+			V    int    `json:"v"`
+			Type string `json:"type"`
+			OK   bool   `json:"ok"`
+		}
+		if decodeObject(line, &ack) != nil || ack.V != 1 || ack.Type != "ack" || !ack.OK {
+			result <- errors.New("desktop backend rejected the command or returned an invalid acknowledgment")
+			return
+		}
+		result <- nil
+	}()
+	select {
+	case p.failed = <-result:
+	case <-ctx.Done():
+		p.failed = ctx.Err()
+	case <-p.exited:
+		p.failed = errors.New("desktop backend exited")
+	}
+	if p.failed == nil {
+		p.failed = ctx.Err()
+	}
+	return p.failed
+}
+
+func (p *backend) close() {
+	// EOF tells the backend to stop media and release input. Bound the wait
+	// even when its pipe write or its process has stalled.
+	inputClosed := make(chan struct{})
+	go func() {
+		_ = p.input.Close()
+		close(inputClosed)
+	}()
+	timer := time.NewTimer(backendDeadline)
+	defer timer.Stop()
+	select {
+	case <-p.exited:
+	case <-timer.C:
+		_ = p.cmd.Process.Kill()
+		<-p.exited
+	}
+	_ = p.output.Close()
+	<-inputClosed
+}

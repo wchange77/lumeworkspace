@@ -2,6 +2,7 @@
 
 #include "branding/lume_branding.h"
 #include "platform/windows/virtual_display/usbmmidd_virtual_display.h"
+#include "windows_driver_acl.h"
 
 #include <shlobj.h>
 
@@ -27,14 +28,15 @@ inline bool IsPackageAt(const crossdesk::UsbmmiddPackage& package,
        !resolves_to(package.inf, directory / crossdesk::kUsbmmiddInfName))) {
     return false;
   }
-  // Driver payloads and libraries must stay in the administrator-provisioned
-  // tree too. The default iterator does not descend through symlinks.
+  const auto install = directory.parent_path();
+  if (!driver_acl::IsProtectedPath(install.parent_path().c_str()) ||
+      !driver_acl::IsProtectedPath(install.c_str()) ||
+      !driver_acl::IsProtectedPath(directory.c_str())) return false;
+  // Check each payload and DLL, including files with an explicit DACL.
   std::error_code error;
   for (fs::recursive_directory_iterator entry(directory, error), end;
        !error && entry != end; entry.increment(error)) {
-    const DWORD attributes = GetFileAttributesW(entry->path().c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES ||
-        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    if (!driver_acl::IsProtectedPath(entry->path().c_str())) return false;
   }
   return !error;
 }

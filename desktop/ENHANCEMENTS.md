@@ -36,7 +36,7 @@ AR spatial workspaces benefit from pulling individual apps (IDE, browser, termin
 - **Resize & Lifecycle Handling**:
   - Compare `frame.ContentSize()` against the pool's current dimensions; on change, call `FramePool::Recreate` and force an IDR keyframe on the encoder.
   - Subscribe to `GraphicsCaptureItem::Closed`; on window close, tear down the capture session cleanly and emit `tile.upsert` with `"online": false` on `TileControlBus`.
-  - On minimize, pause video emission (equivalent to `tile.qos` `visibility: "hidden"`) without dropping the session, and request an immediate IDR frame upon restore.
+  - On minimize, emit one empty frame to invalidate the previous image. Keep the capture session alive and request an IDR when frames resume.
 - **DPI-Aware Input Coordinate Mapping**:
   - Enforce `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
   - Map normalized `input.event` coordinates `(nx, ny)` against `GetClientRect(hwnd)` + `ClientToScreen(hwnd, ...)` so pointer clicks land accurately regardless of window position or mixed-DPI monitors.
@@ -85,7 +85,13 @@ Headless or single-monitor Windows hosts need 1–4 virtual displays to project 
 
 #### Licensing & Distribution Rule
 - **Do NOT commit third-party `usbmmidd_v2` binary driver payloads into the GPL-3.0 LumeWorkspace repository.**
-- Instead, ship an open-source wrapper (`apps/desktop/src/lume_ext/vdisplay_win.{h,cpp}`) that discovers a user-installed or setup-provisioned `usbmmidd_v2` driver package at a configurable runtime directory (e.g., `%LOCALAPPDATA%\LumeWorkspace\drivers\usbmmidd_v2`).
+- The open-source wrapper accepts an administrator-provisioned package at `%ProgramFiles%\LumeWorkspace\usbmmidd_v2`. Before invoking its installer or control utility, it requires canonical paths, rejects reparse points, and checks the owner and DACL on the installation directories and each payload. Only SYSTEM, Administrators and TrustedInstaller may own these paths or have write access.
+- Run the host policy tests from an x64 MSVC Developer Command Prompt at the repo root. The test uses in-memory security descriptors and requires no driver installation.
+
+  ```bat
+  cl /nologo /std:c++20 /EHsc /Fo"%TEMP%\lume_driver_acl_test.obj" /Fe"%TEMP%\lume_driver_acl_test.exe" desktop\extensions\windows_driver_acl_test.cpp Advapi32.lib
+  "%TEMP%\lume_driver_acl_test.exe"
+  ```
 
 #### Isolated Implementation (`apps/desktop/src/lume_ext/vdisplay_win.{h,cpp}`)
 - **Driver Detection**: Query installed Indirect Display Drivers via SetupAPI (`SetupDiGetClassDevs` on `GUID_DEVCLASS_DISPLAY`) or `pnputil /enum-drivers` to verify `usbmmidd` presence before enabling UI toggles.
@@ -95,6 +101,22 @@ Headless or single-monitor Windows hosts need 1–4 virtual displays to project 
   - Apply requested resolution/refresh (e.g., `1920x1080@60`, `2560x1440@60`) using `EnumDisplayDevicesW` + `ChangeDisplaySettingsExW`.
   - Map each active virtual `HMONITOR` deterministically to a `TileControlBus` `tile_id`.
   - On graceful host shutdown, disable created virtual displays automatically unless `persist_virtual_displays = true` is configured, preventing orphaned off-screen windows when returning to a physical monitor.
+
+#### MIT Virtual Display Driver migration
+
+Keep the existing `--virtual-displays status|0..4` command and service response schema. Replace the backend behind the session helper's count and status operations. A service-controlled provider would check readiness, enumerate its own displays by PnP identity, apply an absolute count and wait for Windows to confirm the topology. Use SetupAPI to identify devices and correlate them with display paths. Use the existing Windows display APIs to apply modes after the monitors are ready.
+
+The proposed provider targets the MIT-licensed Virtual Display Driver. Its reference controller documents a local `MTTVirtualDisplayPipe` with `PING` and `SETDISPLAYCOUNT`. Pin a driver version, verify the wire format and peer identity for that version, and restrict the driver's control endpoint to the service or administrators. The service should generate count commands from the existing bounded integer input and check the observed monitor count before reporting success. [MIT license](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/master/LICENSE) · [Upstream control protocol](https://github.com/VirtualDrivers/Virtual-Driver-Control/blob/main/VirtualDriverControl/README.md)
+
+Persist the selected provider and device instance identity in administrator-owned state. Track monitors owned by that instance, reconcile them after a helper restart, and recover to zero only for that instance. Verify `0` on the pinned driver. If it cannot guarantee zero monitors without unloading, implement an explicit disable/enable transition on the owned device. Roll back failed changes to the last confirmed count and surface the actual count if recovery fails.
+
+Commercial release checklist
+
+- [ ] Pin the upstream revision and include its MIT copyright and license in the release notices. Review licenses of the selected source and package contents, and record the release package hash for each supported architecture.
+- [ ] Build and stage a properly signed PnP package through the elevated installer. Verify the package catalog and expected publisher on the release image. Run HLK and submit through the Windows Hardware Compatibility Program for retail Windows Update distribution when applicable. [Microsoft driver signing options](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings)
+- [ ] Verify the install tree, settings and pipe permissions. Run on clean supported Windows images with Secure Boot and Memory Integrity enabled. Exercise standard-user status/set-count through the service and verify that unexpected paths, writable packages and invalid commands fail.
+- [ ] Verify `0 → 2 → 3 → 0`, repeated toggles, helper and OS restart, sleep/resume, physical monitor hot-plug, display capture through each change, upgrade, and uninstall. Confirm that Windows removes every owned display without touching unrelated monitors.
+- [ ] Drain owned legacy displays before switching providers. Leave user-managed devices to their administrator. Verify rollback to the previous signed release and run the payload scan on every commercial installer to catch any bundled legacy driver components.
 
 ### 3.2 macOS Stable Local Self-Signing Workflow
 
@@ -134,3 +156,7 @@ macOS TCC binds **Screen Recording** and **Accessibility** permissions to an app
 | B. KM Sharing Coexistence | `input_coexist.{h,cpp}` | `config_center` mode field + hook/sink guard wrapper |
 | C.1 `usbmmidd_v2` Toggle | `vdisplay_win.{h,cpp}` | `LumeWorkspaceService` IPC handler + display settings panel |
 | C.2 macOS Stable Signing | `xmake` post-build hook / CI release step | `Info.plist` bundle ID (handled by `apply_branding.py`) |
+
+## 5. Hub desktop source bridge
+
+The opt-in [desktop Hub bridge](hubbridge/README.md) attaches a `desktop` tile to the owner's local TileControlBus. A configured native capture process applies encoder limits, video pause and IDR, plus focused input and release operations. The backend protocol runs over stdin and stdout with acknowledgments after application.

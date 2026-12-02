@@ -167,6 +167,10 @@ def window_capture(p: Seams) -> None:
 
     session = WGC + "wgc_session_impl.cpp"
     p.header(session, '#include "wgc_session_impl.h"\n', "lume_ext/window_capture_win.h")
+    p.after(SRC + WGC + "wgc_session_impl.h", "  bool frame_failure_reported_ = false;\n",
+            "  bool window_hidden_ = false;\n")
+    p.after(SRC + session, "void WgcSessionImpl::StopLocked() {\n",
+            "  window_hidden_ = false;\n")
     p.after(SRC + session,
             "bool WgcSessionImpl::Sample(int fps) {\n  std::lock_guard locker(lock_);\n"
             "  if (!is_running_) return false;\n", r'''
@@ -174,9 +178,11 @@ def window_capture(p: Seams) -> None:
       (IsIconic(target_.hwnd) || !IsWindowVisible(target_.hwnd))) {
     pending_frame_ = nullptr;
     repeat_after_ = {};
-    if (observer_) observer_->OnFrame({}, id_);  // Resume with an IDR.
+    if (!window_hidden_ && observer_) observer_->OnFrame({}, id_);  // Resume with an IDR.
+    window_hidden_ = true;
     return false;
   }
+  window_hidden_ = false;
 ''')
     p.after(SRC + session,
             "  if (!is_running_ || sender != capture_item_) return;\n"

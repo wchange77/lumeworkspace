@@ -312,6 +312,15 @@ func currentSize(adapter Adapter) tileSize {
 	return tileSize{}
 }
 
+// PrepareSourceTile uses the same initial snapshot for remote and local attachment.
+func PrepareSourceTile(tile TileUpsert, adapter Adapter) (TileUpsert, error) {
+	tile.V, tile.Type, tile.Online = ProtocolVersion, TypeTileUpsert, true
+	if size := currentSize(adapter); size.valid() {
+		tile.Width, tile.Height = size.Width, size.Height
+	}
+	return tile, tile.Validate()
+}
+
 // RunAdapter attaches one tile for the life of conn. No input is replayed
 // after a broken link; QoS is replayed by the hub as part of reattachment.
 func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileUpsert, adapter Adapter) (bool, error) {
@@ -323,11 +332,8 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 		rd = bufio.NewReader(conn)
 	}
 	wr := bufio.NewWriter(conn)
-	tile.V, tile.Type, tile.Online = ProtocolVersion, TypeTileUpsert, true
-	if size := currentSize(adapter); size.valid() {
-		tile.Width, tile.Height = size.Width, size.Height
-	}
-	if err := tile.Validate(); err != nil {
+	tile, err := PrepareSourceTile(tile, adapter)
+	if err != nil {
 		return false, err
 	}
 	tile.Type = TypeSourceAttach

@@ -2,10 +2,10 @@
 
 ## 1. Design Principles
 
-1. **Hardware-First Performance**: No browser wrapper on the AR box. Video decode goes straight into GPU textures (`DMA-BUF` / `DXGI` / `IOSurface`) and out through native `Vulkan` (`DRM/KMS` on Linux box, native `Win32`/`Metal` surfaces on desktop).
+1. **Hardware-First Performance**: No browser wrapper on the AR box. Video decode goes straight into GPU textures (`AHardwareBuffer` on Android ARM64 box, `DMA-BUF` on optional Linux ARM64 box, `DXGI` / `IOSurface` on direct-plug desktop) and out through native `Vulkan` (`ANativeWindow` on Android, `DRM/KMS` on Linux, native `Win32`/`Metal` surfaces on desktop).
 2. **One Core, Two Form Factors**:
-   - **Form Factor 1 (Primary) — Dedicated ARM64 AR Box**: Plug glasses into a pocket Linux ARM64 compute box; pull Windows, macOS, Linux, Android, and iPhone screens over LAN or self-hosted relay.
-   - **Form Factor 2 — Direct-Plug Windows / macOS**: Plug glasses straight into a laptop/desktop; render local monitors (plus virtual displays) via zero-copy local capture alongside remote devices in the same 3DoF space.
+   - **Form Factor 1 (Primary) — Dedicated RK3566 Android ARM64 AR Box** (with optional Linux ARM64 backend): Plug glasses into a pocket RK3566 Android ARM64 compute box; pull Windows, macOS, Linux, Android, and iPhone screens over LAN or self-hosted relay.
+   - **Form Factor 2 (Parallel) — Direct-Plug Windows / macOS**: Plug glasses straight into a laptop/desktop; render local monitors (plus virtual displays) via zero-copy local capture alongside remote devices in the same 3DoF space.
 3. **Strict Boundary Isolation**:
    - Hardware-specific optical/IMU protocols and vendor codecs sit behind stable C/Rust traits (`PoseProvider`, `FrameIngress`).
    - Open-source application layers never depend on NDA-encumbered vendor blobs at compile time.
@@ -17,7 +17,8 @@
 
 ### 2.1 Video & Audio Plane (Low Latency)
 
-- **Remote Desktop → AR Box**: `LumeWorkspace Desktop` encodes H.265/H.264/AV1 via hardware encoder → `MiniRTC` SRTP transport → `RKMPP` hardware decoder → `DMA-BUF` handle → `box/crates/render` Vulkan external memory texture (`VK_KHR_sampler_ycbcr_conversion`).
+- **Remote Desktop → AR Box (Primary: Android ARM64)**: `LumeWorkspace Desktop` encodes H.265/H.264/AV1 via hardware encoder → `MiniRTC` SRTP transport → Android `MediaCodec` hardware decoder → `AHardwareBuffer` (`LUME_HANDLE_AHARDWAREBUFFER`) → `box/crates/render` Vulkan external memory texture (`VK_ANDROID_external_memory_android_hardware_buffer`) → `ANativeWindow` (`VK_KHR_android_surface`).
+- **Remote Desktop → AR Box (Optional Linux ARM64 Backend)**: `MiniRTC` → isolated `RKMPP` hardware decoder (`librockchip_mpp.so`, dynamic-only) → `DMA-BUF` (`LUME_HANDLE_DMABUF_FD`) → Vulkan `VK_KHR_sampler_ycbcr_conversion` → `DRM/KMS`.
 - **Local PC/Mac → Direct-Plug Glasses**: Windows Graphics Capture (WGC/DXGI) or macOS ScreenCaptureKit (`IOSurface`) → zero-copy texture import into `box/crates/render` (no loopback encode/decode).
 - **Mobile → AR Box / Desktop**:
   - Android: encrypted LAN H.264 stream + Accessibility/ADB control channel.
@@ -26,7 +27,7 @@
 
 ### 2.2 Spatial 3DoF & Rendering Plane
 
-- `box/crates/glasses` ingests high-frequency USB HID IMU packets, applies calibration and drift-compensated sensor fusion, and publishes predicted `PoseSample` frames at display refresh cadence.
+- `box/crates/glasses` ingests high-frequency USB HID IMU packets (Android USB Host API on primary RK3566 Android box; hidraw/HID on Linux/Win/Mac), applies calibration and drift-compensated sensor fusion, and publishes predicted `PoseSample` frames at display refresh cadence.
 - `box/crates/scene` (pure Rust, `#![forbid(unsafe_code)]`) computes curved arc tile transforms, gaze/pointer ray intersection, smooth focus zoom, and per-tile visibility flags.
 - `box/crates/render` composites all active tile textures onto curved quads using Vulkan and commits directly to the glasses display with strict frame pacing.
 

@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Cross-subsystem contract conformance verifier for LumeWorkspace.
+
+Parses docs/CONTRACTS.md alongside the real C11 (rtc/), Rust (box/), and
+Go (hub/) source files to guarantee that Contract 1 (FrameIngress),
+Contract 2 (PoseProvider), and Contract 3 (TileControlBus NDJSON v1) do not
+drift silently across modules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+
+def _read_required(root: Path, rel: str, errors: List[str]) -> str:
+    p = root / rel
+    if not p.is_file():
+        errors.append(f"missing required contract file: {rel}")
+        return ""
+    return p.read_text(encoding="utf-8")
+
+
+def _strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _extract_c_enum(text: str, name: str) -> Dict[str, int]:
+    cleaned = _strip_c_comments(text)
+    m = re.search(rf"typedef\s+enum\s+{re.escape(name)}\s*\{{([^}}]*)\}}\s*{re.escape(name)}\s*;", cleaned)
+    if not m:
+        return {}
+    out: Dict[str, int] = {}
+    next_val = 0
+    for item in m.group(1).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            k, v = [x.strip() for x in item.split("=", 1)]
+            val = int(v, 0)
+            out[k] = val
+            next_val = val + 1
+        else:
+            out[item] = next_val
+            next_val += 1
+    return out
+
+
+def _normalize_c_decl(line: str) -> str:
+    s = re.sub(r"\s+", " ", line.strip())
+    s = re.sub(r"\s*\*\s*", "* ", s)
+    s = re.sub(r"\s*\(\s*\*\s*", "(*", s)
+    s = re.sub(r"\s*\)\s*\(", ")(", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"\s*\[\s*", "[", s)
+    s = re.sub(r"\s*\]", "]", s)
+    return s.strip()
+
+
+def _extract_c_struct_fields(text: str, name: str) -> List[str]:
+    cleaned = _strip_c_comments(text)
+    m = re.search(rf"typedef\s+struct\s+{re.escape(name)}\s*\{{([^}}]*)\}}\s*{re.escape(name)}\s*;", cleaned)
+    if not m:
+        return []
+    fields: List[str] = []
+    for raw in m.group(1).split(";"):
+        norm = _normalize_c_decl(raw)
+        if norm:
+            fields.append(norm)
+    return fields
+
+
+def _extract_rust_struct_fields(text: str, name: str) -> Tuple[bool, List[Tuple[str, str]]]:
+    cleaned = _strip_c_comments(text)
+    pattern = re.compile(
+        rf"((?:#\[[^\]]+\]\s*)*)pub\s+struct\s+{re.escape(name)}\s*\{{([^}}]*)\}}",
+        flags=re.DOTALL,
+    )
+    m = pattern.search(cleaned)
+    if not m:
+        return False, []
+    attrs = m.group(1)
+    has_repr_c = bool(re.search(r"#\[repr\s*\(\s*C\s*\)\]", attrs))
+    fields: List[Tuple[str, str]] = []
+    for entry in m.group(2).split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        fm = re.match(r"(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", entry, flags=re.DOTALL)
+        if fm:
+            fname = fm.group(1)
+            ftype = re.sub(r"\s+", "", fm.group(2))
+            fields.append((fname, ftype))
+    return has_repr_c, fields
+
+
+def _extract_markdown_code_blocks(md: str, lang: str) -> List[str]:
+    pattern = re.compile(rf"^[ \t]*```{re.escape(lang)}[ \t]*\n(.*?)\n[ \t]*```[ \t]*$", flags=re.DOTALL | re.MULTILINE)
+    return [m.group(1) for m in pattern.finditer(md)]
+
+
+def _extract_go_struct_json_tags(text: str, struct_name: str) -> List[str]:
+    m = re.search(rf"type\s+{re.escape(struct_name)}\s+struct\s*\{{([^}}]*)\}}", text, flags=re.DOTALL)
+    if not m:
+        return []
+    tags: List[str] = []
+    for line in m.group(1).splitlines():
+        tm = re.search(r'`[^`]*json:"([^",`]+)', line)
+        if tm and tm.group(1) != "-":
+            tags.append(tm.group(1))
+    return tags
+
+
+def _extract_rust_enum_str_values(text: str, enum_name: str) -> List[str]:
+    m = re.search(
+        rf"impl\s+{re.escape(enum_name)}\s*\{{.*?pub\s+const\s+fn\s+as_str.*?match\s+self\s*\{{([^}}]*)\}}",
+        text,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return []
+    return re.findall(r'=>\s*"([^"]+)"', m.group(1))
+
+
+def _extract_go_typed_consts(text: str, type_name: str) -> List[str]:
+    return re.findall(rf"\b[A-Za-z0-9_]+\s+{re.escape(type_name)}\s*=\s*\"([^\"]+)\"", text)
+
+
+def _extract_rust_qos_json_keys(text: str) -> List[str]:
+    m = re.search(
+        r'impl\s+TileQosDirective\s*\{.*?fn\s+to_ndjson_line.*?format!\s*\(\s*"((?:[^"\\]|\\.)*)"',
+        text,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return []
+    raw_fmt = m.group(1)
+    return re.findall(r'\\"([a-z_]+)\\"\s*:', raw_fmt)
+
+
+def verify_contracts(root: Path) -> List[str]:
+    errors: List[str] = []
+
+    contracts_md = _read_required(root, "docs/CONTRACTS.md", errors)
+    ingress_h = _read_required(root, "rtc/include/lume_frame_ingress.h", errors)
+    pose_rs = _read_required(root, "box/crates/pose/src/lib.rs", errors)
+    scene_rs = _read_required(root, "box/crates/scene/src/lib.rs", errors)
+    bus_go = _read_required(root, "hub/internal/bus/protocol.go", errors)
+
+    if errors:
+        return errors
+
+    # --- Contract 1: FrameIngress C ABI (docs/CONTRACTS.md vs rtc/include/lume_frame_ingress.h) ---
+    c_blocks = "\n".join(_extract_markdown_code_blocks(contracts_md, "c"))
+    for enum_name in ("LumePixelFormat", "LumeHandleKind"):
+        doc_enum = _extract_c_enum(c_blocks, enum_name)
+        hdr_enum = _extract_c_enum(ingress_h, enum_name)
+        if not doc_enum:
+            errors.append(f"Contract 1: failed to parse enum {enum_name} from docs/CONTRACTS.md")
+        elif doc_enum != hdr_enum:
+            errors.append(
+                f"Contract 1: enum {enum_name} mismatch: docs={doc_enum} vs header={hdr_enum}"
+            )
+
+    doc_desc = _extract_c_struct_fields(c_blocks, "LumeFrameDescriptor")
+    hdr_desc = _extract_c_struct_fields(ingress_h, "LumeFrameDescriptor")
+    if not doc_desc:
+        errors.append("Contract 1: failed to parse struct LumeFrameDescriptor from docs/CONTRACTS.md")
+    elif doc_desc != hdr_desc:
+        errors.append(
+            f"Contract 1: struct LumeFrameDescriptor drift:\n  docs  ={doc_desc}\n  header={hdr_desc}"
+        )
+
+    # Optional future-ready check: if box/crates/render defines #[repr(C)] LumeFrameDescriptor, verify field names match.
+    render_src = root / "box/crates/render/src"
+    if render_src.is_dir():
+        for rs_file in sorted(render_src.rglob("*.rs")):
+            rs_text = rs_file.read_text(encoding="utf-8")
+            if re.search(r"pub\s+struct\s+LumeFrameDescriptor\b", rs_text):
+                has_repr, rs_fields = _extract_rust_struct_fields(rs_text, "LumeFrameDescriptor")
+                if not has_repr:
+                    errors.append(
+                        f"Contract 1: {rs_file.relative_to(root)} LumeFrameDescriptor missing #[repr(C)]"
+                    )
+                expected_names = [
+                    "tile_id", "frame_seq", "capture_ts_us", "decode_done_ts_us",
+                    "width", "height", "stride", "offset", "modifier",
+                    "format", "handle_kind", "native_handle", "release_cb", "release_ctx",
+                ]
+                actual_names = [name for name, _ in rs_fields]
+                if actual_names != expected_names:
+                    errors.append(
+                        f"Contract 1: {rs_file.relative_to(root)} LumeFrameDescriptor fields={actual_names} != {expected_names}"
+                    )
+
+    # --- Contract 2: PoseProvider Rust ABI (docs/CONTRACTS.md vs box/crates/pose/src/lib.rs) ---
+    rust_blocks = "\n".join(_extract_markdown_code_blocks(contracts_md, "rust"))
+    doc_repr, doc_pose = _extract_rust_struct_fields(rust_blocks, "LumePoseSample")
+    src_repr, src_pose = _extract_rust_struct_fields(pose_rs, "LumePoseSample")
+    if not doc_repr or not doc_pose:
+        errors.append("Contract 2: failed to parse #[repr(C)] LumePoseSample from docs/CONTRACTS.md")
+    else:
+        if not src_repr:
+            errors.append("Contract 2: box/crates/pose/src/lib.rs LumePoseSample missing #[repr(C)]")
+        if doc_pose != src_pose:
+            errors.append(
+                f"Contract 2: LumePoseSample drift:\n  docs={doc_pose}\n  src ={src_pose}"
+            )
+
+    min_hz = re.search(r"pub\s+const\s+MIN_SAMPLING_RATE_HZ\s*:\s*u32\s*=\s*(\d+)\s*;", pose_rs)
+    if not min_hz or int(min_hz.group(1)) < 200:
+        errors.append("Contract 2: MIN_SAMPLING_RATE_HZ must be >= 200 in box/crates/pose/src/lib.rs")
+
+    # --- Contract 3: TileControlBus NDJSON v1 (docs/CONTRACTS.md vs Rust scene vs Go hub) ---
+    json_blocks = _extract_markdown_code_blocks(contracts_md, "json")
+    doc_msgs: Dict[str, dict] = {}
+    for jb in json_blocks:
+        obj = json.loads(jb.strip())
+        msg_type = obj.get("type")
+        if isinstance(msg_type, str):
+            doc_msgs[msg_type] = obj
+
+    for required_type in ("tile.upsert", "tile.qos", "input.event"):
+        if required_type not in doc_msgs:
+            errors.append(f"Contract 3: docs/CONTRACTS.md missing JSON example for {required_type}")
+
+    if not errors:
+        # Check schema version v == 1 across docs, Rust, Go
+        rust_v = re.search(r"pub\s+const\s+TILE_CONTROL_BUS_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;", scene_rs)
+        go_v = re.search(r"ProtocolVersion\s*=\s*(\d+)", bus_go)
+        if not rust_v or int(rust_v.group(1)) != 1:
+            errors.append("Contract 3: Rust TILE_CONTROL_BUS_VERSION != 1")
+        if not go_v or int(go_v.group(1)) != 1:
+            errors.append("Contract 3: Go bus.ProtocolVersion != 1")
+
+        # Check TileKind enum parity across Docs, Rust, Go
+        doc_kinds = sorted(str(doc_msgs["tile.upsert"]["kind"]).split("|"))
+        rust_kinds = sorted(_extract_rust_enum_str_values(scene_rs, "TileKind"))
+        go_kinds = sorted(_extract_go_typed_consts(bus_go, "TileKind"))
+        if not (doc_kinds == rust_kinds == go_kinds):
+            errors.append(
+                f"Contract 3: TileKind drift: docs={doc_kinds}, rust={rust_kinds}, go={go_kinds}"
+            )
+
+        # Check TileVisibility parity across Docs, Rust, Go
+        doc_vis = sorted(str(doc_msgs["tile.qos"]["visibility"]).split("|"))
+        rust_vis = sorted(_extract_rust_enum_str_values(scene_rs, "TileVisibility"))
+        go_vis = sorted(_extract_go_typed_consts(bus_go, "Visibility"))
+        if not (doc_vis == rust_vis == go_vis):
+            errors.append(
+                f"Contract 3: Visibility drift: docs={doc_vis}, rust={rust_vis}, go={go_vis}"
+            )
+
+        # Check InputKind parity between Docs and Go
+        doc_input_kinds = sorted(str(doc_msgs["input.event"]["kind"]).split("|"))
+        go_input_kinds = sorted(_extract_go_typed_consts(bus_go, "InputKind"))
+        if doc_input_kinds != go_input_kinds:
+            errors.append(
+                f"Contract 3: InputKind drift: docs={doc_input_kinds}, go={go_input_kinds}"
+            )
+
+        # Check JSON keys of tile.upsert, tile.qos (Docs + Rust + Go), and input.event
+        doc_upsert_keys = list(doc_msgs["tile.upsert"].keys())
+        go_upsert_keys = _extract_go_struct_json_tags(bus_go, "TileUpsert")
+        if doc_upsert_keys != go_upsert_keys:
+            errors.append(
+                f"Contract 3: tile.upsert keys drift: docs={doc_upsert_keys} vs go={go_upsert_keys}"
+            )
+
+        doc_qos_keys = list(doc_msgs["tile.qos"].keys())
+        rust_qos_keys = _extract_rust_qos_json_keys(scene_rs)
+        go_qos_keys = _extract_go_struct_json_tags(bus_go, "TileQoS")
+        if not (doc_qos_keys == rust_qos_keys == go_qos_keys):
+            errors.append(
+                f"Contract 3: tile.qos keys drift: docs={doc_qos_keys}, rust={rust_qos_keys}, go={go_qos_keys}"
+            )
+
+        doc_input_keys = set(doc_msgs["input.event"].keys())
+        go_input_keys = set(_extract_go_struct_json_tags(bus_go, "InputEvent"))
+        missing_input = sorted(doc_input_keys - go_input_keys)
+        if missing_input:
+            errors.append(
+                f"Contract 3: Go InputEvent missing documented fields: {missing_input}"
+            )
+
+    return errors
+
+
+def main(argv: List[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify LumeWorkspace cross-module contracts.")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    args = parser.parse_args(argv)
+
+    errors = verify_contracts(args.root)
+    if errors:
+        for err in errors:
+            print(f"  CONTRACT FAIL: {err}", file=sys.stderr)
+        return 1
+
+    print("[contracts] OK — Contract 1 (C11), Contract 2 (Rust), Contract 3 (Rust <-> Go NDJSON) aligned.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

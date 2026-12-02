@@ -20,10 +20,11 @@ typedef enum LumePixelFormat {
 } LumePixelFormat;
 
 typedef enum LumeHandleKind {
-    LUME_HANDLE_DMABUF_FD = 1,   // Linux ARM64 (RKMPP -> Vulkan external memory)
-    LUME_HANDLE_DXGI_SHARED = 2, // Windows (WGC / D3D11 -> Vulkan win32 memory)
-    LUME_HANDLE_IOSURFACE = 3,   // macOS (ScreenCaptureKit / VideoToolbox -> Metal/MoltenVK)
-    LUME_HANDLE_CPU_SHM = 4      // Fallback / test harness only
+    LUME_HANDLE_DMABUF_FD = 1,       // Linux ARM64 (RKMPP -> Vulkan external memory)
+    LUME_HANDLE_DXGI_SHARED = 2,     // Windows (WGC / D3D11 -> Vulkan win32 memory)
+    LUME_HANDLE_IOSURFACE = 3,       // macOS (ScreenCaptureKit / VideoToolbox -> Metal/MoltenVK)
+    LUME_HANDLE_CPU_SHM = 4,         // Fallback / test harness only
+    LUME_HANDLE_AHARDWAREBUFFER = 5  // Android ARM64 (MediaCodec / AHardwareBuffer -> Vulkan external memory)
 } LumeHandleKind;
 
 typedef struct LumeFrameDescriptor {
@@ -45,7 +46,7 @@ typedef struct LumeFrameDescriptor {
 ```
 
 ### Hard Invariants
-- Zero-copy (`DMABUF_FD`, `DXGI_SHARED`, `IOSURFACE`) MUST be used on all production paths; `CPU_SHM` is allowed only for CI/unit tests or low-FPS fallback.
+- Zero-copy (`AHARDWAREBUFFER`, `DMABUF_FD`, `DXGI_SHARED`, `IOSURFACE`) MUST be used on all production paths; `CPU_SHM` is allowed only for CI/unit tests or low-FPS fallback.
 - Renderer MUST invoke `release_cb` as soon as the frame is superseded or scanout finishes (bounded ring buffer, max 3 in-flight frames per tile).
 - Callback must never block the decode thread for > 1 ms.
 

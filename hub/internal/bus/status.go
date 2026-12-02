@@ -13,6 +13,7 @@ import (
 type TileStatus struct {
 	TileID         uint32           `json:"tile_id"`
 	Kind           TileKind         `json:"kind"`
+	Label          string           `json:"label,omitempty"`
 	Width          int              `json:"width"`
 	Height         int              `json:"height"`
 	Online         bool             `json:"online"`
@@ -37,14 +38,13 @@ type HIDStatus struct {
 
 // OperatorStatus describes the registered slots and actual attached links.
 func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	states := s.Tiles()
+	s.stateMu.RLock()
+	states := s.tilesLocked()
 	tiles := make([]TileStatus, 0, len(states))
 	for _, ts := range states {
 		u := ts.Tile
 		tile := TileStatus{
-			TileID: u.TileID, Kind: u.Kind, Width: u.Width, Height: u.Height, Online: u.Online,
+			TileID: u.TileID, Kind: u.Kind, Label: u.Label, Width: u.Width, Height: u.Height, Online: u.Online,
 			Focused: u.Online && s.focusedTileID == u.TileID, QoS: ts.Visibility,
 		}
 		if link := s.sources[u.TileID]; link != nil {
@@ -58,8 +58,13 @@ func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
 		}
 		tiles = append(tiles, tile)
 	}
-	hid := make([]HIDStatus, 0, len(s.physical))
+	bindings := make(map[uint32]physicalBinding, len(s.physical))
 	for tileID, binding := range s.physical {
+		bindings[tileID] = binding
+	}
+	s.stateMu.RUnlock()
+	hid := make([]HIDStatus, 0, len(bindings))
+	for tileID, binding := range bindings {
 		link, ok := binding.sink.(interface{ Connected() bool })
 		hid = append(hid, HIDStatus{TileID: tileID, DeviceID: binding.owner, Connected: ok && link.Connected()})
 	}

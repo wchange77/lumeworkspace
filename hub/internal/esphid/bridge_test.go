@@ -14,6 +14,18 @@ import (
 )
 
 func TestBridgeReleasesOnLinkLossAndBeforeReconnect(t *testing.T) {
+	t.Run("EOF", func(t *testing.T) {
+		checkReleaseOnDisconnect(t, (*net.TCPConn).CloseWrite)
+	})
+	t.Run("NAK", func(t *testing.T) {
+		checkReleaseOnDisconnect(t, func(conn *net.TCPConn) error {
+			return write(context.Background(), conn, Frame{Command: CmdNAK, Payload: []byte{CmdKeyboard, 4}})
+		})
+	})
+}
+
+func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
+	t.Helper()
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -68,10 +80,10 @@ func TestBridgeReleasesOnLinkLossAndBeforeReconnect(t *testing.T) {
 	receive(old, CmdReleaseAll)
 	press(0xe3)
 	receive(old, CmdKeyboard)
-	if err := old.CloseWrite(); err != nil {
+	if err := trigger(old); err != nil {
 		t.Fatal(err)
 	}
-	receive(old, CmdReleaseAll) // The old socket remained writable on read EOF.
+	receive(old, CmdReleaseAll) // Both NAK and read EOF still permit writing a release.
 	select {
 	case <-dropped:
 	case <-ctx.Done():
@@ -96,5 +108,36 @@ func TestBridgeReleasesOnLinkLossAndBeforeReconnect(t *testing.T) {
 	}
 	if f := receive(current, CmdHIDReport); !bytes.Equal(f.Payload, []byte{reportRelative, 0, 0, 0, 0}) {
 		t.Fatalf("absolute release left the wheel report's button pressed: %x", f.Payload)
+	}
+}
+
+type bufferTransport struct{ bytes.Buffer }
+
+func (*bufferTransport) Close() error                     { return nil }
+func (*bufferTransport) SetWriteDeadline(time.Time) error { return nil }
+
+func TestInvalidHIDInputPreservesSixHeldKeys(t *testing.T) {
+	wire := &bufferTransport{}
+	b := Bridge{conn: wire}
+	ctx := context.Background()
+	for code := uint32(4); code <= 9; code++ {
+		if err := b.Input(ctx, input(bus.InputKindKey, code, true, 0, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := input(bus.InputKindText, 0, false, 0, 0)
+	text.Text = "fixture"
+	before, length := b.state, wire.Len()
+	for _, invalid := range []bus.InputEvent{
+		text,
+		input(bus.InputKindMouseBtn, 3, true, 0, 0),
+		input(bus.InputKindKey, 10, true, 0, 0),
+	} {
+		if err := b.Input(ctx, invalid); !errors.Is(err, bus.ErrPhysicalInputRejected) {
+			t.Fatalf("invalid %s event not rejected: %v", invalid.Kind, err)
+		}
+		if b.state != before || wire.Len() != length {
+			t.Fatalf("invalid %s event changed the held keys or sent a frame", invalid.Kind)
+		}
 	}
 }

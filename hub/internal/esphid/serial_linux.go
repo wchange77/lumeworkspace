@@ -11,6 +11,8 @@ import (
 	"unsafe"
 )
 
+const tcsetsf = 0x5404 // Linux TCSETSF applies termios and discards queued input.
+
 // Serial opens a raw Linux TTY (115200 baud, 8N1; no flow control).
 func Serial(path string) (Dialer, error) {
 	if !filepath.IsAbs(path) {
@@ -31,9 +33,8 @@ func Serial(path string) (Dialer, error) {
 		}
 		termios.Iflag, termios.Oflag, termios.Lflag = 0, 0, 0
 		termios.Cflag = syscall.CLOCAL | syscall.CREAD | syscall.CS8 | syscall.B115200
-		termios.Ispeed, termios.Ospeed = syscall.B115200, syscall.B115200
 		termios.Cc[syscall.VMIN], termios.Cc[syscall.VTIME] = 1, 0
-		if err := ttyIOCTL(f, syscall.TCSETS, unsafe.Pointer(&termios)); err != nil {
+		if err := ttyIOCTL(f, tcsetsf, unsafe.Pointer(&termios)); err != nil {
 			f.Close()
 			return nil, err
 		}

@@ -23,7 +23,7 @@ import (
 	"github.com/wchange77/lumeworkspace/hub/internal/pairing"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 type daemonReady struct {
 	Address        string
@@ -60,7 +60,11 @@ func defaultSocketPath() string {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func(daemonReady)) error {
 	if len(args) > 0 {
 		switch args[0] {
-		case "pair", "status", "devices", "revoke":
+		case "doctor":
+			return doctorCommand(args[1:], stdout, stderr)
+		case "watch":
+			return watchCommand(ctx, args[1:], stdout, stderr)
+		case "pair", "status", "devices", "revoke", "device-config", "rotate", "backup", "restore":
 			return operatorCommand(ctx, args[0], args[1:], stdout, stderr)
 		case "admin":
 			return ownerCommand(ctx, args[1:], stdout, stderr)
@@ -74,7 +78,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Run the Hub: lumehub [flags]")
-		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke [--help]")
+		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke|device-config|rotate|backup|restore|watch [--help]")
+		fmt.Fprintln(stderr, "Check local deployment without starting Hub: lumehub doctor [--help]")
 		fmt.Fprintln(stderr, "Other commands: admin, identity, relay")
 		fs.PrintDefaults()
 	}
@@ -130,7 +135,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	if err != nil {
 		return err
 	}
-	b, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{RequireSource: true})
+	events := &control.Events{}
+	b, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{
+		RequireSource: true, SourceProfile: store.SourceProfile,
+		OnTileUpsert: events.Tile, OnQoSDispatch: events.QoS, OnFocusChange: events.Focus, OnViewport: events.Viewport,
+	})
 	if err != nil {
 		return err
 	}
@@ -144,7 +153,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return err
 		}
 	}
-	g := control.NewGateway(store, pairs, id, b, signaler)
+	g := control.NewGateway(store, pairs, id, b, signaler, events)
 	web := g.Server()
 	var network net.Listener
 	var listenAddr *net.TCPAddr
@@ -167,7 +176,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return bus.ServeOwner(runCtx, adminLn, func(line []byte) any { return g.Owner(line, listenAddr) })
 		},
 	}
-	hid, err := hidJobs(runCtx, b, hidBindings)
+	hid, err := hidJobs(runCtx, b, hidBindings, events)
 	if err != nil {
 		return err
 	}

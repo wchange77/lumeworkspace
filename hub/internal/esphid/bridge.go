@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/bus"
@@ -46,6 +47,7 @@ type Bridge struct {
 	dial       Dialer
 	mu         sync.Mutex
 	conn       Transport
+	connected  atomic.Bool
 	state      State
 	relButtons byte
 }
@@ -54,14 +56,12 @@ func New(dial Dialer) *Bridge { return &Bridge{dial: dial} }
 
 // Connected reports whether the physical link is ready for writes.
 func (b *Bridge) Connected() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.conn != nil
+	return b.connected.Load()
 }
 
 // Run owns the physical link. An endpoint is not ready for input until it
 // has received a RELEASE_ALL write, including after an otherwise idle drop.
-func (b *Bridge) Run(ctx context.Context, onDisconnect func()) {
+func (b *Bridge) Run(ctx context.Context, onConnect, onDisconnect func()) {
 	for ctx.Err() == nil {
 		conn, err := b.dial(ctx)
 		if err == nil {
@@ -70,7 +70,11 @@ func (b *Bridge) Run(ctx context.Context, onDisconnect func()) {
 			} else {
 				b.mu.Lock()
 				b.conn = conn
+				b.connected.Store(true)
 				b.mu.Unlock()
+				if onConnect != nil {
+					onConnect()
+				}
 				stop := context.AfterFunc(ctx, b.disconnect)
 				for {
 					frame, err := Read(conn)
@@ -152,6 +156,7 @@ func (b *Bridge) disconnect() {
 func (b *Bridge) closeLocked() {
 	b.state.ReleaseAll()
 	b.relButtons = 0
+	b.connected.Store(false)
 	b.conn.Close()
 	b.conn = nil
 }

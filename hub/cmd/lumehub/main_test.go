@@ -21,6 +21,7 @@ import (
 	"github.com/wchange77/lumeworkspace/hub/internal/bus"
 	"github.com/wchange77/lumeworkspace/hub/internal/control"
 	"github.com/wchange77/lumeworkspace/hub/internal/esphid"
+	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 	"github.com/wchange77/lumeworkspace/hub/internal/pairing"
 	"github.com/wchange77/lumeworkspace/hub/source"
 )
@@ -46,6 +47,9 @@ func testSystem(t *testing.T) system {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := localperm.RestrictCreated(dir, true); err != nil {
+		t.Fatal(err)
+	}
 	sock := filepath.Join(dir, "bus.sock")
 	if runtime.GOOS == "windows" {
 		sock = `\\.\pipe\` + filepath.Base(dir)
@@ -569,20 +573,34 @@ func newLane(t *testing.T, target string) *lane {
 		t.Fatal(err)
 	}
 	l := &lane{ln: ln}
-	t.Cleanup(func() { _ = ln.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	doneAccept := make(chan struct{})
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		<-doneAccept
+		workers.Wait()
+	})
 	go func() {
+		defer close(doneAccept)
 		for {
 			front, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			workers.Add(1)
 			go func() {
+				defer workers.Done()
 				defer front.Close()
-				back, err := net.DialTimeout("tcp", target, time.Second)
+				d := net.Dialer{Timeout: time.Second}
+				back, err := d.DialContext(ctx, "tcp", target)
 				if err != nil {
 					return
 				}
 				defer back.Close()
+				stop := context.AfterFunc(ctx, func() { _ = front.Close(); _ = back.Close() })
+				defer stop()
 				done := make(chan struct{})
 				go func() {
 					defer close(done)

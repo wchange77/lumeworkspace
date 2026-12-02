@@ -11,10 +11,11 @@ import (
 	"strings"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/bus"
+	"github.com/wchange77/lumeworkspace/hub/internal/control"
 	"github.com/wchange77/lumeworkspace/hub/internal/esphid"
 )
 
-func hidJobs(ctx context.Context, b *bus.Server, bindings []string) ([]func() error, error) {
+func hidJobs(ctx context.Context, b *bus.Server, bindings []string, events *control.Events) ([]func() error, error) {
 	var jobs []func() error
 	used := make(map[string]bool)
 	for _, binding := range bindings {
@@ -53,7 +54,12 @@ func hidJobs(ctx context.Context, b *bus.Server, bindings []string) ([]func() er
 		}
 		used[endpoint] = true
 		jobs = append(jobs, func() error {
-			bridge.Run(ctx, func() { b.PhysicalDisconnected(id) })
+			bridge.Run(ctx, func() {
+				events.Publish(control.Event{Type: "hid", Tile: id, State: "connected"})
+			}, func() {
+				b.PhysicalDisconnected(id)
+				events.Publish(control.Event{Type: "hid", Tile: id, State: "disconnected"})
+			})
 			return nil
 		})
 	}

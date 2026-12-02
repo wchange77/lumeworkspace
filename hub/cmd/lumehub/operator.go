@@ -4,11 +4,14 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,11 +28,26 @@ func operatorCommand(ctx context.Context, cmd string, args []string, out, errOut
 	req := control.OwnerRequest{Action: cmd}
 	usage := "Usage: lumehub " + cmd + " [flags]"
 	var ttl *time.Duration
+	var alias, pub *string
+	var slot *uint
+	deviceArg := cmd == "revoke" || cmd == "device-config" || cmd == "rotate"
+	if deviceArg {
+		usage += " DEVICE_ID"
+	}
 	switch cmd {
 	case "pair":
 		ttl = fs.Duration("ttl", pairing.DefaultWindowDuration, "pairing window lifetime (maximum 10m)")
-	case "revoke":
-		usage += " DEVICE_ID"
+	case "devices":
+		fs.IntVar(&req.Limit, "limit", 0, "return one bounded page (1–20); omit to list all")
+		fs.StringVar(&req.Cursor, "cursor", "", "opaque continuation from the previous page")
+	case "device-config":
+		alias = fs.String("alias", "", "persistent alias (empty clears it)")
+		slot = fs.Uint("slot", 0, "exclusive tile ID (0 clears the reservation)")
+	case "rotate":
+		pub = fs.String("public-key", "", "base64 replacement Ed25519 public key")
+		fs.StringVar(&req.NewID, "new-id", "", "new ID for a local adapter; remote IDs are derived")
+	case "backup", "restore":
+		fs.StringVar(&req.File, "file", "", "local trust registry backup")
 	}
 	fs.Usage = func() {
 		fmt.Fprintln(errOut, usage)
@@ -44,7 +62,7 @@ func operatorCommand(ctx context.Context, cmd string, args []string, out, errOut
 	if ttl != nil {
 		req.TTL = ttl.String()
 	}
-	if cmd == "revoke" {
+	if deviceArg {
 		if fs.NArg() == 0 || fs.Arg(0) == "" {
 			return errors.New(usage)
 		}
@@ -60,13 +78,55 @@ func operatorCommand(ctx context.Context, cmd string, args []string, out, errOut
 	if fs.NArg() != 0 {
 		return errors.New(usage)
 	}
-
-	var resp control.OwnerResponse
-	if err := bus.OwnerRequest(ctx, *socket, req, &resp); err != nil {
-		return fmt.Errorf("could not reach the local Hub admin at %q (run as the Hub's OS user): %w", bus.AdminPath(*socket), err)
+	if cmd == "device-config" {
+		if *slot > math.MaxUint32 {
+			return errors.New("slot must fit in 32 bits")
+		}
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "alias":
+				req.Alias = alias
+			case "slot":
+				n := uint32(*slot)
+				req.Slot = &n
+			}
+		})
 	}
-	if !resp.OK {
-		return errors.New(resp.Error)
+	if pub != nil {
+		key, err := base64.StdEncoding.DecodeString(*pub)
+		if err != nil || *pub == "" {
+			return errors.New("supply a base64 Ed25519 public key with --public-key")
+		}
+		req.PublicKey = key
+	}
+	if cmd == "backup" || cmd == "restore" {
+		if req.File == "" {
+			return errors.New("specify a backup path with --file")
+		}
+		abs, err := filepath.Abs(req.File)
+		if err != nil {
+			return err
+		}
+		req.File = abs
+	}
+
+	resp, err := queryOwner(ctx, *socket, req)
+	if err != nil {
+		return err
+	}
+	if cmd == "devices" && req.Limit == 0 && req.Cursor == "" {
+		for resp.NextCursor != "" {
+			req.Cursor = resp.NextCursor
+			next, err := queryOwner(ctx, *socket, req)
+			if err != nil {
+				return err
+			}
+			if next.NextCursor == req.Cursor || len(next.Devices) == 0 {
+				return errors.New("Hub returned a non-advancing device page")
+			}
+			resp.Devices = append(resp.Devices, next.Devices...)
+			resp.NextCursor = next.NextCursor
+		}
 	}
 	var human strings.Builder
 	var result any
@@ -104,23 +164,55 @@ func operatorCommand(ctx context.Context, cmd string, args []string, out, errOut
 			} else if pairing.RemoteKind(dev.Kind) {
 				state = "trusted, source offline"
 			}
-			fmt.Fprintf(&human, "%s  %s  %s  %q\n", dev.DeviceID, dev.Kind, state, dev.Label)
+			label := dev.Label
+			if dev.Alias != "" {
+				label = dev.Alias
+			}
+			fmt.Fprintf(&human, "%s  %s  %s  %q", dev.DeviceID, dev.Kind, state, label)
+			if dev.Slot != 0 {
+				fmt.Fprintf(&human, "  slot %d", dev.Slot)
+			}
+			fmt.Fprintln(&human)
+		}
+		if resp.NextCursor != "" {
+			fmt.Fprintf(&human, "Next cursor: %q\n", resp.NextCursor)
 		}
 		result = struct {
-			Devices []control.OwnerDevice `json:"devices"`
-		}{devices}
+			Devices    []control.OwnerDevice `json:"devices"`
+			NextCursor string                `json:"next_cursor,omitempty"`
+		}{devices, resp.NextCursor}
 	case "revoke":
 		fmt.Fprintf(&human, "Revoked device %q and disconnected its sessions.\n", req.DeviceID)
 		result = struct {
 			DeviceID string `json:"device_id"`
 			Revoked  bool   `json:"revoked"`
 		}{req.DeviceID, true}
+	case "device-config":
+		fmt.Fprintf(&human, "Updated device %q. Reconnect to use its saved profile.\n", req.DeviceID)
+		result = map[string]any{"ok": true, "device_id": req.DeviceID}
+	case "rotate":
+		fmt.Fprintf(&human, "Rotated %q to %q and disconnected the old identity.\n", req.DeviceID, resp.DeviceID)
+		result = map[string]any{"ok": true, "device_id": resp.DeviceID}
+	case "backup", "restore":
+		fmt.Fprintf(&human, "Trust registry %s completed.\n", cmd)
+		result = map[string]bool{"ok": true}
 	}
 	if *jsonOut {
 		return json.NewEncoder(out).Encode(result)
 	}
-	_, err := io.WriteString(out, human.String())
+	_, err = io.WriteString(out, human.String())
 	return err
+}
+
+func queryOwner(ctx context.Context, socket string, req control.OwnerRequest) (control.OwnerResponse, error) {
+	var resp control.OwnerResponse
+	if err := bus.OwnerRequest(ctx, socket, req, &resp); err != nil {
+		return resp, fmt.Errorf("could not reach the local Hub admin at %q (run as the Hub's OS user): %w", bus.AdminPath(socket), err)
+	}
+	if !resp.OK {
+		return resp, errors.New(resp.Error)
+	}
+	return resp, nil
 }
 
 func printStatus(out io.Writer, status *control.OwnerStatus) {
@@ -147,6 +239,9 @@ func printStatus(out io.Writer, status *control.OwnerStatus) {
 			}
 		}
 		fmt.Fprintf(out, "Tile %d: %s %dx%d, %s, QoS %s", tile.TileID, tile.Kind, tile.Width, tile.Height, state, tile.QoS)
+		if tile.Label != "" {
+			fmt.Fprintf(out, ", label %q", tile.Label)
+		}
 		if tile.MobileViewport != nil {
 			fmt.Fprintf(out, ", rotation %d°", tile.MobileViewport.Rotation)
 		}

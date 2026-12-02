@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 )
 
 // Identity's seed never leaves the process or its private state directory.
@@ -40,6 +42,11 @@ func LoadIdentity(path string) (*Identity, error) {
 		}
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
+			return nil, err
+		}
+		if err := localperm.RestrictCreated(path, false); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path) // only the new, empty file
 			return nil, err
 		}
 		_, writeErr := f.Write(id.key.Seed())

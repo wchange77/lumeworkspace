@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wchange77/lumeworkspace/hub/internal/mobile"
 	"github.com/wchange77/lumeworkspace/hub/internal/pairing"
 )
 
@@ -56,13 +57,15 @@ type FocusChange struct {
 }
 
 // Hooks receives validated TileControlBus state transitions and input events.
-// Callbacks are invoked synchronously in causal order without holding stateMu;
-// implementations should remain fast and non-blocking.
+// Callbacks are synchronous and ordered per tile, but may run across tiles
+// concurrently. They must not make blocking calls back into the bus.
 type Hooks struct {
 	OnTileUpsert  func(deviceID string, tile TileUpsert)
 	OnQoSDispatch func(dispatch QoSDispatch)
 	OnFocusChange func(change FocusChange)
 	OnInputEvent  func(deviceID string, ev InputEvent)
+	OnViewport    func(tileID uint32, viewport mobile.Viewport)
+	SourceProfile func(deviceID string, tileID uint32) (alias string, allowed bool)
 	// RequireSource makes success mean the owning adapter acknowledged delivery.
 	RequireSource bool
 }
@@ -85,15 +88,18 @@ type Server struct {
 	authorizer pairing.Authorizer
 	hooks      Hooks
 
-	dispatchMu sync.Mutex // serializes state mutations + callback ordering
+	focusMu sync.Mutex // only focus handoffs; never acquired while holding a tile lock
 
 	stateMu       sync.RWMutex
+	tileLocks     map[uint32]*tileLock
+	attaching     map[uint32]string
 	tiles         map[uint32]*TileState
 	focusedTileID uint32
 	sources       map[uint32]*sourceLink
 	physical      map[uint32]physicalBinding
 	watchers      map[*tileWatcher]struct{}
 	inputOwner    *connSession
+	inputDevice   string
 
 	connMu   sync.Mutex
 	listener net.Listener
@@ -111,6 +117,8 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 	return &Server{
 		authorizer: authorizer,
 		hooks:      hooks,
+		tileLocks:  make(map[uint32]*tileLock),
+		attaching:  make(map[uint32]string),
 		tiles:      make(map[uint32]*TileState),
 		sources:    make(map[uint32]*sourceLink),
 		physical:   make(map[uint32]physicalBinding),
@@ -225,12 +233,15 @@ func (s *Server) Tile(tileID uint32) (TileState, bool) {
 // Tiles returns all tracked tiles sorted deterministically by TileID.
 func (s *Server) Tiles() []TileState {
 	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.tilesLocked()
+}
+
+func (s *Server) tilesLocked() []TileState {
 	out := make([]TileState, 0, len(s.tiles))
 	for _, ts := range s.tiles {
 		out = append(out, *ts)
 	}
-	s.stateMu.RUnlock()
-
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Tile.TileID < out[j].Tile.TileID
 	})
@@ -341,14 +352,10 @@ func (s *Server) processFrame(sess *connSession, line []byte) Ack {
 	case TypeAuthVerify:
 		return s.handleAuthVerify(sess, line)
 	case TypeTileUpsert, TypeTileQoS, TypeInputEvent:
-		s.dispatchMu.Lock()
-		defer s.dispatchMu.Unlock()
-		if sess.authenticatedID == "" || s.authorizer.Authorize(sess.authenticatedID) != nil {
-			if s.inputOwner == sess {
-				s.resetInput(s.focusedTileID)
-			}
+		if !s.authorized(sess.authenticatedID) {
+			s.releaseController(sess)
 			sess.authenticatedID = ""
-			return errAck(ErrCodeUnauthorized, "peer is not authenticated or has been revoked")
+			return notAuthorized()
 		}
 		switch env.Type {
 		case TypeTileUpsert:
@@ -436,21 +443,27 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
 
-	if s.hooks.RequireSource || s.sources[msg.TileID] != nil || !s.canOwnPhysical(msg.TileID, deviceID) {
+	unlock := s.lockTile(msg.TileID)
+	defer unlock()
+	if !s.authorized(deviceID) {
+		return notAuthorized()
+	}
+	s.stateMu.RLock()
+	adapterOwns := s.hooks.RequireSource || s.sources[msg.TileID] != nil || !s.canOwnPhysicalLocked(msg.TileID, deviceID)
+	s.stateMu.RUnlock()
+	if adapterOwns {
 		return errAck(ErrCodeUnauthorized, "tile updates must come from its source adapter")
 	}
 
 	var focusChange *FocusChange
-	if !msg.Online && s.focusedTileID == msg.TileID {
+	if !msg.Online {
 		s.resetInput(msg.TileID)
-	} else if !msg.Online {
-		s.releasePhysical(msg.TileID)
 	}
 
 	s.stateMu.Lock()
 	ts, exists := s.tiles[msg.TileID]
 	if !exists {
-		if len(s.tiles) >= maxTiles {
+		if s.tileCountLocked() >= maxTiles {
 			s.stateMu.Unlock()
 			return errAck(ErrCodeInvalidPayload, "tile limit reached")
 		}
@@ -474,9 +487,10 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 			Reason:         "tile_offline",
 		}
 	}
+	s.queueTileLocked(msg)
 	s.stateMu.Unlock()
 
-	s.publishTile(deviceID, msg)
+	s.notifyTile(deviceID, msg)
 	if focusChange != nil && s.hooks.OnFocusChange != nil {
 		s.hooks.OnFocusChange(*focusChange)
 	}
@@ -491,28 +505,51 @@ func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
 	if err := msg.Validate(); err != nil {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
-	ts, exists := s.Tile(msg.TileID)
-	if !exists {
-		return errAck(ErrCodeTileNotFound, "tile is not registered")
-	}
-	if msg.Visibility == VisibilityFocus && !ts.Tile.Online {
-		return errAck(ErrCodeTileOffline, "cannot focus an offline tile")
-	}
 	if msg.Visibility == VisibilityHidden {
 		msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps = 0, 0, 0
 	}
 
-	prevFocus := s.focusedTileID
-	nextFocus := prevFocus
-	if msg.Visibility == VisibilityFocus {
-		nextFocus = msg.TileID
-	} else if prevFocus == msg.TileID {
-		nextFocus = 0
+	unlock := s.lockTile(msg.TileID)
+	if (s.FocusedTileID() == msg.TileID) == (msg.Visibility == VisibilityFocus) {
+		defer unlock()
+		ts, ack := s.qosTarget(deviceID, msg)
+		if !ack.OK {
+			return ack
+		}
+		return qosAck(s.applyQoS(deviceID, ts, msg))
 	}
-	if prevFocus != 0 && prevFocus != nextFocus {
-		s.resetInput(prevFocus)
-		if prevFocus != msg.TileID {
-			prior, _ := s.Tile(prevFocus)
+	unlock()
+	return s.changeFocus(deviceID, msg)
+}
+
+func (s *Server) qosTarget(deviceID string, msg TileQoS) (TileState, Ack) {
+	if !s.authorized(deviceID) {
+		return TileState{}, notAuthorized()
+	}
+	ts, exists := s.Tile(msg.TileID)
+	if !exists {
+		return TileState{}, errAck(ErrCodeTileNotFound, "tile is not registered")
+	}
+	if msg.Visibility == VisibilityFocus && !ts.Tile.Online {
+		return TileState{}, errAck(ErrCodeTileOffline, "cannot focus an offline tile")
+	}
+	return ts, okAck()
+}
+
+func (s *Server) changeFocus(deviceID string, msg TileQoS) Ack {
+	s.focusMu.Lock()
+	defer s.focusMu.Unlock()
+	if _, ack := s.qosTarget(deviceID, msg); !ack.OK {
+		return ack
+	}
+	start := s.FocusedTileID()
+	desired := msg.Visibility == VisibilityFocus
+	if desired && start != 0 && start != msg.TileID {
+		unlock := s.lockTile(start)
+		if s.FocusedTileID() == start && s.authorized(deviceID) {
+			s.resetInput(start)
+			s.setFocus(0)
+			prior, _ := s.Tile(start)
 			demote := prior.peripheral
 			if demote.V == 0 {
 				demote = prior.directive()
@@ -522,19 +559,51 @@ func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
 				demote.MaxBitrateKbps = min(demote.MaxBitrateKbps, 2000)
 			}
 			s.applyQoS(deviceID, prior, demote)
+		} else {
+			start = s.FocusedTileID()
 		}
+		unlock()
+	}
+	unlock := s.lockTile(msg.TileID)
+	defer unlock()
+	ack := s.finishFocus(deviceID, msg, desired)
+	s.notifyFocus(start, s.FocusedTileID())
+	return ack
+}
+
+func (s *Server) finishFocus(deviceID string, msg TileQoS, desired bool) Ack {
+	ts, ack := s.qosTarget(deviceID, msg)
+	if !ack.OK {
+		return ack
+	}
+	if !desired && s.FocusedTileID() == msg.TileID {
+		s.resetInput(msg.TileID)
+		s.setFocus(0)
 	}
 	applied := s.applyQoS(deviceID, ts, msg)
+	if desired {
+		s.setFocus(msg.TileID) // even if currently offline, retain for reattach
+	}
+	return qosAck(applied)
+}
+
+func (s *Server) setFocus(id uint32) {
 	s.stateMu.Lock()
-	s.focusedTileID = nextFocus
+	s.focusedTileID = id
 	s.stateMu.Unlock()
-	if nextFocus != prevFocus && s.hooks.OnFocusChange != nil {
+}
+
+func (s *Server) notifyFocus(previous, next uint32) {
+	if next != previous && s.hooks.OnFocusChange != nil {
 		reason := "qos_focus"
-		if nextFocus == 0 {
+		if next == 0 {
 			reason = "qos_unfocus"
 		}
-		s.hooks.OnFocusChange(FocusChange{prevFocus, nextFocus, reason})
+		s.hooks.OnFocusChange(FocusChange{previous, next, reason})
 	}
+}
+
+func qosAck(applied bool) Ack {
 	if !applied {
 		return errAck(ErrCodeSourceUnavailable, "QoS retained for reconnect; source did not apply it")
 	}
@@ -580,55 +649,38 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 	if err := msg.Validate(); err != nil {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
+	unlock := s.lockTile(msg.TileID)
+	defer unlock()
+	if !s.authorized(sess.authenticatedID) {
+		return notAuthorized()
+	}
 	key := button{msg.Kind, msg.Code}
-	_, suppressed := sess.blocked[key]
-	if msg.isButton() && !msg.Down {
-		delete(sess.blocked, key)
+	s.stateMu.Lock()
+	target, ack, dispatch := s.inputRouteLocked(sess, msg, key)
+	s.stateMu.Unlock()
+	if !dispatch {
+		return ack
 	}
-	ts, exists := s.Tile(msg.TileID)
-	if !exists {
-		return errAck(ErrCodeTileNotFound, "tile is not registered")
-	}
-	if !ts.Tile.Online {
-		return errAck(ErrCodeTileOffline, "tile is offline")
-	}
-	if s.focusedTileID != msg.TileID {
-		return errAck(ErrCodeTileNotFocused, "tile does not hold input focus")
-	}
-
-	if msg.isButton() {
-		if suppressed {
-			return okAck()
-		}
-		if !msg.Down {
-			if _, held := sess.held[key]; !held {
-				// A release for a press on a previous tile must never reach the new tile.
-				return okAck()
-			}
-		} else if s.inputOwner != nil && s.inputOwner != sess {
-			return errAck(ErrCodeUnauthorized, "another controller owns pressed input")
-		} else if _, held := sess.held[key]; !held && len(sess.held)+len(sess.blocked) >= 256 {
-			return errAck(ErrCodeInvalidPayload, "too many simultaneous pressed keys/buttons")
-		}
-	}
-	if binding, ok := s.physical[msg.TileID]; ok {
+	if target.sink != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-		err := binding.sink.Input(ctx, msg)
+		err := target.sink.Input(ctx, msg)
 		cancel()
 		if errors.Is(err, ErrPhysicalInputRejected) {
 			return errAck(ErrCodeInvalidPayload, err.Error())
 		}
 		if err != nil {
-			s.clearHeldInput()
+			s.clearTileInput(msg.TileID)
 			return errAck(ErrCodeSourceUnavailable, "physical HID delivery failed; do not replay")
 		}
-	} else if ts.Tile.Kind == TileKindIOS {
+	} else if target.kind == TileKindIOS {
 		return errAck(ErrCodeSourceUnavailable, "iOS tile has no physical HID binding")
-	} else if link := s.sources[msg.TileID]; link != nil && link.touch != nil {
+	} else if link := target.link; link != nil && link.touch != nil {
 		if ack := s.dispatchTouch(link, msg); !ack.OK {
 			if msg.Kind == InputKindMouseBtn && !msg.Down && ack.ErrorCode == ErrCodeSourceUnavailable {
 				// The physical release already arrived; do not suppress the next click.
+				s.stateMu.Lock()
 				delete(sess.blocked, key)
+				s.stateMu.Unlock()
 			}
 			return ack
 		}
@@ -636,18 +688,20 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 		return errAck(ErrCodeSourceUnavailable, "input delivery not confirmed; do not replay")
 	}
 	if msg.isButton() {
+		s.stateMu.Lock()
 		if msg.Down {
 			if sess.held == nil {
 				sess.held = make(map[button]struct{})
 			}
 			sess.held[key] = struct{}{}
-			s.inputOwner = sess
+			s.inputOwner, s.inputDevice = sess, sess.authenticatedID
 		} else {
 			delete(sess.held, key)
 			if len(sess.held) == 0 {
-				s.inputOwner = nil
+				s.inputOwner, s.inputDevice = nil, ""
 			}
 		}
+		s.stateMu.Unlock()
 	}
 	if s.hooks.OnInputEvent != nil {
 		s.hooks.OnInputEvent(sess.authenticatedID, msg)
@@ -655,13 +709,49 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 	return okAck()
 }
 
+type inputRoute struct {
+	kind TileKind
+	sink PhysicalInput
+	link *sourceLink
+}
+
+func (s *Server) inputRouteLocked(sess *connSession, msg InputEvent, key button) (route inputRoute, ack Ack, dispatch bool) {
+	_, suppressed := sess.blocked[key]
+	if msg.isButton() && !msg.Down {
+		delete(sess.blocked, key)
+	}
+	ts := s.tiles[msg.TileID]
+	if ts == nil {
+		return route, errAck(ErrCodeTileNotFound, "tile is not registered"), false
+	}
+	if !ts.Tile.Online {
+		return route, errAck(ErrCodeTileOffline, "tile is offline"), false
+	}
+	if s.focusedTileID != msg.TileID {
+		return route, errAck(ErrCodeTileNotFocused, "tile does not hold input focus"), false
+	}
+	if msg.isButton() {
+		_, held := sess.held[key]
+		// A release for a press on a previous tile must never reach the new tile.
+		if suppressed || (!msg.Down && !held) {
+			return route, okAck(), false
+		}
+		if msg.Down && s.inputOwner != nil && s.inputOwner != sess {
+			return route, errAck(ErrCodeUnauthorized, "another controller owns pressed input"), false
+		}
+		if msg.Down && !held && len(sess.held)+len(sess.blocked) >= 256 {
+			return route, errAck(ErrCodeInvalidPayload, "too many simultaneous pressed keys/buttons"), false
+		}
+	}
+	return inputRoute{ts.Tile.Kind, s.physical[msg.TileID].sink, s.sources[msg.TileID]}, okAck(), true
+}
+
 func (s *Server) resetInput(id uint32) {
-	held := s.inputOwner != nil
-	s.clearHeldInput()
+	held := s.clearTileInput(id)
 	if s.releasePhysical(id) {
 		return
 	}
-	if link := s.sources[id]; link != nil && link.touch != nil {
+	if link := s.source(id); link != nil && link.touch != nil {
 		e := link.touch.Cancel()
 		link.touch.Clear()
 		if err := link.sendTouch(e); err != nil {
@@ -683,44 +773,61 @@ func (sess *connSession) suppressHeld() {
 }
 
 func (s *Server) releaseController(sess *connSession) {
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	if s.inputOwner == sess {
-		s.resetInput(s.focusedTileID)
+	s.stateMu.RLock()
+	id, owns := s.focusedTileID, s.inputOwner == sess
+	s.stateMu.RUnlock()
+	if !owns {
+		return
+	}
+	unlock := s.lockTile(id)
+	defer unlock()
+	s.stateMu.RLock()
+	owns = s.inputOwner == sess && s.focusedTileID == id
+	s.stateMu.RUnlock()
+	if owns {
+		s.resetInput(id)
 	}
 }
 
-// DropDevice closes local sessions and owned adapters and releases held input.
-// The caller must persist revocation before calling this.
+// DropDevice closes current local sessions and owned adapters, clears held
+// input, and frees their slots. Persist a revocation first to deny reconnects.
 func (s *Server) DropDevice(id string) {
 	s.connMu.Lock()
+	var conns []net.Conn
 	for conn, deviceID := range s.conns {
 		if deviceID == id {
-			_ = conn.Close()
+			conns = append(conns, conn)
 		}
 	}
 	s.connMu.Unlock()
-
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	if s.inputOwner != nil && s.inputOwner.authenticatedID == id {
-		s.resetInput(s.focusedTileID)
+	for _, conn := range conns {
+		_ = conn.Close()
 	}
-	for tileID, link := range s.sources {
-		if s.tiles[tileID].owner == id {
-			s.detach(tileID, link)
+	if focus := s.FocusedTileID(); len(conns) != 0 && focus != 0 {
+		unlock := s.lockTile(focus) // wait for an already-started controller write
+		s.stateMu.RLock()
+		owns := s.inputDevice == id && s.focusedTileID == focus
+		s.stateMu.RUnlock()
+		if owns {
+			s.resetInput(focus)
 		}
+		unlock()
 	}
-	s.stateMu.Lock()
-	for tileID, tile := range s.tiles {
-		if tile.owner == id {
+	for _, tileID := range s.ownedTiles(id, false) {
+		unlock := s.lockTile(tileID)
+		if tile, ok := s.Tile(tileID); ok && tile.owner == id {
+			if link := s.source(tileID); link != nil {
+				s.detach(tileID, link)
+			}
+			s.stateMu.Lock()
 			delete(s.tiles, tileID)
 			if s.focusedTileID == tileID {
 				s.focusedTileID = 0
 			}
+			s.stateMu.Unlock()
 		}
+		unlock()
 	}
-	s.stateMu.Unlock()
 }
 
 func readLineBounded(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {

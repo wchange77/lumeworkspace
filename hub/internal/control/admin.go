@@ -17,22 +17,30 @@ import (
 )
 
 type OwnerRequest struct {
-	Action    string `json:"action"`
-	DeviceID  string `json:"device_id,omitempty"`
-	Label     string `json:"label,omitempty"`
-	PublicKey []byte `json:"public_key,omitempty"`
-	TTL       string `json:"ttl,omitempty"`
+	Action    string  `json:"action"`
+	DeviceID  string  `json:"device_id,omitempty"`
+	NewID     string  `json:"new_id,omitempty"`
+	Label     string  `json:"label,omitempty"`
+	PublicKey []byte  `json:"public_key,omitempty"`
+	TTL       string  `json:"ttl,omitempty"`
+	Alias     *string `json:"alias,omitempty"`
+	Slot      *uint32 `json:"slot,omitempty"`
+	Cursor    string  `json:"cursor,omitempty"`
+	Limit     int     `json:"limit,omitempty"`
+	File      string  `json:"file,omitempty"`
 }
 
 type OwnerResponse struct {
-	OK        bool          `json:"ok"`
-	Error     string        `json:"error,omitempty"`
-	Code      string        `json:"code,omitempty"`
-	HubPin    string        `json:"hub_pin,omitempty"`
-	ExpiresAt time.Time     `json:"expires_at,omitempty"`
-	Pair      *PairInfo     `json:"pair,omitempty"`
-	Status    *OwnerStatus  `json:"status,omitempty"`
-	Devices   []OwnerDevice `json:"devices,omitempty"`
+	OK         bool          `json:"ok"`
+	Error      string        `json:"error,omitempty"`
+	Code       string        `json:"code,omitempty"`
+	HubPin     string        `json:"hub_pin,omitempty"`
+	ExpiresAt  time.Time     `json:"expires_at,omitempty"`
+	Pair       *PairInfo     `json:"pair,omitempty"`
+	Status     *OwnerStatus  `json:"status,omitempty"`
+	Devices    []OwnerDevice `json:"devices,omitempty"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+	DeviceID   string        `json:"device_id,omitempty"`
 }
 
 type PairInfo struct {
@@ -55,6 +63,8 @@ type OwnerDevice struct {
 	Online    bool       `json:"online"`
 	Revoked   bool       `json:"revoked"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	Alias     string     `json:"alias,omitempty"`
+	Slot      uint32     `json:"slot,omitempty"`
 }
 
 // Owner handles requests from the separate, OS-authorized owner socket.
@@ -86,16 +96,26 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 			resp.Status.ListenAddress = listen.String()
 		}
 		setInterfaces(tiles, interfaceIPs())
+	case "watch":
+		if g.events == nil {
+			return OwnerResponse{Error: "watch is unavailable"}
+		}
+		return bus.OwnerStream(g.events.stream)
 	case "devices":
+		var page []pairing.Device
+		page, resp.NextCursor, err = g.store.Page(req.Cursor, req.Limit)
+		if err != nil {
+			break
+		}
 		online := g.bus.OnlineSources()
-		for _, dev := range g.store.List() {
+		for _, dev := range page {
 			kind := dev.Kind
 			if kind == "" {
 				kind = "local"
 			}
 			resp.Devices = append(resp.Devices, OwnerDevice{
 				DeviceID: dev.ID, Label: dev.Label, Kind: kind, Online: online[dev.ID] && !dev.Revoked,
-				Revoked: dev.Revoked, RevokedAt: dev.RevokedAt,
+				Revoked: dev.Revoked, RevokedAt: dev.RevokedAt, Alias: dev.Alias, Slot: dev.Slot,
 			})
 		}
 	case "open":
@@ -110,11 +130,45 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		})
 	case "revoke":
 		err = g.Revoke(req.DeviceID)
+	case "device-config":
+		var slot uint32
+		if req.Slot != nil {
+			slot = *req.Slot
+		}
+		err = g.bus.ReserveProfileSlot(req.DeviceID, slot, func() error {
+			return g.store.Configure(req.DeviceID, req.Alias, req.Slot)
+		})
+		if err == nil {
+			g.disconnectDevice(req.DeviceID)
+		}
+	case "rotate":
+		resp.DeviceID, err = g.store.Rotate(req.DeviceID, req.NewID, ed25519.PublicKey(req.PublicKey))
+		if err == nil {
+			g.disconnectDevice(req.DeviceID)
+		}
+	case "backup":
+		err = g.store.Backup(req.File)
+	case "restore":
+		var revoked []string
+		revoked, err = g.store.Restore(req.File)
+		if err == nil {
+			for _, id := range revoked {
+				g.disconnectDevice(id)
+			}
+		}
 	default:
 		return OwnerResponse{Error: "unknown owner action"}
 	}
 	if err != nil {
 		return OwnerResponse{Error: err.Error()}
+	}
+	switch req.Action {
+	case "pair", "open", "close":
+		g.events.Publish(Event{Type: "pairing", State: req.Action})
+	case "trust-local", "revoke", "device-config", "rotate":
+		g.events.Publish(Event{Type: "trust", DeviceID: req.DeviceID, State: req.Action})
+	case "backup", "restore":
+		g.events.Publish(Event{Type: "trust", State: req.Action})
 	}
 	return resp
 }

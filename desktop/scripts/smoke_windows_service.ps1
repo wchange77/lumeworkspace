@@ -21,8 +21,12 @@ $service = Get-Service -Name $serviceName
 if ($service.StartType -ne 'Automatic') {
     throw "$serviceName was registered without automatic startup."
 }
-Start-Service -Name $serviceName
 $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
+$unattendedPath = "HKLM:\Software\$($brand.product_name)\Unattended"
+$unattended = Get-ItemPropertyValue -LiteralPath $unattendedPath -Name Enabled -ErrorAction SilentlyContinue
+if ($unattended -eq 1) {
+    throw 'A clean install unexpectedly enabled unattended sharing.'
+}
 
 $installDir = Join-Path $env:ProgramFiles $brand.product_name
 $application = Join-Path $installDir ($brand.cli_prefix + '.exe')

@@ -325,9 +325,32 @@ def virtual_displays(p: Seams) -> None:
             "    }\n")
 
 
+def windows_service_startup(p: Seams) -> None:
+    service = SRC + WIN + "service/"
+    p.replace(service + "service_host.cpp",
+              "  const DWORD start_type =\n"
+              "      IsUnattendedEnabled() ? SERVICE_AUTO_START : SERVICE_DEMAND_START;\n",
+              "  const DWORD start_type = SERVICE_AUTO_START;\n")
+    p.replace(service + "autostart_control.cpp",
+              "    if (SetUnattendedEnabled(false) && SetCrossDeskServiceAutoStart(false) &&\n",
+              "    if (SetUnattendedEnabled(false) &&\n")
+    p.replace(service + "autostart_state.cpp", """    const auto registration =
+        QueryCrossDeskServiceRegistration(ServiceExecutable(), nullptr, &start_type);
+    if (registration == ServiceRegistrationState::query_failed) return false;
+    if (registration != ServiceRegistrationState::not_installed &&
+        start_type != SERVICE_DEMAND_START && start_type != SERVICE_DISABLED)
+      return false;
+    // The flag can already be off after a partially failed disable. Only skip
+    // the retry after checking the same registrations that cleanup removes.
+""", """    // The local service still starts at boot when unattended sharing is off.
+    // The user's startup task must also be gone before the disable is complete.
+""")
+
+
 def apply_extensions(root: Path) -> None:
     provider = Seams(root)
     window_capture(provider)
     input_coexistence(provider)
     virtual_displays(provider)
+    windows_service_startup(provider)
     provider.write()

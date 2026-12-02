@@ -138,16 +138,22 @@ def transform_script(relative: str, text: str, config: dict) -> str:
             f'    StrCpy $INSTDIR "$PROGRAMFILES64\\{config["product_name"]}"\n'
             "    Call StopInstalledService\n", relative,
         )
-        anchor = '    ReadRegDWORD $1 HKLM'
-        if "start= auto" not in text:
-            text = text.replace(
-                anchor, '    ExecWait \'"$SYSDIR\\sc.exe" config ${PRODUCT_SERVICE_NAME} start= auto\' $0\n'
-                '    ${If} $0 != 0\n'
-                '        Abort\n'
-                '    ${EndIf}\n' + anchor, 1
-            )
-        text = text.replace("; A fresh install still registers the ordinary on-demand lock-screen service.",
-                            "; Start the service before login; unattended sharing stays opt-in.")
+        before = "    ; Preserve an existing unattended opt-in and resume it after upgrades.\n"
+        after = f'    DetailPrint "{config["product_name"]} service registered"\n'
+        startup = (
+            "    ; Start the ordinary service immediately. The host checks the unattended opt-in.\n"
+            f'    ExecWait \'"$INSTDIR\\{config["cli_prefix"]}.exe" --service-start\' $0\n'
+            '    ${If} $0 != 0\n'
+            f'        MessageBox MB_ICONSTOP|MB_OK "Could not start the {config["product_name"]} service." /SD IDOK\n'
+            '        Abort\n'
+            '    ${EndIf}\n'
+        )
+        if startup not in text:
+            if text.count(before) != 1 or text.count(after) != 1:
+                raise ValueError(f"{relative}: upstream service registration seam moved")
+            start = text.index(before)
+            end = text.index(after, start)
+            text = replace_once(text, text[start:end], startup, relative)
     elif relative.endswith("/package_deb.sh"):
         anchor = 'install -d "$DEBIAN_DIR" "$BIN_DIR" "$PRIVATE_DIR" "$DESKTOP_DIR"\n'
         license_install = (

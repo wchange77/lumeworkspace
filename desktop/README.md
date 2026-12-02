@@ -12,7 +12,7 @@ python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR"
 
 | 系统 | 构建工具与产物 |
 | --- | --- |
-| Windows x64 | MSVC 和 Windows SDK、LLVM `clang-cl`、CMake、Ninja、NSIS 3.11、7-Zip。安装需要管理员权限，注册开机启动的 `LumeWorkspaceService`。用户在设置里启用无人值守连接。桌面启动及虚拟屏命令使用当前用户权限。 |
+| Windows x64 | MSVC 和 Windows SDK、LLVM `clang-cl`、CMake、Ninja、NSIS 3.11、7-Zip。管理员安装时启动 `LumeWorkspaceService`，服务随后随系统开机。无人值守连接需要管理员在设置里显式开启。桌面启动及虚拟屏命令使用当前用户权限。 |
 | macOS arm64 / x86_64 | Xcode 26.6、macOS SDK 26.5。产物是拖放式 `.dmg`，首次启动在系统设置里授予屏幕录制和辅助功能权限。 |
 | Ubuntu 24.04 | C++ 工具链和 [CI 所列系统依赖](../.github/workflows/desktop-packages.yml)。产物是标准 `.deb` 和带 Xfce 虚拟桌面依赖的 `.deb`。Wayland 采集构建加 `--wayland`。 |
 

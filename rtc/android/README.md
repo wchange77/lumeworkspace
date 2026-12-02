@@ -57,6 +57,8 @@ LumeRtc.nativeStop(tile);
 LumeRtc.nativeDestroy(tile);                     // -16 (EBUSY) while frames are still held
 ```
 
+Handles are table slots plus a generation, not pointers. A stale, forged or destroyed handle gets -22 (EINVAL) and touches nothing. `nativeDestroy` returns -16 (EBUSY) while another call on that tile is in flight, or while the renderer still holds a frame: retry once they have finished. At most 16 tiles exist at once.
+
 Threading:
 - One control thread for create, start, visibility, stop and destroy.
 - The render thread for consume and release.

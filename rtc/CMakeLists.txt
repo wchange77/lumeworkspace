@@ -70,6 +70,7 @@ if(ANDROID)
     # Exports only lume_rtc_tile_* and the JNI entry points (android/liblume_rtc.map).
     add_library(lume_rtc_android SHARED src/rtc_android.c src/lume_rtc_jni.c)
     set_target_properties(lume_rtc_android PROPERTIES OUTPUT_NAME lume_rtc)
+    target_include_directories(lume_rtc_android PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
     target_link_libraries(lume_rtc_android PRIVATE lume_decode_ingress lume_au_receiver)
     target_link_options(lume_rtc_android PRIVATE -Wl,--no-undefined
         -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
@@ -160,6 +161,27 @@ if(LUME_RTC_BUILD_TESTS)
         target_compile_options(test_au_receiver PRIVATE ${LUME_RTC_WARNINGS})
         add_test(NAME au_receiver COMMAND test_au_receiver)
         set_tests_properties(au_receiver PROPERTIES TIMEOUT 60)
+
+        # The JNI layer (handle table, argument checks, records) with a fake
+        # JNIEnv, when a JDK's <jni.h> is available (CI runners have one).
+        find_package(JNI QUIET)
+        if(JAVA_INCLUDE_PATH AND JAVA_INCLUDE_PATH2)
+            add_executable(test_rtc_jni tests/test_rtc_jni.c src/rtc_android.c src/decode_ingress.c
+                           src/backend_mediacodec.c tests/fake_ndk/fake_ndk.c)
+            target_include_directories(test_rtc_jni BEFORE PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
+                ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_include_directories(test_rtc_jni SYSTEM PRIVATE ${JAVA_INCLUDE_PATH} ${JAVA_INCLUDE_PATH2})
+            target_compile_definitions(test_rtc_jni PRIVATE LUME_HAVE_MEDIACODEC=1)
+            target_link_libraries(test_rtc_jni PRIVATE lume_au_receiver lume_frame_ingress lume_tile_qos lume_annexb
+                                  Threads::Threads)
+            target_compile_options(test_rtc_jni PRIVATE ${LUME_RTC_WARNINGS})
+            add_test(NAME rtc_jni COMMAND test_rtc_jni)
+            set_tests_properties(rtc_jni PROPERTIES TIMEOUT 60)
+        else()
+            message(STATUS "lume rtc: no JDK <jni.h> found; the JNI host test is skipped")
+        endif()
     endif()
 
     if(LUME_RTC_LINUX)

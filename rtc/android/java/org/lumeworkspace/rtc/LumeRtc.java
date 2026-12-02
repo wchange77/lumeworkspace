@@ -8,7 +8,10 @@ import java.nio.ByteBuffer;
  * (AMediaCodec to AHardwareBuffer) + optional network AU receiver. Semantics, threading and
  * lifecycle are those of rtc/include/lume_rtc_android.h; native side in rtc/src/lume_rtc_jni.c.
  *
- * <p>Status codes: 0 = ok, 1 = a frame was returned, negative = -errno.
+ * <p>Status codes: 0 = ok, 1 = a frame was returned, negative = -errno. A handle is an opaque
+ * table slot + generation, not a pointer: every call with an unknown, stale or destroyed handle
+ * returns -22 (EINVAL) and touches nothing. While {@link #nativeDestroy} runs, other calls on that
+ * tile return -16 (EBUSY). At most 16 tiles exist at once.
  */
 public final class LumeRtc {
     static {
@@ -79,7 +82,10 @@ public final class LumeRtc {
     /** Opens the hardware decoder and starts the receiver. -19 (ENODEV): no hardware decoder. */
     public static native int nativeStart(long tile);
 
-    /** One Annex-B access unit from a direct ByteBuffer. Only for tiles without a receiver. */
+    /**
+     * One Annex-B access unit from a direct ByteBuffer. Only for tiles without a receiver. seq
+     * (strictly increasing, below 2^53) and captureTsUs (CLOCK_MONOTONIC) must not be negative.
+     */
     public static native int nativePushAu(long tile, long seq, long captureTsUs, ByteBuffer au, int offset,
             int length);
 
@@ -96,6 +102,9 @@ public final class LumeRtc {
 
     public static native void nativeStop(long tile);
 
-    /** -16 (EBUSY) while frames are still held: release them and call again. */
+    /**
+     * -16 (EBUSY) while frames are still held or another call on this tile is in flight: let them
+     * finish and call again. Afterwards the handle is stale.
+     */
     public static native int nativeDestroy(long tile);
 }

@@ -32,6 +32,9 @@
 #define RX_RCVBUF (1024 * 1024)
 #define FRAG_WORDS (65536u / 64u) /* one bit per possible fragment */
 #define KEY_REQUEST_BYTES (LUME_AU_HEADER_BYTES + 8u)
+/* Another stream_id may take over only after the current one has been
+ * silent this long (or on a new TCP connection): a stray packet cannot. */
+#define RX_STREAM_HOLD_US 500000u
 
 #ifdef MSG_NOSIGNAL
 #define SEND_FLAGS MSG_NOSIGNAL
@@ -117,6 +120,9 @@ int lume_au_header_decode(const uint8_t* b, size_t len, LumeAuHeader* h) {
     h->frag_index = get16(b + 36);
     h->frag_count = get16(b + 38);
     h->frag_size = get16(b + 40);
+    if ((h->flags & ~LUME_AU_FLAG_KEY) != 0) {
+        return -EBADMSG; /* reserved flag bits must be 0 */
+    }
     if (h->type == LUME_AU_PKT_AU) {
         bool codec_ok = h->codec == LUME_CODEC_H264 || h->codec == LUME_CODEC_H265;
         return codec_ok && geometry_ok(h) ? 0 : -EBADMSG;
@@ -179,7 +185,7 @@ int lume_au_send(int fd, LumeAuTransport transport, const LumeAuHeader* hin, con
     if (frag_size > LUME_AU_MAX_DATAGRAM - LUME_AU_HEADER_BYTES) {
         return -EINVAL;
     }
-    size_t count = (len + frag_size - 1u) / frag_size;
+    size_t count = 1u + (len - 1u) / frag_size; /* len >= 1; no overflow near SIZE_MAX */
     if (count > UINT16_MAX) {
         return -EMSGSIZE;
     }
@@ -190,7 +196,10 @@ int lume_au_send(int fd, LumeAuTransport transport, const LumeAuHeader* hin, con
         lume_au_header_encode(&h, pkt);
         uint32_t n = lume_au_fragment_len(&h);
         memcpy(pkt + LUME_AU_HEADER_BYTES, au + i * frag_size, n);
-        ssize_t sent = send(fd, pkt, LUME_AU_HEADER_BYTES + n, SEND_FLAGS);
+        ssize_t sent;
+        do {
+            sent = send(fd, pkt, LUME_AU_HEADER_BYTES + n, SEND_FLAGS);
+        } while (sent < 0 && errno == EINTR);
         if (sent < 0) {
             return -errno;
         }
@@ -244,15 +253,16 @@ struct LumeAuReceiver {
     void* sink_ctx;
 
     /* Receive thread only. */
-    struct sockaddr_storage peer; /* UDP: source of the latest valid packet */
+    struct sockaddr_storage peer; /* UDP: source of the latest accepted packet */
     socklen_t peer_len;
-    bool have_stream, have_prev;
-    uint32_t stream_id, prev_stream_id;
-    uint64_t stream_floor; /* sender seqs below the stream's first one are late */
-    uint64_t seq_offset;   /* delivered seq = sender seq + seq_offset (mod 2^64) */
+    bool have_stream;
+    uint32_t stream_id;
+    uint64_t stream_last_us;  /* last packet of the current stream (0: may be replaced now) */
+    uint64_t stream_floor;    /* sender seqs below the stream's first one are late */
+    bool have_stream_last;    /* an AU of the current stream was delivered */
+    uint64_t last_sender_seq; /* its sender seq; echoed in key-frame requests */
     bool have_last;
-    uint64_t last_seq;        /* last delivered seq */
-    uint64_t last_sender_seq; /* echoed in key-frame requests */
+    uint64_t last_seq; /* last delivered seq: dense, our own numbering */
     RxSlot slots[RX_SLOTS];
     uint8_t dgram[LUME_AU_MAX_DATAGRAM];
     uint8_t hdr[LUME_AU_HEADER_BYTES]; /* TCP message being read */
@@ -318,34 +328,38 @@ static void abandon_slots_below(LumeAuReceiver* rx, uint64_t seq, bool all) {
     }
 }
 
-/* false: a packet of the previous stream, arriving late. */
+/* false: another stream while the current one is live (a stray packet, or a
+ * late one from before a restart). */
 static bool stream_accept(LumeAuReceiver* rx, const LumeAuHeader* h) {
+    uint64_t now = mono_us();
     if (rx->have_stream && h->stream_id == rx->stream_id) {
+        rx->stream_last_us = now;
         return true;
     }
-    if (rx->have_prev && h->stream_id == rx->prev_stream_id) {
+    if (rx->have_stream && now - rx->stream_last_us < RX_STREAM_HOLD_US) {
         return false;
     }
     abandon_slots_below(rx, 0, true);
-    if (rx->have_stream) {
-        rx->prev_stream_id = rx->stream_id;
-        rx->have_prev = true;
-    }
-    rx->stream_id = h->stream_id;
     rx->have_stream = true;
+    rx->stream_id = h->stream_id;
+    rx->stream_last_us = now;
     rx->stream_floor = h->seq;
-    /* Delivered seqs start at 1 whatever the sender uses (the decoder turns
-     * seq into a nanosecond timestamp, so it must stay small). A later stream
-     * continues after a gap, so the ingress gates it to its first IRAP. */
-    rx->seq_offset = (rx->have_last ? rx->last_seq + 2u : 1u) - h->seq;
+    rx->have_stream_last = false;
     STAT_ADD(rx, streams, 1);
     return true;
 }
 
 static void deliver(LumeAuReceiver* rx, uint64_t sender_seq, const uint8_t* au, size_t len) {
-    uint64_t seq = sender_seq + rx->seq_offset;
+    /* Our own dense numbering, never the sender's: the decoder turns seq into
+     * a nanosecond timestamp, so it must stay small whatever the sender does.
+     * +1 for the next AU of the stream; +2 after a gap or a new stream, so the
+     * ingress gates to the next IRAP. */
+    uint64_t seq = !rx->have_last ? 1u
+                   : rx->have_stream_last && sender_seq == rx->last_sender_seq + 1u ? rx->last_seq + 1u
+                                                                                     : rx->last_seq + 2u;
     rx->have_last = true;
     rx->last_seq = seq;
+    rx->have_stream_last = true;
     rx->last_sender_seq = sender_seq;
     abandon_slots_below(rx, sender_seq, false); /* overtaken: the ingress will see the gap */
     int rc = rx->sink(rx->sink_ctx, seq, mono_us(), au, len);
@@ -355,16 +369,21 @@ static void deliver(LumeAuReceiver* rx, uint64_t sender_seq, const uint8_t* au, 
     pthread_mutex_unlock(&rx->mu);
 }
 
-/* One valid fragment (UDP) or whole AU (TCP) for this tile, within max_au. */
-static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* p, uint32_t n) {
-    if (!stream_accept(rx, h) || h->seq < rx->stream_floor ||
-        (rx->have_last && h->seq + rx->seq_offset <= rx->last_seq)) {
+/* One valid fragment (UDP) or whole AU (TCP) for this tile, within max_au.
+ * Returns true if it was used (stored or delivered). */
+static bool on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* p, uint32_t n) {
+    if (!stream_accept(rx, h)) {
+        STAT_ADD(rx, rejected_mismatch, 1);
+        return false;
+    }
+    /* Late: in sender seq space, within this stream. */
+    if (h->seq < rx->stream_floor || (rx->have_stream_last && h->seq <= rx->last_sender_seq)) {
         STAT_ADD(rx, late_packets, 1);
-        return;
+        return false;
     }
     if (h->frag_count == 1) {
         deliver(rx, h->seq, p, n);
-        return;
+        return true;
     }
     RxSlot* s = NULL;
     for (int i = 0; i < RX_SLOTS && s == NULL; ++i) {
@@ -374,7 +393,7 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
     }
     if (s != NULL && (s->au_len != h->au_len || s->frag_count != h->frag_count || s->frag_size != h->frag_size)) {
         STAT_ADD(rx, rejected_malformed, 1); /* disagrees with the AU's earlier fragments */
-        return;
+        return false;
     }
     if (s == NULL) {
         RxSlot* oldest = NULL;
@@ -388,7 +407,7 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
         if (s == NULL) {
             if (h->seq < oldest->seq) {
                 STAT_ADD(rx, late_packets, 1); /* older than everything in progress */
-                return;
+                return false;
             }
             s = oldest; /* evict the oldest: most likely lost */
             STAT_ADD(rx, aus_incomplete, 1);
@@ -404,7 +423,7 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
     uint64_t bit = 1ull << (h->frag_index % 64u);
     if (s->bits[h->frag_index / 64u] & bit) {
         STAT_ADD(rx, duplicate_packets, 1);
-        return;
+        return false;
     }
     s->bits[h->frag_index / 64u] |= bit;
     memcpy(s->buf + (size_t)h->frag_index * s->frag_size, p, n);
@@ -412,6 +431,7 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
         s->used = false;
         deliver(rx, s->seq, s->buf, s->au_len);
     }
+    return true;
 }
 
 /* Common checks after the header parsed. 0 = accept. */
@@ -432,7 +452,7 @@ static int check_au(LumeAuReceiver* rx, const LumeAuHeader* h) {
 }
 
 static void udp_read(LumeAuReceiver* rx) {
-    for (int i = 0; i < RX_BATCH; ++i) {
+    for (int i = 0; i < RX_BATCH && !atomic_load(&rx->quit); ++i) {
         struct sockaddr_storage from;
         struct iovec iov = {rx->dgram, sizeof rx->dgram};
         struct msghdr m;
@@ -468,9 +488,11 @@ static void udp_read(LumeAuReceiver* rx) {
             STAT_ADD(rx, rejected_malformed, 1);
             continue;
         }
-        memcpy(&rx->peer, &from, m.msg_namelen);
-        rx->peer_len = m.msg_namelen;
-        on_fragment(rx, &h, rx->dgram + LUME_AU_HEADER_BYTES, (uint32_t)((size_t)n - LUME_AU_HEADER_BYTES));
+        bool used = on_fragment(rx, &h, rx->dgram + LUME_AU_HEADER_BYTES, (uint32_t)((size_t)n - LUME_AU_HEADER_BYTES));
+        if (used && m.msg_namelen > 0 && m.msg_namelen <= sizeof rx->peer) {
+            memcpy(&rx->peer, &from, m.msg_namelen); /* key-frame requests go to the live sender only */
+            rx->peer_len = m.msg_namelen;
+        }
     }
 }
 
@@ -488,8 +510,9 @@ static void tcp_accept(LumeAuReceiver* rx) {
 #ifdef SO_NOSIGPIPE
     setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-    close_conn(rx); /* the newest sender wins */
+    close_conn(rx); /* the newest sender wins ... */
     rx->conn = c;
+    rx->stream_last_us = 0; /* ... with its own stream_id, at once */
     STAT_ADD(rx, connections, 1);
 }
 
@@ -751,6 +774,9 @@ int lume_au_receiver_start(LumeAuReceiver* rx, LumeAuSinkFn sink, void* sink_ctx
 void lume_au_receiver_request_idr(void* p, uint32_t tile_id, uint32_t reason, uint32_t attempt) {
     LumeAuReceiver* rx = p;
     (void)tile_id; /* one receiver per tile: the packet carries rx->tile_id */
+    if (rx == NULL) {
+        return;
+    }
     pthread_mutex_lock(&rx->mu);
     rx->req_pending = true;
     rx->req_reason = reason;

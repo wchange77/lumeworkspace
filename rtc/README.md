@@ -38,7 +38,7 @@ MiniRTC (export shim) ──AU channel──▶ lume-decode-worker (1 per tile, 
 | `include/lume_ingress_bridge.h`, `src/ingress_bridge.c` | Renderer side: worker frames → pool; `release_cb` → worker |
 | `src/decode_worker.c`, `src/backend_rkmpp.c`, `src/backend_null.c` | Linux `lume-decode-worker`: `rkmpp` backend (`null` is for tests only) |
 | `src/annexb.c` | H.264/H.265 access-unit splitter and IRAP detection |
-| `tests/` | Unit tests (pool, Annex-B, QoS, IPC edge cases), the Android path on a fake NDK (`test_mediacodec_ingress.c`, `fake_ndk/`), the receiver and tile over loopback sockets (`test_au_receiver.c`) and `lume-rtc-selftest` (offline end-to-end harness and benchmark, Linux) |
+| `tests/` | Unit tests (pool, Annex-B, QoS, IPC edge cases), the Android path on a fake NDK (`test_mediacodec_ingress.c`, `fake_ndk/`), the receiver and tile over loopback sockets (`test_au_receiver.c`), the JNI layer with a fake `JNIEnv` (`test_rtc_jni.c`, needs a JDK's headers) and `lume-rtc-selftest` (offline end-to-end harness and benchmark, Linux) |
 | `tools/gen-test-streams.sh`, `tools/box-bench.sh` | Synthetic test bitstreams; on-box acceptance run |
 
 ## Build & test

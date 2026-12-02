@@ -89,12 +89,21 @@ Focused regression tests in the same binary (PR #8 review):
 - **Sender restart:** a new `stream_id` continues after a deliberate gap.
 - **Key-frame requests:** each one reaches the sender, including the one made before any sender connected.
 - **Full path:** UDP → `LumeRtcTile` → ingress → fake MediaCodec delivers 20 AUs and 12 frames, with 0 corrupt frames and 0 decode work while hidden. The start, gap and resume key-frame requests all reach the sender.
+- **Sequencing:** sender `seq` jumps to 2^55 and to `UINT64_MAX` are delivered as small, dense numbers, and the wrap to 0 is dropped as late. A stray stream from another socket neither mutes the live one nor receives its key-frame requests. A restarted sender takes over after the old stream goes quiet.
+- **Teardown race (PR #16 P0-1):** while a renderer release is held 150 ms inside the backend, `lume_rtc_tile_destroy` keeps returning `-EBUSY`. It succeeds once the release is done, with no leak.
+
+`test_rtc_jni` uses a fake `JNIEnv` with a JDK's `<jni.h>`. It checks:
+- forged, stale and destroyed handles get `-EINVAL`;
+- `nativeDestroy` gets `-EBUSY` while a release or a push on the tile is in flight;
+- a thread calling `nativeGetStats` in a loop while the tile is destroyed sees only results, `-EBUSY` or `-EINVAL`, and ASan finds no use of freed memory;
+- the table refuses a 17th tile;
+- negative `seq` and timestamps are refused, and every `FindClass` reference is deleted.
 
 Manual run on macOS loopback: `tools/gen-test-streams.sh` 1080p60 output sent through `lume-au-send` → receiver.
 
 | Stream | Transport | AUs received / sent | Packets | Incomplete / late / rejected | Key-frame request |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| H.264, ≈8.6 Mbps | UDP | 180 / 180 (×3 runs) | 2788 | 0 / 0 / 0 | sent once; the sender jumped to the next IRAP |
+| H.264, ≈8.6 Mbps | UDP | 180 / 180 (×4 runs, the last after the PR #16 fixes) | 2788–2790 | 0 / 0 / 0 | sent once; the sender jumped to the next IRAP |
 | H.265, ≈19 Mbps | UDP | 240 / 240 | 8186 | 0 / 0 / 0 | same |
 | H.264 / H.265 | TCP | 240 / 240 each | 240 | 0 / 0 / 0 | same |
 

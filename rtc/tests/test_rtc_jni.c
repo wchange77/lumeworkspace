@@ -1,0 +1,350 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * The JNI layer (src/lume_rtc_jni.c) on the host: a minimal fake JNIEnv over
+ * a JDK's <jni.h>, and the real tile, ingress and backend on the fake NDK.
+ * Covers the handle table (forged, stale and destroyed handles; destroy while
+ * another call is in flight; a call racing destroy; a full table), argument
+ * checks, local-reference hygiene and the frame and stats records.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include "lume_rtc_jni.c" /* the unit under test, statics included */
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "fake_ndk.h"
+#include "lume_rtc_wire.h" /* LUME_CODEC_* */
+
+static int g_failures;
+
+#define CHECK(expr)                                                                \
+    do {                                                                           \
+        if (!(expr)) {                                                             \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr); \
+            g_failures++;                                                          \
+        }                                                                          \
+    } while (0)
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static void sleep_us(uint64_t us) {
+    struct timespec ts = {(time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L};
+    nanosleep(&ts, NULL);
+}
+
+/* ---- fake JNIEnv ------------------------------------------------------------------ */
+
+typedef struct FakeBuf {
+    uint8_t* p; /* NULL: not a direct buffer */
+    jlong cap;
+} FakeBuf;
+
+typedef struct FakeLongs {
+    jlong* v;
+    jsize n;
+} FakeLongs;
+
+static int g_throws, g_local_refs, g_bad_region;
+static char g_thrown[96];
+
+static jclass JNICALL f_FindClass(JNIEnv* e, const char* name) {
+    (void)e;
+    g_local_refs++;
+    snprintf(g_thrown, sizeof g_thrown, "%s", name);
+    return (jclass)(void*)&g_thrown; /* any non-NULL reference */
+}
+
+static jint JNICALL f_ThrowNew(JNIEnv* e, jclass c, const char* msg) {
+    (void)e;
+    (void)c;
+    (void)msg;
+    g_throws++;
+    return 0;
+}
+
+static void JNICALL f_DeleteLocalRef(JNIEnv* e, jobject o) {
+    (void)e;
+    (void)o;
+    g_local_refs--;
+}
+
+static const char* JNICALL f_GetStringUTFChars(JNIEnv* e, jstring s, jboolean* copy) {
+    (void)e;
+    (void)copy;
+    return (const char*)(void*)s;
+}
+
+static void JNICALL f_ReleaseStringUTFChars(JNIEnv* e, jstring s, const char* chars) {
+    (void)e;
+    (void)s;
+    (void)chars;
+}
+
+static void* JNICALL f_GetDirectBufferAddress(JNIEnv* e, jobject b) {
+    (void)e;
+    return ((FakeBuf*)(void*)b)->p;
+}
+
+static jlong JNICALL f_GetDirectBufferCapacity(JNIEnv* e, jobject b) {
+    (void)e;
+    return ((FakeBuf*)(void*)b)->p != NULL ? ((FakeBuf*)(void*)b)->cap : -1;
+}
+
+static jsize JNICALL f_GetArrayLength(JNIEnv* e, jarray a) {
+    (void)e;
+    return ((FakeLongs*)(void*)a)->n;
+}
+
+static void JNICALL f_SetLongArrayRegion(JNIEnv* e, jlongArray a, jsize start, jsize len, const jlong* buf) {
+    (void)e;
+    FakeLongs* l = (FakeLongs*)(void*)a;
+    if (start < 0 || len < 0 || start + len > l->n) {
+        g_bad_region++;
+        return;
+    }
+    memcpy(l->v + start, buf, (size_t)len * sizeof *buf);
+}
+
+static struct JNINativeInterface_ g_fns;
+static JNIEnv g_envp;
+static JNIEnv* g_env;
+
+static void init_env(void) {
+    memset(&g_fns, 0, sizeof g_fns);
+    g_fns.FindClass = f_FindClass;
+    g_fns.ThrowNew = f_ThrowNew;
+    g_fns.DeleteLocalRef = f_DeleteLocalRef;
+    g_fns.GetStringUTFChars = f_GetStringUTFChars;
+    g_fns.ReleaseStringUTFChars = f_ReleaseStringUTFChars;
+    g_fns.GetDirectBufferAddress = f_GetDirectBufferAddress;
+    g_fns.GetDirectBufferCapacity = f_GetDirectBufferCapacity;
+    g_fns.GetArrayLength = f_GetArrayLength;
+    g_fns.SetLongArrayRegion = f_SetLongArrayRegion;
+    g_envp = &g_fns;
+    g_env = &g_envp;
+}
+
+#define JLONGS(arr) ((jlongArray)(void*)&(arr))
+#define JBUF(b) ((jobject)(void*)&(b))
+
+/* ---- helpers ----------------------------------------------------------------------- */
+
+static jlong create_tile(void) {
+    return LUME_JNI(nativeCreate)(g_env, NULL, 3, LUME_CODEC_H264, 1920, 1080, 0, 0, LUME_TILE_FOCUS,
+                                  LUME_AU_TRANSPORT_NONE, NULL, 0);
+}
+
+static uint8_t g_key[1200];
+
+static void build_key(void) {
+    static const uint8_t ps[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C,
+                                 0x80, 0, 0, 0, 1, 0x65, 0x88};
+    memcpy(g_key, ps, sizeof ps);
+    memset(g_key + sizeof ps, 0x5A, sizeof g_key - sizeof ps);
+}
+
+static void check_no_leaks(const char* when) {
+    FakeNdkStats f;
+    fake_ndk_get_stats(&f);
+    if (f.ahb_live != 0 || f.images_live != 0 || f.codecs_live != 0 || f.readers_live != 0 || f.bad_calls != 0 ||
+        f.ahb_acquire_calls != f.ahb_release_calls) {
+        fprintf(stderr, "%s: ahb_live=%lld images_live=%lld codecs=%lld readers=%lld bad=%llu\n", when,
+                (long long)f.ahb_live, (long long)f.images_live, (long long)f.codecs_live, (long long)f.readers_live,
+                (unsigned long long)f.bad_calls);
+        g_failures++;
+    }
+}
+
+typedef struct Call {
+    jlong h;
+    jlong token;
+    jint rc;
+} Call;
+
+static void* push_main(void* arg) {
+    Call* c = arg;
+    FakeBuf direct = {g_key, (jlong)sizeof g_key};
+    c->rc = LUME_JNI(nativePushAu)(g_env, NULL, c->h, c->token, (jlong)now_us(), JBUF(direct), 0, (jint)sizeof g_key);
+    return NULL;
+}
+
+static void* release_main(void* arg) {
+    Call* c = arg;
+    c->rc = LUME_JNI(nativeReleaseFrame)(g_env, NULL, c->h, c->token);
+    return NULL;
+}
+
+typedef struct Hammer {
+    jlong h;
+    uint64_t ok, busy;
+    jint last;
+} Hammer;
+
+/* Calls into the tile until its handle goes stale under it. */
+static void* hammer_main(void* arg) {
+    Hammer* x = arg;
+    jlong v[STATS_FIELDS];
+    FakeLongs arr = {v, STATS_FIELDS};
+    uint64_t end = now_us() + 5000000u;
+    while (now_us() < end) {
+        jint r = LUME_JNI(nativeGetStats)(g_env, NULL, x->h, JLONGS(arr));
+        x->last = r;
+        if (r == -EINVAL) {
+            break;
+        }
+        x->ok += r == STATS_FIELDS;
+        x->busy += r == -EBUSY;
+        sleep_us(100);
+    }
+    return NULL;
+}
+
+/* ---- tests ------------------------------------------------------------------------- */
+
+static void test_create_errors(void) {
+    g_throws = g_local_refs = 0;
+    CHECK(LUME_JNI(nativeCreate)(g_env, NULL, -1, 1, 1920, 1080, 0, 0, 2, 0, NULL, 0) == 0);
+    CHECK(g_throws == 1 && strcmp(g_thrown, "java/lang/IllegalArgumentException") == 0);
+    CHECK(LUME_JNI(nativeCreate)(g_env, NULL, 1, 9 /* codec */, 1920, 1080, 0, 0, 2, 0, NULL, 0) == 0);
+    CHECK(g_throws == 2 && strcmp(g_thrown, "java/lang/IllegalStateException") == 0);
+    char bad_addr[] = "not-an-address";
+    CHECK(LUME_JNI(nativeCreate)(g_env, NULL, 1, 1, 1920, 1080, 0, 0, 2, LUME_AU_TRANSPORT_UDP,
+                                 (jstring)(void*)bad_addr, 0) == 0);
+    CHECK(g_throws == 3);
+    CHECK(g_local_refs == 0); /* every FindClass reference was deleted */
+}
+
+static void test_handles_and_records(void) {
+    fake_ndk_reset();
+    jlong h = create_tile();
+    CHECK(h != 0);
+
+    /* Forged and stale handles touch nothing. */
+    const jlong forged[] = {0, -1, h + 1, h ^ (1ll << 32), (jlong)(MAX_TILES + 1), (jlong)1};
+    for (size_t i = 0; i < sizeof forged / sizeof forged[0]; ++i) {
+        CHECK(LUME_JNI(nativeStart)(g_env, NULL, forged[i]) == -EINVAL);
+        CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, forged[i]) == -EINVAL);
+    }
+    CHECK(LUME_JNI(nativeStart)(g_env, NULL, h) == 0);
+    CHECK(LUME_JNI(nativeStart)(g_env, NULL, h) == -EALREADY);
+
+    /* Arguments. */
+    FakeBuf direct = {g_key, (jlong)sizeof g_key}, heap = {NULL, 0};
+    CHECK(LUME_JNI(nativePushAu)(g_env, NULL, h, -1, 0, JBUF(direct), 0, 100) == -EINVAL);
+    CHECK(LUME_JNI(nativePushAu)(g_env, NULL, h, 1, -5, JBUF(direct), 0, 100) == -EINVAL);
+    CHECK(LUME_JNI(nativePushAu)(g_env, NULL, h, 1, 0, JBUF(heap), 0, 100) == -EINVAL);
+    CHECK(LUME_JNI(nativePushAu)(g_env, NULL, h, 1, 0, JBUF(direct), 1, (jint)sizeof g_key) == -EINVAL);
+    CHECK(LUME_JNI(nativePushAu)(g_env, NULL, h, 1ll << 53, 0, JBUF(direct), 0, (jint)sizeof g_key) == -ERANGE);
+    CHECK(LUME_JNI(nativePushAu)(g_env, NULL, h, 1, (jlong)now_us(), JBUF(direct), 0, (jint)sizeof g_key) == 0);
+
+    /* The frame record. */
+    jlong fr[FRAME_FIELDS], shortv[3];
+    FakeLongs frame = {fr, FRAME_FIELDS}, too_short = {shortv, 3};
+    CHECK(LUME_JNI(nativeConsumeLatest)(g_env, NULL, h, JLONGS(too_short)) == -EINVAL);
+    jint got = 0;
+    for (uint64_t end = now_us() + 2000000u; got != 1 && now_us() < end;) {
+        got = LUME_JNI(nativeConsumeLatest)(g_env, NULL, h, JLONGS(frame));
+        sleep_us(1000);
+    }
+    CHECK(got == 1);
+    CHECK(fr[0] != 0 && fr[1] != 0 && fr[2] == 1 && fr[3] == 1920 && fr[4] == 1080 && fr[6] >= fr[5]);
+    FakeAhbInfo info;
+    CHECK(fake_ndk_ahb_info((const void*)(uintptr_t)fr[1], &info) && info.refs >= 1 && info.seq == 1);
+
+    /* The stats record, whole and cut short. */
+    jlong st[STATS_FIELDS];
+    FakeLongs stats = {st, STATS_FIELDS}, three = {shortv, 3};
+    CHECK(LUME_JNI(nativeGetStats)(g_env, NULL, h, JLONGS(stats)) == STATS_FIELDS);
+    CHECK(st[0] == 1 && st[1] == 1 && st[17] == 1); /* started, submitted, consumed */
+    CHECK(LUME_JNI(nativeGetStats)(g_env, NULL, h, JLONGS(three)) == 3);
+
+    /* Destroy while another call on the tile is in flight: -EBUSY. */
+    fake_ndk_set_release_delay_us(150000);
+    Call rel = {h, fr[0], -1};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, release_main, &rel) == 0);
+    sleep_us(30000);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == -EBUSY);
+    pthread_join(th, NULL);
+    fake_ndk_set_release_delay_us(0);
+    CHECK(rel.rc == 0);
+    CHECK(LUME_JNI(nativeReleaseFrame)(g_env, NULL, h, fr[0]) == -EINVAL); /* already released */
+
+    /* The same with a push held inside the decoder. Here the tile itself would
+     * allow destroy (no frame out), so only the handle table stands between
+     * that push and a freed codec. */
+    fake_ndk_set_queue_delay_us(150000);
+    Call push = {h, 2 /* seq */, -1};
+    CHECK(pthread_create(&th, NULL, push_main, &push) == 0);
+    sleep_us(30000);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == -EBUSY);
+    pthread_join(th, NULL);
+    fake_ndk_set_queue_delay_us(0);
+    CHECK(push.rc == 0);
+
+    /* A thread keeps calling while the control thread destroys: every call
+     * either runs on a live tile or is refused; none touches freed memory. */
+    Hammer hm = {h, 0, 0, 0};
+    CHECK(pthread_create(&th, NULL, hammer_main, &hm) == 0);
+    sleep_us(20000);
+    LUME_JNI(nativeStop)(g_env, NULL, h);
+    jint rc = -EBUSY;
+    for (uint64_t end = now_us() + 2000000u; rc == -EBUSY && now_us() < end;) {
+        rc = LUME_JNI(nativeDestroy)(g_env, NULL, h);
+        sleep_us(500);
+    }
+    pthread_join(th, NULL);
+    CHECK(rc == 0);
+    CHECK(hm.ok > 0 && hm.last == -EINVAL);
+
+    /* The handle is dead for good; the slot's next tile gets a new one. */
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == -EINVAL);
+    CHECK(LUME_JNI(nativeStart)(g_env, NULL, h) == -EINVAL);
+    CHECK(LUME_JNI(nativeGetStats)(g_env, NULL, h, JLONGS(stats)) == -EINVAL);
+    LUME_JNI(nativeSetVisibility)(g_env, NULL, h, LUME_TILE_HIDDEN);
+    LUME_JNI(nativeStop)(g_env, NULL, h);
+    jlong h2 = create_tile();
+    CHECK(h2 != 0 && h2 != h);
+    CHECK(LUME_JNI(nativeStart)(g_env, NULL, h) == -EINVAL);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h2) == 0);
+    CHECK(g_bad_region == 0);
+    check_no_leaks("handles");
+}
+
+static void test_table_full(void) {
+    fake_ndk_reset();
+    jlong h[MAX_TILES];
+    for (int i = 0; i < MAX_TILES; ++i) {
+        h[i] = create_tile();
+        CHECK(h[i] != 0);
+    }
+    g_throws = g_local_refs = 0;
+    CHECK(create_tile() == 0);
+    CHECK(g_throws == 1 && strcmp(g_thrown, "java/lang/IllegalStateException") == 0 && g_local_refs == 0);
+    for (int i = 0; i < MAX_TILES; ++i) {
+        CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h[i]) == 0);
+    }
+    check_no_leaks("table full");
+}
+
+int main(void) {
+    init_env();
+    build_key();
+    test_create_errors();
+    test_handles_and_records();
+    test_table_full();
+    if (g_failures != 0) {
+        fprintf(stderr, "test_rtc_jni: %d check(s) failed\n", g_failures);
+        return 1;
+    }
+    printf("test_rtc_jni: all checks passed\n");
+    return 0;
+}

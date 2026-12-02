@@ -24,10 +24,11 @@
  *    5   1   type           1 = AU (or one fragment of it), 2 = key-frame request
  *    6   1   codec          1 = H.264, 2 = H.265 (0 in a key-frame request)
  *    7   1   flags          bit 0: the sender says the AU is an IRAP (a hint;
- *                           the ingress reads the NAL types itself)
+ *                           the ingress reads the NAL types itself); other
+ *                           bits reserved, must be 0
  *    8   4   tile_id
  *   12   4   stream_id      chosen by the sender per stream; a new value
- *                           restarts sequencing (sender restarted)
+ *                           means the sender restarted (see Streams)
  *   16   8   seq            AU number, +1 per AU within a stream
  *   24   8   capture_ts_us  sender clock (carried for tracing; see below)
  *   32   4   au_len         AU size (key-frame request: 8, the payload size)
@@ -39,19 +40,26 @@
  *
  *   Fragment i carries AU bytes [i * frag_size, min((i + 1) * frag_size, au_len)).
  *   A key-frame request's payload is reason (u32, LumeQosIdrReason) and
- *   attempt (u32); its seq is the last AU seq the receiver delivered.
+ *   attempt (u32); its seq is the sender's seq of the last AU delivered.
  *
  * UDP: one fragment per datagram, at most LUME_AU_MAX_DATAGRAM bytes. Requests
- * go to the source address of the latest valid packet. TCP: one connection at
- * a time (a new one replaces the old); a malformed or oversize header closes
- * the connection, since the stream cannot be resynchronised.
+ * go to the source address of the latest packet that was used (not of
+ * rejected ones). TCP: one connection at a time (a new one replaces the old);
+ * a malformed or oversize header closes the connection, since the stream
+ * cannot be resynchronised.
  *
- * Sequencing: AUs are delivered in completion order with strictly increasing
- * seq, renumbered so the first packet seen maps to 1 (the sender may start
- * anywhere). An AU at or below the last delivered seq is dropped (late / out
- * of order); an AU overtaken by a newer complete one is abandoned. Either way
- * the ingress then sees a seq gap and gates to the next IRAP. A new stream_id
- * continues the numbering with a deliberate gap for the same reason.
+ * Sequencing: AUs are delivered in completion order. Lateness is judged on
+ * the sender's seq within the stream: an AU at or below the last delivered
+ * one, or below the stream's first, is dropped (late / out of order); an AU
+ * overtaken by a newer complete one is abandoned. The sink never sees the
+ * sender's numbers: delivered seqs are the receiver's own, dense from 1
+ * (+1 for the next AU of the stream, +2 after any gap or a new stream, so
+ * the ingress gates to the next IRAP). A sender seq that jumps or wraps
+ * therefore cannot push the decoder's timestamps out of range.
+ *
+ * Streams: another stream_id takes over only once the current one has been
+ * silent for 500 ms, or at once on a new TCP connection. A stray packet
+ * cannot interrupt a live stream; it is counted as rejected_mismatch.
  *
  * Timestamps: the sink gets this device's CLOCK_MONOTONIC time at which the
  * AU completed, so the ingress's "ready" figure is decode + handoff on the box.
@@ -122,7 +130,7 @@ int lume_au_send(int fd, LumeAuTransport transport, const LumeAuHeader* h, const
 typedef struct LumeAuKeyRequest {
     uint32_t tile_id;
     uint32_t stream_id;
-    uint64_t last_seq; /* last AU seq the receiver delivered */
+    uint64_t last_seq; /* sender's seq of the last AU the receiver delivered */
     uint32_t reason;   /* LumeQosIdrReason */
     uint32_t attempt;
 } LumeAuKeyRequest;
@@ -158,7 +166,7 @@ typedef struct LumeAuReceiverStats {
     uint64_t duplicate_packets;
     uint64_t rejected_malformed; /* bad header or fragment geometry */
     uint64_t rejected_oversize;  /* datagram > LUME_AU_MAX_DATAGRAM or au_len > max_au */
-    uint64_t rejected_mismatch;  /* other tile or codec */
+    uint64_t rejected_mismatch;  /* other tile or codec, or another stream while the current one is live */
     uint64_t streams;            /* distinct stream_ids seen */
     uint64_t connections;        /* TCP connections accepted */
     uint64_t key_requests;       /* asked for by the ingress */

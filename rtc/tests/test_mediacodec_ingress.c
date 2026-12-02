@@ -378,6 +378,21 @@ static void test_refusals(void) {
     CHECK(lume_decode_ingress_create(&cfg, pool, &in) == -ENODEV);
     check_no_leaks("software codec refused");
 
+    /* A seq the decoder's nanosecond timestamps cannot hold is refused up front. */
+    LumeFramePool* p2 = NULL;
+    CHECK(lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &p2) == LUME_POOL_OK);
+    fake_ndk_set_codec_name("c2.example.video.decoder");
+    CHECK(lume_decode_ingress_create(&cfg, p2, &in) == 0);
+    CHECK(lume_decode_ingress_push_au(in, LUME_DECODE_INGRESS_MAX_SEQ + 1u, now_us(), g_key, g_key_len) == -ERANGE);
+    CHECK(lume_decode_ingress_push_au(in, UINT64_MAX, now_us(), g_key, g_key_len) == -ERANGE);
+    lume_decode_ingress_stop(in);
+    lume_frame_pool_destroy(p2);
+    CHECK(lume_decode_ingress_destroy(in) == 0);
+    FakeNdkStats fs;
+    fake_ndk_get_stats(&fs);
+    CHECK(fs.inputs_decoded == 0);
+    check_no_leaks("seq range");
+
     LumeDecodeIngressConfig bad = cfg;
     bad.backend = "nope";
     CHECK(lume_decode_ingress_create(&bad, pool, &in) == -ENOTSUP);

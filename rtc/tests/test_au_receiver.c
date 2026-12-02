@@ -64,6 +64,7 @@ static void sleep_us(uint64_t us) {
 /* ---- synthetic AUs: valid NAL headers, then the sender seq and a pattern ---- */
 
 #define MAX_TEST_AU 8192u
+#define SEQ_BYTES 10 /* 7 bits each: the whole 64-bit sender seq */
 
 static const uint8_t k_key_prefix[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C,
                                        0x80, 0, 0, 0, 1, 0x65, 0x88};
@@ -73,10 +74,10 @@ static const uint8_t k_p_prefix[] = {0, 0, 0, 1, 0x41, 0x9A};
 static size_t fill_au(uint8_t* b, size_t len, uint64_t sseq, bool key) {
     size_t n = key ? sizeof k_key_prefix : sizeof k_p_prefix;
     memcpy(b, key ? k_key_prefix : k_p_prefix, n);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < SEQ_BYTES; ++i) {
         b[n + (size_t)i] = (uint8_t)(0x80u | ((sseq >> (7 * i)) & 0x7Fu));
     }
-    for (size_t i = n + 8; i < len; ++i) {
+    for (size_t i = n + SEQ_BYTES; i < len; ++i) {
         b[i] = (uint8_t)(0x80u | ((sseq * 7u + i) & 0x7Fu));
     }
     return len;
@@ -84,7 +85,7 @@ static size_t fill_au(uint8_t* b, size_t len, uint64_t sseq, bool key) {
 
 /* Recovers the sender seq; false if the bytes are not what fill_au wrote. */
 static bool parse_au(const uint8_t* b, size_t len, uint64_t* sseq) {
-    if (len < sizeof k_key_prefix + 8) {
+    if (len < sizeof k_key_prefix + SEQ_BYTES) {
         return false;
     }
     bool key = b[4] == 0x67;
@@ -93,10 +94,10 @@ static bool parse_au(const uint8_t* b, size_t len, uint64_t* sseq) {
         return false;
     }
     uint64_t s = 0;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < SEQ_BYTES; ++i) {
         s |= (uint64_t)(b[n + (size_t)i] & 0x7Fu) << (7 * i);
     }
-    for (size_t i = n + 8; i < len; ++i) {
+    for (size_t i = n + SEQ_BYTES; i < len; ++i) {
         if (b[i] != (uint8_t)(0x80u | ((s * 7u + i) & 0x7Fu))) {
             return false;
         }
@@ -307,6 +308,10 @@ static void test_header(void) {
     x.type = 9;
     lume_au_header_encode(&x, bad);
     CHECK(lume_au_header_decode(bad, sizeof bad, &d) == -EBADMSG);
+    x = h;
+    x.flags = LUME_AU_FLAG_KEY | 0x02; /* reserved bit */
+    lume_au_header_encode(&x, bad);
+    CHECK(lume_au_header_decode(bad, sizeof bad, &d) == -EBADMSG);
 }
 
 static LumeAuReceiver* open_rx(LumeAuTransport t, uint32_t max_au, Rec* rec) {
@@ -358,27 +363,22 @@ static void test_udp_reassembly(void) {
     CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, 1, 5, 600, false) == 0);
     CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, 1, 7, 2500, false) == 0); /* healthy afterwards */
     WAIT_FOR(rec_count(&rec) == 5);
-    /* A restarted sender numbering from near 2^56 (fill_au keeps 56 bits)
-     * continues at last + 2 = 9, never at its own huge numbers. */
-    const uint64_t big = (1ull << 56) - 4;
-    CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, 2, big, 600, true) == 0);
-    CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, 2, big + 1, 600, false) == 0);
-    WAIT_FOR(rec_count(&rec) == 7);
 
     const uint64_t want[] = {1, 2, 4, 6, 7};
     const size_t want_len[] = {5000, 600, 600, 600, 2500};
-    CHECK(rec.n == 7 && rec.bad == 0);
+    CHECK(rec.n == 5 && rec.bad == 0);
     for (size_t i = 0; i < rec.n && i < 5; ++i) {
+        /* Dense numbering: +1 per AU, +2 across a gap (3 lost, 5 late), so
+         * here it equals the sender's seq. */
         CHECK(rec.seq[i] == want[i] && rec.sseq[i] == want[i] && rec.len[i] == want_len[i]);
     }
-    CHECK(rec.n == 7 && rec.seq[5] == 9 && rec.sseq[5] == big && rec.seq[6] == 10 && rec.sseq[6] == big + 1);
     LumeAuReceiverStats s = rx_stats(rx);
-    CHECK(s.aus_delivered == 7 && s.aus_sink_refused == 0);
+    CHECK(s.aus_delivered == 5 && s.aus_sink_refused == 0);
     CHECK(s.duplicate_packets == 1);
     CHECK(s.aus_incomplete == 1); /* AU 3 */
     CHECK(s.late_packets == 2);   /* AU 3's last fragment, AU 5 */
     CHECK(s.rejected_malformed == 0 && s.rejected_oversize == 0 && s.rejected_mismatch == 0);
-    CHECK(s.streams == 2);
+    CHECK(s.streams == 1);
     close(fd);
     close_rx(rx, &rec);
 }
@@ -443,8 +443,8 @@ static void test_udp_rejections(void) {
     CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, 1, 3, 4096, false) == 0); /* exactly max_au: accepted */
     WAIT_FOR(rec_count(&rec) == 1);
     LumeAuReceiverStats s = rx_stats(rx);
-    /* The first packet seen (AU 2) maps to 1: AU 3 is delivered as 2. */
-    CHECK(rec.n == 1 && rec.bad == 0 && rec.sseq[0] == 3 && rec.seq[0] == 2 && rec.len[0] == 4096);
+    /* The first AU delivered is 1, whatever its sender seq. */
+    CHECK(rec.n == 1 && rec.bad == 0 && rec.sseq[0] == 3 && rec.seq[0] == 1 && rec.len[0] == 4096);
     CHECK(s.rejected_oversize == 2);
     CHECK(s.rejected_mismatch == 2);
     CHECK(s.rejected_malformed == 5);
@@ -470,6 +470,72 @@ static void test_udp_rejections(void) {
     c.max_au = 0;
     c.bind_addr = "not-an-address";
     CHECK(lume_au_receiver_create(&c, &b) == -EINVAL);
+}
+
+static bool nothing_arrives(int fd, int ms) {
+    struct pollfd pf = {fd, POLLIN, 0};
+    return poll(&pf, 1, ms) == 0;
+}
+
+/* Sender seqs that jump or wrap never reach the sink; a stray packet of
+ * another stream neither mutes the live one nor takes its key-frame requests;
+ * a restarted sender takes over once the old stream is silent. */
+static void test_udp_seq_and_streams(void) {
+    Rec rec;
+    LumeAuReceiver* rx = open_rx(LUME_AU_TRANSPORT_UDP, 0, &rec);
+    uint16_t port = lume_au_receiver_port(rx);
+    int live = client(SOCK_DGRAM, port), stray = client(SOCK_DGRAM, port);
+    CHECK(live >= 0 && stray >= 0);
+
+    for (uint64_t q = 1; q <= 3; ++q) {
+        CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 1, q, 600, q == 1) == 0);
+    }
+    WAIT_FOR(rec_count(&rec) == 3);
+
+    /* Stray packets of another stream from another socket, a whole AU and a
+     * fragment, are the last thing received before a key-frame request. */
+    CHECK(send_au(stray, LUME_AU_TRANSPORT_UDP, 99, 7, 600, true) == 0);
+    send_frag(stray, 99, 8, 3000, 1200, 0);
+    WAIT_FOR(rx_stats(rx).rejected_mismatch == 2);
+    lume_au_receiver_request_idr(rx, TILE, LUME_QOS_IDR_GAP, 1);
+    LumeAuKeyRequest kr;
+    CHECK(recv_key_request(live, false, LUME_QOS_IDR_GAP, &kr)); /* to the live sender ... */
+    CHECK(kr.stream_id == 1 && kr.last_seq == 3);
+    CHECK(nothing_arrives(stray, 50)); /* ... not to the stray one */
+    CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 1, 4, 600, false) == 0); /* the live stream goes on */
+    WAIT_FOR(rec_count(&rec) == 4);
+
+    /* Jumps to 2^55 and to the top of the range, then a wrap to 0. */
+    const uint64_t jumps[] = {1ull << 55, (1ull << 55) + 1, UINT64_MAX - 1, UINT64_MAX, 0};
+    for (size_t i = 0; i < sizeof jumps / sizeof jumps[0]; ++i) {
+        CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 1, jumps[i], 600, i == 0) == 0);
+    }
+    WAIT_FOR(rec_count(&rec) == 8 && rx_stats(rx).late_packets == 1);
+
+    /* The sender restarts (new stream_id) once the old stream has gone quiet. */
+    sleep_us(600000);
+    CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 2, 5, 600, true) == 0);
+    CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 2, 6, 600, false) == 0);
+    WAIT_FOR(rec_count(&rec) == 10);
+
+    /* Delivered seqs: dense, +2 across each jump and the restart, never the sender's. */
+    const uint64_t want_seq[] = {1, 2, 3, 4, 6, 7, 9, 10, 12, 13};
+    const uint64_t want_sseq[] = {1, 2, 3, 4, 1ull << 55, (1ull << 55) + 1, UINT64_MAX - 1, UINT64_MAX, 5, 6};
+    CHECK(rec.n == 10 && rec.bad == 0);
+    for (size_t i = 0; i < rec.n && i < 10; ++i) {
+        if (rec.seq[i] != want_seq[i] || rec.sseq[i] != want_sseq[i]) {
+            fprintf(stderr, "AU %zu: seq %llu (want %llu)\n", i, (unsigned long long)rec.seq[i],
+                    (unsigned long long)want_seq[i]);
+        }
+        CHECK(rec.seq[i] == want_seq[i] && rec.sseq[i] == want_sseq[i]);
+    }
+    LumeAuReceiverStats s = rx_stats(rx);
+    CHECK(s.rejected_mismatch == 2); /* the stray AU and fragment */
+    CHECK(s.late_packets == 1);      /* the wrap to 0 */
+    CHECK(s.streams == 2);
+    close(live);
+    close(stray);
+    close_rx(rx, &rec);
 }
 
 /* TCP: framing, the pending key-frame request, oversize closes the connection,
@@ -709,6 +775,66 @@ static void test_udp_into_tile(void) {
     check_no_leaks("udp into tile");
 }
 
+typedef struct TileRelease {
+    LumeRtcTile* t;
+    LumeFrameToken tok;
+    int rc;
+} TileRelease;
+
+static void* tile_releaser(void* arg) {
+    TileRelease* x = arg;
+    x->rc = lume_rtc_tile_release_frame(x->t, x->tok);
+    return NULL;
+}
+
+/* PR #16 P0-1: the pool counts a frame as released before its release_cb has
+ * finished. destroy must keep returning -EBUSY (and free nothing) until the
+ * renderer's release is really done. */
+static void test_tile_destroy_waits_for_release(void) {
+    fake_ndk_reset();
+    LumeRtcTileConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.tile_id = TILE;
+    cfg.codec = LUME_CODEC_H264;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.initial = LUME_TILE_FOCUS;
+    LumeRtcTile* t = NULL;
+    CHECK(lume_rtc_tile_create(&cfg, &t) == 0);
+    if (t == NULL) {
+        return;
+    }
+    CHECK(lume_rtc_tile_start(t) == 0);
+    uint8_t au[2000];
+    fill_au(au, sizeof au, 1, true);
+    CHECK(lume_rtc_tile_push_au(t, 1, now_us(), au, sizeof au) == 0);
+    Shown sh;
+    memset(&sh, 0, sizeof sh);
+    TileRelease x = {t, LUME_FRAME_TOKEN_INVALID, -1};
+    CHECK(show_until(t, 1, &sh, &x.tok));
+    lume_rtc_tile_stop(t);
+    CHECK(lume_rtc_tile_start(t) == -EINVAL); /* no restart after stop */
+
+    fake_ndk_set_release_delay_us(150000); /* the renderer's release is slow */
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, tile_releaser, &x) == 0);
+    sleep_us(30000);
+    CHECK(tile_stats(t).pool.consumed == 0); /* the pool already let go of it ... */
+    int busy = 0, rc;
+    uint64_t end = now_us() + WAIT_US;
+    while ((rc = lume_rtc_tile_destroy(t)) == -EBUSY && now_us() < end) {
+        busy++; /* ... but the release is still inside the backend */
+        sleep_us(5000);
+    }
+    pthread_join(th, NULL);
+    fake_ndk_set_release_delay_us(0);
+    CHECK(rc == 0 && busy >= 1 && x.rc == 0);
+    FakeNdkStats f;
+    fake_ndk_get_stats(&f);
+    CHECK(f.images_live == 0 && f.ahb_live == 0);
+    check_no_leaks("tile destroy vs release");
+}
+
 /* The tile without a receiver: AUs through push_au (the JNI nativePushAu path). */
 static void test_tile_push(void) {
     fake_ndk_reset();
@@ -759,8 +885,10 @@ int main(void) {
     test_header();
     test_udp_reassembly();
     test_udp_rejections();
+    test_udp_seq_and_streams();
     test_tcp();
     test_udp_into_tile();
+    test_tile_destroy_waits_for_release();
     test_tile_push();
     if (g_failures != 0) {
         fprintf(stderr, "test_au_receiver: %d check(s) failed\n", g_failures);

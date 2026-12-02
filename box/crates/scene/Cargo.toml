@@ -7,3 +7,6 @@ description = "Curved spatial arc multi-tile layout, gaze ray hit-testing, FOV v
 
 [dependencies]
 lume-pose = { path = "../pose" }
+ryu = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

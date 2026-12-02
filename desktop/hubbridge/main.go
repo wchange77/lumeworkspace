@@ -155,7 +155,10 @@ func run(ctx context.Context, c config, stderr io.Writer) error {
 		return fmt.Errorf("start desktop backend: %w", err)
 	}
 	defer p.close()
+	return runSource(ctx, c, p)
+}
 
+func runSource(ctx context.Context, c config, p *backend) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -169,7 +172,7 @@ func run(ctx context.Context, c config, stderr io.Writer) error {
 	// Ask the provider to confirm the media session is ready and paused
 	// before publishing an online tile. Attached QoS then comes from Hub.
 	ready, stop := context.WithTimeout(ctx, 5*time.Second)
-	err = p.exchange(ready, backendQoS{QoS: source.QoS{
+	err := p.exchange(ready, backendQoS{QoS: source.QoS{
 		V: 1, Type: "tile.qos", TileID: c.TileID, Visibility: "hidden",
 	}})
 	stop()

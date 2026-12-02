@@ -5,11 +5,23 @@
 ## Run and pair
 
 1. Run `go run ./cmd/lumehub -listen 127.0.0.1:9443` for a local trial. Leave out `-listen` to expose only local IPC. Linux/macOS use an owner-only Unix socket; Windows uses an owner-only named pipe. For remote sources, bind to the intended network and use the actual address on the client.
-2. Run `lumehub admin open` on the hub. This opens one 10-minute window and prints a six-digit code and the hub public-key pin. Share the address, pin, and code over a trusted channel, for example a pairing QR payload. **The six digits alone do not authenticate a new hub.** Never accept a pin from a discovery packet.
+2. Run `lumehub pair` on the hub. This opens one 10-minute window and prints a six-digit code, the Hub public-key fingerprint, and LAN addresses for its network listener. Set `--ttl 2m` for a shorter window. Share the address, pin, and code over a trusted channel, for example a pairing QR payload. **The six digits alone do not authenticate a new hub.** Never accept a pin from a discovery packet.
 3. A source uses [`hub/source`](./source/source.go) or the [wire protocol](./SOURCE_PROTOCOL.md) to prove possession of an Ed25519 key over pinned TLS 1.3 and submit the code. The code is consumed after enrollment; five wrong guesses close the window. Save the hub pin and the local private key in protected app settings. The hub stores only device public keys and keeps its own identity across restarts.
-4. Use `lumehub admin close` to close the window early, or `lumehub admin -id DEVICE_ID revoke` to stop future access and close the device's current Hub sessions.
+4. Use `lumehub admin close` to close the window early. Use `lumehub devices` to list trusted and revoked IDs, and `lumehub revoke DEVICE_ID` to stop future access and close the current sessions. Revoking a source releases input on its physical HID binding, if active.
 
 Keep runtime identity, trust, and signaling data outside the checkout. The CLI creates the identity with owner-only permissions on Unix; on Windows keep it in the owning account's protected profile. If a key is lost or replaced, provision the new identity intentionally rather than bypassing verification.
+
+## Operator status
+
+```sh
+lumehub status
+lumehub status --socket HUB_SOCKET --json
+lumehub devices --json
+```
+
+`pair`, `status`, `devices`, and `revoke` all accept `--json` and use the owner-only local management socket or pipe, never HTTP. Run them as the daemon's OS user. If the daemon uses a custom `-socket`, pass that same base path to `--socket`, without the `.admin` suffix. Keep pairing codes out of logs.
+
+`status` reports registered tiles, focus, QoS, actual Hub-side network endpoints and interface names when identifiable, and configured HID bindings with their link state. Offline tiles have no active path; local tiles use IPC rather than a network path. It does not guess which NIC a remote peer selected.
 
 ## Local TileControlBus
 
@@ -43,6 +55,14 @@ Configure discovery with `-listen :9443 -discover LAN_INTERFACE,SECOND_LAN_INTER
 See [deployment](./deploy/README.md) for LAN box, public Docker, and public relay modes. The WSS gateway accepts paired desktop keys only. It does not expose upstream administration or status endpoints. A stock desktop client without the paired TLS transport hook cannot connect through this gateway. Native CrossDesk/MiniRTC and phone bridges must implement the adapter operations; the Go tests exercise those boundaries with controlled adapters rather than claiming physical video, HID, or ICE failover results.
 
 ## Verify
+
+To build without CGO from the repository root:
+
+```sh
+bash hub/scripts/build-targets.sh
+```
+
+This writes Linux ARM64 (including RK3566 Linux boxes), macOS Apple Silicon, and Windows x64 binaries to `hub/dist/`. An optional argument overrides the output directory. A box running Android must also grant the launch environment permission to execute the binary and use its private socket and any bound USB serial device.
 
 From `hub/`:
 

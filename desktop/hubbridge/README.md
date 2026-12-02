@@ -8,8 +8,10 @@ Build from this directory with Go 1.22 or later.
 
 ```sh
 go build -o lume-desktop-bridge .
-go test ./...
+go test -race -count=3 ./...
 ```
+
+The test suite runs the Hub bus server in-process with temporary Ed25519 identities. A test capture process records the applied commands and exits after releasing held input.
 
 Use an `.exe` suffix for the output on Windows. Run Hub and prepare its owner-only local socket or named pipe. Choose a private directory for the persistent desktop identity. Run these commands with `KEY_FILE` and `HUB_SOCKET` pointing to that setup.
 

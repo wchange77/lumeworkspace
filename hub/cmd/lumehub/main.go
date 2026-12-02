@@ -60,6 +60,8 @@ func defaultSocketPath() string {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func(daemonReady)) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "pair", "status", "devices", "revoke":
+			return operatorCommand(ctx, args[0], args[1:], stdout, stderr)
 		case "admin":
 			return ownerCommand(ctx, args[1:], stdout, stderr)
 		case "identity":
@@ -70,6 +72,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	}
 	fs := flag.NewFlagSet("lumehub", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Run the Hub: lumehub [flags]")
+		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke [--help]")
+		fmt.Fprintln(stderr, "Other commands: admin, identity, relay")
+		fs.PrintDefaults()
+	}
 	socket := fs.String("socket", defaultSocketPath(), "path to the local TileControlBus socket or named pipe")
 	trust := fs.String("trust-store", filepath.Join(stateDir(), "trust.json"), "path to the trusted public-key registry")
 	identityPath := fs.String("identity", "", "hub identity seed path (default: next to the trust store)")
@@ -89,6 +97,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return nil
 		}
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unknown command %q; try lumehub --help", fs.Arg(0))
 	}
 	if *showVersion {
 		_, err := fmt.Fprintf(stdout, "lumehub %s\n", version)
@@ -136,6 +147,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	g := control.NewGateway(store, pairs, id, b, signaler)
 	web := g.Server()
 	var network net.Listener
+	var listenAddr *net.TCPAddr
 	var addr string
 	if *listen != "" {
 		network, err = net.Listen("tcp", *listen)
@@ -143,14 +155,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return err
 		}
 		defer network.Close()
-		addr = network.Addr().String()
+		listenAddr = network.Addr().(*net.TCPAddr)
+		addr = listenAddr.String()
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := []func() error{
 		func() error { return b.Serve(runCtx, busLn) },
-		func() error { return bus.ServeOwner(runCtx, adminLn, g.Owner) },
+		func() error {
+			return bus.ServeOwner(runCtx, adminLn, func(line []byte) any { return g.Owner(line, listenAddr) })
+		},
 	}
 	hid, err := hidJobs(runCtx, b, hidBindings)
 	if err != nil {

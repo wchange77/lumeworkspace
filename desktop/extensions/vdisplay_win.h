@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lume_ext/usbmmidd_package_win.h"
+#include "lume_ext/vdisplay_count.h"
 #include "platform/windows/service/named_pipe_deadline.h"
 #include "platform/windows/service/session_helper_shared.h"
 
@@ -12,11 +13,7 @@ namespace lume {
 
 inline constexpr char kSetDisplayCount[] = "lume-vdisplay-count:";
 
-inline int ParseDisplayCount(std::string_view value) {
-  if (value.size() != 1 || value.front() < '0' ||
-      value.front() > '0' + crossdesk::kUsbmmiddMaxMonitors) return -1;
-  return value.front() - '0';
-}
+static_assert(kMaxVirtualDisplays == crossdesk::kUsbmmiddMaxMonitors);
 
 // The driver removes displays in its own order. An explicit zero can recover
 // a leftover USBMMIDD topology when the restarted helper owns no displays.

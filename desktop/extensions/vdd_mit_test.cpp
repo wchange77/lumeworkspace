@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "vdd_mit_win.h"
+
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+#ifdef _WIN32
+template class lume::mit_vdd::Backend<lume::mit_vdd::WindowsDevice>;
+#endif
+
+namespace {
+
+using namespace lume::mit_vdd;
+
+void Require(bool condition, const char* message) {
+  if (!condition) {
+    std::cerr << message << '\n';
+    std::exit(1);
+  }
+}
+
+struct TestDevice {
+  std::optional<Status> ReadStatus() const { return status; }
+  bool SetEnabled(bool enabled) {
+    set_enabled.push_back(enabled);
+    if (!enable_allowed) return false;
+    status = {enabled, enabled ? preset : 0};
+    return true;
+  }
+  bool Request(std::wstring_view path, std::wstring_view command, Clock::time_point) {
+    Require(IsDriverRequest(path, command), "unsafe driver request");
+    commands.emplace_back(command);
+    if (!pipe_available) return false;
+    if (command != kPing && applies) status.attached = command.back() - L'0';
+    return true;
+  }
+
+  Status status{false, 0};
+  int preset = 1;
+  bool enable_allowed = true;
+  bool pipe_available = true;
+  bool applies = true;
+  std::vector<bool> set_enabled;
+  std::vector<std::wstring> commands;
+};
+
+}  // namespace
+
+int main() {
+  Require(lume::ParseDisplayCount("4") == 4 && lume::ParseDisplayCount("0") == 0 &&
+          lume::ParseDisplayCount("00") == -1 && lume::ParseDisplayCount("-1") == -1 &&
+          lume::ParseDisplayCount("5") == -1, "display CLI range changed");
+  Require(IsDriverRequest(kPipe, L"PING") && IsDriverRequest(kPipe, L"SETDISPLAYCOUNT 4"),
+          "valid VDD requests rejected");
+  Require(!IsDriverRequest(LR"(\\server\pipe\MTTVirtualDisplayPipe)", L"PING") &&
+          !IsDriverRequest(LR"(\\.\pipe\MTTVirtualDisplayPipeExtra)", L"PING") &&
+          !IsDriverRequest(kPipe, L"SETDISPLAYCOUNT 0") &&
+          !IsDriverRequest(kPipe, L"SETDISPLAYCOUNT 5") &&
+          !IsDriverRequest(kPipe, L"SETDISPLAYCOUNT 1 ") &&
+          !IsDriverRequest(kPipe, std::wstring_view(L"PING\0", 5)) &&
+          !IsDriverRequest(kPipe, L"RELOAD_DRIVER"), "unexpected pipe request accepted");
+
+  TestDevice device;
+  Backend backend(device, std::chrono::milliseconds(0));
+  std::string error;
+  int owned = 0;
+  Require(backend.SetOwnedDisplayCount(0, owned, &error) && device.set_enabled.empty(),
+          "disabled device was changed on repeat zero");
+  Require(backend.SetOwnedDisplayCount(1, owned, &error) && owned == 1 &&
+          device.commands.empty(), "one display should reuse the configured count");
+  for (int count = 2; count <= 4; ++count) {
+    Require(backend.SetOwnedDisplayCount(count, owned, &error) && owned == count,
+            "absolute display count was not applied");
+  }
+  const auto calls = device.commands.size();
+  Require(backend.SetOwnedDisplayCount(4, owned, &error) && device.commands.size() == calls,
+          "idempotent request reloaded the driver");
+  Require(!backend.SetOwnedDisplayCount(5, owned, &error) && device.commands.size() == calls,
+          "invalid count reached the driver");
+
+  owned = 0;  // Session helper restarted while the driver kept its displays.
+  Require(!backend.SetOwnedDisplayCount(2, owned, &error) &&
+          !backend.SetOwnedDisplayCount(0, owned, &error), "unexpected topology was taken over");
+  Require(backend.SetOwnedDisplayCount(0, owned, &error, true) && owned == 0 &&
+          !device.status.enabled && device.status.attached == 0 && device.commands.size() == calls,
+          "explicit zero failed to remove orphaned displays");
+
+  device.pipe_available = false;
+  Require(!backend.SetOwnedDisplayCount(2, owned, &error) && !device.status.enabled && owned == 0,
+          "a failed pipe probe did not roll back the newly enabled device");
+  device.pipe_available = true;
+  device.applies = false;
+  Require(!backend.SetOwnedDisplayCount(2, owned, &error) && !device.status.enabled && owned == 0 &&
+          error == "mit_vdd_count_unconfirmed", "a pipe write was mistaken for an observed display count");
+  device.status = {true, 2};
+  owned = 2;
+  Require(!backend.SetOwnedDisplayCount(4, owned, &error) && owned == 2 &&
+          device.commands.back() == L"SETDISPLAYCOUNT 2",
+          "failed change did not restore the previous requested count");
+  device.enable_allowed = false;
+  Require(!backend.SetOwnedDisplayCount(0, owned, &error, true) &&
+          error == "mit_vdd_disable_unconfirmed" && device.status.attached == 2,
+          "disable failure was reported as zero displays");
+  std::cout << "MIT VDD provider tests passed\n";
+}

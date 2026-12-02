@@ -104,11 +104,18 @@ Headless or single-monitor Windows hosts need 1–4 virtual displays to project 
 
 #### MIT Virtual Display Driver migration
 
-Keep the existing `--virtual-displays status|0..4` command and service response schema. Replace the backend behind the session helper's count and status operations. A service-controlled provider would check readiness, enumerate its own displays by PnP identity, apply an absolute count and wait for Windows to confirm the topology. Use SetupAPI to identify devices and correlate them with display paths. Use the existing Windows display APIs to apply modes after the monitors are ready.
+`extensions/vdd_mit_win.h` implements the provider's status and count operations with the same `0..4` range used by `--virtual-displays`. The provider is built and tested independently. A release installer must record its exact PnP instance ID in administrator-owned state before the session helper can select it.
 
-The proposed provider targets the MIT-licensed Virtual Display Driver. Its reference controller documents a local `MTTVirtualDisplayPipe` with `PING` and `SETDISPLAYCOUNT`. Pin a driver version, verify the wire format and peer identity for that version, and restrict the driver's control endpoint to the service or administrators. The service should generate count commands from the existing bounded integer input and check the observed monitor count before reporting success. [MIT license](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/master/LICENSE) · [Upstream control protocol](https://github.com/VirtualDrivers/Virtual-Driver-Control/blob/main/VirtualDriverControl/README.md)
+The provider requires a single present MttVDD instance matching that ID. It sends UTF-16LE `PING` and `SETDISPLAYCOUNT 1..4` to the fixed local pipe, verifies the Windows driver host and limits named-pipe impersonation to identification. SetupAPI monitor enumeration confirms the count for the owned device before the operation succeeds. [MIT license](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/master/LICENSE) · [Driver pipe implementation](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2220-L2253)
 
-Persist the selected provider and device instance identity in administrator-owned state. Track monitors owned by that instance, reconcile them after a helper restart, and recover to zero only for that instance. Verify `0` on the pinned driver. If it cannot guarantee zero monitors without unloading, implement an explicit disable/enable transition on the owned device. Roll back failed changes to the last confirmed count and surface the actual count if recovery fails.
+An explicit `0` disables the owned PnP device and waits for zero attached monitors, including after the session helper restarts. The upstream settings loader treats a configured zero as one. A nonzero request re-enables the device as needed. Matching counts avoid a reload, and the provider attempts to restore the previous count or disabled state after failure. The commercial package must restrict write access to the driver's pipe and settings. [Driver count handling](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2596-L2602)
+
+After preparing the pinned source, run the provider test from the repo root in an x64 MSVC Developer Command Prompt. Set `LUME_BUILD_DIR` to the build workspace. The test compiles the Windows transport and exercises the provider with a fake device.
+
+```bat
+cl /nologo /std:c++17 /EHsc /I"%LUME_BUILD_DIR%\source\apps\desktop\src" /Fo"%TEMP%\lume_vdd_mit_test.obj" /Fe"%TEMP%\lume_vdd_mit_test.exe" desktop\extensions\vdd_mit_test.cpp Setupapi.lib Cfgmgr32.lib Advapi32.lib Uuid.lib
+"%TEMP%\lume_vdd_mit_test.exe"
+```
 
 Commercial release checklist
 

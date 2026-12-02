@@ -179,9 +179,11 @@ def verify_contracts(root: Path) -> List[str]:
             f"Contract 1: struct LumeFrameDescriptor drift:\n  docs  ={doc_desc}\n  header={hdr_desc}"
         )
 
-    # Optional future-ready check: if box/crates/render defines #[repr(C)] LumeFrameDescriptor, verify field names match.
+    # Optional future-ready check: if box/crates/render defines #[repr(C)] LumeFrameDescriptor, verify field names and constants match.
     render_src = root / "box/crates/render/src"
     if render_src.is_dir():
+        doc_fmt_enum = _extract_c_enum(c_blocks, "LumePixelFormat")
+        doc_hdl_enum = _extract_c_enum(c_blocks, "LumeHandleKind")
         for rs_file in sorted(render_src.rglob("*.rs")):
             rs_text = rs_file.read_text(encoding="utf-8")
             if re.search(r"pub\s+struct\s+LumeFrameDescriptor\b", rs_text):
@@ -200,6 +202,16 @@ def verify_contracts(root: Path) -> List[str]:
                     errors.append(
                         f"Contract 1: {rs_file.relative_to(root)} LumeFrameDescriptor fields={actual_names} != {expected_names}"
                     )
+                rs_consts = {
+                    k: int(v, 0)
+                    for k, v in re.findall(r"pub\s+const\s+(LUME_(?:FMT|HANDLE)_[A-Z0-9_]+)\s*:\s*u32\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;", rs_text)
+                }
+                if rs_consts:
+                    expected_consts = {**doc_fmt_enum, **doc_hdl_enum}
+                    if rs_consts != expected_consts:
+                        errors.append(
+                            f"Contract 1: {rs_file.relative_to(root)} enum constants={rs_consts} != {expected_consts}"
+                        )
 
     # --- Contract 2: PoseProvider Rust ABI (docs/CONTRACTS.md vs box/crates/pose/src/lib.rs) ---
     rust_blocks = "\n".join(_extract_markdown_code_blocks(contracts_md, "rust"))
@@ -290,6 +302,28 @@ def verify_contracts(root: Path) -> List[str]:
             errors.append(
                 f"Contract 3: Go InputEvent missing documented fields: {missing_input}"
             )
+
+    # --- Physical HID Wire Parity (hw/esp-hid C11 vs hub/internal/esphid Go) ---
+    c_ehid = root / "hw/esp-hid/include/lume_ehid_frame.h"
+    go_ehid = root / "hub/internal/esphid/frame.go"
+    if c_ehid.is_file() and go_ehid.is_file():
+        c_text = c_ehid.read_text(encoding="utf-8")
+        go_text = go_ehid.read_text(encoding="utf-8")
+        opcode_pairs = [
+            ("LUME_EHID_CMD_KEYBOARD", "CmdKeyboard"),
+            ("LUME_EHID_CMD_HID_REPORT", "CmdHIDReport"),
+            ("LUME_EHID_CMD_RELEASE_ALL", "CmdReleaseAll"),
+            ("LUME_EHID_CMD_NAK", "CmdNAK"),
+        ]
+        for c_macro, go_const in opcode_pairs:
+            cm = re.search(rf"#define\s+{c_macro}\s+(0x[0-9A-Fa-f]+|\d+)u?", c_text)
+            gm = re.search(rf"\b{go_const}\s*=\s*(0x[0-9A-Fa-f]+|\d+)", go_text)
+            if not cm or not gm:
+                errors.append(f"ESP-HID wire parity: missing {c_macro} or {go_const}")
+            elif int(cm.group(1), 0) != int(gm.group(1), 0):
+                errors.append(
+                    f"ESP-HID wire parity drift: {c_macro}={cm.group(1)} vs {go_const}={gm.group(1)}"
+                )
 
     return errors
 

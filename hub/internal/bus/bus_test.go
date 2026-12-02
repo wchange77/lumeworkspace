@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,9 @@ func tempSocketPath(t *testing.T) string {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if runtime.GOOS == "windows" {
+		return `\\.\pipe\` + filepath.Base(dir)
+	}
 	return filepath.Join(dir, "bus.sock")
 }
 
@@ -95,12 +99,14 @@ func TestZeroTrustGateAndImmediateRevocation(t *testing.T) {
 	})
 
 	// Verify socket file permissions are 0600.
-	info, err := os.Stat(sockPath)
-	if err != nil {
-		t.Fatalf("Stat socket: %v", err)
-	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("expected socket mode 0600, got %04o", mode)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(sockPath)
+		if err != nil {
+			t.Fatalf("Stat socket: %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("expected socket mode 0600, got %04o", mode)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -194,6 +194,14 @@ func (m *Manager) State() State {
 	return m.state
 }
 
+// Adopt is called before Run when the application has already opened a
+// session on ep. Health probes alone must not mark a new session active.
+func (m *Manager) Adopt(ep Endpoint) {
+	ordered := m.registry.Ordered()
+	top := len(ordered) > 0 && ordered[0] == ep
+	m.applySelect(nil, ep, top, TransitionConnect, m.cfg.Clock().UTC())
+}
+
 // Snapshot returns a consistent diagnostic view of active endpoint and health stats.
 func (m *Manager) Snapshot() Snapshot {
 	ordered := m.registry.Ordered()
@@ -349,6 +357,17 @@ func (m *Manager) Step(ctx context.Context) (Transition, error) {
 		holdElapsed := now.Sub(healthySince)
 		cooldownElapsed := now.Sub(lastSwitchAt)
 
+		// Lower-priority candidates will not be probed this cycle. Their
+		// earlier successes cannot count toward a continuous recovery hold.
+		m.stateMu.Lock()
+		for _, skipped := range ordered[i+1 : activeIdx] {
+			if record := m.health[skipped.ID]; record != nil {
+				record.consecutiveSuccesses = 0
+				record.healthySince = time.Time{}
+			}
+		}
+		m.stateMu.Unlock()
+
 		if streak >= m.cfg.RecoverySuccessThreshold &&
 			holdElapsed >= m.cfg.RecoveryHoldDuration &&
 			cooldownElapsed >= m.cfg.SwitchCooldown {
@@ -357,6 +376,9 @@ func (m *Manager) Step(ctx context.Context) (Transition, error) {
 			m.notify(tr)
 			return tr, nil
 		}
+		// Let the best reachable path finish its hold without probing slower
+		// alternatives or switching twice as wired comes back.
+		break
 	}
 
 	return Transition{}, nil

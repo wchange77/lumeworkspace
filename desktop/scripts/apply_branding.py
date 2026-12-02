@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+import desktop_branding
+
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "branding.json"
 
 SKIP_DIRS = frozenset({
@@ -184,8 +186,16 @@ def render_branding_header(config: dict[str, Any]) -> str:
         f'#define LUME_WINDOWS_SERVICE_NAME "{_c_escape(config["windows_service_name"])}"',
         f'#define LUME_DEFAULT_SIGNAL_HOST "{_c_escape(config["default_signal_host"])}"',
         f"#define LUME_DEFAULT_SIGNAL_PORT {signal_port}",
+        f'#define LUME_DEFAULT_SIGNAL_PORT_TEXT "{signal_port}"',
         f"#define LUME_DEFAULT_SIGNAL_TLS {signal_tls}",
+        "#define LUME_BACKGROUND_UPDATES 0",
         f'#define LUME_PROJECT_HOMEPAGE_URL "{_c_escape(homepage)}"',
+        '#define LUME_RELEASES_URL LUME_PROJECT_HOMEPAGE_URL "/releases"',
+        '#if LUME_DEFAULT_SIGNAL_TLS',
+        '#define LUME_DEFAULT_SIGNAL_URL "wss://" LUME_DEFAULT_SIGNAL_HOST',
+        '#else',
+        '#define LUME_DEFAULT_SIGNAL_URL "ws://" LUME_DEFAULT_SIGNAL_HOST',
+        '#endif',
         f'#define LUME_UPDATE_FEED_URL "{_c_escape(config["update_feed_url"])}"',
         f'#define LUME_OFFLINE_UPDATE_DISABLE_ENV "{_c_escape(offline_env)}"',
         f'#define LUME_LICENSE_SPDX "{_c_escape(config["license"])}"',
@@ -616,19 +626,31 @@ def apply_branding(
         else:
             report.modified.append(header_rel.as_posix())
             if not dry_run:
-                header_path.write_text(header_content, encoding="utf-8")
+                header_path.write_bytes(header_content.encode("utf-8"))
     else:
         report.created.append(header_rel.as_posix())
         if not dry_run:
             header_path.parent.mkdir(parents=True, exist_ok=True)
-            header_path.write_text(header_content, encoding="utf-8")
+            header_path.write_bytes(header_content.encode("utf-8"))
 
     # 2. Parameterize upstream touchpoints across the tree
+    real_desktop = desktop_branding.is_upstream(source_dir)
+    if real_desktop:
+        for rel, data in desktop_branding.generated_files(config).items():
+            path = source_dir / rel
+            existing = path.read_bytes() if path.exists() else None
+            if existing != data:
+                (report.created if existing is None else report.modified).append(rel)
+                if not dry_run:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
     header_resolved = header_path.resolve()
     for file_path in _iter_tree_files(source_dir):
         if file_path.resolve() == header_resolved:
             continue
         rel_posix = file_path.relative_to(source_dir).as_posix()
+        if real_desktop and not desktop_branding.is_desktop_file(rel_posix):
+            continue
         if file_path.name in PROTECTED_FILENAMES:
             continue
 
@@ -636,11 +658,14 @@ def apply_branding(
         if original is None:
             continue
 
-        updated = _transform_file(rel_posix, original, config)
+        if real_desktop:
+            updated = desktop_branding.transform(rel_posix, original, config)
+        else:
+            updated = _transform_file(rel_posix, original, config)
         if updated != original:
             report.modified.append(rel_posix)
             if not dry_run:
-                file_path.write_text(updated, encoding="utf-8")
+                file_path.write_bytes(updated.encode("utf-8"))
         else:
             report.unchanged.append(rel_posix)
 
@@ -710,6 +735,8 @@ def verify_branding(source_dir: Path, config: dict[str, Any]) -> VerifyReport:
     upstream_copyright_found_outside_header = False
     leaked_endpoints: list[str] = []
     leftover_signpath: list[str] = []
+    real_desktop = desktop_branding.is_upstream(source_dir)
+    legacy_domain = re.compile(desktop_branding.legacy_domain_pattern(config), re.IGNORECASE) if real_desktop else None
 
     for file_path in _iter_tree_files(source_dir):
         rel_posix = file_path.relative_to(source_dir).as_posix()
@@ -720,11 +747,19 @@ def verify_branding(source_dir: Path, config: dict[str, Any]) -> VerifyReport:
         is_generated_header = file_path.resolve() == header_resolved
         if not is_generated_header and expected_copyright in text:
             upstream_copyright_found_outside_header = True
+        if real_desktop and not desktop_branding.is_desktop_file(rel_posix):
+            continue
 
         # THIRD_PARTY_NOTICES.md and docs/BRANDING_SPEC.md may mention upstream root domain in prose
         is_notice_doc = file_path.name == "THIRD_PARTY_NOTICES.md" or rel_posix == "docs/BRANDING_SPEC.md"
 
         for lineno, line in enumerate(text.splitlines(), start=1):
+            if legacy_domain:
+                if legacy_domain.search(line):
+                    leaked_endpoints.append(f"{rel_posix}:{lineno}: leaked upstream domain")
+                if drop_signpath and SIGNPATH_LINE_RE.search(line):
+                    leftover_signpath.append(f"{rel_posix}:{lineno}: leftover SignPath attribution")
+                continue
             for host, host_re in forbidden_host_res:
                 if host_re.search(line) and rel_posix != "docs/BRANDING_SPEC.md":
                     leaked_endpoints.append(f"{rel_posix}:{lineno}: leaked upstream endpoint '{host}'")
@@ -765,6 +800,12 @@ def verify_branding(source_dir: Path, config: dict[str, Any]) -> VerifyReport:
         report.failures.extend(leftover_signpath)
     elif drop_signpath:
         report.checks_passed.append("zero leftover upstream SignPath signing references")
+
+    if real_desktop:
+        for relative, expected in desktop_branding.generated_files(config).items():
+            actual = source_dir / relative
+            if not actual.is_file() or actual.read_bytes() != expected:
+                report.failures.append(f"{relative}: generated branding resource is missing or stale")
 
     return report
 
@@ -822,7 +863,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         report = apply_branding(args.source, config, dry_run=args.dry_run)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"[branding] ERROR: {exc}", file=sys.stderr)
         return 2
 

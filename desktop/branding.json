@@ -23,8 +23,8 @@
   "default_signal_host": "localhost",
   "default_signal_port": 9090,
   "default_signal_tls": false,
-  "project_homepage_url": "https://github.com/lumeworkspace/lumeworkspace",
-  "update_feed_url": "https://api.github.com/repos/lumeworkspace/lumeworkspace/releases/latest",
+  "project_homepage_url": "https://github.com/wchange77/lumeworkspace",
+  "update_feed_url": "https://api.github.com/repos/wchange77/lumeworkspace/releases/latest",
   "offline_update_disable_env": "LUMEWORKSPACE_DISABLE_UPDATE_CHECK",
   "header_relpath": "apps/desktop/src/branding/lume_branding.h",
   "macos_signing": {

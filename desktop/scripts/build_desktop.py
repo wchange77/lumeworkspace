@@ -74,7 +74,8 @@ def host_arch() -> tuple[str, str]:
     raise ValueError(f"Unsupported host architecture: {machine}")
 
 
-def build(source: Path, version: str, arch: str, jobs: int, wayland: bool) -> Path:
+def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
+          mit_vdd: bool = False) -> Path:
     xmake = shutil.which("xmake")
     if not xmake:
         raise ValueError("Install the pinned Xmake version and add it to PATH")
@@ -83,6 +84,8 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool) -> Pa
     flags = ["--USE_CUDA=false", f"--USE_WAYLAND={'true' if wayland else 'false'}"]
     if os_tag == "macosx":
         flags += ["--target_minver=14.0"]
+    if os_tag == "windows":
+        flags += [f"--LUME_ENABLE_MIT_VDD={'true' if mit_vdd else 'false'}"]
     run(xmake, "f", "-p", os_tag, "-m", "release", "-a", arch, "-vy", *root,
         f"--CROSSDESK_VERSION={version}", *flags, cwd=source)
     run(xmake, "b", "-vy", "-j", str(jobs), *root, "crossdesk", cwd=source)
@@ -158,10 +161,14 @@ def main() -> int:
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--wayland", action="store_true", help="Build PipeWire portal support on Linux")
     parser.add_argument("--adhoc-mac-test", action="store_true", help="Create a CI-only ad-hoc DMG")
+    parser.add_argument("--mit-vdd", action="store_true",
+                        help="Compile the opt-in MIT virtual display provider (Windows only)")
     args = parser.parse_args()
     if (not re.fullmatch(r"(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}", args.version)
             or any(int(part) > 65535 for part in args.version.split(".")) or args.jobs < 1):
         parser.error("Use a numeric major.minor.patch version and at least one job")
+    if args.mit_vdd and sys.platform != "win32":
+        parser.error("--mit-vdd requires a Windows build host")
     work = args.work_dir.resolve()
     source = work / "source"
     output = (args.output or work / "dist").resolve()
@@ -179,7 +186,7 @@ def main() -> int:
         scratch.mkdir(exist_ok=True)
         for variable in ("TMP", "TEMP") if sys.platform == "win32" else ("TMPDIR",):
             os.environ[variable] = str(scratch)
-        binaries = build(source, args.version, arch, args.jobs, args.wayland)
+        binaries = build(source, args.version, arch, args.jobs, args.wayland, mit_vdd=args.mit_vdd)
         output.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             artifact = package_windows(source, output, args.version, config)

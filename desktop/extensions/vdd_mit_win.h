@@ -26,6 +26,23 @@ namespace lume::mit_vdd {
 inline constexpr std::wstring_view kPipe = LR"(\\.\pipe\MTTVirtualDisplayPipe)";
 inline constexpr std::wstring_view kPing = L"PING";
 inline constexpr std::wstring_view kSetCount = L"SETDISPLAYCOUNT ";
+inline constexpr size_t kDeviceInstanceIdLimit = 200;  // MAX_DEVICE_ID_LEN, including NUL.
+
+inline std::wstring ParseDeviceInstanceId(std::string_view text) {
+  if (!text.empty() && text.back() == '\n') {
+    text.remove_suffix(1);
+    if (!text.empty() && text.back() == '\r') text.remove_suffix(1);
+  }
+  if (text.size() >= kDeviceInstanceIdLimit ||
+      text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_&.#{}+-\\") !=
+          std::string_view::npos) return {};
+  const auto first = text.find('\\');
+  if (first == 0 || first == std::string_view::npos) return {};
+  const auto second = text.find('\\', first + 1);
+  if (second == std::string_view::npos || second == first + 1 ||
+      second + 1 == text.size() || second != text.rfind('\\')) return {};
+  return std::wstring(text.begin(), text.end());
+}
 
 inline bool IsDriverRequest(std::wstring_view pipe, std::wstring_view command) {
   return pipe == kPipe &&
@@ -233,6 +250,8 @@ inline bool ReadPong(HANDLE pipe, HANDLE event, ULONGLONG until) {
 
 class WindowsDevice {
  public:
+  static_assert(kDeviceInstanceIdLimit == MAX_DEVICE_ID_LEN);
+
   // The service supplies an exact instance ID from its protected install state.
   explicit WindowsDevice(std::wstring instance_id) : instance_id_(std::move(instance_id)) {}
 

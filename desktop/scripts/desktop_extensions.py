@@ -268,6 +268,21 @@ def input_coexistence(p: Seams) -> None:
 
 
 def virtual_displays(p: Seams) -> None:
+    options = "apps/desktop/xmake/options.lua"
+    p.after(options, "function setup_options_and_dependencies(enable_dependencies)\n", '''
+    option("LUME_ENABLE_MIT_VDD")
+        set_default(false)
+        set_showmenu(true)
+        set_description("Compile the opt-in MIT virtual display provider on Windows")
+    option_end()
+''')
+    p.after("apps/desktop/xmake/targets.lua",
+            '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n',
+            '''            if is_config("LUME_ENABLE_MIT_VDD", true) then
+                add_defines("LUME_ENABLE_MIT_VDD")
+                add_syslinks("Cfgmgr32", "Uuid")
+            end
+''')
     app = SRC + "app/main.cpp"
     p.after(app, '#include "lume_ext/window_capture_win.h"\n#endif\n',
             '#ifdef _WIN32\n#include "lume_ext/vdisplay_win.h"\n#endif\n')
@@ -301,8 +316,28 @@ def virtual_displays(p: Seams) -> None:
             "    std::string error;\n"
             "    if (manual_monitors && !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
             "      LOG_WARN(\"Could not release manual virtual displays: {}\", error);\n")
-    p.after(SRC + helper, '  json["busy"] = job->busy;\n',
-            '  json["manual_monitors"] = job->manual_monitors;\n')
+    p.replace(SRC + helper, '''  const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();
+  Json json;
+  json["ok"] = true;
+  json["package_available"] = status.package_available;
+  json["package_directory"] = status.package_directory;
+  json["driver_installed"] = status.driver_installed;
+  json["plugged_monitors"] = status.plugged_monitors;
+  std::lock_guard<std::mutex> lock(job->mutex);
+  json["busy"] = job->busy;
+  json["last_action"] = job->last_action;
+  json["last_error"] = job->last_error;
+''', '''  Json job_status;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job_status = {{"busy", job->busy}, {"manual_monitors", job->manual_monitors},
+                  {"last_action", job->last_action}, {"last_error", job->last_error}};
+  }
+  // Take the job snapshot before probing the device so polling cannot pair a
+  // pre-completion topology with the job's completed status.
+  Json json = lume::VirtualDisplayProviderStatus();
+  json.update(job_status);
+''')
     p.after(SRC + helper, '      std::filesystem::weakly_canonical(client.parent_path(), ignored);\n',
             '  if (ignored) return false;\n')
     p.after(SRC + helper, '      std::filesystem::path(own).parent_path(), ignored);\n',
@@ -335,6 +370,11 @@ def virtual_displays(p: Seams) -> None:
     });
   }
 ''')
+    unplug = "  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n"
+    p.replace(SRC + helper, unplug, '''  if (mutating && !lume::UsesLegacyVirtualDisplays()) {
+    return BuildErrorJson("virtual_display_provider_manual_only");
+  }
+''' + unplug)
     p.after(SRC + helper, "  if (crossdesk::ParseVirtualDisplayPlugCommand(command, &mode)) {\n",
             "    {\n      std::lock_guard<std::mutex> lock(job->mutex);\n"
             "      if (job->manual_monitors) return BuildErrorJson(\"manual_virtual_displays_active\");\n"

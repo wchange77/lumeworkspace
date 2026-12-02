@@ -1,8 +1,10 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config, render_branding_header
+from build_desktop import build
 from desktop_branding import generated_files, replace_once, transform
 from smoke_desktop import scan_payload
 
@@ -10,6 +12,15 @@ from smoke_desktop import scan_payload
 class DesktopLayersTest(unittest.TestCase):
     def setUp(self):
         self.config = load_config(DEFAULT_CONFIG_PATH)
+
+    def test_windows_build_passes_explicit_mit_provider_option(self):
+        with patch("build_desktop.sys.platform", "win32"), \
+                patch("build_desktop.shutil.which", return_value="xmake"), \
+                patch("build_desktop.run") as run:
+            build(Path("source"), "0.1.0", "x64", 4, False, mit_vdd=True)
+            build(Path("source"), "0.1.0", "x64", 4, False)
+        self.assertIn("--LUME_ENABLE_MIT_VDD=true", run.call_args_list[0].args)
+        self.assertIn("--LUME_ENABLE_MIT_VDD=false", run.call_args_list[2].args)
 
     def test_brand_icon_formats(self):
         files = generated_files(self.config)
@@ -63,7 +74,8 @@ class DesktopLayersTest(unittest.TestCase):
                 scan_payload(root, self.config)
 
     def test_payload_audit_detects_driver_files_and_directories(self):
-        for name in ("USBMMIDD.inf", "vendor-usbMmidD64.dll", "USBMMIDD-v3"):
+        for name in ("USBMMIDD.inf", "vendor-usbMmidD64.dll", "USBMMIDD-v3",
+                     "DeviceInstaller.exe", "DEVICEINSTALLER64.EXE"):
             with self.subTest(name=name), TemporaryDirectory() as directory:
                 root = Path(directory)
                 target = root / name

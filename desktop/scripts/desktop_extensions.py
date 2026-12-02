@@ -370,6 +370,6 @@ def apply_extensions(root: Path) -> None:
                      '    end\n')
     provider.after("apps/desktop/xmake/targets.lua",
                    '            add_files("apps/desktop/src/platform/linux/headless/headless_session.cpp")\n',
-                   '            -- Static GLib resolves regex symbols from PCRE2.\n'
-                   '            add_linkorders("glib-2.0", "pcre2-8")\n')
+                   '            -- Repeat PCRE2 after the package libraries so static GLib can resolve it.\n'
+                   '            add_ldflags("-Wl,-lpcre2-8", {force = true})\n')
     provider.write()

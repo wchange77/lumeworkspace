@@ -1,0 +1,136 @@
+# LumeWorkspace Desktop Extensions Specification
+
+> **Goal**: Layer practical multi-screen AR workstation extensions cleanly on top of upstream [`kunkundi/crossdesk`](https://github.com/kunkundi/crossdesk) (`mcp` branch, `GPL-3.0-only`) while keeping upstream merges and rebases low-conflict.
+
+---
+
+## 0. Upstream-Clean Layering Strategy
+
+To avoid merge pain across upstream `mcp` updates:
+
+1. **Isolate new logic** under `apps/desktop/src/lume_ext/` (new files never collide during `git rebase upstream/mcp` or `git merge upstream/mcp`).
+2. **Restrict upstream edits** to minimal 1–5 line seam hooks (factory dispatch, guard checks, config fields) and generated `#include "branding/lume_branding.h"` references.
+3. **Separate commit series** per [`../docs/BRANDING_SPEC.md`](../docs/BRANDING_SPEC.md):
+   - `brand:` — automated output of `desktop/scripts/apply_branding.py`
+   - `feat(window-capture):` — Extension A (Windows WGC single-window capture)
+   - `feat(input-coexist):` — Extension B (third-party KM sharing coexistence)
+   - `feat(vdisplay):` — Extension C.1 (`usbmmidd_v2` virtual multi-display toggle)
+   - `feat(macos-signing):` — Extension C.2 (macOS stable local self-signing)
+
+---
+
+## 1. Windows Single-Window Capture (WGC `HWND` Target)
+
+### Motivation
+AR spatial workspaces benefit from pulling individual apps (IDE, browser, terminal, docs) as independent tiles (`"single_window": true` in `Contract 3: TileControlBus` `tile.upsert`) without dedicating an entire physical or virtual display per app.
+
+### Isolated Implementation (`apps/desktop/src/lume_ext/window_capture_win.{h,cpp}`)
+- **Window Enumeration (`ListCapturableWindows`)**:
+  - Enumerate top-level windows via `EnumWindows`.
+  - Filter out invisible windows (`!IsWindowVisible`), minimized-only placeholders without surface, tool windows (`WS_EX_TOOLWINDOW`), empty titles, and DWM-cloaked UWP/virtual-desktop windows (`DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ...)`).
+  - Return structured descriptors: `{ hwnd, pid, process_name, title, client_rect_px, dpi }`.
+- **WGC Capture Item Creation**:
+  - Acquire `IGraphicsCaptureItemInterop` via `RoGetActivationFactory` for `Windows.Graphics.Capture.GraphicsCaptureItem`.
+  - Call `CreateForWindow(hwnd, IID_PPV_ARGS(&item))` to obtain a `GraphicsCaptureItem` directly bound to the window's DWM composition tree (captures occluded windows cleanly without stealing Z-order).
+  - Feed frames through the existing `Direct3D11CaptureFramePool` so the captured DXGI shared texture (`LUME_HANDLE_DXGI_SHARED` in `Contract 1: FrameIngress`) reuses the exact same zero-copy GPU encode/render path as full-monitor capture.
+- **Resize & Lifecycle Handling**:
+  - Compare `frame.ContentSize()` against the pool's current dimensions; on change, call `FramePool::Recreate` and force an IDR keyframe on the encoder.
+  - Subscribe to `GraphicsCaptureItem::Closed`; on window close, tear down the capture session cleanly and emit `tile.upsert` with `"online": false` on `TileControlBus`.
+  - On minimize, pause video emission (equivalent to `tile.qos` `visibility: "hidden"`) without dropping the session, and request an immediate IDR frame upon restore.
+- **DPI-Aware Input Coordinate Mapping**:
+  - Enforce `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+  - Map normalized `input.event` coordinates `(nx, ny)` against `GetClientRect(hwnd)` + `ClientToScreen(hwnd, ...)` so pointer clicks land accurately regardless of window position or mixed-DPI monitors.
+  - Note: Targeting elevated (Administrator) windows from a non-elevated host is blocked by Windows UIPI; surface a clear UI hint rather than failing silently, or route injection via `LumeWorkspaceService`.
+
+### Minimal Upstream Seam
+- Add `CaptureTargetKind { kMonitor, kWindow }` + `uint64_t window_handle` to the desktop capture config struct.
+- In the Windows capture factory, branch on `kWindow` to instantiate `lume_ext::WindowCaptureWin`.
+- Propagate `single_window: true` in `TileControlBus` `tile.upsert` messages.
+
+---
+
+## 2. Third-Party Keyboard/Mouse Sharing Coexistence
+
+### Motivation
+Multi-computer developers frequently run Input Leap, Deskflow, Barrier, Synergy, ShareMouse, or Logitech Flow alongside LumeWorkspace. Unconditional global hooks (`WH_MOUSE_LL`, `WH_KEYBOARD_LL`, `CGEventTap`) or pointer grabs (`ClipCursor`, `XGrabPointer`) collide with those tools, causing frozen cursors, double-typed characters, or stuck modifier keys.
+
+### Isolated Implementation (`apps/desktop/src/lume_ext/input_coexist.{h,cpp}`)
+- **Coexistence Modes (`InputCoexistenceMode`)**:
+  - `native` (default): Full LumeWorkspace remote input capture and injection.
+  - `view_only`: Install **zero** global keyboard/mouse hooks and drop inbound `input.event` messages; LumeWorkspace acts purely as a low-latency spatial display while the user's existing KM tool drives input.
+  - `coexist_yield`: Install non-grabbing hooks only while a LumeWorkspace tile explicitly holds `visibility == "focus"` (`Contract 3: tile.qos`), yielding immediately on cursor edge-exit or configurable escape chord.
+- **Platform Rules**:
+  - **Windows**:
+    - Never call `ClipCursor` or return `1` (swallow) from `WH_MOUSE_LL`/`WH_KEYBOARD_LL` unless focus lock is explicitly active; always chain `CallNextHookEx`.
+    - Inspect `MSLLHOOKSTRUCT::flags & LLMHF_INJECTED` and `KBDLLHOOKSTRUCT::flags & LLKHF_INJECTED` (plus tag LumeWorkspace's own `SendInput` events via `dwExtraInfo = LUME_INPUT_TAG`) to prevent echo loops with third-party KM daemons.
+    - Track depressed modifier keys (`VK_CONTROL`, `VK_SHIFT`, `VK_MENU`, `VK_LWIN`, `VK_RWIN`) and synthesize key-up releases whenever focus yields or a session disconnects.
+  - **macOS**:
+    - Use `kCGEventTapOptionListenOnly` in `view_only` and unfocused states.
+    - Tag injected `CGEvent`s via `kCGEventSourceUserData = LUME_INPUT_TAG` and ignore foreign synthetic events when yielding.
+  - **Linux (X11 / Wayland)**:
+    - Prefer `uinput` or `xdg-desktop-portal` RemoteDesktop injection gated by `TileControlBus` focus state; never call `XGrabPointer` / `XGrabKeyboard` in `coexist_yield` or `view_only` modes.
+
+### Minimal Upstream Seam
+- Persist `input_coexistence_mode` in `config_center` (defaulting to `native`, overridable per host or globally).
+- Wrap upstream hook installation and `input.event` sink entrypoints with `lume_ext::InputCoexistGuard`.
+
+---
+
+## 3. Integrated `usbmmidd_v2` Virtual Multi-Display Toggle & macOS Stable Self-Signing
+
+### 3.1 Windows Virtual Multi-Display Toggle (`usbmmidd_v2`)
+
+#### Motivation
+Headless or single-monitor Windows hosts need 1–4 virtual displays to project multiple spatial screens into AR glasses without physical HDMI/DP dummy plugs.
+
+#### Licensing & Distribution Rule
+- **Do NOT commit third-party `usbmmidd_v2` binary driver payloads into the GPL-3.0 LumeWorkspace repository.**
+- Instead, ship an open-source wrapper (`apps/desktop/src/lume_ext/vdisplay_win.{h,cpp}`) that discovers a user-installed or setup-provisioned `usbmmidd_v2` driver package at a configurable runtime directory (e.g., `%LOCALAPPDATA%\LumeWorkspace\drivers\usbmmidd_v2`).
+
+#### Isolated Implementation (`apps/desktop/src/lume_ext/vdisplay_win.{h,cpp}`)
+- **Driver Detection**: Query installed Indirect Display Drivers via SetupAPI (`SetupDiGetClassDevs` on `GUID_DEVCLASS_DISPLAY`) or `pnputil /enum-drivers` to verify `usbmmidd` presence before enabling UI toggles.
+- **Privilege-Safe Toggle via `LumeWorkspaceService`**:
+  - Execute `deviceinstaller64 enableidd 1` (add virtual display, up to 4) and `deviceinstaller64 enableidd 0` (remove virtual display) through the installed `LumeWorkspaceService` IPC channel (`branding.json -> windows_service_name`) so toggling displays from the desktop UI or AR Box Hub does not spam UAC prompts.
+- **Display Profile & Lifecycle**:
+  - Apply requested resolution/refresh (e.g., `1920x1080@60`, `2560x1440@60`) using `EnumDisplayDevicesW` + `ChangeDisplaySettingsExW`.
+  - Map each active virtual `HMONITOR` deterministically to a `TileControlBus` `tile_id`.
+  - On graceful host shutdown, disable created virtual displays automatically unless `persist_virtual_displays = true` is configured, preventing orphaned off-screen windows when returning to a physical monitor.
+
+### 3.2 macOS Stable Local Self-Signing Workflow
+
+#### Motivation
+macOS TCC binds **Screen Recording** and **Accessibility** permissions to an app's **Code Signing Designated Requirement**. Rebuilding with ad-hoc signing (`codesign -s -`) mutates the binary's CDHash every compile, forcing developers and self-builders to repeatedly remove and re-grant TCC permissions. Meanwhile, upstream official SignPath signing attribution cannot be reused by independent LumeWorkspace builds.
+
+#### Workflow
+1. **Strip Upstream SignPath Attribution**: `desktop/scripts/apply_branding.py` automatically strips SignPath code-signing references from `xmake.lua` and `apps/desktop/resources/Info.plist` and rewrites `CFBundleIdentifier` to `io.lumeworkspace.desktop` (`branding.json -> macos_signing.bundle_id`).
+2. **One-Time Local Code-Signing Certificate**:
+   - Create a self-signed Code Signing certificate in the login Keychain with Common Name `LumeWorkspace Local Development` (`branding.json -> macos_signing.certificate_cn`), marked **Always Trust** for Code Signing.
+3. **Stable Reproducible Sign Step (`desktop/scripts/` or `xmake` post-build hook)**:
+   ```bash
+   # Resolve signing identity: prefer release Developer ID in CI, else local stable cert
+   IDENTITY="${APPLE_DEVELOPER_ID:-LumeWorkspace Local Development}"
+   BUNDLE_ID="io.lumeworkspace.desktop"
+
+   # Extract SHA-256 fingerprint of the chosen certificate to pin the Designated Requirement
+   CERT_HASH=$(security find-certificate -c "$IDENTITY" -Z -p | awk '/SHA-256 hash:/{print $3; exit}')
+
+   codesign --force --deep --options runtime \
+     --identifier "$BUNDLE_ID" \
+     --requirements "=designated => identifier \"$BUNDLE_ID\" and certificate root = H\"$CERT_HASH\"" \
+     --sign "$IDENTITY" \
+     build/LumeWorkspace.app
+   ```
+   - Pinning the designated requirement to `identifier "io.lumeworkspace.desktop"` + stable certificate hash preserves Screen Recording and Accessibility grants across incremental rebuilds.
+   - Headless CI jobs without a keychain certificate may fall back to `codesign --force --deep --sign -` strictly for compile/link verification (never for release packaging).
+
+---
+
+## 4. Upstream Merge Surface Summary
+
+| Extension | New Isolated Files (`apps/desktop/src/lume_ext/`) | Upstream Hook Seam (1–5 lines each) |
+| :--- | :--- | :--- |
+| Branding Layer | `apps/desktop/src/branding/lume_branding.h` (generated) | `apply_branding.py` automated touchpoints |
+| A. Single-Window Capture | `window_capture_win.{h,cpp}` | Capture config enum + Windows capture factory dispatch |
+| B. KM Sharing Coexistence | `input_coexist.{h,cpp}` | `config_center` mode field + hook/sink guard wrapper |
+| C.1 `usbmmidd_v2` Toggle | `vdisplay_win.{h,cpp}` | `LumeWorkspaceService` IPC handler + display settings panel |
+| C.2 macOS Stable Signing | `xmake` post-build hook / CI release step | `Info.plist` bundle ID (handled by `apply_branding.py`) |

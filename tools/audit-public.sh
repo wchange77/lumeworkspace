@@ -25,8 +25,12 @@ echo "[audit] Scanning tracked/non-ignored files for sensitive leaks..."
 FILES=$(find . -type f \
   -not -path './.git/*' \
   -not -path './target/*' \
+  -not -path '*/target/*' \
   -not -path './build/*' \
+  -not -path '*/build/*' \
   -not -path './node_modules/*' \
+  -not -path '*/__pycache__/*' \
+  -not -name '*.pyc' \
   -not -path './tools/audit-public.sh')
 
 # 1. Check for hardcoded private LAN IPs (10.x.x.x / 192.168.x.x)

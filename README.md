@@ -71,10 +71,32 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
 
 ---
 
+## Quick Verification
+
+```bash
+# 1. Public hygiene & GPL-3.0 license gate
+./tools/audit-public.sh
+
+# 2. RTC C11 FrameIngress bounded pool tests (ASan + UBSan)
+cmake -S rtc -B rtc/build -DLUME_RTC_ENABLE_SANITIZERS=ON && cmake --build rtc/build && ctest --test-dir rtc/build --output-on-failure
+
+# 3. Box pure-Rust 3DoF Pose & Spatial Scene tests
+(cd box && cargo test --workspace)
+
+# 4. Hub Go control-plane, pairing, failover & TileControlBus race tests
+(cd hub && go test -race ./...)
+
+# 5. Desktop CrossDesk branding automation tests
+python3 -m unittest discover -s desktop/scripts -v
+```
+
+---
+
 ## Roadmap
 
 - [x] **M0 — Repository Foundation & Contracts**: Open-source scaffolding, GPL-3.0 compliance, and frozen cross-module interface contracts (`docs/CONTRACTS.md`).
-- [ ] **M1 — LumeWorkspace Desktop & Control Plane**: Clean rebranded Win/Mac/Linux host packages, self-hosted signaling, unified pairing, and multi-NIC failover.
+- [x] **M1-Core — Architecture Decisions & Verified Core Modules**: `ADR-001` (`rtc/` `FrameIngress` C11 pool), `ADR-002` (`box/` Rust `lume-pose` + `lume-scene`), `hub/` zero-trust pairing / multi-NIC failover / `TileControlBus`, `desktop/` automated CrossDesk rebranding + CI pipeline.
+- [ ] **M1-Host — LumeWorkspace Desktop Binary Packages**: Apply branding & single-window / virtual-display enhancements onto upstream CrossDesk and ship Win/macOS/Linux installers.
 - [ ] **M2 — ARM64 Box Zero-Copy Pipeline**: `MiniRTC` + `RKMPP` hardware decode into `DMA-BUF` → `Vulkan` spatial rendering with 3DoF stabilization and out-of-FOV pause.
 - [ ] **M3 — Direct-Plug Win/Mac Spatial Mode**: Cross-platform HID 3DoF backend, native local GPU capture, and Windows virtual multi-display support.
 - [ ] **M4 — Unified Multi-Source Release**: Single-window desktop capture, Android/iPhone/Miracast tiles, ESP/BLE hardware HID, and public binary releases.

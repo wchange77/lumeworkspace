@@ -1,0 +1,8 @@
+[package]
+name = "lume-pose"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Hardware-agnostic 3DoF IMU pose math, prediction, drift suppression, and PoseProvider contract for LumeWorkspace"
+
+[dependencies]

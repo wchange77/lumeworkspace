@@ -1,0 +1,115 @@
+name: LumeWorkspace CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  public-audit:
+    name: Public Hygiene & License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run public hygiene audit
+        run: bash ./tools/audit-public.sh
+
+  desktop-branding:
+    name: Desktop Branding Scripts (Python unittest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run desktop branding unittest suite
+        run: python3 -m unittest discover -s desktop/scripts -v
+
+  rtc-c11-abi:
+    name: RTC C11 ABI Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run C11 ABI tests
+        working-directory: rtc
+        run: |
+          set -euo pipefail
+          if [ -f Makefile ]; then
+            make test
+          elif [ -f CMakeLists.txt ]; then
+            cmake -S . -B build -DCMAKE_C_STANDARD=11
+            cmake --build build
+            ctest --test-dir build --output-on-failure
+          elif compgen -G "tests/*test*.c" >/dev/null; then
+            mkdir -p build
+            SRCS=(tests/*test*.c)
+            if compgen -G "src/*.c" >/dev/null; then
+              SRCS+=(src/*.c)
+            fi
+            cc -std=c11 -Wall -Wextra -Werror -Iinclude "${SRCS[@]}" -o build/rtc_abi_test
+            ./build/rtc_abi_test
+          else
+            echo "ERROR: No rtc/Makefile, rtc/CMakeLists.txt, or rtc/tests/*test*.c found." >&2
+            exit 1
+          fi
+
+  box-rust:
+    name: Box Spatial Runtime (Rust cargo test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            box/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run cargo test
+        working-directory: box
+        run: cargo test --workspace
+
+  hub-go:
+    name: Hub Control Plane (Go race tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Run go test with race detector
+        working-directory: hub
+        run: go test -race -v ./...

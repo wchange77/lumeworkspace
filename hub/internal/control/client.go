@@ -136,8 +136,8 @@ type SourceAdapter interface {
 }
 
 func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile bus.TileUpsert, a SourceAdapter) error {
-	tile.V, tile.Type, tile.Online = bus.ProtocolVersion, bus.TypeTileUpsert, true
-	if err := tile.Validate(); err != nil {
+	tile, err := bus.PrepareSourceTile(tile, a)
+	if err != nil {
 		return err
 	}
 	for ctx.Err() == nil {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -81,6 +82,7 @@ func (t *Transport) UnmarshalJSON(data []byte) error {
 type Endpoint struct {
 	ID         string    `json:"id"`
 	Address    string    `json:"address"`
+	LocalIP    string    `json:"local_ip,omitempty"`
 	Transport  Transport `json:"transport"`
 	Preference int       `json:"preference,omitempty"`
 }
@@ -90,8 +92,11 @@ func (e Endpoint) Validate() error {
 	if strings.TrimSpace(e.ID) == "" {
 		return fmt.Errorf("%w: empty endpoint ID", ErrInvalidEndpoint)
 	}
-	if strings.TrimSpace(e.Address) == "" {
-		return fmt.Errorf("%w: empty endpoint address", ErrInvalidEndpoint)
+	if host, port, err := net.SplitHostPort(e.Address); err != nil || host == "" || port == "" {
+		return fmt.Errorf("%w: endpoint must be host:port", ErrInvalidEndpoint)
+	}
+	if e.LocalIP != "" && net.ParseIP(e.LocalIP) == nil {
+		return fmt.Errorf("%w: invalid source interface IP", ErrInvalidEndpoint)
 	}
 	if !e.Transport.Valid() {
 		return fmt.Errorf("%w: unsupported transport %d", ErrInvalidEndpoint, int(e.Transport))

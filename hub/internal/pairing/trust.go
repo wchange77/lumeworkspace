@@ -7,6 +7,8 @@ package pairing
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +54,7 @@ type Device struct {
 	ID        string            `json:"id"`
 	Label     string            `json:"label"`
 	PublicKey ed25519.PublicKey `json:"public_key"`
+	Kind      string            `json:"kind,omitempty"`
 	AddedAt   time.Time         `json:"added_at"`
 	Revoked   bool              `json:"revoked,omitempty"`
 	RevokedAt *time.Time        `json:"revoked_at,omitempty"`
@@ -370,7 +373,43 @@ func validateDevice(dev Device) error {
 	if !isValidPublicKey(dev.PublicKey) {
 		return fmt.Errorf("%w: public key must be a non-zero %d-byte Ed25519 key", ErrInvalidDevice, ed25519.PublicKeySize)
 	}
+	if dev.Kind != "" && (!RemoteKind(dev.Kind) || dev.ID != KeyID(dev.PublicKey)) {
+		return fmt.Errorf("%w: invalid remote identity or source kind", ErrInvalidDevice)
+	}
 	return nil
+}
+
+func KeyID(pub ed25519.PublicKey) string {
+	digest := sha256.Sum256(pub)
+	return hex.EncodeToString(digest[:])
+}
+
+func RemoteKind(kind string) bool {
+	switch kind {
+	case "desktop", "android", "ios", "miracast":
+		return true
+	}
+	return false
+}
+
+// LocalAuthorizer keeps on-device renderer privileges separate from paired
+// remote source keys, even if a remote key is presented on the local bus.
+func (s *TrustStore) LocalAuthorizer() Authorizer { return localTrust{s} }
+
+type localTrust struct{ store *TrustStore }
+
+func (l localTrust) Authorize(id string) error {
+	if dev, ok := l.store.Get(id); !ok || dev.Kind != "" || dev.Revoked {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func (l localTrust) VerifySignature(id string, message, signature []byte) error {
+	if err := l.Authorize(id); err != nil {
+		return err
+	}
+	return l.store.VerifySignature(id, message, signature)
 }
 
 func validateDeviceID(id string) error {

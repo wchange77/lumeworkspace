@@ -5,9 +5,11 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "Portable scanout pacing, late latching, and bounded frame ingress"
 
+[features]
+native-vulkan = ["dep:ash"]
+
 [dependencies]
+ash = { version = "0.38", optional = true, default-features = false, features = ["std"] }
+lume-glasses = { path = "../glasses" }
 lume-pose = { path = "../pose" }
 lume-scene = { path = "../scene" }
-
-[dev-dependencies]
-lume-glasses = { path = "../glasses" }

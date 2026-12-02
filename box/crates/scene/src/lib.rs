@@ -8,6 +8,8 @@
 //! - `+X`: right, `+Y`: up, `-Z`: forward
 //! - Azimuth `theta = 0` is straight ahead `(0, y, -R)`; positive `theta` is to the left `(-X)`.
 
+pub mod tile_bus;
+
 use core::fmt;
 use std::error::Error;
 use std::f32::consts::{PI, TAU};
@@ -55,7 +57,8 @@ impl fmt::Display for SceneError {
 impl Error for SceneError {}
 
 /// Source type matching Contract 3 `tile.upsert` `kind` values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TileKind {
     Desktop,
     Android,

@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Decoder backends of lume-decode-worker. Only the worker links them. */
+
+#ifndef LUME_DECODE_BACKEND_H
+#define LUME_DECODE_BACKEND_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct LumeDecOpts {
+    uint32_t codec;     /* LumeCodec */
+    uint32_t width;     /* null backend only: output geometry */
+    uint32_t height;
+    uint32_t decode_us; /* null backend only: simulated decode time */
+} LumeDecOpts;
+
+typedef struct LumeDecFrame {
+    uint64_t seq; /* seq passed to put_au for the AU this frame came from */
+    int fd;       /* owned by the backend until release() */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride[2];
+    uint32_t offset[2];
+    uint64_t modifier;
+    uint32_t format;      /* LumePixelFormat */
+    uint32_t handle_kind; /* LumeHandleKind */
+    void* priv;           /* non-NULL backend handle for release() */
+} LumeDecFrame;
+
+/* put_au runs on the worker's input thread, get_frame on its output thread and
+ * release on its release thread, concurrently. */
+typedef struct LumeDecBackend {
+    const char* name;
+    int (*open)(const LumeDecOpts* opts, void** out);
+    /* 0 = accepted, < 0 = decoder rejected the AU */
+    int (*put_au)(void* dec, const uint8_t* au, size_t len, uint64_t seq);
+    /* 1 = frame, 0 = nothing within ~timeout_ms, < 0 = corrupt frame (already dropped) */
+    int (*get_frame)(void* dec, LumeDecFrame* out, int timeout_ms);
+    void (*release)(void* dec, void* priv);
+    void (*close)(void* dec);
+} LumeDecBackend;
+
+extern const LumeDecBackend lume_backend_null; /* tests only: CPU_SHM frames, no decoding */
+#ifdef LUME_HAVE_RKMPP
+extern const LumeDecBackend lume_backend_rkmpp;
+#endif
+
+#endif /* LUME_DECODE_BACKEND_H */

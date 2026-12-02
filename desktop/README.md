@@ -53,4 +53,4 @@ bash ./tools/audit-public.sh
 
 真机验收使用独立测试账号和实际自托管信令。运行 `python3 desktop/scripts/smoke_signal_startup.py --application "$APP" --log "$LOG"` 验证首次连接在 30 秒内完成。可加 `--capture "$PCAP"` 检查该次运行的 DNS、TLS SNI 和 HTTP Host。
 
-Windows 在有驱动的机器上验证窗口遮挡、缩放、最小化、关闭和虚拟屏 `0 → 3 → 0`。macOS 用同一签名身份打包两个版本，在系统授予权限后覆盖安装并再次验证。当前 Hub 实现提供 Unix socket，Windows TileControlBus 对接还需要 Hub 提供约定的命名管道。
+Windows 在有驱动的机器上验证窗口遮挡、缩放、最小化、关闭和虚拟屏 `0 → 3 → 0`。macOS 用同一签名身份打包两个版本，在系统授予权限后覆盖安装并再次验证。独立 AR 悬浮窗仍需通过 Hub 的 Windows 命名管道联测挂接、暂停、恢复和下线。[Hub 源协议](../hub/SOURCE_PROTOCOL.md)

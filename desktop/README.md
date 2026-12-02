@@ -51,6 +51,8 @@ python3 -m unittest discover -s desktop/scripts -v
 bash ./tools/audit-public.sh
 ```
 
+真机联调前运行 `python3 desktop/scripts/bringup_check.py`。脚本离线核对品牌与上游清单，以及配置和缓存目录是否与旧版分离。它还会报告当前平台的签名身份或 Windows 服务状态。清单和目录检查失败会返回非零退出码，尚未安装签名身份或服务的主机会得到状态提示。
+
 真机验收使用独立测试账号和实际自托管信令。运行 `python3 desktop/scripts/smoke_signal_startup.py --application "$APP" --log "$LOG"` 验证首次连接在 30 秒内完成。可加 `--capture "$PCAP"` 检查该次运行的 DNS、TLS SNI 和 HTTP Host。
 
 Windows 在有驱动的机器上验证窗口遮挡、缩放、最小化、关闭和虚拟屏 `0 → 3 → 0`。macOS 用同一签名身份打包两个版本，在系统授予权限后覆盖安装并再次验证。独立 AR 悬浮窗仍需通过 Hub 的 Windows 命名管道联测挂接、暂停、恢复和下线。[Hub 源协议](../hub/SOURCE_PROTOCOL.md)

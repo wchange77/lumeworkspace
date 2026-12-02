@@ -26,6 +26,7 @@ _Static_assert(LUME_HANDLE_DMABUF_FD == 1, "Contract 1: DMABUF_FD must be 1");
 _Static_assert(LUME_HANDLE_DXGI_SHARED == 2, "Contract 1: DXGI_SHARED must be 2");
 _Static_assert(LUME_HANDLE_IOSURFACE == 3, "Contract 1: IOSURFACE must be 3");
 _Static_assert(LUME_HANDLE_CPU_SHM == 4, "Contract 1: CPU_SHM must be 4");
+_Static_assert(LUME_HANDLE_AHARDWAREBUFFER == 5, "Contract 1: AHARDWAREBUFFER must be 5");
 _Static_assert(LUME_FRAME_POOL_MAX_IN_FLIGHT == 3u, "Contract 1: max 3 in-flight");
 
 #define CHECK(expr)                                                           \
@@ -103,6 +104,19 @@ static void test_validation_and_contract_bounds(void) {
     bad = make_desc(7u, 2u, LUME_FMT_NV12, &tracker);
     bad.native_handle = -1; /* Invalid DMABUF FD */
     CHECK(lume_frame_pool_submit_direct(pool, &bad) == LUME_POOL_ERR_INVALID_ARG);
+
+    bad = make_desc(7u, 20u, LUME_FMT_NV12, &tracker);
+    bad.handle_kind = LUME_HANDLE_AHARDWAREBUFFER;
+    bad.native_handle = 0; /* Invalid NULL AHardwareBuffer* handle */
+    CHECK(lume_frame_pool_submit_direct(pool, &bad) == LUME_POOL_ERR_INVALID_ARG);
+
+    LumeFrameDescriptor ahb_ok = make_desc(7u, 21u, LUME_FMT_NV12, &tracker);
+    ahb_ok.handle_kind = LUME_HANDLE_AHARDWAREBUFFER;
+    ahb_ok.native_handle = (int64_t)0x12345678u;
+    CHECK(lume_frame_pool_submit_direct(pool, &ahb_ok) == LUME_POOL_OK);
+    CHECK(lume_frame_pool_drain(pool, NULL) == LUME_POOL_OK);
+    CHECK(atomic_load(&tracker.total_calls) == 1u);
+    atomic_store(&tracker.total_calls, 0u);
 
     bad = make_desc(7u, 3u, LUME_FMT_P010, &tracker);
     bad.stride[1] = 0u; /* Missing chroma stride for bi-planar format */

@@ -32,10 +32,11 @@ typedef enum LumePixelFormat {
 } LumePixelFormat;
 
 typedef enum LumeHandleKind {
-    LUME_HANDLE_DMABUF_FD = 1,   /* Linux ARM64 (RKMPP -> Vulkan external memory) */
-    LUME_HANDLE_DXGI_SHARED = 2, /* Windows (WGC / D3D11 -> Vulkan win32 memory) */
-    LUME_HANDLE_IOSURFACE = 3,   /* macOS (ScreenCaptureKit / VideoToolbox -> Metal/MoltenVK) */
-    LUME_HANDLE_CPU_SHM = 4      /* Fallback / test harness only */
+    LUME_HANDLE_DMABUF_FD = 1,       /* Linux ARM64 (RKMPP -> Vulkan external memory) */
+    LUME_HANDLE_DXGI_SHARED = 2,     /* Windows (WGC / D3D11 -> Vulkan win32 memory) */
+    LUME_HANDLE_IOSURFACE = 3,       /* macOS (ScreenCaptureKit / VideoToolbox -> Metal/MoltenVK) */
+    LUME_HANDLE_CPU_SHM = 4,         /* Fallback / test harness only */
+    LUME_HANDLE_AHARDWAREBUFFER = 5  /* Android ARM64 (MediaCodec / AHardwareBuffer -> Vulkan external memory) */
 } LumeHandleKind;
 
 typedef struct LumeFrameDescriptor {

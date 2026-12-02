@@ -41,7 +41,8 @@ def scan_payload(root: Path, config: dict) -> None:
                     for encoding in ("utf-8", "utf-16le"))
     for path in root.rglob("*"):
         name = path.name.casefold()
-        require("usbmmidd" not in name, f"Optional display driver bundled in installer: {path.name}")
+        require("usbmmidd" not in name and name not in {"deviceinstaller.exe", "deviceinstaller64.exe"},
+                f"Optional display driver bundled in installer: {path.name}")
         if path.is_symlink():
             continue
         require("crossdesk" not in name, f"Legacy name in package: {path.name}")

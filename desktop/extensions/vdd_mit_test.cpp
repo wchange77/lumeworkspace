@@ -21,7 +21,7 @@ void Require(bool condition, const char* message) {
 }
 
 #ifdef _WIN32
-void TestPipeReply() {
+void TestPipeReply(int log_count, bool send_pong, DWORD timeout_ms, bool expected) {
   using crossdesk::pipe_deadline_detail::Handle;
   const auto name = LR"(\\.\pipe\LumeVddTest-)" + std::to_wstring(GetCurrentProcessId());
   const Handle server{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -38,14 +38,16 @@ void TestPipeReply() {
           "could not set message mode on the test pipe");
   const Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
   Require(event.value != nullptr, "could not create the test pipe event");
-  for (std::string_view reply : {"[PIPE] Client Handling Enabled\n", "PONG"}) {
+  const auto send = [&](std::string_view reply) {
     const auto length = static_cast<DWORD>(reply.size());
     DWORD written = 0;
     Require(WriteFile(server.value, reply.data(), length, &written, nullptr) && written == length,
             "could not write the test pipe reply");
-  }
-  Require(detail::ReadPong(client.value, event.value, GetTickCount64() + 1000),
-          "driver heartbeat reply after a log message was missed");
+  };
+  for (int i = 0; i < log_count; ++i) send("[PIPE] Noise\n");
+  if (send_pong) send("PONG");
+  Require(detail::ReadPong(client.value, event.value, GetTickCount64() + timeout_ms) == expected,
+          "driver heartbeat did not honor the message budget or read deadline");
 }
 #endif
 
@@ -53,7 +55,7 @@ struct TestDevice {
   std::optional<Status> ReadStatus() const { return status; }
   bool SetEnabled(bool enabled) {
     set_enabled.push_back(enabled);
-    if (!enable_allowed) return false;
+    if (!enabled && !disable_allowed) return false;
     status = {enabled, enabled ? preset : 0};
     return true;
   }
@@ -61,13 +63,18 @@ struct TestDevice {
     Require(IsDriverRequest(path, command), "unsafe driver request");
     commands.emplace_back(command);
     if (!pipe_available) return false;
-    if (command != kPing && applies) status.attached = command.back() - L'0';
+    if (command != kPing) {
+      const int count = command.back() - L'0';
+      if (count == rejected_count) return false;
+      if (applies) status.attached = count;
+    }
     return true;
   }
 
   Status status{false, 0};
   int preset = 1;
-  bool enable_allowed = true;
+  bool disable_allowed = true;
+  int rejected_count = -1;
   bool pipe_available = true;
   bool applies = true;
   std::vector<bool> set_enabled;
@@ -78,7 +85,10 @@ struct TestDevice {
 
 int main() {
 #ifdef _WIN32
-  TestPipeReply();
+  TestPipeReply(1, true, 1000, true);
+  TestPipeReply(17, true, 1000, false);
+  TestPipeReply(0, false, 50, false);
+  TestPipeReply(0, true, 0, false);
 #endif
   Require(lume::ParseDisplayCount("4") == 4 && lume::ParseDisplayCount("0") == 0 &&
           lume::ParseDisplayCount("00") == -1 && lume::ParseDisplayCount("-1") == -1 &&
@@ -92,6 +102,13 @@ int main() {
           !IsDriverRequest(kPipe, L"SETDISPLAYCOUNT 1 ") &&
           !IsDriverRequest(kPipe, std::wstring_view(L"PING\0", 5)) &&
           !IsDriverRequest(kPipe, L"RELOAD_DRIVER"), "unexpected pipe request accepted");
+  Require(ParseDeviceInstanceId("ROOT\\DISPLAY\\0000\r\n") == L"ROOT\\DISPLAY\\0000" &&
+          ParseDeviceInstanceId("ROOT\\DISPLAY\\0000\nother").empty() &&
+          ParseDeviceInstanceId("ROOT\\DISPLAY\\").empty() &&
+          ParseDeviceInstanceId("ROOT\\\\0000").empty() &&
+          ParseDeviceInstanceId("ROOT\\DISPLAY\\0000\\more").empty() &&
+          ParseDeviceInstanceId("ROOT\\DISPLAY\\" + std::string(200, '1')).empty(),
+          "unsafe MIT device binding was accepted");
 
   TestDevice device;
   Backend backend(device, std::chrono::milliseconds(0));
@@ -130,9 +147,19 @@ int main() {
   Require(!backend.SetOwnedDisplayCount(4, owned, &error) && owned == 2 &&
           device.commands.back() == L"SETDISPLAYCOUNT 2",
           "failed change did not restore the previous requested count");
-  device.enable_allowed = false;
+  device.rejected_count = 2;
+  Require(!backend.SetOwnedDisplayCount(4, owned, &error) &&
+          error == "mit_vdd_rollback_count_failed" && owned == 2,
+          "failed count rollback was not reported");
+  device.disable_allowed = false;
   Require(!backend.SetOwnedDisplayCount(0, owned, &error, true) &&
           error == "mit_vdd_disable_unconfirmed" && device.status.attached == 2,
           "disable failure was reported as zero displays");
-  std::cout << "MIT VDD provider tests passed\n";
+  device.status = {false, 0};
+  device.pipe_available = false;
+  owned = 0;
+  Require(!backend.SetOwnedDisplayCount(2, owned, &error) &&
+          error == "mit_vdd_rollback_disable_failed" && owned == 0,
+          "failed disable rollback was not reported");
+  std::cout << "MIT VDD provider tests passed (pipe deadlines, message limits, and rollback)\n";
 }

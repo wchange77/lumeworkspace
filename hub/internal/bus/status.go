@@ -5,18 +5,22 @@ package bus
 import (
 	"net"
 	"sort"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/mobile"
 )
 
 // TileStatus and HIDStatus are owner diagnostics, not TileControlBus messages.
 type TileStatus struct {
-	TileID      uint32       `json:"tile_id"`
-	Kind        TileKind     `json:"kind"`
-	Width       int          `json:"width"`
-	Height      int          `json:"height"`
-	Online      bool         `json:"online"`
-	Focused     bool         `json:"focused"`
-	QoS         Visibility   `json:"qos"`
-	NetworkPath *NetworkPath `json:"network_path,omitempty"`
+	TileID         uint32           `json:"tile_id"`
+	Kind           TileKind         `json:"kind"`
+	Width          int              `json:"width"`
+	Height         int              `json:"height"`
+	Online         bool             `json:"online"`
+	Focused        bool             `json:"focused"`
+	QoS            Visibility       `json:"qos"`
+	NetworkPath    *NetworkPath     `json:"network_path,omitempty"`
+	MobileViewport *mobile.Viewport `json:"mobile_viewport,omitempty"`
+	SoftwareTouch  bool             `json:"software_touch,omitempty"`
 }
 
 type NetworkPath struct {
@@ -44,6 +48,10 @@ func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
 			Focused: u.Online && s.focusedTileID == u.TileID, QoS: ts.Visibility,
 		}
 		if link := s.sources[u.TileID]; link != nil {
+			if link.viewport != nil {
+				v := *link.viewport
+				tile.MobileViewport, tile.SoftwareTouch = &v, link.touch != nil
+			}
 			if local, ok := link.conn.LocalAddr().(*net.TCPAddr); ok {
 				tile.NetworkPath = &NetworkPath{LocalAddress: local.String(), PeerAddress: link.conn.RemoteAddr().String()}
 			}
@@ -57,4 +65,17 @@ func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
 	}
 	sort.Slice(hid, func(i, j int) bool { return hid[i].TileID < hid[j].TileID })
 	return tiles, hid
+}
+
+// OnlineSources reports owners with at least one attached tile.
+func (s *Server) OnlineSources() map[string]bool {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	out := make(map[string]bool)
+	for _, tile := range s.tiles {
+		if tile.Tile.Online && tile.owner != "" {
+			out[tile.owner] = true
+		}
+	}
+	return out
 }

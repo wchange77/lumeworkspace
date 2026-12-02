@@ -9,16 +9,67 @@
 
 #include <string_view>
 
+#ifdef LUME_ENABLE_MIT_VDD
+#include "lume_ext/vdd_mit_win.h"
+
+#include <array>
+#include <fstream>
+#endif
+
 namespace lume {
 
 inline constexpr char kSetDisplayCount[] = "lume-vdisplay-count:";
 
 static_assert(kMaxVirtualDisplays == crossdesk::kUsbmmiddMaxMonitors);
 
+namespace vdisplay_detail {
+
+#ifdef LUME_ENABLE_MIT_VDD
+struct ProviderConfig {
+  enum class Kind { kLegacy, kMit, kInvalid };
+  Kind kind;
+  std::wstring instance_id;
+};
+
+inline ProviderConfig ReadProviderConfig() {
+  using Kind = ProviderConfig::Kind;
+  const auto root = ProgramFilesRoot();
+  if (root.empty()) return {Kind::kInvalid, {}};
+  const auto directory = root / LUME_PRODUCT_NAME;
+  const auto path = directory / L"vdd-mit-device.txt";
+  const DWORD attributes = GetFileAttributesW(path.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return {Kind::kLegacy, {}};
+    return {Kind::kInvalid, {}};
+  }
+  if ((attributes & FILE_ATTRIBUTE_DIRECTORY) || !driver_acl::IsProtectedPath(root.c_str()) ||
+      !driver_acl::IsProtectedPath(directory.c_str()) || !driver_acl::IsProtectedPath(path.c_str())) {
+    return {Kind::kInvalid, {}};
+  }
+
+  // One device ID and an optional CRLF. The protected tree also excludes reparse points.
+  std::ifstream input(path, std::ios::binary);
+  std::array<char, mit_vdd::kDeviceInstanceIdLimit + 2> bytes{};
+  input.read(bytes.data(), bytes.size());
+  if (!input.eof() || input.bad()) return {Kind::kInvalid, {}};
+  auto instance_id = mit_vdd::ParseDeviceInstanceId(
+      std::string_view(bytes.data(), static_cast<size_t>(input.gcount())));
+  if (instance_id.empty()) return {Kind::kInvalid, {}};
+  return {Kind::kMit, std::move(instance_id)};
+}
+
+inline const ProviderConfig& ConfiguredProvider() {
+  // Keep the provider and device binding stable for the helper's lifetime.
+  static const ProviderConfig config = ReadProviderConfig();
+  return config;
+}
+#endif
+
 // The driver removes displays in its own order. An explicit zero can recover
 // a leftover USBMMIDD topology when the restarted helper owns no displays.
-inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
-                                 bool clear_orphans = false) {
+inline bool SetUsbmmiddOwnedDisplayCount(int target, int& owned, std::string* error,
+                                         bool clear_orphans) {
   using namespace crossdesk;
   const int attached = CountUsbmmiddMonitors();
   const bool recovering = clear_orphans && target == 0 && owned == 0 && attached > 0;
@@ -62,6 +113,54 @@ inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
   return false;
 }
 
+}  // namespace vdisplay_detail
+
+inline bool UsesLegacyVirtualDisplays() {
+#ifdef LUME_ENABLE_MIT_VDD
+  return vdisplay_detail::ConfiguredProvider().kind == vdisplay_detail::ProviderConfig::Kind::kLegacy;
+#else
+  return true;
+#endif
+}
+
+inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
+                                 bool clear_orphans = false) {
+#ifdef LUME_ENABLE_MIT_VDD
+  const auto& provider = vdisplay_detail::ConfiguredProvider();
+  using Kind = vdisplay_detail::ProviderConfig::Kind;
+  if (provider.kind == Kind::kInvalid) {
+    *error = "mit_vdd_config_invalid_or_untrusted";
+    return false;
+  }
+  if (provider.kind == Kind::kMit) {
+    mit_vdd::WindowsDevice device(provider.instance_id);
+    return mit_vdd::Backend(device).SetOwnedDisplayCount(target, owned, error, clear_orphans);
+  }
+#endif
+  return vdisplay_detail::SetUsbmmiddOwnedDisplayCount(target, owned, error, clear_orphans);
+}
+
+inline nlohmann::json VirtualDisplayProviderStatus() {
+#ifdef LUME_ENABLE_MIT_VDD
+  const auto& provider = vdisplay_detail::ConfiguredProvider();
+  using Kind = vdisplay_detail::ProviderConfig::Kind;
+  if (provider.kind == Kind::kInvalid) {
+    return {{"ok", false}, {"provider", "mit_vdd"}, {"error", "mit_vdd_config_invalid_or_untrusted"}};
+  }
+  if (provider.kind == Kind::kMit) {
+    mit_vdd::WindowsDevice device(provider.instance_id);
+    const auto status = mit_vdd::Backend(device).GetStatus();
+    return {{"ok", true}, {"provider", "mit_vdd"}, {"package_available", false},
+            {"package_directory", ""}, {"driver_installed", status.has_value()},
+            {"plugged_monitors", status ? status->attached : -1}};
+  }
+#endif
+  const auto status = crossdesk::QueryUsbmmiddStatus();
+  return {{"ok", true}, {"package_available", status.package_available},
+          {"package_directory", status.package_directory}, {"driver_installed", status.driver_installed},
+          {"plugged_monitors", status.plugged_monitors}};
+}
+
 inline nlohmann::json DisplayCountRequest(std::string_view value) {
   using namespace crossdesk;
   using Json = nlohmann::json;
@@ -91,10 +190,11 @@ inline nlohmann::json DisplayCountRequest(std::string_view value) {
     response = query(kCrossDeskVirtualDisplayStatusCommand);
     if (!response.value("ok", false)) return response;
     if (response.value("busy", false)) continue;
+    const bool confirm_count = target == 0 || response.value("provider", "") == "mit_vdd";
     response["ok"] = response.value("last_action", "") == "set-count" &&
                      response.value("last_error", "").empty() &&
                      response.value("manual_monitors", -1) == target &&
-                     (target != 0 || response.value("plugged_monitors", -1) == 0);
+                     (!confirm_count || response.value("plugged_monitors", -1) == target);
     return response;
   }
   return {{"ok", false}, {"error", "virtual_display_job_timeout"}};

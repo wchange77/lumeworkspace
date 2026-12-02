@@ -125,8 +125,9 @@ func (m *Manager) Open() (Window, error) {
 
 // OpenFor gives the operator a shorter window without changing the default.
 func (m *Manager) OpenFor(ttl time.Duration) (Window, error) {
-	if ttl <= 0 || ttl > DefaultWindowDuration {
-		return Window{}, fmt.Errorf("pairing ttl must be greater than zero and at most %s", DefaultWindowDuration)
+	limit := min(m.windowDuration, DefaultWindowDuration)
+	if ttl <= 0 || ttl > limit {
+		return Window{}, fmt.Errorf("pairing ttl must be greater than zero and at most %s", limit)
 	}
 	return m.open(ttl)
 }

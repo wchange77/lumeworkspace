@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Exported symbols of liblume_rtc.so; everything else stays local. */
+{
+  global:
+    lume_rtc_tile_*;
+    Java_org_lumeworkspace_rtc_LumeRtc_*;
+  local:
+    *;
+};

@@ -20,6 +20,35 @@ void Require(bool condition, const char* message) {
   }
 }
 
+#ifdef _WIN32
+void TestPipeReply() {
+  using crossdesk::pipe_deadline_detail::Handle;
+  const auto name = LR"(\\.\pipe\LumeVddTest-)" + std::to_wstring(GetCurrentProcessId());
+  const Handle server{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 1, 512, 512, 0, nullptr)};
+  Require(server.value != INVALID_HANDLE_VALUE, "could not create the local test pipe");
+  const Handle client{CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr)};
+  Require(client.value != INVALID_HANDLE_VALUE, "could not open the local test pipe");
+  Require(ConnectNamedPipe(server.value, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED,
+          "could not connect the local test pipe");
+  Require(!detail::IsDriverHost(client.value), "the test process was accepted as the VDD driver host");
+  DWORD mode = PIPE_READMODE_MESSAGE;
+  Require(SetNamedPipeHandleState(client.value, &mode, nullptr, nullptr) != FALSE,
+          "could not set message mode on the test pipe");
+  const Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  Require(event.value != nullptr, "could not create the test pipe event");
+  for (std::string_view reply : {"[PIPE] Client Handling Enabled\n", "PONG"}) {
+    const auto length = static_cast<DWORD>(reply.size());
+    DWORD written = 0;
+    Require(WriteFile(server.value, reply.data(), length, &written, nullptr) && written == length,
+            "could not write the test pipe reply");
+  }
+  Require(detail::ReadPong(client.value, event.value, GetTickCount64() + 1000),
+          "driver heartbeat reply after a log message was missed");
+}
+#endif
+
 struct TestDevice {
   std::optional<Status> ReadStatus() const { return status; }
   bool SetEnabled(bool enabled) {
@@ -48,6 +77,9 @@ struct TestDevice {
 }  // namespace
 
 int main() {
+#ifdef _WIN32
+  TestPipeReply();
+#endif
   Require(lume::ParseDisplayCount("4") == 4 && lume::ParseDisplayCount("0") == 0 &&
           lume::ParseDisplayCount("00") == -1 && lume::ParseDisplayCount("-1") == -1 &&
           lume::ParseDisplayCount("5") == -1, "display CLI range changed");

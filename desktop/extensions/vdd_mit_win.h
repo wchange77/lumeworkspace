@@ -216,6 +216,19 @@ inline bool IsDriverHost(HANDLE pipe) {
   return EqualId(std::wstring_view(image, image_size), std::wstring(system) + L"\\WUDFHost.exe");
 }
 
+inline bool ReadPong(HANDLE pipe, HANDLE event, ULONGLONG until) {
+  // The driver can send log messages ahead of the PONG reply.
+  // shortcut: 16 messages of up to 1 KiB, revisit if a pinned driver expands its log preamble.
+  char reply[1024];
+  for (int messages = 0; messages < 16; ++messages) {
+    DWORD transferred = 0, error = 0;
+    if (!crossdesk::pipe_deadline_detail::Transfer(pipe, event, false, reply,
+            sizeof(reply), until, &transferred, &error)) return false;
+    if (std::string_view(reply, transferred) == "PONG") return true;
+  }
+  return false;
+}
+
 }  // namespace detail
 
 class WindowsDevice {
@@ -274,9 +287,7 @@ class WindowsDevice {
       if (!Transfer(pipe.value, event.value, true, request.data(), bytes, until, &transferred, &error) ||
           transferred != bytes) return false;
       if (!ping) return true;
-      char reply[4]{};
-      return Transfer(pipe.value, event.value, false, reply, sizeof(reply), until, &transferred, &error) &&
-             transferred == sizeof(reply) && std::string_view(reply, sizeof(reply)) == "PONG";
+      return detail::ReadPong(pipe.value, event.value, until);
     }
     return false;
   }

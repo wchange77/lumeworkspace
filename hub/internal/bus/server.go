@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -65,6 +63,8 @@ type Hooks struct {
 	OnQoSDispatch func(dispatch QoSDispatch)
 	OnFocusChange func(change FocusChange)
 	OnInputEvent  func(deviceID string, ev InputEvent)
+	// RequireSource makes success mean the owning adapter acknowledged delivery.
+	RequireSource bool
 }
 
 // TileState captures the server's tracked state for a single tile.
@@ -75,6 +75,8 @@ type TileState struct {
 	TargetFPS      int
 	MaxWidth       int
 	MaxBitrateKbps int
+	owner          string
+	peripheral     TileQoS
 }
 
 // Server serves TileControlBus v1 NDJSON over a Unix domain socket with
@@ -88,12 +90,14 @@ type Server struct {
 	stateMu       sync.RWMutex
 	tiles         map[uint32]*TileState
 	focusedTileID uint32
+	sources       map[uint32]*sourceLink
+	watchers      map[*tileWatcher]struct{}
+	inputOwner    *connSession
 
-	connMu     sync.Mutex
-	listener   net.Listener
-	socketPath string
-	conns      map[net.Conn]struct{}
-	closed     bool
+	connMu   sync.Mutex
+	listener net.Listener
+	conns    map[net.Conn]struct{}
+	closed   bool
 
 	wg sync.WaitGroup
 }
@@ -107,41 +111,10 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 		authorizer: authorizer,
 		hooks:      hooks,
 		tiles:      make(map[uint32]*TileState),
+		sources:    make(map[uint32]*sourceLink),
+		watchers:   make(map[*tileWatcher]struct{}),
 		conns:      make(map[net.Conn]struct{}),
 	}, nil
-}
-
-// Listen binds a local Unix domain socket with 0600 permissions, safely removing
-// any stale socket file at socketPath first.
-func Listen(socketPath string) (net.Listener, error) {
-	if socketPath == "" {
-		return nil, errors.New("bus: socket path must not be empty")
-	}
-	dir := filepath.Dir(socketPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("bus: create socket dir: %w", err)
-	}
-	if info, err := os.Lstat(socketPath); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("bus: refusing to overwrite non-socket path %q", socketPath)
-		}
-		if err := os.Remove(socketPath); err != nil {
-			return nil, fmt.Errorf("bus: remove stale socket: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("bus: stat socket path: %w", err)
-	}
-
-	ln, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return nil, fmt.Errorf("bus: listen unix %q: %w", socketPath, err)
-	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
-		return nil, fmt.Errorf("bus: chmod unix socket: %w", err)
-	}
-	return ln, nil
 }
 
 // ListenAndServe binds socketPath and serves until ctx is canceled or Close is called.
@@ -150,9 +123,6 @@ func (s *Server) ListenAndServe(ctx context.Context, socketPath string) error {
 	if err != nil {
 		return err
 	}
-	s.connMu.Lock()
-	s.socketPath = socketPath
-	s.connMu.Unlock()
 	return s.Serve(ctx, ln)
 }
 
@@ -165,9 +135,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return net.ErrClosed
 	}
 	s.listener = ln
-	if addr, ok := ln.Addr().(*net.UnixAddr); ok && s.socketPath == "" {
-		s.socketPath = addr.Name
-	}
 	s.connMu.Unlock()
 
 	stopDone := make(chan struct{})
@@ -195,7 +162,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
-		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
 			defer s.untrackConn(c)
@@ -216,7 +182,6 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	ln := s.listener
-	sockPath := s.socketPath
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -234,11 +199,6 @@ func (s *Server) Close() error {
 	}
 	s.wg.Wait()
 
-	if sockPath != "" {
-		if info, err := os.Lstat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			_ = os.Remove(sockPath)
-		}
-	}
 	return firstErr
 }
 
@@ -284,9 +244,10 @@ func (s *Server) isClosed() bool {
 func (s *Server) trackConn(c net.Conn) bool {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	if s.closed {
+	if s.closed || len(s.conns) >= 128 {
 		return false
 	}
+	s.wg.Add(1)
 	s.conns[c] = struct{}{}
 	return true
 }
@@ -299,6 +260,8 @@ func (s *Server) untrackConn(c net.Conn) {
 
 type connSession struct {
 	authenticatedID string
+	held            map[button]struct{}
+	blocked         map[button]struct{}
 	pendingDeviceID string
 	pendingNonce    string
 	nonceExpiresAt  time.Time
@@ -308,8 +271,14 @@ func (s *Server) handleConn(conn net.Conn) {
 	reader := bufio.NewReaderSize(conn, 4096)
 	writer := bufio.NewWriterSize(conn, 4096)
 	sess := &connSession{}
+	defer s.releaseController(sess)
 
 	for {
+		if sess.authenticatedID == "" {
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		} else {
+			_ = conn.SetReadDeadline(time.Time{})
+		}
 		line, tooLong, err := readLineBounded(reader, MaxLineBytes)
 		if tooLong {
 			_ = writeAck(writer, errAck(ErrCodeInvalidPayload, "message exceeds maximum line size"))
@@ -325,6 +294,26 @@ func (s *Server) handleConn(conn net.Conn) {
 			continue
 		}
 
+		var env Envelope
+		_ = json.Unmarshal(line, &env)
+		if env.V == ProtocolVersion && (env.Type == TypeTileWatch || env.Type == TypeSourceAttach) {
+			if sess.authenticatedID == "" || s.authorizer.Authorize(sess.authenticatedID) != nil {
+				_ = writeAck(writer, errAck(ErrCodeUnauthorized, "authentication required"))
+				return
+			}
+			if env.Type == TypeTileWatch {
+				if decodeStrict(line, &env) != nil {
+					_ = writeAck(writer, errAck(ErrCodeInvalidPayload, "invalid tile.watch"))
+					return
+				}
+				s.watchTiles(conn, sess.authenticatedID, writer)
+			} else {
+				s.attachFrame(conn, reader, writer, sess.authenticatedID, TypeSourceAttach, "", line,
+					func() bool { return s.authorizer.Authorize(sess.authenticatedID) == nil })
+			}
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 		ack := s.processFrame(sess, line)
 		if err := writeAck(writer, ack); err != nil {
 			return
@@ -343,13 +332,18 @@ func (s *Server) processFrame(sess *connSession, line []byte) Ack {
 
 	switch env.Type {
 	case TypeAuthChallenge:
+		s.releaseController(sess)
+		sess.authenticatedID = ""
 		return s.handleAuthChallenge(sess, line)
 	case TypeAuthVerify:
 		return s.handleAuthVerify(sess, line)
 	case TypeTileUpsert, TypeTileQoS, TypeInputEvent:
-		// Zero-trust gate: connection must be authenticated AND still authorized in TrustStore.
-		// Re-checking Authorize on every control action ensures revocation takes effect immediately.
+		s.dispatchMu.Lock()
+		defer s.dispatchMu.Unlock()
 		if sess.authenticatedID == "" || s.authorizer.Authorize(sess.authenticatedID) != nil {
+			if s.inputOwner == sess {
+				s.resetInput(s.focusedTileID)
+			}
 			sess.authenticatedID = ""
 			return errAck(ErrCodeUnauthorized, "peer is not authenticated or has been revoked")
 		}
@@ -359,7 +353,7 @@ func (s *Server) processFrame(sess *connSession, line []byte) Ack {
 		case TypeTileQoS:
 			return s.handleTileQoS(sess.authenticatedID, line)
 		case TypeInputEvent:
-			return s.handleInputEvent(sess.authenticatedID, line)
+			return s.handleInputEvent(sess, line)
 		}
 	default:
 		return errAck(ErrCodeUnknownType, fmt.Sprintf("unknown message type %q", env.Type))
@@ -432,14 +426,22 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
 
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
+	if s.hooks.RequireSource || s.sources[msg.TileID] != nil {
+		return errAck(ErrCodeUnauthorized, "tile updates must come from its source adapter")
+	}
 
 	var focusChange *FocusChange
+	if !msg.Online && s.focusedTileID == msg.TileID {
+		s.resetInput(msg.TileID)
+	}
 
 	s.stateMu.Lock()
 	ts, exists := s.tiles[msg.TileID]
 	if !exists {
+		if len(s.tiles) >= maxTiles {
+			s.stateMu.Unlock()
+			return errAck(ErrCodeInvalidPayload, "tile limit reached")
+		}
 		ts = &TileState{
 			Tile:       msg,
 			Visibility: VisibilityPeripheral,
@@ -462,9 +464,7 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 	}
 	s.stateMu.Unlock()
 
-	if s.hooks.OnTileUpsert != nil {
-		s.hooks.OnTileUpsert(deviceID, msg)
-	}
+	s.publishTile(deviceID, msg)
 	if focusChange != nil && s.hooks.OnFocusChange != nil {
 		s.hooks.OnFocusChange(*focusChange)
 	}
@@ -479,125 +479,88 @@ func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
 	if err := msg.Validate(); err != nil {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
-
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-
-	var dispatches []QoSDispatch
-	var focusChange *FocusChange
-
-	s.stateMu.Lock()
-	ts, exists := s.tiles[msg.TileID]
+	ts, exists := s.Tile(msg.TileID)
 	if !exists {
-		s.stateMu.Unlock()
-		return errAck(ErrCodeTileNotFound, fmt.Sprintf("tile %d is not registered", msg.TileID))
+		return errAck(ErrCodeTileNotFound, "tile is not registered")
 	}
 	if msg.Visibility == VisibilityFocus && !ts.Tile.Online {
-		s.stateMu.Unlock()
-		return errAck(ErrCodeTileOffline, fmt.Sprintf("cannot focus offline tile %d", msg.TileID))
+		return errAck(ErrCodeTileOffline, "cannot focus an offline tile")
 	}
-
-	prevVis := ts.Visibility
-	wasPaused := ts.Paused
-
-	// Single-focus arbitration: switching focus immediately releases the prior focused tile.
-	if msg.Visibility == VisibilityFocus && s.focusedTileID != msg.TileID {
-		prevFocused := s.focusedTileID
-		if prevFocused != 0 {
-			if prevTile, ok := s.tiles[prevFocused]; ok {
-				prevTilePrevVis := prevTile.Visibility
-				prevTile.Visibility = VisibilityPeripheral
-				demoteDirective := TileQoS{
-					V:              ProtocolVersion,
-					Type:           TypeTileQoS,
-					TileID:         prevFocused,
-					Visibility:     VisibilityPeripheral,
-					TargetFPS:      prevTile.TargetFPS,
-					MaxWidth:       prevTile.MaxWidth,
-					MaxBitrateKbps: prevTile.MaxBitrateKbps,
-				}
-				dispatches = append(dispatches, QoSDispatch{
-					DeviceID:             deviceID,
-					Directive:            demoteDirective,
-					PreviousVisibility:   prevTilePrevVis,
-					Action:               QoSActionUpdate,
-					Paused:               prevTile.Paused,
-					RequestIDR:           false,
-					FocusPriority:        false,
-					EffectiveFPS:         prevTile.TargetFPS,
-					EffectiveBitrateKbps: prevTile.MaxBitrateKbps,
-				})
-			}
-		}
-		s.focusedTileID = msg.TileID
-		focusChange = &FocusChange{
-			PreviousTileID: prevFocused,
-			CurrentTileID:  msg.TileID,
-			Reason:         "qos_focus",
-		}
-	} else if msg.Visibility != VisibilityFocus && s.focusedTileID == msg.TileID {
-		s.focusedTileID = 0
-		focusChange = &FocusChange{
-			PreviousTileID: msg.TileID,
-			CurrentTileID:  0,
-			Reason:         "qos_unfocus",
-		}
-	}
-
-	ts.Visibility = msg.Visibility
-
-	dispatch := QoSDispatch{
-		DeviceID:           deviceID,
-		Directive:          msg,
-		PreviousVisibility: prevVis,
-		FocusPriority:      msg.Visibility == VisibilityFocus,
-	}
-
 	if msg.Visibility == VisibilityHidden {
-		// Contract 3: hidden MUST trigger stream pause (0 video packets sent; session stays alive).
-		ts.Paused = true
-		ts.TargetFPS = 0
-		ts.MaxWidth = msg.MaxWidth
-		ts.MaxBitrateKbps = 0
+		msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps = 0, 0, 0
+	}
 
-		dispatch.Action = QoSActionPause
-		dispatch.Paused = true
-		dispatch.RequestIDR = false
-		dispatch.EffectiveFPS = 0
-		dispatch.EffectiveBitrateKbps = 0
-	} else {
-		ts.Paused = false
-		ts.TargetFPS = msg.TargetFPS
-		ts.MaxWidth = msg.MaxWidth
-		ts.MaxBitrateKbps = msg.MaxBitrateKbps
-
-		dispatch.Paused = false
-		dispatch.EffectiveFPS = msg.TargetFPS
-		dispatch.EffectiveBitrateKbps = msg.MaxBitrateKbps
-		if wasPaused {
-			// Contract 3: resume from hidden MUST request an immediate IDR keyframe.
-			dispatch.Action = QoSActionResume
-			dispatch.RequestIDR = true
-		} else {
-			dispatch.Action = QoSActionUpdate
-			dispatch.RequestIDR = false
+	prevFocus := s.focusedTileID
+	nextFocus := prevFocus
+	if msg.Visibility == VisibilityFocus {
+		nextFocus = msg.TileID
+	} else if prevFocus == msg.TileID {
+		nextFocus = 0
+	}
+	if prevFocus != 0 && prevFocus != nextFocus {
+		s.resetInput(prevFocus)
+		if prevFocus != msg.TileID {
+			prior, _ := s.Tile(prevFocus)
+			demote := prior.peripheral
+			if demote.V == 0 {
+				demote = prior.directive()
+				demote.Visibility = VisibilityPeripheral
+				demote.TargetFPS = min(demote.TargetFPS, 15)
+				demote.MaxWidth = min(demote.MaxWidth, 1280)
+				demote.MaxBitrateKbps = min(demote.MaxBitrateKbps, 2000)
+			}
+			s.applyQoS(deviceID, prior, demote)
 		}
 	}
-	dispatches = append(dispatches, dispatch)
+	applied := s.applyQoS(deviceID, ts, msg)
+	s.stateMu.Lock()
+	s.focusedTileID = nextFocus
 	s.stateMu.Unlock()
-
-	if focusChange != nil && s.hooks.OnFocusChange != nil {
-		s.hooks.OnFocusChange(*focusChange)
-	}
-	if s.hooks.OnQoSDispatch != nil {
-		for _, d := range dispatches {
-			s.hooks.OnQoSDispatch(d)
+	if nextFocus != prevFocus && s.hooks.OnFocusChange != nil {
+		reason := "qos_focus"
+		if nextFocus == 0 {
+			reason = "qos_unfocus"
 		}
+		s.hooks.OnFocusChange(FocusChange{prevFocus, nextFocus, reason})
+	}
+	if !applied {
+		return errAck(ErrCodeSourceUnavailable, "QoS retained for reconnect; source did not apply it")
 	}
 	return okAck()
 }
 
-func (s *Server) handleInputEvent(deviceID string, line []byte) Ack {
+func (s *Server) applyQoS(deviceID string, prev TileState, msg TileQoS) bool {
+	s.stateMu.Lock()
+	ts := s.tiles[msg.TileID]
+	ts.Visibility = msg.Visibility
+	ts.Paused = msg.Visibility == VisibilityHidden
+	ts.TargetFPS, ts.MaxWidth, ts.MaxBitrateKbps = msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps
+	if msg.Visibility == VisibilityPeripheral {
+		ts.peripheral = msg
+	}
+	s.stateMu.Unlock()
+
+	if !s.deliver(msg.TileID, msg) {
+		return false
+	}
+	if s.hooks.OnQoSDispatch != nil {
+		action := QoSActionUpdate
+		if msg.Visibility == VisibilityHidden {
+			action = QoSActionPause
+		} else if prev.Paused {
+			action = QoSActionResume
+		}
+		s.hooks.OnQoSDispatch(QoSDispatch{
+			DeviceID: deviceID, Directive: msg, PreviousVisibility: prev.Visibility, Action: action,
+			Paused: action == QoSActionPause, RequestIDR: action == QoSActionResume,
+			FocusPriority: msg.Visibility == VisibilityFocus, EffectiveFPS: msg.TargetFPS,
+			EffectiveBitrateKbps: msg.MaxBitrateKbps,
+		})
+	}
+	return true
+}
+
+func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 	var msg InputEvent
 	if err := decodeStrict(line, &msg); err != nil {
 		return errAck(ErrCodeInvalidPayload, "invalid input.event payload")
@@ -605,30 +568,109 @@ func (s *Server) handleInputEvent(deviceID string, line []byte) Ack {
 	if err := msg.Validate(); err != nil {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
-
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-
-	s.stateMu.RLock()
-	ts, exists := s.tiles[msg.TileID]
-	online := exists && ts.Tile.Online
-	focused := s.focusedTileID
-	s.stateMu.RUnlock()
-
+	key := button{msg.Kind, msg.Code}
+	_, suppressed := sess.blocked[key]
+	if msg.isButton() && !msg.Down {
+		delete(sess.blocked, key)
+	}
+	ts, exists := s.Tile(msg.TileID)
 	if !exists {
-		return errAck(ErrCodeTileNotFound, fmt.Sprintf("tile %d is not registered", msg.TileID))
+		return errAck(ErrCodeTileNotFound, "tile is not registered")
 	}
-	if !online {
-		return errAck(ErrCodeTileOffline, fmt.Sprintf("tile %d is offline", msg.TileID))
+	if !ts.Tile.Online {
+		return errAck(ErrCodeTileOffline, "tile is offline")
 	}
-	if focused != msg.TileID {
-		return errAck(ErrCodeTileNotFocused, fmt.Sprintf("tile %d does not hold input focus", msg.TileID))
+	if s.focusedTileID != msg.TileID {
+		return errAck(ErrCodeTileNotFocused, "tile does not hold input focus")
 	}
 
+	if msg.isButton() {
+		if suppressed {
+			return okAck()
+		}
+		if !msg.Down {
+			if _, held := sess.held[key]; !held {
+				// A release for a press on a previous tile must never reach the new tile.
+				return okAck()
+			}
+		} else if s.inputOwner != nil && s.inputOwner != sess {
+			return errAck(ErrCodeUnauthorized, "another controller owns pressed input")
+		} else if _, held := sess.held[key]; !held && len(sess.held)+len(sess.blocked) >= 256 {
+			return errAck(ErrCodeInvalidPayload, "too many simultaneous pressed keys/buttons")
+		}
+	}
+	if !s.deliver(msg.TileID, msg) {
+		return errAck(ErrCodeSourceUnavailable, "input delivery not confirmed; do not replay")
+	}
+	if msg.isButton() {
+		if msg.Down {
+			if sess.held == nil {
+				sess.held = make(map[button]struct{})
+			}
+			sess.held[key] = struct{}{}
+			s.inputOwner = sess
+		} else {
+			delete(sess.held, key)
+			if len(sess.held) == 0 {
+				s.inputOwner = nil
+			}
+		}
+	}
 	if s.hooks.OnInputEvent != nil {
-		s.hooks.OnInputEvent(deviceID, msg)
+		s.hooks.OnInputEvent(sess.authenticatedID, msg)
 	}
 	return okAck()
+}
+
+func (s *Server) resetInput(id uint32) {
+	if s.inputOwner != nil {
+		s.inputOwner.suppressHeld()
+		s.inputOwner = nil
+		s.deliver(id, Envelope{ProtocolVersion, TypeSourceReset})
+	}
+}
+
+func (sess *connSession) suppressHeld() {
+	if sess.blocked == nil {
+		sess.blocked = make(map[button]struct{})
+	}
+	for key := range sess.held {
+		sess.blocked[key] = struct{}{}
+	}
+	clear(sess.held)
+}
+
+func (s *Server) releaseController(sess *connSession) {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	if s.inputOwner == sess {
+		s.resetInput(s.focusedTileID)
+	}
+}
+
+// DropDevice closes owned adapter connections and releases held input for a
+// revoked controller. The caller must persist revocation before calling this.
+func (s *Server) DropDevice(id string) {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	if s.inputOwner != nil && s.inputOwner.authenticatedID == id {
+		s.resetInput(s.focusedTileID)
+	}
+	for tileID, link := range s.sources {
+		if s.tiles[tileID].owner == id {
+			s.detach(tileID, link)
+		}
+	}
+	s.stateMu.Lock()
+	for tileID, tile := range s.tiles {
+		if tile.owner == id {
+			delete(s.tiles, tileID)
+			if s.focusedTileID == tileID {
+				s.focusedTileID = 0
+			}
+		}
+	}
+	s.stateMu.Unlock()
 }
 
 func readLineBounded(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {

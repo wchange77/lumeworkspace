@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Linux box: host multicast for the hub; never publish the raw backend on LAN.
+services:
+  hub:
+    network_mode: host
+    networks: !reset []
+    ports: !reset []
+    command:
+      - -listen
+      - ":${LUME_PORT:-9443}"
+      - -socket
+      - /state/bus.sock
+      - -trust-store
+      - /state/trust.json
+      - -crossdesk-backend
+      - "https://127.0.0.1:${LUME_BACKEND_PORT:-19099}"
+      - -crossdesk-name
+      - "${EXTERNAL_IP:?use up.sh}"
+      - -crossdesk-ca
+      - /upstream-ca
+      - -discover
+      - "${LUME_LAN_IFACES:-}"
+  crossdesk:
+    ports:
+      - "127.0.0.1:${LUME_BACKEND_PORT:-19099}:9099"
+    networks: [edge, signal]

@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: GPL-3.0-only
+services:
+  hub:
+    image: lumehub:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "${LUME_UID:?use up.sh}:${LUME_GID:?use up.sh}"
+    command:
+      - -listen
+      - ":9443"
+      - -socket
+      - /state/bus.sock
+      - -trust-store
+      - /state/trust.json
+      - -crossdesk-backend
+      - https://crossdesk:9099
+      - -crossdesk-name
+      - "${EXTERNAL_IP:?set the advertised IPv4 address}"
+      - -crossdesk-ca
+      - /upstream-ca
+    ports:
+      - "${LUME_BIND:-0.0.0.0}:${LUME_PORT:-9443}:9443"
+    volumes:
+      - "${LUME_STATE:?use up.sh}/hub:/state"
+      - "${LUME_STATE:?use up.sh}/signaling/certs:/upstream-ca:ro"
+    networks: [edge, signal]
+  crossdesk:
+    image: crossdesk/crossdesk-server:v1.1.42@sha256:08188b024f32f7aabeb6a0c16c2a8e25e2fa840f319e29154a086d955467ead7
+    restart: unless-stopped
+    environment:
+      EXTERNAL_IP: "${EXTERNAL_IP:?use up.sh}"
+      CROSSDESK_SERVER_PORT: "9099"
+      ADMIN_USERNAME: ""
+      ADMIN_PASSWORD: ""
+      COTURN_PUBLIC_HOST: "${COTURN_PUBLIC_HOST:-}"
+      COTURN_PORT: "${COTURN_PORT:-3478}"
+      COTURN_AUTH_SECRET: "${COTURN_AUTH_SECRET:?use up.sh}"
+      COTURN_CREDENTIAL_TTL_SECONDS: "${COTURN_CREDENTIAL_TTL_SECONDS:-600}"
+      CROSSDESK_ICE_SERVERS: "${CROSSDESK_ICE_SERVERS:-}"
+    volumes:
+      - "${LUME_STATE:?use up.sh}/signaling:/var/lib/crossdesk"
+      - "${LUME_STATE:?use up.sh}/logs:/var/log/crossdesk"
+    networks: [signal]
+  coturn:
+    image: coturn/coturn:4.17.2-r0-debian@sha256:aa68aab64a3b929d57fc2924c98ea447bf996cf8dade2508e7b71eaf23f1f14e
+    network_mode: host
+    restart: unless-stopped
+    entrypoint: [turnserver]
+    command:
+      - -c
+      - /run/turn-policy.conf
+      - "--listening-port=${COTURN_PORT:-3478}"
+      - "--listening-ip=${INTERNAL_IP:?set the local TURN bind address}"
+      - "--relay-ip=${INTERNAL_IP:?use up.sh}"
+      - "--external-ip=${EXTERNAL_IP:?use up.sh}/${INTERNAL_IP:?use up.sh}"
+      - "--min-port=${TURN_MIN_PORT:-50000}"
+      - "--max-port=${TURN_MAX_PORT:-50199}"
+      - --realm=lumeworkspace
+      - --fingerprint
+      - --use-auth-secret
+      - "--static-auth-secret=${COTURN_AUTH_SECRET:?use up.sh}"
+      - "--stateless-nonce-secret=${COTURN_NONCE_SECRET:?use up.sh}"
+      - --no-tls
+      - --no-dtls
+      - --no-tcp-relay
+      - --no-multicast-peers
+      - --no-cli
+      - --log-file=stdout
+    volumes:
+      - "${LUME_TURN_POLICY:?provide an operator-managed TURN egress policy}:/run/turn-policy.conf:ro"
+    pids_limit: 256
+    mem_limit: 256m
+networks:
+  edge: {}
+  signal:
+    internal: true

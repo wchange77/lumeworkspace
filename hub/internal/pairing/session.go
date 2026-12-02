@@ -193,6 +193,18 @@ func (m *Manager) Status() Status {
 // long-term Ed25519 public key into the TrustStore.
 // On success, the one-time pairing window is immediately closed.
 func (m *Manager) Complete(code, deviceID, label string, pubKey ed25519.PublicKey) (Device, error) {
+	return m.complete(code, Device{ID: deviceID, Label: label, PublicKey: pubKey})
+}
+
+// CompleteRemote is called only after TLS proves possession of the peer key.
+func (m *Manager) CompleteRemote(code, label, kind string, pub ed25519.PublicKey) (Device, error) {
+	if !RemoteKind(kind) {
+		return Device{}, ErrInvalidDevice
+	}
+	return m.complete(code, Device{ID: KeyID(pub), Label: label, Kind: kind, PublicKey: pub})
+}
+
+func (m *Manager) complete(code string, dev Device) (Device, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -220,12 +232,7 @@ func (m *Manager) Complete(code, deviceID, label string, pubKey ed25519.PublicKe
 		return Device{}, ErrInvalidCode
 	}
 
-	dev := Device{
-		ID:        deviceID,
-		Label:     label,
-		PublicKey: append(ed25519.PublicKey(nil), pubKey...),
-		AddedAt:   now,
-	}
+	dev.AddedAt = now
 	if err := m.store.Add(dev); err != nil {
 		return Device{}, err
 	}
@@ -235,7 +242,7 @@ func (m *Manager) Complete(code, deviceID, label string, pubKey ed25519.PublicKe
 	m.code = ""
 	m.failedAttempts = 0
 
-	enrolled, ok := m.store.Get(deviceID)
+	enrolled, ok := m.store.Get(dev.ID)
 	if !ok {
 		return dev, nil
 	}

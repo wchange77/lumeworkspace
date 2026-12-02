@@ -32,6 +32,13 @@ services:
   crossdesk:
     image: crossdesk/crossdesk-server:v1.1.42@sha256:08188b024f32f7aabeb6a0c16c2a8e25e2fa840f319e29154a086d955467ead7
     restart: unless-stopped
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        IFS= read -r COTURN_AUTH_SECRET < /run/turn-auth
+        test -n "$$COTURN_AUTH_SECRET"
+        export COTURN_AUTH_SECRET
+        exec /start.sh
     environment:
       EXTERNAL_IP: "${EXTERNAL_IP:?use up.sh}"
       CROSSDESK_SERVER_PORT: "9099"
@@ -39,21 +46,26 @@ services:
       ADMIN_PASSWORD: ""
       COTURN_PUBLIC_HOST: "${COTURN_PUBLIC_HOST:-}"
       COTURN_PORT: "${COTURN_PORT:-3478}"
-      COTURN_AUTH_SECRET: "${COTURN_AUTH_SECRET:?use up.sh}"
       COTURN_CREDENTIAL_TTL_SECONDS: "${COTURN_CREDENTIAL_TTL_SECONDS:-600}"
       CROSSDESK_ICE_SERVERS: "${CROSSDESK_ICE_SERVERS:-}"
     volumes:
       - "${LUME_STATE:?use up.sh}/signaling:/var/lib/crossdesk"
       - "${LUME_STATE:?use up.sh}/logs:/var/log/crossdesk"
+      - type: bind
+        source: "${LUME_STATE:?use up.sh}/turn-auth"
+        target: /run/turn-auth
+        read_only: true
+        bind: {create_host_path: false}
     networks: [signal]
   coturn:
     image: coturn/coturn:4.17.2-r0-debian@sha256:aa68aab64a3b929d57fc2924c98ea447bf996cf8dade2508e7b71eaf23f1f14e
     network_mode: host
     restart: unless-stopped
+    user: "${LUME_UID:?use up.sh}:${LUME_GID:?use up.sh}"
     entrypoint: [turnserver]
     command:
       - -c
-      - /run/turn-policy.conf
+      - /run/turnserver.conf
       - "--listening-port=${COTURN_PORT:-3478}"
       - "--listening-ip=${INTERNAL_IP:?set the local TURN bind address}"
       - "--relay-ip=${INTERNAL_IP:?use up.sh}"
@@ -63,8 +75,7 @@ services:
       - --realm=lumeworkspace
       - --fingerprint
       - --use-auth-secret
-      - "--static-auth-secret=${COTURN_AUTH_SECRET:?use up.sh}"
-      - "--stateless-nonce-secret=${COTURN_NONCE_SECRET:?use up.sh}"
+      - --userdb=/tmp/turnserver.db
       - --no-tls
       - --no-dtls
       - --no-tcp-relay
@@ -72,7 +83,11 @@ services:
       - --no-cli
       - --log-file=stdout
     volumes:
-      - "${LUME_TURN_POLICY:?provide an operator-managed TURN egress policy}:/run/turn-policy.conf:ro"
+      - type: bind
+        source: "${LUME_STATE:?use up.sh}/turnserver.conf"
+        target: /run/turnserver.conf
+        read_only: true
+        bind: {create_host_path: false}
     pids_limit: 256
     mem_limit: 256m
 networks:

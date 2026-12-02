@@ -357,6 +357,17 @@ func (m *Manager) Step(ctx context.Context) (Transition, error) {
 		holdElapsed := now.Sub(healthySince)
 		cooldownElapsed := now.Sub(lastSwitchAt)
 
+		// Lower-priority candidates will not be probed this cycle. Their
+		// earlier successes cannot count toward a continuous recovery hold.
+		m.stateMu.Lock()
+		for _, skipped := range ordered[i+1 : activeIdx] {
+			if record := m.health[skipped.ID]; record != nil {
+				record.consecutiveSuccesses = 0
+				record.healthySince = time.Time{}
+			}
+		}
+		m.stateMu.Unlock()
+
 		if streak >= m.cfg.RecoverySuccessThreshold &&
 			holdElapsed >= m.cfg.RecoveryHoldDuration &&
 			cooldownElapsed >= m.cfg.SwitchCooldown {

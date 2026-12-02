@@ -3,6 +3,7 @@
 package pairing
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
@@ -129,8 +130,15 @@ func PeerKey(state *tls.ConnectionState) (ed25519.PublicKey, error) {
 	}
 	cert := state.PeerCertificates[0]
 	pub, valid := cert.PublicKey.(ed25519.PublicKey)
+	if !valid || !isValidPublicKey(pub) {
+		return nil, ErrUnauthorized
+	}
+	// A self-signed Lume certificate carries a pinned/trusted key, not
+	// time-limited PKI authority. An offline clock must not invalidate it.
 	now := time.Now()
-	if !valid || !isValidPublicKey(pub) || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+	if (now.Before(cert.NotBefore) || now.After(cert.NotAfter)) &&
+		(!bytes.Equal(cert.RawIssuer, cert.RawSubject) ||
+			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) != nil) {
 		return nil, ErrUnauthorized
 	}
 	return pub, nil

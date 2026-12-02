@@ -22,4 +22,6 @@ The desktop signaling client presents the same paired key on its WSS connection 
 
 Close the source on a broken command exchange or heartbeat timeout (the Go adapter times out after 1.25 s without commands). On loss, release all held input and stop the orphaned stream. For Go integrations, `OpenPath` establishes the native media/control transport before attachment, with the selected local IP and wired/Wi-Fi/relay class. A ready HTTP socket alone is not a restored media session.
 
-LAN resolution uses UDP group `239.255.77.77:39444` on configured interfaces. Use the Go implementation in [`internal/discovery`](./internal/discovery/) as the reference for signed queries/replies; verify TLS again after choosing a candidate.
+LAN resolution uses UDP group `239.255.77.77:39444` on configured interfaces. Discovery v2 uses a fresh client nonce and a signed, single-use hub challenge bound to the sender's IP and port. The challenge expires on the hub's local timer; the peers do not need synchronized clocks. Both ends must speak discovery v2, or use an explicit address. Use [`internal/discovery`](./internal/discovery/) as the reference implementation and verify TLS again on the chosen path.
+
+The Lume self-signed certificates carry pinned/trusted Ed25519 keys, so an unset wall clock does not block their TLS proof. This does not relax PKI verification for the private CrossDesk HTTPS backend.

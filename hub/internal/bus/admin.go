@@ -25,10 +25,12 @@ func ServeOwner(ctx context.Context, ln net.Listener, handle func([]byte) any) e
 		}
 		func() {
 			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 			line, tooLong, err := readLineBounded(bufio.NewReader(conn), 4096)
 			if err == nil && !tooLong {
-				_ = writeMessage(bufio.NewWriter(conn), handle(line))
+				reply := handle(line)
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_ = writeMessage(bufio.NewWriter(conn), reply)
 			}
 		}()
 	}

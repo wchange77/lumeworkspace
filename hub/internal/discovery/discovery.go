@@ -12,7 +12,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/netip"
-	"strconv"
+	"sync"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/failover"
@@ -21,28 +21,46 @@ import (
 
 var group = &net.UDPAddr{IP: net.IPv4(239, 255, 77, 77), Port: 39444}
 
-const discoveryTimeout = 350 * time.Millisecond
+const (
+	discoveryTimeout = 350 * time.Millisecond
+	challengeTTL     = 2 * time.Second
+	maxChallenges    = 128
+)
 
 type hello struct {
-	Peer  string `json:"peer"`
-	Nonce string `json:"nonce"`
-	Time  int64  `json:"time"`
-	Proof []byte `json:"proof"`
+	Peer      string `json:"peer"`
+	Nonce     string `json:"nonce"`
+	Challenge string `json:"challenge,omitempty"`
+	Proof     []byte `json:"proof"`
 }
 
 type answer struct {
-	Nonce   string `json:"nonce"`
-	Address string `json:"address"`
-	Key     []byte `json:"key"`
-	Proof   []byte `json:"proof"`
+	Nonce     string `json:"nonce"`
+	Challenge string `json:"challenge"`
+	Address   string `json:"address,omitempty"`
+	Key       []byte `json:"key"`
+	Proof     []byte `json:"proof"`
 }
 
 func (h hello) transcript(source string) []byte {
-	return []byte("lume-discover-v1\n" + h.Peer + "\n" + h.Nonce + "\n" + strconv.FormatInt(h.Time, 10) + "\n" + source)
+	return []byte("lume-discover-v2\n" + h.Peer + "\n" + h.Nonce + "\n" + h.Challenge + "\n" + source)
 }
 
 func (a answer) transcript() []byte {
-	return []byte("lume-discover-reply-v1\n" + a.Nonce + "\n" + a.Address)
+	return []byte("lume-discover-reply-v2\n" + a.Nonce + "\n" + a.Challenge + "\n" + a.Address)
+}
+
+type queryKey struct{ peer, nonce, source string }
+
+type challenge struct {
+	nonce string
+	until time.Time
+}
+
+func randomNonce() (string, error) {
+	var raw [16]byte
+	_, err := rand.Read(raw[:])
+	return hex.EncodeToString(raw[:]), err
 }
 
 type Server struct {
@@ -51,71 +69,129 @@ type Server struct {
 	TLSPort  uint16
 }
 
-func (s Server) respond(packet []byte, sender net.IP, local net.IP, now time.Time) []byte {
+func (s Server) respond(packet []byte, sender *net.UDPAddr, local net.IP, now time.Time, pending map[queryKey]challenge) []byte {
 	var q hello
-	if json.Unmarshal(packet, &q) != nil || len(q.Nonce) != 32 || len(q.Peer) != 64 || q.Time < now.Unix()-5 || q.Time > now.Unix()+5 {
+	if json.Unmarshal(packet, &q) != nil || len(q.Nonce) != 32 || len(q.Peer) != 64 {
 		return nil
 	}
 	if _, err := hex.DecodeString(q.Nonce); err != nil {
 		return nil
 	}
 	dev, ok := s.Trust.Get(q.Peer)
+	source := sender.String()
 	if !ok || !pairing.RemoteKind(dev.Kind) || dev.Revoked ||
-		!ed25519.Verify(dev.PublicKey, q.transcript(sender.String()), q.Proof) {
+		!ed25519.Verify(dev.PublicKey, q.transcript(source), q.Proof) {
 		return nil
 	}
 	addr, ok := netip.AddrFromSlice(local.To4())
 	if !ok || s.TLSPort == 0 {
 		return nil
 	}
-	a := answer{Nonce: q.Nonce, Address: netip.AddrPortFrom(addr, s.TLSPort).String(), Key: s.Identity.PublicKey()}
+	key := queryKey{q.Peer, q.Nonce, source}
+	issued, issuedOK := pending[key]
+	fresh := issuedOK && now.Before(issued.until)
+	a := answer{Nonce: q.Nonce, Key: s.Identity.PublicKey()}
+	if q.Challenge == "" {
+		if !fresh {
+			for k, old := range pending {
+				if !now.Before(old.until) {
+					delete(pending, k)
+				}
+			}
+			if len(pending) >= maxChallenges {
+				return nil
+			}
+			nonce, err := randomNonce()
+			if err != nil {
+				return nil
+			}
+			issued = challenge{nonce, now.Add(challengeTTL)}
+			pending[key] = issued
+		}
+		a.Challenge = issued.nonce
+	} else {
+		if !fresh || issued.nonce != q.Challenge {
+			return nil
+		}
+		delete(pending, key)
+		a.Challenge = q.Challenge
+		a.Address = netip.AddrPortFrom(addr, s.TLSPort).String()
+	}
 	a.Proof = s.Identity.Sign(a.transcript())
 	raw, _ := json.Marshal(a)
 	return raw
 }
 
-// Run serves discovery on only the selected interfaces and re-joins after an
-// IP change. Other interfaces never answer on behalf of this hub.
+// Run serves only the selected interfaces and re-joins on an IP change or read error.
 func (s Server) Run(ctx context.Context, ifaces []string) {
+	s.run(ctx, ifaces, interfaceIPv4, openDiscoverySockets)
+}
+
+func openDiscoverySockets(ifi *net.Interface, ip net.IP) (*net.UDPConn, *net.UDPConn, error) {
+	ln, err := net.ListenMulticastUDP("udp4", ifi, group)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+	if err != nil {
+		ln.Close()
+		return nil, nil, err
+	}
+	return ln, out, nil
+}
+
+func (s Server) run(ctx context.Context, ifaces []string,
+	lookup func(string) (*net.Interface, net.IP, *net.IPNet),
+	open func(*net.Interface, net.IP) (*net.UDPConn, *net.UDPConn, error),
+) {
 	type bound struct {
-		ip   string
-		stop context.CancelFunc
+		ip    string
+		index int
+		stop  context.CancelFunc
+		done  <-chan struct{}
 	}
 	links := make(map[string]bound)
+	var workers sync.WaitGroup
 	defer func() {
 		for _, b := range links {
 			b.stop()
 		}
+		workers.Wait()
 	}()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		for _, name := range ifaces {
-			ifi, ip, subnet := interfaceIPv4(name)
-			cur := links[name]
-			if cur.ip == ip.String() {
-				continue
+			if ctx.Err() != nil {
+				return
 			}
-			if cur.stop != nil {
+			ifi, ip, subnet := lookup(name)
+			if cur, ok := links[name]; ok {
+				select {
+				case <-cur.done:
+				default:
+					if ifi != nil && cur.index == ifi.Index && cur.ip == subnet.String() {
+						continue
+					}
+				}
 				cur.stop()
+				<-cur.done
 				delete(links, name)
 			}
 			if ifi == nil {
 				continue
 			}
-			ln, err := net.ListenMulticastUDP("udp4", ifi, group)
+			ln, out, err := open(ifi, ip)
 			if err != nil {
-				continue
-			}
-			out, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
-			if err != nil {
-				ln.Close()
 				continue
 			}
 			linkCtx, cancel := context.WithCancel(ctx)
-			links[name] = bound{ip.String(), cancel}
+			done := make(chan struct{})
+			links[name] = bound{subnet.String(), ifi.Index, cancel, done}
+			workers.Add(1)
 			go func() {
-				defer out.Close()
+				defer workers.Done()
+				defer close(done)
 				s.serve(linkCtx, ln, out, ip, subnet)
 			}()
 		}
@@ -129,8 +205,10 @@ func (s Server) Run(ctx context.Context, ifaces []string) {
 
 func (s Server) serve(ctx context.Context, ln, out *net.UDPConn, ip net.IP, subnet *net.IPNet) {
 	defer ln.Close()
-	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer out.Close()
+	stop := context.AfterFunc(ctx, func() { ln.Close(); out.Close() })
 	defer stop()
+	pending := make(map[queryKey]challenge)
 	buf := make([]byte, 513)
 	for ctx.Err() == nil {
 		n, addr, err := ln.ReadFromUDP(buf)
@@ -140,7 +218,7 @@ func (s Server) serve(ctx context.Context, ln, out *net.UDPConn, ip net.IP, subn
 		if n > 512 || !subnet.Contains(addr.IP) {
 			continue
 		}
-		if raw := s.respond(buf[:n], addr.IP, ip, time.Now()); raw != nil {
+		if raw := s.respond(buf[:n], addr, ip, time.Now(), pending); raw != nil {
 			_, _ = out.WriteToUDP(raw, addr)
 		}
 	}
@@ -199,18 +277,24 @@ func discoverOn(ctx context.Context, id *pairing.Identity, pin string, ip net.IP
 	if target.IP.IsMulticast() && multicastInterface(out, [4]byte(ip.To4())) != nil {
 		return nil
 	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
+	nonce, err := randomNonce()
+	if err != nil {
 		return nil
 	}
-	q := hello{Peer: id.Pin(), Nonce: hex.EncodeToString(nonce[:]), Time: time.Now().Unix()}
-	q.Proof = id.Sign(q.transcript(ip.String()))
-	raw, _ := json.Marshal(q)
+	q := hello{Peer: id.Pin(), Nonce: nonce}
+	source := out.LocalAddr().String()
+	send := func(q hello) error {
+		q.Proof = id.Sign(q.transcript(source))
+		raw, _ := json.Marshal(q)
+		_, err := out.WriteToUDP(raw, target)
+		return err
+	}
 	_ = out.SetDeadline(time.Now().Add(discoveryTimeout))
-	if _, err := out.WriteToUDP(raw, target); err != nil {
+	if err := send(q); err != nil {
 		return nil
 	}
 	var addrs []string
+	confirmed := make(map[string]string)
 	buf := make([]byte, 513)
 	for len(addrs) < 16 {
 		n, sender, err := out.ReadFromUDP(buf)
@@ -218,12 +302,26 @@ func discoverOn(ctx context.Context, id *pairing.Identity, pin string, ip net.IP
 			break
 		}
 		var a answer
-		if n > 512 || !subnet.Contains(sender.IP) || json.Unmarshal(buf[:n], &a) != nil || a.Nonce != q.Nonce ||
+		if n > 512 || !subnet.Contains(sender.IP) || json.Unmarshal(buf[:n], &a) != nil || a.Nonce != q.Nonce || len(a.Challenge) != 32 ||
 			len(a.Key) != ed25519.PublicKeySize || pairing.KeyID(a.Key) != pin || !ed25519.Verify(a.Key, a.transcript(), a.Proof) {
+			continue
+		}
+		senderID := sender.String()
+		if a.Address == "" {
+			if len(confirmed) < 16 {
+				q.Challenge = a.Challenge
+				if send(q) == nil {
+					confirmed[senderID] = a.Challenge
+				}
+			}
+			continue
+		}
+		if confirmed[senderID] != a.Challenge {
 			continue
 		}
 		addr, err := netip.ParseAddrPort(a.Address)
 		if err == nil && addr.Port() != 0 && addr.Addr().String() == sender.IP.String() {
+			delete(confirmed, senderID)
 			addrs = append(addrs, addr.String())
 		}
 	}

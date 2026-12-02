@@ -104,6 +104,16 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 		_ = writeAck(link.writer, errAck(ErrCodeInvalidPayload, "tile limit reached"))
 		return false
 	}
+	if !exists {
+		ts = TileState{owner: id, Visibility: VisibilityHidden, Paused: true}
+	}
+	ts.Tile = tile
+	// An unconfirmed attachment never owns a slot or changes the published tile.
+	if writeAck(link.writer, okAck()) != nil || link.exchange(ts.directive()) != nil {
+		link.conn.Close()
+		return false
+	}
+
 	if old := s.sources[tile.TileID]; old != nil {
 		if s.focusedTileID == tile.TileID {
 			s.resetInput(tile.TileID)
@@ -111,17 +121,9 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 		old.conn.Close()
 	}
 	s.sources[tile.TileID] = link
-	if !exists {
-		ts = TileState{owner: id, Visibility: VisibilityHidden, Paused: true}
-	}
-	ts.Tile = tile
 	s.stateMu.Lock()
 	s.tiles[tile.TileID] = &ts
 	s.stateMu.Unlock()
-	if writeAck(link.writer, okAck()) != nil || !s.deliver(tile.TileID, ts.directive()) {
-		s.detach(tile.TileID, link)
-		return false
-	}
 	s.publishTile(id, tile)
 	return true
 }

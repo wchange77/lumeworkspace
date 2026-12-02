@@ -12,7 +12,7 @@ python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR"
 
 | 系统 | 构建工具与产物 |
 | --- | --- |
-| Windows x64 | MSVC 和 Windows SDK、LLVM `clang-cl`、CMake、Ninja、NSIS 3.11、7-Zip。在管理员终端运行安装包冒烟检查。安装包注册开机启动的 `LumeWorkspaceService`，由用户在设置里启用无人值守连接。 |
+| Windows x64 | MSVC 和 Windows SDK、LLVM `clang-cl`、CMake、Ninja、NSIS 3.11、7-Zip。安装需要管理员权限，注册开机启动的 `LumeWorkspaceService`。用户在设置里启用无人值守连接。桌面启动及虚拟屏命令使用当前用户权限。 |
 | macOS arm64 / x86_64 | Xcode 26.6、macOS SDK 26.5。产物是拖放式 `.dmg`，首次启动在系统设置里授予屏幕录制和辅助功能权限。 |
 | Ubuntu 24.04 | C++ 工具链和 [CI 所列系统依赖](../.github/workflows/desktop-packages.yml)。产物是标准 `.deb` 和带 Xfce 虚拟桌面依赖的 `.deb`。Wayland 采集构建加 `--wayland`。 |
 
@@ -22,7 +22,7 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 
 ## 连接与输入
 
-- 首次启动选择局域网直连，默认信令地址为 `ws://localhost:9090`。远端信令使用设置中的「自托管服务器」。后台更新查询关闭，手动检查打开 LumeWorkspace Releases。
+- 首次启动选择局域网直连，默认信令地址为 `wss://localhost:9090`。在设置中的「自托管服务器」填写局域网信令地址和端口。信令服务器需要客户端信任的 TLS 证书。后台更新查询关闭，手动检查打开 LumeWorkspace Releases。
 - 在 `LumeWorkspace/config.ini` 的 `[Settings]` 中设置 `input_coexistence_mode = view_only` 可让其他键鼠共享程序独立接管。`coexist_yield` 使用已聚焦远端窗口的键盘事件，失焦沿用现有的按键释放流程。`native` 保持原生输入功能。修改配置后重新启动。
 - 配置根目录在 Windows 的 `%APPDATA%`，macOS 和 Linux 的默认根目录是 `~/.config`。临时文件与日志使用各系统的本地缓存目录。
 

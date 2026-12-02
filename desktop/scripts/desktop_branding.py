@@ -231,6 +231,12 @@ def transform(relative: str, original: str, config: dict) -> str:
                 else line
                 for line in text.splitlines(keepends=True)
             )
+            if local == "gui/assets/localization/localization_data.h":
+                # Japanese and Korean can join the product name to adjacent words.
+                text = text.replace("CrossDesk", product)
+            if local == "gui/features/feedback/diagnostic_export.cpp":
+                text = text.replace(r"\nCrossDesk commit:", r"\nUpstream commit:")
+                text = text.replace(r"\nCrossDesk source state:", r"\nUpstream source state:")
             if local == "gui/application/gui_application.cpp":
                 text = text.replace('main->on_check_for_updates([this] { update_checker_->RequestCheck(); });',
                                     "main->on_check_for_updates([this] { OpenUrl(LUME_RELEASES_URL); });")
@@ -238,6 +244,10 @@ def transform(relative: str, original: str, config: dict) -> str:
                 text = text.replace("if (!update_checker_->Poll() ||",
                                     "if (!LUME_BACKGROUND_UPDATES || !update_checker_->Poll() ||")
                 text = text.replace(f': {json.dumps(homepage)});', ': LUME_RELEASES_URL);', 1)
+            if suffix == ".manifest":
+                text = text.replace("<description>CrossDesk", f"<description>{product}")
+                if relative == DESKTOP + "resources/windows/crossdesk.manifest":
+                    text = replace_once(text, 'level="requireAdministrator"', 'level="asInvoker"', relative)
             if local == "app/main.cpp" and 'std::strcmp(argv[1], "--version")' not in text:
                 text = replace_once(
                     text, "int main(int argc, char* argv[]) {\n",

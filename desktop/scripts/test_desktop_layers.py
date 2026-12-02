@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from apply_branding import DEFAULT_CONFIG_PATH, load_config
+from apply_branding import DEFAULT_CONFIG_PATH, load_config, render_branding_header
 from desktop_branding import generated_files, replace_once, transform
 from smoke_desktop import scan_payload
 
@@ -32,12 +32,26 @@ class DesktopLayersTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "upstream branding seam moved"):
             replace_once("moved", "old", "new", "fixture")
 
+    def test_default_signal_address_preserves_upstream_tls(self):
+        header = render_branding_header(self.config)
+        self.assertIn('#define LUME_DEFAULT_SIGNAL_HOST "localhost"', header)
+        self.assertIn("#define LUME_DEFAULT_SIGNAL_TLS 1", header)
+
     def test_resource_compiler_keeps_manifest_reference(self):
         path = "apps/desktop/resources/windows/crossdesk_updater.rc"
         original = '1 24 "crossdesk_updater.manifest"\n#define CROSSDESK_ORIGINAL_FILENAME "crossdesk_updater.exe"\n'
         transformed = transform(path, original, self.config)
         self.assertIn('"crossdesk_updater.manifest"', transformed)
         self.assertIn('"lumeworkspace_updater.exe"', transformed)
+
+    def test_desktop_manifest_launches_at_current_privilege_and_displays_brand(self):
+        path = "apps/desktop/resources/windows/crossdesk.manifest"
+        original = ('<description>CrossDesk Application</description>\n'
+                    '<requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>\n')
+        transformed = transform(path, original, self.config)
+        self.assertIn("<description>LumeWorkspace Application</description>", transformed)
+        self.assertIn('level="asInvoker" uiAccess="false"', transformed)
+        self.assertEqual(transformed, transform(path, transformed, self.config))
 
     def test_binary_payload_audit_detects_split_utf16_host(self):
         with TemporaryDirectory() as directory:
@@ -47,3 +61,11 @@ class DesktopLayersTest(unittest.TestCase):
                                self.config["upstream_strip_hosts"]["root_domain"].encode("utf-16le"))
             with self.assertRaisesRegex(ValueError, "Legacy endpoint"):
                 scan_payload(root, self.config)
+
+    def test_unspaced_japanese_and_korean_product_names_are_replaced(self):
+        path = "apps/desktop/src/gui/assets/localization/localization_data.h"
+        original = '{"CrossDesk", {"アプリCrossDeskを起動", "앱CrossDesk가 종료됩니다"}}\n'
+        transformed = transform(path, original, self.config)
+        self.assertIn('"アプリLumeWorkspaceを起動"', transformed)
+        self.assertIn('"앱LumeWorkspace가 종료됩니다"', transformed)
+        self.assertNotIn("CrossDesk", transformed)

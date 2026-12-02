@@ -47,11 +47,18 @@ class Seams:
 
 def window_capture(p: Seams) -> None:
     app = SRC + "app/main.cpp"
+    p.after(app, "void EnsureConsoleForCli() {\n", r'''  // A GUI executable can inherit a pipe or file from its caller.
+  const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (output != nullptr && output != INVALID_HANDLE_VALUE) return;
+''')
+    p.after(app, '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n',
+            "#ifdef _WIN32\n    EnsureConsoleForCli();\n#endif\n")
     p.header("app/main.cpp", '#include "branding/lume_branding.h"\n',
              "lume_ext/window_capture_win.h", windows_only=True)
     p.after(app, "int main(int argc, char* argv[]) {\n", r'''
 #ifdef _WIN32
   if (argc == 2 && std::strcmp(argv[1], "--list-windows") == 0) {
+    EnsureConsoleForCli();
     auto windows = nlohmann::json::array();
     for (const auto& window : lume::ListCapturableWindows()) {
       const auto& rect = window.bounds;
@@ -67,10 +74,12 @@ def window_capture(p: Seams) -> None:
   }
   if (argc > 1 && std::strcmp(argv[1], "--capture-window") == 0) {
     if (argc != 3 || !lume::SelectCaptureWindow(argv[2])) {
+      EnsureConsoleForCli();
       std::cerr << "Select a visible window handle from --list-windows.\n";
       return 2;
     }
     if (crossdesk::IsUnattendedEnabled()) {
+      EnsureConsoleForCli();
       std::cerr << "Turn off unattended sharing before launching a window-only host.\n";
       return 2;
     }
@@ -83,6 +92,7 @@ def window_capture(p: Seams) -> None:
             "    crossdesk::platform::InstanceResult result, bool interactive_launch) {\n", r'''
 #ifdef _WIN32
   if (lume::WindowCaptureRequested()) {
+    EnsureConsoleForCli();
     std::cerr << "Exit the running desktop app before starting window capture.\n";
     return 1;
   }
@@ -257,6 +267,7 @@ def virtual_displays(p: Seams) -> None:
     p.replace(app, anchor, r'''
 #ifdef _WIN32
   if (argc > 1 && std::strcmp(argv[1], "--virtual-displays") == 0) {
+    EnsureConsoleForCli();
     if (argc != 3) {
       std::cerr << "Use --virtual-displays <0..4|status>.\n";
       return 2;

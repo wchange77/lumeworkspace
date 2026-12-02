@@ -1,0 +1,56 @@
+# Build artifacts
+/target/
+**/target/
+/build/
+**/build/
+.xmake/
+**/.xmake/
+dist/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.apk
+*.aab
+*.ipa
+*.dmg
+*.deb
+
+# Dependencies & caches
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.gradle/
+.idea/
+.vscode/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+
+# Secrets, certificates, local overrides (NEVER commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.jks
+*.keystore
+keystore.properties
+Signing.xcconfig.local
+**/certs/
+**/trusted-devices/
+identity.json
+publish-cred.json
+*.local.json
+*.local.yaml
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db

@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +30,61 @@ func TestDisabledBridgeDoesNotRequireAnIdentityOrBackend(t *testing.T) {
 	}
 	if err := run(context.Background(), c, io.Discard); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadConfigRejectsInvalidInput(t *testing.T) {
+	for _, test := range []struct {
+		name, data, problem string
+	}{
+		{"invalid JSON", `{"enabled":`, "read bridge configuration"},
+		{"unknown field", `{"enabled":false,"unknown":true}`, "unknown field"},
+		{"oversized", "{}" + strings.Repeat(" ", 16383), "exceeds 16 KiB"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bridge.json")
+			checkTestError(t, os.WriteFile(path, []byte(test.data), 0600))
+			if _, err := readConfig(path); err == nil || !strings.Contains(err.Error(), test.problem) {
+				t.Fatalf("want %q, got %v", test.problem, err)
+			}
+		})
+	}
+}
+
+func TestConfigRejectsUnsafePaths(t *testing.T) {
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	checkTestError(t, err)
+	key := filepath.Join(dir, "identity")
+	checkTestError(t, os.WriteFile(key, make([]byte, 32), 0600))
+	c := config{Enabled: true, Socket: "test-socket", DeviceID: "desktop", KeyFile: key,
+		TileID: 1, Label: "Editor", Width: 1920, Height: 1080, Command: []string{exe}}
+	checkTestError(t, c.validate())
+
+	for _, test := range []struct {
+		name    string
+		change  func(*testing.T, *config)
+		problem string
+	}{
+		{"relative command", func(_ *testing.T, c *config) { c.Command = []string{"backend"} }, "absolute backend"},
+		{"relative key", func(_ *testing.T, c *config) { c.KeyFile = "identity" }, "absolute key_file"},
+		{"symlink key", func(t *testing.T, c *config) {
+			link := filepath.Join(dir, "linked-identity")
+			if err := os.Symlink(key, link); runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skip("host does not permit creating Windows symlinks")
+			} else {
+				checkTestError(t, err)
+			}
+			c.KeyFile = link
+		}, "owner-enrolled identity"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := c
+			test.change(t, &invalid)
+			if err := invalid.validate(); err == nil || !strings.Contains(err.Error(), test.problem) {
+				t.Fatalf("want %q, got %v", test.problem, err)
+			}
+		})
 	}
 }
 

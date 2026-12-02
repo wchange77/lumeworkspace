@@ -1,10 +1,35 @@
 # ADR-001: ARM64 Zero-Copy Hardware Decode Pipeline (`MiniRTC` -> `MediaCodec` / `RKMPP` -> `Vulkan`)
 
-- **Status**: Accepted, revision 4 (2026-12-02): Android is the primary box path, Linux RKMPP an optional backend. A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (AHardwareBuffer import with an external-format YCbCr conversion on Android; `tools/box-bench.sh` writes `vulkan.txt` on Linux).
+- **Status**: Accepted, revision 5 (2026-12-02): Android is the primary box path, Linux RKMPP an optional backend. Revision 5 adds the Android packaging (`liblume_rtc.so`, C ABI + JNI) and a bring-up network AU receiver. A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (AHardwareBuffer import with an external-format YCbCr conversion on Android; `tools/box-bench.sh` writes `vulkan.txt` on Linux).
 - **Target**: RK3566 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder) running **Android ARM64** (primary). RK356x boards running Linux use the optional RKMPP worker.
-- **Scope**: `rtc/`: MiniRTC export boundary, Android decode ingress (`lume_decode_ingress.h`), per-tile QoS controller (`lume_tile_qos.h`), `lume-decode-worker` + ingress bridge (Linux), `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
+- **Scope**: `rtc/`: MiniRTC export boundary, Android decode ingress (`lume_decode_ingress.h`), Android tile surface (`lume_rtc_android.h`, JNI), bring-up AU receiver (`lume_au_receiver.h`), per-tile QoS controller (`lume_tile_qos.h`), `lume-decode-worker` + ingress bridge (Linux), `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
 - **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; Android NDK platform libraries (`libmediandk`, `libnativewindow`); `librockchip_mpp` Apache-2.0
 - **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until they have been measured on the box.
+
+## Revision 5: Android packaging and a bring-up AU receiver
+
+| Item | Rev 4 | Rev 5 | Why |
+| :--- | :--- | :--- | :--- |
+| What the app loads | Static `liblume_decode_ingress.a` | `liblume_rtc.so`: one `LumeRtcTile` = pool + ingress + optional receiver ([lume_rtc_android.h](include/lume_rtc_android.h)). The box renderer uses the C ABI in process, and the Java/Kotlin shell uses JNI (`org.lumeworkspace.rtc.LumeRtc`, [android/](android/README.md)) | One shared library, so the app needs no build-time knowledge of `rtc/` internals |
+| Exported symbols | n/a | Only `lume_rtc_tile_*` and the 9 JNI entry points (version script). `NEEDED`: `libmediandk`, `libnativewindow`, `libm`, `libdl`, `libc` | Public NDK only; nothing internal leaks out |
+| JNI | n/a | Thin. The handle is a `jlong` naming a slot plus generation in a 16-entry table, never a pointer. Results are `long[]` records, AUs come from direct `ByteBuffer`s. It never calls back into Java or attaches threads | Stale or forged handles cannot reach freed memory. Key-frame requests go to the receiver, or Java polls `STAT_IDR_REQUESTS` |
+| AU source before MiniRTC | MiniRTC export shim only (not built yet) | "LAU1" receiver ([lume_au_receiver.h](include/lume_au_receiver.h)) over UDP (fragmented) or TCP. It feeds `push_au` and sends key-frame requests back on the same socket. `tools/lume_au_send.c` streams an Annex-B file and jumps to the next IRAP on request | Real streams on the box now. Bring-up only: no authentication or encryption, and it binds to loopback by default (`adb forward`) |
+| Receiver sequencing | n/a | Delivers in completion order. Lateness is judged on the sender's `seq` within a stream: late AUs are dropped, and an AU overtaken by a newer complete one is abandoned. Delivered `seq`s are the receiver's own, dense from 1: +1 for the next AU, +2 after any gap or a new stream, so the ingress gates to the next IRAP. Another `stream_id` takes over only after 500 ms of silence, or at once on a new TCP connection | No reorder buffer and no added latency; the QoS controller already recovers from gaps. A sender `seq` that jumps or wraps cannot push decoder timestamps out of range, and a stray packet cannot interrupt a live stream |
+| Receiver timestamps | n/a | Each AU is stamped with the box's `CLOCK_MONOTONIC` time at completion. The sender's `capture_ts_us` is carried on the wire but not used | `ready` stays decode + handoff on one clock |
+
+Review fixes on revision 5 (PR #16):
+
+| Issue | Fix |
+| :--- | :--- |
+| `lume_rtc_tile_destroy` could free the pool, then ignore the ingress's `-EBUSY` (a renderer release still inside the backend: the pool counts a frame as released before its `release_cb` returns) and free the tile, leaking the codec and reader | Stop, drain the pool, refuse while frames are consumed, then destroy the ingress first and return its `-EBUSY` with nothing freed; pool, receiver and tile go only after it succeeds |
+| `start` published the ingress before the receiver had started, and its rollback destroyed it under concurrent `get_stats`; the tile's state fields were plain | The ingress stays local until both parts run, then is published with release ordering; `in` / `started` / `stopped` are atomics, `stopped` is set first, and `start` after `stop` is refused |
+| A sender `seq` jump (≥ 2^54) or the top of the range overflowed the decoder's nanosecond timestamps, and a restart after it could wrap the numbering | Dense receiver-side numbering (above); `push_au` also refuses `seq` > 2^53 − 1 (`-ERANGE`), which covers JNI and the future MiniRTC shim |
+| JNI handles were raw pointers: a stale, forged or concurrently destroyed handle meant a dangling pointer | Generational handle table: `-EINVAL` for stale/forged handles, `-EBUSY` from `nativeDestroy` while another call on the tile is in flight; negative `seq` / timestamps refused; `FindClass` references deleted |
+| A packet that was then rejected could still become the UDP peer (key-frame requests sent elsewhere), and one stray `stream_id` packet could mute the live stream for good | The peer is taken only from packets that were used; a new `stream_id` must wait for 500 ms of silence (no blacklist of the old one) |
+| `lume_rtc_tile_*` could be hidden by a parent build's `-fvisibility=hidden`; the library target had no public include path | `LUME_RTC_EXPORT` (visibility default) on the C ABI, checked with `-fvisibility=hidden`; `PUBLIC` include directory |
+| Polish | `rx == NULL` guard in `request_idr`; stop checked inside the receive batch; overflow-safe fragment count and `EINTR` retry in `lume_au_send`; reserved header flag bits rejected |
+
+PR #8 review, P2: `mc_release` freed its slot after `AImage_delete`. A saturated pool plus a concurrent renderer release could therefore race `AImageReader_acquireNextImage` into "no free slot", a spurious `-EIO`, and an IDR request. The slot is now cleared under the lock first. `test_saturated_release` catches the old order (1 decode error, 1 IDR request, a frame lost).
 
 ## Revision 4: Android primary, Linux RKMPP optional
 
@@ -226,9 +251,14 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 | IPC edge cases: 0-byte `SCM_RIGHTS`, duplicate and backwards `seq`, release backlog wakeup and teardown drain | Linux, ASan/UBSan and TSan, CI. Each case fails when its fix is reverted | `tests/test_ipc.c` |
 | QoS controller: gate, retries, hidden/resume, stale `seq`, resume metrics | mac + Linux, CI | `tests/test_tile_qos.c` (virtual clock) |
 | Android path: AHardwareBuffer lifecycle on supersede/pause/drain/error/teardown, 0 decode work while hidden, IDR on resume, no corrupt or pre-resume frame shown, software codecs refused | mac + Linux, ASan/UBSan and TSan, CI; 15 mutations of the guarantees (8 + 7 for the PR #8 review fixes) each fail a test | `tests/test_mediacodec_ingress.c` (real backend on the fake NDK) |
-| Android build against the real NDK | NDK r28, `arm64-v8a`, `android-28`, linked with `--no-undefined` | local cross-build (not in CI: workflows are outside `rtc/`) |
+| Bring-up receiver: reordered, duplicate and lost fragments, late AUs, oversize/malformed/other-tile packets, TCP framing, sender restart, `seq` jumps to 2^55 and `UINT64_MAX`, a stray stream, key-frame requests back to the live sender only | mac + Linux, ASan/UBSan and TSan, CI; real loopback sockets | `tests/test_au_receiver.c` |
+| Tile teardown while a renderer release is still inside the backend: `-EBUSY` until it finishes, no leak | mac + Linux, ASan/UBSan and TSan, CI | `tests/test_au_receiver.c` |
+| JNI layer: handle table (forged, stale, destroyed handles; destroy while a call is in flight; a caller racing destroy; full table), argument checks, local references, records | mac + Linux with a JDK's `<jni.h>` and a fake `JNIEnv`, ASan/UBSan and TSan, CI | `tests/test_rtc_jni.c` |
+| UDP → receiver → `LumeRtcTile` → ingress → AHardwareBuffer frames; key-frame requests (start, gap, resume) reach the sender; 0 decode work while hidden; `destroy` blocks while a frame is held | mac + Linux, ASan/UBSan and TSan, CI | `tests/test_au_receiver.c` (fake NDK) |
+| Real x264/x265 streams through `lume-au-send` → receiver, UDP and TCP | mac, loopback, 1080p60 H.264 (≈8.6 Mbps) and H.265 (≈19 Mbps) for 4 s: every AU arrived in order and complete, and each key-frame request moved the sender to the next IRAP | manual run (not in CI) |
+| Android build against the real NDK | NDK r28 and r29, `arm64-v8a`, `android-28`, linked with `--no-undefined`; JNI prototypes match `javac -h` output for `LumeRtc.java` | local cross-build and JNI check (not in CI: workflows are outside `rtc/`) |
 | RKMPP backend | **compiled only against a local API stub** | needs a Linux box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
-| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on the RK3566 (Android) | **pending** | needs the box over adb and an on-device runner for `lume_decode_ingress` |
+| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on the RK3566 (Android) | **pending** | needs the box over adb: an app (or test runner) loading `liblume_rtc.so`, fed by `lume-au-send` |
 | 35 ms glass-to-glass | **pending** | needs sender + `box/crates/render` + camera/photodiode rig |
 | MiniRTC export shim + jitter policy | **pending** | needs the MiniRTC source in `rtc/` |
 

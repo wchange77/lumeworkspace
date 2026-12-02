@@ -1,6 +1,10 @@
 # `rtc/` Benchmarks & Acceptance
 
-The status of each acceptance gate from the `rtc/` assignment, with what has been measured so far. Host numbers come from `lume-rtc-selftest` using the **null** backend: real worker processes, real IPC and real pools, but no hardware decoder. They measure the overhead the architecture adds, not RK3566 decode time. RK3566 numbers are pending until `tools/box-bench.sh` has run on the box.
+The status of each acceptance gate from the `rtc/` assignment, with what has been measured so far. Host numbers measure the overhead the architecture adds, not RK3566 decode time. They come from two harnesses:
+- **Linux worker path:** `lume-rtc-selftest` with the **null** backend (real worker processes, real IPC, real pools, no hardware decoder).
+- **Android path:** `test_mediacodec_ingress` (the real ingress and MediaCodec backend on a fake NDK with simulated decode time).
+
+RK3566 numbers are pending until they have been measured on the box, which runs Android.
 
 ## Acceptance gates
 
@@ -9,10 +13,10 @@ The status of each acceptance gate from the `rtc/` assignment, with what has bee
 | Focus decode + handoff | ≤ 10 ms | Host pipeline overhead p99 0.14 ms (max 1.15 ms); RK3566 **pending** | `focus` scenario (`ready` = pool submit − AU arrival) |
 | Focus glass-to-glass (LAN, 1080p60) | ≤ 35 ms | **pending**: needs sender + renderer + camera rig | budget in ADR-001 A3 |
 | 1 focus 1080p60 + 3 peripheral 720p15, ≥ 30 min | stable | Host 3 min soak passes all invariants; RK3566 30 min **pending** | `soak` scenario |
-| 0 software-decode fallback | 0 | Structural (no software decoder in the worker); `--gates` requires `rkmpp` | ADR-001 A1 |
+| 0 software-decode fallback | 0 | Android: AOSP software codecs refused at open (`-ENODEV`). Linux: structural (no software decoder in the worker); `--gates` requires `rkmpp` | ADR-001 Android path, A1 |
 | No OOM / frame-pool leak | 0 | Host: 0 outstanding frames, 0 fd delta, flat worker RSS | invariant checks below |
-| 0 video while hidden | 0 | Host: 0 AUs reached a worker while its tile was hidden | `hidden_zero_video` |
-| hidden → valid frame | ≤ 150 ms | Host max 66.7 ms over 19 cycles with 40 ms simulated IDR delay + 8 ms simulated decode (16.7 ms with no delay) | `resume` scenario |
+| 0 video while hidden | 0 | Host: 0 AUs reached a worker while its tile was hidden (Linux); 0 AUs decoded and 0 buffers held while hidden, even with the sender still sending (Android) | `hidden_zero_video`; `test_mediacodec_ingress` |
+| hidden → valid frame | ≤ 150 ms | Linux host max 66.7 ms over 19 cycles with 40 ms simulated IDR delay + 8 ms simulated decode (16.7 ms with no delay). Android host max 36.8 ms with 30 ms simulated IDR delay + 3 ms simulated decode | `resume` scenario; `test_mediacodec_ingress` |
 
 ## Checks enforced on every run (CI included)
 
@@ -50,9 +54,26 @@ Notes:
 
 Sanitizer runs (same scenarios, Linux): ASan + UBSan and TSan both report 0 issues. The TSan build needs `setarch -R` on kernels with high mmap ASLR entropy.
 
+## Android path on the host (2026-12-02)
+
+`test_mediacodec_ingress`, Release, Linux x86_64 (i9-12900KF), 3 runs. Each run feeds the real `lume_decode_ingress` + `backend_mediacodec.c` through the fake NDK:
+- **Timing:** source every 4 ms, renderer every 8 ms (so the pool supersedes), 3 ms simulated decode, 30 ms simulated IDR delay.
+- **Events:** one network loss, three injected decoder faults (lost input, output error, unusable image) and three hidden → visible cycles. The sender keeps sending while the tile is hidden.
+
+| Metric | Result |
+| :--- | :--- |
+| Frames into the pool / shown by the renderer | 429–431 / 211–213 (the rest superseded) |
+| `ready` p50 / p99 / max | 3.07 / 3.59–3.77 / 3.78–5.10 ms (3 ms of it simulated decode) |
+| hidden → first frame in the pool | 36.5–36.8 ms max over 3 resumes (30 ms of it simulated IDR delay) |
+| IDR requests | 8 per run: start 1, gap 1, decoder errors 3, resumes 3 |
+| AUs refused while hidden / decoded while hidden | 196–199 / 0 |
+| Buffers held while hidden | 0 AHardwareBuffers, 0 images |
+| Corrupt or pre-resume frames shown | 0 (the fake decoder produced 0 corrupt frames: every broken reference was gated out) |
+| AHardwareBuffer acquire / release calls | equal; 0 alive after teardown; reader never above 4 images |
+
 ## RK3566 results
 
-**Pending.** The box currently runs Android ARM64, so its numbers come with the MediaCodec → AHardwareBuffer phase. The procedure below applies to RK356x boards that run Linux with MPP:
+**Pending.** The box runs Android ARM64. Measuring the Android path on it needs adb access and an on-device runner for `lume_decode_ingress`, the next step after this phase. The procedure below applies to RK356x boards that run Linux with MPP:
 
 ```sh
 tools/gen-test-streams.sh streams 30

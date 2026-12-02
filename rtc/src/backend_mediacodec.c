@@ -1,0 +1,353 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * Android hardware decode backend: AMediaCodec -> AImageReader -> AHardwareBuffer
+ * (ADR-001 rev 4, Android path).
+ *
+ * Public NDK APIs only (libmediandk, libnativewindow; API 28+). The vendor
+ * codec component runs inside the platform's media codec service process, so
+ * no vendor code is linked into, or loaded by, this process.
+ *
+ * Zero copy: the decoder renders into an AImageReader surface created with
+ * AIMAGE_FORMAT_PRIVATE and AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, so the
+ * decoder picks the layout and the GPU samples the same buffer (Vulkan:
+ * VK_ANDROID_external_memory_android_hardware_buffer + an external-format
+ * VkSamplerYcbcrConversion). Each frame handed out holds one AImage and one
+ * explicit AHardwareBuffer reference; release() drops both, exactly once.
+ *
+ * Only hardware codecs: AOSP software decoders are refused at open, so there is
+ * no silent CPU fallback. Sync mode: put_au feeds input buffers, get_frame
+ * moves decoded buffers to the image reader and returns the next image.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include "decode_backend.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <android/hardware_buffer.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+
+#include "lume_frame_ingress.h"
+#include "lume_rtc_wire.h"
+
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+#error "backend_mediacodec needs Android API 28 (AMediaCodec_getName)"
+#endif
+
+/* Pool capacity + the frame between acquire and pool submit: the image
+ * reader can never hold more decoder buffers than the pipeline can use. */
+#define MC_MAX_IMAGES ((int32_t)LUME_FRAME_POOL_MAX_IN_FLIGHT + 1)
+#define MC_INPUT_TIMEOUT_US 4000 /* put_au waits at most this long for an input buffer */
+#define MC_OUTPUT_SLICE_US 5000  /* one dequeueOutputBuffer wait inside get_frame */
+#define MC_MAX_INPUT_BYTES (2 * 1024 * 1024)
+
+typedef struct McImage {
+    AImage* img;
+    AHardwareBuffer* ahb;
+    bool used;
+} McImage;
+
+typedef struct McDec {
+    AMediaCodec* codec;
+    AImageReader* reader;
+    AImageReader_ImageListener listener; /* must outlive the reader */
+    pthread_mutex_t mu;                  /* guards everything below */
+    pthread_cond_t cv;
+    uint32_t images_ready; /* listener signals; get_frame waits on it */
+    McImage images[MC_MAX_IMAGES];
+} McDec;
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+/* AOSP software decoders. Anything else is a vendor component.
+ * shortcut: name-based, because the NDK has no "is hardware" query before
+ * API 36; switch to AMediaCodecInfo_getKind()/isVendor() once the box image
+ * is API 36+. */
+static bool is_software_codec(const char* name) {
+    static const char* const k_sw[] = {"c2.android.", "OMX.google.", "c2.google."};
+    for (size_t i = 0; i < sizeof k_sw / sizeof k_sw[0]; ++i) {
+        if (strncmp(name, k_sw[i], strlen(k_sw[i])) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Runs on the image reader's thread. */
+static void on_image(void* ctx, AImageReader* reader) {
+    (void)reader;
+    McDec* d = ctx;
+    pthread_mutex_lock(&d->mu);
+    d->images_ready++;
+    pthread_cond_signal(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+}
+
+static void mc_close(void* p) {
+    McDec* d = p;
+    if (d == NULL) {
+        return;
+    }
+    if (d->codec != NULL) {
+        AMediaCodec_stop(d->codec);
+        AMediaCodec_delete(d->codec);
+    }
+    /* The owner releases every frame first; anything left is dropped here so
+     * no AHardwareBuffer reference outlives the backend. */
+    for (int i = 0; i < MC_MAX_IMAGES; ++i) {
+        if (d->images[i].used) {
+            AHardwareBuffer_release(d->images[i].ahb);
+            AImage_delete(d->images[i].img);
+        }
+    }
+    if (d->reader != NULL) {
+        AImageReader_delete(d->reader);
+    }
+    pthread_cond_destroy(&d->cv);
+    pthread_mutex_destroy(&d->mu);
+    free(d);
+}
+
+static int mc_open(const LumeDecOpts* o, void** out) {
+    if (o->width == 0 || o->height == 0 || o->width > INT32_MAX || o->height > INT32_MAX ||
+        (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265)) {
+        return -EINVAL;
+    }
+    McDec* d = calloc(1, sizeof *d);
+    if (d == NULL) {
+        return -ENOMEM;
+    }
+    pthread_mutex_init(&d->mu, NULL);
+    pthread_cond_init(&d->cv, NULL);
+
+    int rc = -ENODEV;
+    ANativeWindow* window = NULL;
+    if (AImageReader_newWithUsage((int32_t)o->width, (int32_t)o->height, AIMAGE_FORMAT_PRIVATE,
+                                  AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MC_MAX_IMAGES, &d->reader) != AMEDIA_OK) {
+        d->reader = NULL;
+        goto fail;
+    }
+    d->listener.context = d;
+    d->listener.onImageAvailable = on_image;
+    if (AImageReader_setImageListener(d->reader, &d->listener) != AMEDIA_OK ||
+        AImageReader_getWindow(d->reader, &window) != AMEDIA_OK) {
+        goto fail;
+    }
+
+    const char* mime = o->codec == LUME_CODEC_H265 ? "video/hevc" : "video/avc";
+    d->codec = AMediaCodec_createDecoderByType(mime);
+    if (d->codec == NULL) {
+        goto fail;
+    }
+    char* name = NULL;
+    if (AMediaCodec_getName(d->codec, &name) != AMEDIA_OK || name == NULL) {
+        goto fail;
+    }
+    bool software = is_software_codec(name);
+    if (software) {
+        fprintf(stderr, "lume-decode: mediacodec: %s is a software decoder; refusing (hardware only)\n", name);
+    }
+    AMediaCodec_releaseName(d->codec, name);
+    if (software) {
+        goto fail;
+    }
+
+    AMediaFormat* fmt = AMediaFormat_new();
+    if (fmt == NULL) {
+        rc = -ENOMEM;
+        goto fail;
+    }
+    AMediaFormat_setString(fmt, "mime", mime);
+    AMediaFormat_setInt32(fmt, "width", (int32_t)o->width);
+    AMediaFormat_setInt32(fmt, "height", (int32_t)o->height);
+    AMediaFormat_setInt32(fmt, "max-input-size", MC_MAX_INPUT_BYTES);
+    AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
+    AMediaFormat_setInt32(fmt, "priority", 0);    /* realtime */
+    media_status_t st = AMediaCodec_configure(d->codec, fmt, window, NULL, 0);
+    AMediaFormat_delete(fmt);
+    if (st != AMEDIA_OK || AMediaCodec_start(d->codec) != AMEDIA_OK) {
+        rc = -EIO;
+        goto fail;
+    }
+    *out = d;
+    return 0;
+
+fail:
+    mc_close(d);
+    return rc;
+}
+
+static int mc_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) {
+    McDec* d = p;
+    ssize_t idx = AMediaCodec_dequeueInputBuffer(d->codec, MC_INPUT_TIMEOUT_US);
+    if (idx < 0) {
+        return -EAGAIN; /* decoder behind or in error: the AU is lost, caller gates to an IDR */
+    }
+    size_t cap = 0;
+    uint8_t* buf = AMediaCodec_getInputBuffer(d->codec, (size_t)idx, &cap);
+    if (buf == NULL || len > cap) {
+        AMediaCodec_queueInputBuffer(d->codec, (size_t)idx, 0, 0, seq, 0); /* hand the slot back empty */
+        return -EMSGSIZE;
+    }
+    memcpy(buf, au, len);
+    /* pts = seq: the surface timestamp (ns) carries it back to the frame. */
+    return AMediaCodec_queueInputBuffer(d->codec, (size_t)idx, 0, len, seq, 0) == AMEDIA_OK ? 0 : -EIO;
+}
+
+static void wait_image(McDec* d, uint64_t deadline_us) {
+    pthread_mutex_lock(&d->mu);
+    while (d->images_ready == 0) {
+        uint64_t now = mono_us();
+        if (now >= deadline_us) {
+            break;
+        }
+        uint64_t wait = deadline_us - now;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts); /* pthread_cond_timedwait's default clock */
+        ts.tv_sec += (time_t)(wait / 1000000u);
+        ts.tv_nsec += (long)(wait % 1000000u) * 1000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&d->cv, &d->mu, &ts);
+    }
+    pthread_mutex_unlock(&d->mu);
+}
+
+/* Takes ownership of img: hands it out as a frame, or deletes it. */
+static int image_to_frame(McDec* d, AImage* img, LumeDecFrame* out) {
+    AHardwareBuffer* ahb = NULL;
+    int64_t ts_ns = 0;
+    if (AImage_getHardwareBuffer(img, &ahb) != AMEDIA_OK || ahb == NULL ||
+        AImage_getTimestamp(img, &ts_ns) != AMEDIA_OK || ts_ns < 0) {
+        AImage_delete(img);
+        return -EIO;
+    }
+    AHardwareBuffer_Desc desc;
+    memset(&desc, 0, sizeof desc);
+    AHardwareBuffer_describe(ahb, &desc);
+    /* The visible area: coded buffers are padded (1080 -> 1088 rows). */
+    AImageCropRect crop = {0, 0, (int32_t)desc.width, (int32_t)desc.height};
+    if (AImage_getCropRect(img, &crop) != AMEDIA_OK || crop.right <= crop.left || crop.bottom <= crop.top) {
+        crop = (AImageCropRect){0, 0, (int32_t)desc.width, (int32_t)desc.height};
+    }
+
+    McImage* slot = NULL;
+    pthread_mutex_lock(&d->mu);
+    for (int i = 0; i < MC_MAX_IMAGES && slot == NULL; ++i) {
+        if (!d->images[i].used) {
+            slot = &d->images[i];
+            slot->used = true;
+        }
+    }
+    pthread_mutex_unlock(&d->mu);
+    if (slot == NULL || desc.stride == 0 || crop.right - crop.left <= 0) {
+        if (slot != NULL) {
+            pthread_mutex_lock(&d->mu);
+            slot->used = false;
+            pthread_mutex_unlock(&d->mu);
+        }
+        AImage_delete(img); /* cannot happen with maxImages == MC_MAX_IMAGES; stay leak-free anyway */
+        return -EIO;
+    }
+    AHardwareBuffer_acquire(ahb); /* the frame's own reference, dropped in mc_release */
+    slot->img = img;
+    slot->ahb = ahb;
+
+    memset(out, 0, sizeof *out);
+    out->seq = (uint64_t)ts_ns / 1000u;
+    out->fd = -1;
+    out->native_handle = (int64_t)(uintptr_t)ahb;
+    out->width = (uint32_t)(crop.right - crop.left);
+    out->height = (uint32_t)(crop.bottom - crop.top);
+    /* Informational: a PRIVATE buffer's real layout comes from
+     * vkGetAndroidHardwareBufferPropertiesANDROID, not from these fields. */
+    out->stride[0] = out->stride[1] = desc.stride;
+    out->modifier = 0;
+    out->format = LUME_FMT_NV12; /* 8-bit 4:2:0 box profile (ADR-001 A2) */
+    out->handle_kind = LUME_HANDLE_AHARDWAREBUFFER;
+    out->priv = slot;
+    return 1;
+}
+
+static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
+    McDec* d = p;
+    uint64_t deadline = mono_us() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000u;
+    for (;;) {
+        AImage* img = NULL;
+        media_status_t st = AImageReader_acquireNextImage(d->reader, &img);
+        if (st == AMEDIA_OK && img != NULL) {
+            pthread_mutex_lock(&d->mu);
+            if (d->images_ready > 0) {
+                d->images_ready--;
+            }
+            pthread_mutex_unlock(&d->mu);
+            return image_to_frame(d, img, out);
+        }
+        uint64_t now = mono_us();
+        if (st == AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED) {
+            /* Every image is held downstream (pool full); try again shortly. */
+            struct timespec nap = {0, 1000000L};
+            nanosleep(&nap, NULL);
+            return 0;
+        }
+        if (st != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
+            return -EIO;
+        }
+        if (now >= deadline) {
+            return 0;
+        }
+        /* Nothing queued yet: move the next decoded buffer to the reader. */
+        AMediaCodecBufferInfo info;
+        uint64_t slice = deadline - now < MC_OUTPUT_SLICE_US ? deadline - now : MC_OUTPUT_SLICE_US;
+        ssize_t idx = AMediaCodec_dequeueOutputBuffer(d->codec, &info, (int64_t)slice);
+        if (idx >= 0) {
+            bool render = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) == 0;
+            if (AMediaCodec_releaseOutputBuffer(d->codec, (size_t)idx, render) != AMEDIA_OK) {
+                return -EIO;
+            }
+            if (render) {
+                wait_image(d, deadline); /* the reader gets it asynchronously */
+            }
+            continue;
+        }
+        if (idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER || idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
+            idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+            continue; /* size changes arrive with the image itself */
+        }
+        /* shortcut: no in-place codec reset; a codec stuck in error keeps
+         * reporting here and the owner recreates the ingress. Add
+         * stop/configure/start if field data shows recoverable errors. */
+        return -EIO;
+    }
+}
+
+static void mc_release(void* p, void* priv) {
+    McDec* d = p;
+    McImage* m = priv;
+    AHardwareBuffer_release(m->ahb);
+    AImage_delete(m->img); /* returns the buffer to the decoder */
+    pthread_mutex_lock(&d->mu);
+    m->img = NULL;
+    m->ahb = NULL;
+    m->used = false;
+    pthread_mutex_unlock(&d->mu);
+}
+
+const LumeDecBackend lume_backend_mediacodec = {
+    "mediacodec", mc_open, mc_put_au, mc_get_frame, mc_release, mc_close,
+};

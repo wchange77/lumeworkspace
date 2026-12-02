@@ -1,11 +1,21 @@
-# ADR-001: ARM64 Zero-Copy Hardware Decode Pipeline (`MiniRTC` -> `RKMPP` -> `Vulkan`)
+# ADR-001: ARM64 Zero-Copy Hardware Decode Pipeline (`MiniRTC` -> `MediaCodec` / `RKMPP` -> `Vulkan`)
 
-- **Status**: Accepted, revision 3 (2026-12-02). A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (`tools/box-bench.sh` writes `vulkan.txt`).
-- **Target**: RK3566 Linux ARM64 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder)
-- **Box OS update**: the RK3566 box currently runs Android ARM64. Contract 1 now has `LUME_HANDLE_AHARDWAREBUFFER = 5`, and the next phase targets Android MediaCodec → AHardwareBuffer on the box. That path gets its own revision. This revision keeps the Linux RKMPP backend as an optional backend; the worker boundary, wire protocol and `LumeFramePool` are shared.
-- **Scope**: `rtc/`: MiniRTC export boundary, `lume-decode-worker`, ingress bridge, `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
-- **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; `librockchip_mpp` Apache-2.0
-- **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until `box-bench.sh` has run on the box.
+- **Status**: Accepted, revision 4 (2026-12-02): Android is the primary box path, Linux RKMPP an optional backend. A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (AHardwareBuffer import with an external-format YCbCr conversion on Android; `tools/box-bench.sh` writes `vulkan.txt` on Linux).
+- **Target**: RK3566 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder) running **Android ARM64** (primary). RK356x boards running Linux use the optional RKMPP worker.
+- **Scope**: `rtc/`: MiniRTC export boundary, Android decode ingress (`lume_decode_ingress.h`), per-tile QoS controller (`lume_tile_qos.h`), `lume-decode-worker` + ingress bridge (Linux), `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
+- **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; Android NDK platform libraries (`libmediandk`, `libnativewindow`); `librockchip_mpp` Apache-2.0
+- **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until they have been measured on the box.
+
+## Revision 4: Android primary, Linux RKMPP optional
+
+| Item | Rev 3 | Rev 4 | Why |
+| :--- | :--- | :--- | :--- |
+| Box decode path | RKMPP in `lume-decode-worker` | AMediaCodec → AImageReader → AHardwareBuffer, in process ([Android path](#android-path-primary)) | The box runs Android ARM64 |
+| Contract 1 handle | `DMABUF_FD` | `LUME_HANDLE_AHARDWAREBUFFER` (`AHardwareBuffer*`, one reference per frame until `release_cb`) | Contract 1 (main `0bcfcf3`) |
+| Vendor isolation on the box | Our worker process | The platform's media codec service process; we link only NDK platform libraries | No vendor code in our process at all |
+| QoS logic | Inside the worker | `lume_tile_qos`: one state machine used by the Android ingress and the Linux worker | One implementation of gate, retries and resume metrics |
+| Errors | Gate + IDR | Gate + IDR, and frames still in the decoder are dropped until the next IRAP | No frame decoded from a broken reference is shown |
+| Linux RKMPP | Primary | Optional backend, unchanged | Kept for Linux boards |
 
 ## Revision 3: review hardening (PR #4)
 
@@ -33,7 +43,55 @@
 
 ---
 
-## Decision A1: Raw AU export to an isolated per-tile decode worker
+## Android path (primary)
+
+```
+MiniRTC export shim ── push_au(seq, ts, AU) ──▶ lume_decode_ingress ──▶ AMediaCodec (vendor codec runs in the
+     ▲                                              │  lume_tile_qos      platform media codec service)
+     └──── request_idr → RTCP FIR/PLI ◀─────────────┘                          │ renders into
+                                                                               ▼
+ renderer (Vulkan) ◀── LumeFramePool (≤3) ◀── AHardwareBuffer ◀── AImageReader (PRIVATE, GPU_SAMPLED_IMAGE, 4 images)
+```
+
+**Process topology (A1 on Android).** The ingress runs in the renderer's process, and the decoder is driven through the public NDK (`libmediandk`, `libnativewindow`, API 28+). This meets A1's goals without our own worker process:
+- **Vendor isolation.** The vendor's codec component already runs out of our process, inside the platform's media codec service. Our process loads only platform system libraries, dynamically, so no vendor code is part of what we build or ship.
+- **Fault isolation.** A codec crash or reclaim reaches us as MediaCodec errors, not as a crash of the compositor.
+- **Contract 1 fit.** Contract 1's `AHARDWAREBUFFER` handle is an `AHardwareBuffer*`, which only means something in-process. Moving frames across processes would add `AHardwareBuffer_sendHandleToUnixSocket` and a fresh Vulkan import per frame.
+
+**Zero copy (A2 on Android).**
+- **Producer.** The decoder renders into an `AImageReader` created with `AIMAGE_FORMAT_PRIVATE` and `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE`. The codec picks the buffer layout, compressed formats included, and the GPU samples the same buffer.
+- **Vulkan import.** `VK_ANDROID_external_memory_android_hardware_buffer` with a `VkExternalFormatANDROID` and an external-format `VkSamplerYcbcrConversion`. The layout comes from `vkGetAndroidHardwareBufferPropertiesANDROID`; the descriptor's stride and offset are informational. Imports are cached per buffer, using `AHardwareBuffer_getId` on API 31+, because the decoder cycles through a small fixed set. The format reported is `NV12`, the 8-bit box profile.
+
+**Handle lifecycle.**
+- **Per frame:** one `AImage` (acquired from the reader) and one explicit `AHardwareBuffer_acquire`.
+- **`release_cb`:** `AHardwareBuffer_release`, then `AImage_delete`, which returns the buffer to the decoder. It runs once per frame, from any thread, in microseconds.
+- **Every exit uses `release_cb`:** supersede in the pool, pause, drain, frames rejected by the pool, frames dropped by QoS, decode errors and teardown.
+- **Teardown:** `lume_decode_ingress_destroy()` returns `-EBUSY` while frames are still in the pool, so the decoder never closes under the renderer.
+
+**Bounded memory.**
+
+| Stage | Bound | Enforced by |
+| :--- | :--- | :--- |
+| FrameIngress pool | 3 frames per tile | `lume_frame_pool` |
+| Ingress | 4 frames out (pool + the one being submitted); a repeated `seq` is dropped | `decode_ingress.c` |
+| Image reader | 4 acquired images; beyond that `acquireNextImage` fails and the codec waits | `AImageReader` `maxImages` |
+| Codec input | `max-input-size` 2 MB; larger AUs are refused and the tile gates to an IDR | `backend_mediacodec.c` |
+
+**Codec setup.**
+- **Mode.** Sync mode, `low-latency = 1` (API 30+, ignored before) and `priority = 0` (realtime). No vendor-specific keys.
+- **Timestamps.** `pts = seq`, and the surface timestamp carries it back to the image, so each frame keeps its `frame_seq`.
+- **Parameter sets.** IDR AUs carry SPS/PPS(/VPS) inline (A3).
+- **Threads.** `push_au` runs on the RTC decode thread and waits at most 4 ms for an input buffer; on timeout the AU counts as lost and the tile gates to an IDR. Frames are submitted from the ingress's own output thread.
+
+**No software fallback.** AOSP software decoders (`c2.android.*`, `OMX.google.*`, `c2.google.*`) are refused at open (`-ENODEV`). This is a name check, because the NDK has no "is hardware" query before API 36 (`AMediaCodecInfo_getKind`); the check moves to that query once the box image is API 36+.
+
+**Verification.**
+- Built and link-checked with NDK r28 for `arm64-v8a`, `android-28`, with `--no-undefined`. The only `NEEDED` entries are `libmediandk`, `libnativewindow`, `libc` and `libdl`.
+- `tests/test_mediacodec_ingress.c` runs the real `backend_mediacodec.c` and `decode_ingress.c` on Linux and macOS CI against a fake NDK (`tests/fake_ndk/`). The fake has refcounted buffers, a bounded reader, codec back-pressure, fault injection, and a decoder that emits a corrupt frame whenever it is fed a frame without its reference.
+
+---
+
+## Decision A1 (Linux RKMPP, optional): Raw AU export to an isolated per-tile decode worker
 
 **Decision.** MiniRTC gets a thin export decoder (`LumeNaluExportDecoder`, about 150 LOC) in `video_decoder_factory`. It hands each reassembled Annex-B access unit to `lume-decode-worker`, a separate process per tile. MiniRTC never links `librockchip_mpp` or any SoC SDK.
 
@@ -57,7 +115,7 @@
 
 ---
 
-## Decision A2: Direct DMA-BUF import into Vulkan, bounded pools
+## Decision A2 (Linux RKMPP, optional): Direct DMA-BUF import into Vulkan, bounded pools
 
 **Decision.** Decoded linear NV12 DMA-BUFs go straight into Vulkan, with no RGA pass:
 
@@ -82,7 +140,7 @@ Which path ships is decided by `vulkan.txt` from `box-bench.sh` on the actual bo
 
 ---
 
-## Decision A3: Focus QoS, off-FOV pause and ≤150 ms flicker-free recovery
+## Decision A3 (both paths): Focus QoS, off-FOV pause and ≤150 ms flicker-free recovery
 
 **Tiers** (driven by Contract 3 `tile.qos`; sender encodes CBR, no B-frames, zero-latency, 1-frame VBV):
 
@@ -92,7 +150,7 @@ Which path ships is decided by `vulkan.txt` from `box-bench.sh` on the actual bo
 | `peripheral` (2–3) | 1280x720 @ 15 | 1.5–2.5 / 1–1.5 Mbps | Active; the pool mailbox absorbs cadence |
 | `hidden` | 0 fps | 0 video (SRTP/RTCP keepalive only) | Paused, 0 DMA-BUFs pinned |
 
-- **Hysteresis**: promotion to `focus` is immediate. `focus → peripheral` waits 1500 ms and `peripheral → hidden` waits 2500 ms. `scene` pre-wakes a hidden tile to `peripheral` when it enters an FOV+15° ring while the head is turning toward it.
+- **Hysteresis**: promotion to `focus` is immediate. `focus → peripheral` waits 1500 ms and `peripheral → hidden` waits 2500 ms. `scene` pre-wakes a hidden tile to `peripheral` when it enters an FOV+15° ring while the head is turning toward it. Dwell and hysteresis are applied in `scene` (ADR-002); `rtc/` applies each `tile.qos` directive as it arrives.
 - **Bandwidth shortfall order**: peripheral 720p15 → 540p10 → hidden (least recently focused first), then focus 60 → 30 fps. Focus resolution never drops. The bandwidth estimate is smoothed with an EWMA and asymmetric hysteresis: step down after a ≥10% drop and ≥300 ms; step up after a ≥25% rise and ≥2 s.
 - **Thermal**: SoC ≥ 85 °C caps peripheral at 10 fps; ≥ 95 °C hides peripheral tiles (they show their freeze frame). Focus is touched last.
 
@@ -117,11 +175,11 @@ The cap and decay are deliberate. A receiver that lets its jitter buffer grow af
 | Resume + IDR request (in-band CTRL, PLI) | 1 ms | 4 ms | estimate |
 | Remote IDR encode | 10 ms | 20 ms | estimate (sender) |
 | LAN transfer of 60–150 KB IDR | 6 ms | 25 ms | estimate |
-| Worker IDR gate + RKMPP decode + handoff | ≤ 10 ms | — | host-measured pipeline overhead; RK3566 decode pending |
+| IDR gate + hardware decode + handoff | ≤ 10 ms | — | host-measured pipeline overhead; RK3566 decode pending |
 | Next vsync | ≤ 16.7 ms | 16.7 ms | measured (host) |
 | **Total** | **~45 ms** | **~85 ms** | SLA 150 ms |
 
-Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode): worst resume to first displayed frame 66.7 ms over 19 cycles ([BENCHMARKS.md](BENCHMARKS.md)).
+Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode): worst resume to first displayed frame 66.7 ms over 19 cycles ([BENCHMARKS.md](BENCHMARKS.md)). Android path on the host (fake NDK, 30 ms simulated IDR delay, 3 ms simulated decode): worst hidden → first frame in the pool 36.8 ms over 3 resumes per run.
 
 **No black frames.**
 - Before hiding, the renderer keeps a small freeze-frame copy (e.g. 480x270 RGBA), then pauses the pool and releases every held frame: 0 DMA-BUFs pinned while hidden. The self-test checks that 0 AUs reach the worker while hidden.
@@ -129,6 +187,18 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 - On `peripheral ↔ focus` resolution changes, MPP reports `info_change`. The renderer keeps sampling the last frame it holds until the new-resolution IDR arrives.
 
 ---
+
+**Per-tile QoS controller ([`lume_tile_qos.h`](include/lume_tile_qos.h)).** A pure state machine with a caller-supplied clock, used by both the Android ingress and the Linux worker. It consumes Contract 3 `tile.qos` visibility and the tile's decode events:
+
+| Event | Effect |
+| :--- | :--- |
+| → `hidden` | Pause the pool (pending frames are released), refuse every AU (0 decode work), send no key-frame requests, mark everything decoded so far stale |
+| `hidden` → `focus` / `peripheral` | Resume the pool, request an IDR **immediately** (reason RESUME), refuse non-IRAP AUs until a clean IRAP |
+| `focus` ↔ `peripheral` | Nothing: the sender changes resolution with an IDR of its own |
+| `seq` gap / decoder error | Gate + IDR request (GAP / DECODE_ERROR); on error, frames already inside the decoder are dropped until the IRAP |
+| Repeated or backwards `seq` | Refused (STALE) |
+| IDR not arriving | Retry at 60 ms ×3, then every 1 s |
+| First frame after resume | Records the resume latency (count, max, mean, over-budget count against 150 ms) |
 
 ## Verification status
 
@@ -138,12 +208,15 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 | AU splitting matches the encoder's frame count | mac, real x264/x265 streams (AUD, SEI, repeated headers) | `tests/test_annexb.c` + ffprobe cross-check |
 | End-to-end zero-copy identity, no fd/frame/memory leaks, 0 traffic while hidden, recovery after every resume and every simulated loss, multi-fragment AU reassembly | Linux, ASan/UBSan and TSan, CI | `lume-rtc-selftest` (`ctest`) |
 | IPC edge cases: 0-byte `SCM_RIGHTS`, duplicate and backwards `seq`, release backlog wakeup and teardown drain | Linux, ASan/UBSan and TSan, CI. Each case fails when its fix is reverted | `tests/test_ipc.c` |
-| RKMPP backend | **compiled only against a local API stub** | needs a box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
-| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on RK3566 | **pending** | The box runs Android, so these move to the MediaCodec phase. `tools/box-bench.sh` stays for Linux RKMPP boards |
+| QoS controller: gate, retries, hidden/resume, stale `seq`, resume metrics | mac + Linux, CI | `tests/test_tile_qos.c` (virtual clock) |
+| Android path: AHardwareBuffer lifecycle on supersede/pause/drain/error/teardown, 0 decode work while hidden, IDR on resume, no corrupt or pre-resume frame shown, software codecs refused | mac + Linux, ASan/UBSan and TSan, CI; 8 mutations of the guarantees each fail a test | `tests/test_mediacodec_ingress.c` (real backend on the fake NDK) |
+| Android build against the real NDK | NDK r28, `arm64-v8a`, `android-28`, linked with `--no-undefined` | local cross-build (not in CI: workflows are outside `rtc/`) |
+| RKMPP backend | **compiled only against a local API stub** | needs a Linux box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
+| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on the RK3566 (Android) | **pending** | needs the box over adb and an on-device runner for `lume_decode_ingress` |
 | 35 ms glass-to-glass | **pending** | needs sender + `box/crates/render` + camera/photodiode rig |
 | MiniRTC export shim + jitter policy | **pending** | needs the MiniRTC source in `rtc/` |
 
 ## Consequences
 
-- Positive: GPL/NDA isolation by process boundary; one faulty tile can't freeze 3DoF; memory and latency are bounded at every stage; the whole receive path is testable offline without hardware.
-- Costs: one process per tile (host Release RSS about 1.8 MB per worker); a supervisor must restart workers; a 10-bit box profile is deferred until a zero-copy P010 path exists.
+- Positive: no vendor code in any of our processes (Android: platform codec service; Linux: our worker); one faulty tile can't freeze 3DoF; memory and latency are bounded at every stage; both box paths share one QoS controller and are testable offline without hardware.
+- Costs: Linux needs one worker process per tile (host Release RSS about 1.8 MB per worker) and a supervisor. Android depends on the platform choosing a hardware codec (refused otherwise) and on the Vulkan driver's AHardwareBuffer import. A 10-bit box profile is deferred until a zero-copy P010 path exists.

@@ -3,8 +3,8 @@
  * lume-decode-worker: one isolated hardware-decode process per tile
  * (ADR-001 A1). Wire protocol: include/lume_rtc_wire.h.
  *
- *   main thread    AU channel: reassemble AUs, gate to IDR after loss/resume,
- *                  feed the decoder, retry IDR requests, answer CTRL
+ *   main thread    AU channel: reassemble AUs, feed the decoder, answer CTRL,
+ *                  send IDR requests; gating and retries come from lume_tile_qos
  *   output thread  decoder -> FRAME (+fd) to the renderer's ingress bridge
  *   release thread RELEASE from the bridge -> recycle decoder buffer
  *
@@ -30,6 +30,18 @@
 #include "lume_annexb.h"
 #include "lume_frame_ingress.h"
 #include "lume_rtc_wire.h"
+#include "lume_tile_qos.h"
+
+/* The wire protocol spells out the controller's policy; keep them identical. */
+_Static_assert((int)LUME_IDR_START == (int)LUME_QOS_IDR_START && (int)LUME_IDR_RESUME == (int)LUME_QOS_IDR_RESUME &&
+                   (int)LUME_IDR_GAP == (int)LUME_QOS_IDR_GAP &&
+                   (int)LUME_IDR_DECODE_ERROR == (int)LUME_QOS_IDR_DECODE_ERROR,
+               "IDR reasons");
+_Static_assert(LUME_WIRE_IDR_RETRY_MS == LUME_QOS_IDR_RETRY_MS &&
+                   LUME_WIRE_IDR_FAST_ATTEMPTS == LUME_QOS_IDR_FAST_ATTEMPTS &&
+                   LUME_WIRE_IDR_SLOW_RETRY_MS == LUME_QOS_IDR_SLOW_RETRY_MS,
+               "IDR retry policy");
+_Static_assert(LUME_TILE_PERIPHERAL == 1 && LUME_TILE_FOCUS == 2, "LumeWireCtrl.arg values");
 
 #define MAX_OUT 6u /* pool capacity (3) + frames in transit; beyond this, drop */
 #define TS_RING 64u
@@ -50,17 +62,12 @@ typedef struct Worker {
     atomic_bool quit;
 
     pthread_mutex_t mu; /* guards everything below */
-    bool paused;
-    bool gate;            /* discard AUs until the next IRAP */
-    uint64_t min_out_seq; /* frames from AUs before the gate opened are stale */
-    uint32_t idr_reason;
-    uint32_t idr_attempt; /* 0 = no outstanding IDR request */
-    uint64_t idr_deadline_us;
+    LumeTileQos qos;    /* visibility, IDR gate and retries, stale-frame filter */
     OutSlot out[MAX_OUT];
     uint32_t outstanding;
     uint64_t ts_seq[TS_RING];
     uint64_t ts_val[TS_RING];
-    LumeWireStats st;
+    LumeWireStats st; /* worker-side counters; QoS counters live in qos.st */
 } Worker;
 
 typedef struct Reasm {
@@ -71,34 +78,20 @@ typedef struct Reasm {
     uint64_t seq;
     uint64_t ts;
     bool active;
-    uint64_t expect_seq;
-    bool have_expect;
 } Reasm;
 
-static void request_idr_locked(Worker* w) {
+/* Carries out what the QoS controller asked for. The pool belongs to the
+ * renderer in this topology, so only key-frame requests leave the worker. */
+static void apply(Worker* w, LumeQosActions a) {
+    if (a.idr_reason == 0) {
+        return;
+    }
     LumeWireIdrRequest m;
     memset(&m, 0, sizeof m);
     lume_wire_hdr(&m.h, LUME_WIRE_IDR_REQUEST, w->tile, 0);
-    m.reason = w->idr_reason;
-    m.attempt = ++w->idr_attempt;
-    uint32_t wait_ms = (w->idr_attempt < LUME_WIRE_IDR_FAST_ATTEMPTS) ? LUME_WIRE_IDR_RETRY_MS
-                                                                      : LUME_WIRE_IDR_SLOW_RETRY_MS;
-    w->idr_deadline_us = lume_wire_now_us() + (uint64_t)wait_ms * 1000u;
-    w->st.idr_requests++;
+    m.reason = a.idr_reason;
+    m.attempt = a.idr_attempt;
     (void)lume_wire_send(w->au_fd, &m, sizeof m, -1); /* best effort; retried on deadline */
-}
-
-/* Starts an IDR outage unless one is already being retried. Never while
- * hidden: a paused tile sends nothing upstream. */
-static void close_gate_locked(Worker* w, uint32_t reason) {
-    if (w->paused) {
-        return;
-    }
-    w->gate = true;
-    if (w->idr_attempt == 0) {
-        w->idr_reason = reason;
-        request_idr_locked(w);
-    }
 }
 
 static void malformed(Worker* w) {
@@ -107,37 +100,17 @@ static void malformed(Worker* w) {
     pthread_mutex_unlock(&w->mu);
 }
 
-static void on_au(Worker* w, Reasm* r, const uint8_t* au, size_t len, uint64_t seq, uint64_t ts) {
-    if (r->have_expect && seq < r->expect_seq) {
-        /* seq is strictly increasing on the channel. A repeated or backwards
-         * one would alias a frame still in flight (RELEASE matches by seq) and
-         * could pull min_out_seq back, so it never reaches the decoder. */
-        malformed(w);
-        return;
-    }
+static void on_au(Worker* w, const uint8_t* au, size_t len, uint64_t seq, uint64_t ts) {
     bool key = lume_annexb_is_key(au, len, w->codec);
-    bool gap = r->have_expect && seq != r->expect_seq;
-    r->expect_seq = seq + 1;
-    r->have_expect = true;
-
+    LumeQosActions act;
     pthread_mutex_lock(&w->mu);
-    if (w->paused) {
-        w->st.aus_while_paused++;
+    /* Repeated/backwards seq (STALE) would alias a frame still in flight,
+     * because RELEASE matches by seq; it never reaches the decoder. */
+    LumeQosAuVerdict v = lume_tile_qos_on_au(&w->qos, seq, key, lume_wire_now_us(), &act);
+    apply(w, act);
+    if (v != LUME_QOS_AU_DECODE) {
         pthread_mutex_unlock(&w->mu);
         return;
-    }
-    if (gap) {
-        close_gate_locked(w, LUME_IDR_GAP);
-    }
-    if (w->gate) {
-        if (!key) {
-            w->st.aus_gated++;
-            pthread_mutex_unlock(&w->mu);
-            return;
-        }
-        w->gate = false;
-        w->idr_attempt = 0;
-        w->min_out_seq = seq;
     }
     w->ts_seq[seq % TS_RING] = seq;
     w->ts_val[seq % TS_RING] = ts;
@@ -149,8 +122,7 @@ static void on_au(Worker* w, Reasm* r, const uint8_t* au, size_t len, uint64_t s
     if (rc == 0) {
         w->st.aus_decoded++;
     } else {
-        w->st.decode_errors++;
-        close_gate_locked(w, LUME_IDR_DECODE_ERROR);
+        apply(w, lume_tile_qos_on_decode_error(&w->qos, lume_wire_now_us()));
     }
     pthread_mutex_unlock(&w->mu);
 }
@@ -194,7 +166,7 @@ static void on_fragment(Worker* w, Reasm* r, const uint8_t* msg, size_t n) {
     if (m->flags & LUME_AU_FLAG_LAST) {
         r->active = false;
         if (r->have == r->len) {
-            on_au(w, r, r->buf, r->len, r->seq, r->ts);
+            on_au(w, r->buf, r->len, r->seq, r->ts);
         } else {
             malformed(w);
         }
@@ -203,20 +175,23 @@ static void on_fragment(Worker* w, Reasm* r, const uint8_t* msg, size_t n) {
 
 static void on_ctrl(Worker* w, Reasm* r, const LumeWireCtrl* c) {
     pthread_mutex_lock(&w->mu);
-    if (c->cmd == LUME_CTRL_PAUSE && !w->paused) {
-        w->paused = true;
-        w->gate = true;
-        w->idr_attempt = 0;
-        w->min_out_seq = UINT64_MAX; /* nothing decoded before the pause may surface later */
+    uint64_t now = lume_wire_now_us();
+    if (c->cmd == LUME_CTRL_PAUSE) {
         r->active = false;
-    } else if (c->cmd == LUME_CTRL_RESUME && w->paused) {
-        w->paused = false;
-        w->idr_attempt = 0;
-        close_gate_locked(w, LUME_IDR_RESUME);
+        apply(w, lume_tile_qos_set_visibility(&w->qos, LUME_TILE_HIDDEN, now));
+    } else if (c->cmd == LUME_CTRL_RESUME) {
+        LumeTileVisibility v = c->arg == LUME_TILE_FOCUS ? LUME_TILE_FOCUS : LUME_TILE_PERIPHERAL;
+        apply(w, lume_tile_qos_set_visibility(&w->qos, v, now));
     } else if (c->cmd == LUME_CTRL_STATS) {
+        const LumeTileQosStats* q = &w->qos.st;
         LumeWireStats s = w->st;
+        s.aus_gated = q->aus_gated;
+        s.aus_while_paused = q->aus_hidden;
+        s.aus_malformed += q->aus_stale;
+        s.decode_errors = q->decode_errors;
+        s.idr_requests = q->idr_requests;
         s.outstanding = w->outstanding;
-        s.paused = w->paused ? 1u : 0u;
+        s.paused = w->qos.vis == LUME_TILE_HIDDEN ? 1u : 0u;
         lume_wire_hdr(&s.h, LUME_WIRE_STATS, w->tile, 0);
         snprintf(s.backend, sizeof s.backend, "%s", w->be->name);
         (void)lume_wire_send(w->au_fd, &s, sizeof s, -1);
@@ -235,23 +210,23 @@ static void* output_main(void* arg) {
         }
         if (r < 0) {
             pthread_mutex_lock(&w->mu);
-            w->st.decode_errors++;
-            close_gate_locked(w, LUME_IDR_DECODE_ERROR);
+            apply(w, lume_tile_qos_on_decode_error(&w->qos, lume_wire_now_us()));
             pthread_mutex_unlock(&w->mu);
             continue;
         }
         uint64_t done = lume_wire_now_us();
         int slot = -1;
+        bool dup = false;
         pthread_mutex_lock(&w->mu);
-        bool drop = w->paused || f.seq < w->min_out_seq;
-        for (uint32_t i = 0; !drop && i < MAX_OUT; ++i) {
+        for (uint32_t i = 0; !dup && i < MAX_OUT; ++i) {
             if (w->out[i].used && w->out[i].seq == f.seq) {
-                drop = true; /* decoder repeated a seq: it would alias that frame's RELEASE */
+                dup = true; /* decoder repeated a seq: it would alias that frame's RELEASE */
             } else if (!w->out[i].used && slot < 0) {
                 slot = (int)i;
             }
         }
-        drop = drop || slot < 0;
+        /* Hidden, or decoded from an AU before the gate reopened: never shown. */
+        bool drop = dup || slot < 0 || !lume_tile_qos_on_frame(&w->qos, f.seq, done);
         if (!drop) {
             w->out[slot].seq = f.seq;
             w->out[slot].priv = f.priv;
@@ -347,19 +322,14 @@ static void run(Worker* w) {
         return;
     }
 
-    pthread_mutex_lock(&w->mu);
-    close_gate_locked(w, LUME_IDR_START); /* a (re)started worker needs an IDR */
-    pthread_mutex_unlock(&w->mu);
-
     for (;;) {
         int timeout = -1;
         pthread_mutex_lock(&w->mu);
-        if (w->gate && !w->paused && w->idr_attempt > 0) {
-            uint64_t now = lume_wire_now_us();
-            if (now >= w->idr_deadline_us) {
-                request_idr_locked(w);
-            }
-            timeout = (int)((w->idr_deadline_us - now) / 1000u) + 1;
+        uint64_t now = lume_wire_now_us();
+        apply(w, lume_tile_qos_poll(&w->qos, now)); /* IDR retry */
+        uint64_t deadline = lume_tile_qos_deadline_us(&w->qos);
+        if (deadline != UINT64_MAX) {
+            timeout = (int)((deadline - now) / 1000u) + 1;
         }
         pthread_mutex_unlock(&w->mu);
 
@@ -410,8 +380,6 @@ int main(int argc, char** argv) {
     memset(&w, 0, sizeof w);
     w.au_fd = 3;
     w.frame_fd = 4;
-    w.gate = true;
-    w.min_out_seq = UINT64_MAX;
     LumeDecOpts opts;
     memset(&opts, 0, sizeof opts);
     const char* backend = NULL;
@@ -474,6 +442,9 @@ int main(int argc, char** argv) {
     }
     pthread_mutex_init(&w.mu, NULL);
     atomic_init(&w.quit, false);
+    /* A (re)started worker needs an IDR. The tier is not known until the first
+     * RESUME; peripheral and focus decode the same way. */
+    apply(&w, lume_tile_qos_init(&w.qos, LUME_TILE_PERIPHERAL, lume_wire_now_us()));
     pthread_t out_thread, rel_thread;
     if (pthread_create(&out_thread, NULL, output_main, &w) != 0) {
         w.be->close(w.dec);

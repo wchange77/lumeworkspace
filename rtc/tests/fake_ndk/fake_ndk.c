@@ -88,6 +88,8 @@ static uint32_t g_decode_us;
 static int g_faults[FAKE_FAULT_COUNT];
 static AHardwareBuffer* g_all;
 static uint32_t g_release_delay_us;
+static uint32_t g_delete_delay_us;
+static uint32_t g_queue_delay_us;
 static bool g_stride_zero;
 static int32_t g_stream_w, g_stream_h; /* 0 = the configured size */
 
@@ -152,6 +154,8 @@ void fake_ndk_reset(void) {
     strcpy(g_name, "c2.example.video.decoder");
     g_decode_us = 0;
     g_release_delay_us = 0;
+    g_delete_delay_us = 0;
+    g_queue_delay_us = 0;
     g_stride_zero = false;
     g_stream_w = g_stream_h = 0;
     pthread_mutex_unlock(&g_mu);
@@ -191,6 +195,18 @@ void fake_ndk_clear_faults(void) {
 void fake_ndk_set_release_delay_us(uint32_t us) {
     pthread_mutex_lock(&g_mu);
     g_release_delay_us = us;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_image_delete_delay_us(uint32_t us) {
+    pthread_mutex_lock(&g_mu);
+    g_delete_delay_us = us;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_queue_delay_us(uint32_t us) {
+    pthread_mutex_lock(&g_mu);
+    g_queue_delay_us = us;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -381,7 +397,12 @@ void AImage_delete(AImage* img) {
     img->reader->acquired--;
     g_st.images_live--;
     image_free_locked(img);
+    uint32_t delay = g_delete_delay_us;
     pthread_mutex_unlock(&g_mu);
+    if (delay != 0) {
+        struct timespec ts = {(time_t)(delay / 1000000u), (long)(delay % 1000000u) * 1000L};
+        nanosleep(&ts, NULL);
+    }
 }
 
 media_status_t AImage_getHardwareBuffer(const AImage* img, AHardwareBuffer** buffer) {
@@ -544,6 +565,13 @@ uint8_t* AMediaCodec_getInputBuffer(AMediaCodec* c, size_t idx, size_t* out_size
 media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t idx, off_t offset, size_t size, uint64_t time,
                                             uint32_t flags) {
     (void)flags;
+    pthread_mutex_lock(&g_mu);
+    uint32_t delay = g_queue_delay_us;
+    pthread_mutex_unlock(&g_mu);
+    if (delay != 0) {
+        struct timespec ts = {(time_t)(delay / 1000000u), (long)(delay % 1000000u) * 1000L};
+        nanosleep(&ts, NULL);
+    }
     pthread_mutex_lock(&g_mu);
     if (idx >= FAKE_IN_BUFS || !c->in[idx].dequeued || offset < 0 || (size_t)offset + size > FAKE_IN_CAP) {
         g_st.bad_calls++;

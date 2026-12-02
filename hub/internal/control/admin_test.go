@@ -38,3 +38,13 @@ func TestOperatorAddresses(t *testing.T) {
 		t.Fatalf("NIC did not match the actual socket's local address")
 	}
 }
+
+func TestOperatorInterfaceUsesIPv6LinkLocalZone(t *testing.T) {
+	path := &bus.NetworkPath{LocalAddress: "[fe80::1%en0]:9443"}
+	setInterfaces([]bus.TileStatus{{NetworkPath: path}}, map[netip.Addr]string{
+		netip.MustParseAddr("fe80::1"): "ambiguous",
+	})
+	if path.Interface != "en0" {
+		t.Fatalf("interface = %q, want IPv6 zone en0", path.Interface)
+	}
+}

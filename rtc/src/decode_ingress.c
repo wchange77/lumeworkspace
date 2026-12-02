@@ -282,6 +282,9 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
     if (in == NULL || au == NULL || len == 0) {
         return -EINVAL;
     }
+    if (seq > LUME_DECODE_INGRESS_MAX_SEQ) {
+        return -ERANGE; /* would overflow the decoder's nanosecond timestamps */
+    }
     bool irap = lume_annexb_is_key(au, len, in->codec);
     LumeQosActions act;
     pthread_mutex_lock(&in->mu);

@@ -99,6 +99,10 @@ func operatorCommand(ctx context.Context, cmd string, args []string, out, errOut
 			state := "trusted"
 			if dev.Revoked {
 				state = "revoked"
+			} else if dev.Online {
+				state = "trusted, source online"
+			} else if pairing.RemoteKind(dev.Kind) {
+				state = "trusted, source offline"
 			}
 			fmt.Fprintf(&human, "%s  %s  %s  %q\n", dev.DeviceID, dev.Kind, state, dev.Label)
 		}
@@ -143,6 +147,9 @@ func printStatus(out io.Writer, status *control.OwnerStatus) {
 			}
 		}
 		fmt.Fprintf(out, "Tile %d: %s %dx%d, %s, QoS %s", tile.TileID, tile.Kind, tile.Width, tile.Height, state, tile.QoS)
+		if tile.MobileViewport != nil {
+			fmt.Fprintf(out, ", rotation %d°", tile.MobileViewport.Rotation)
+		}
 		if path != "" {
 			fmt.Fprintf(out, ", path %s", path)
 		}

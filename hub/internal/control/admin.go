@@ -52,6 +52,7 @@ type OwnerDevice struct {
 	DeviceID  string     `json:"device_id"`
 	Label     string     `json:"label"`
 	Kind      string     `json:"kind"`
+	Online    bool       `json:"online"`
 	Revoked   bool       `json:"revoked"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 }
@@ -86,12 +87,16 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		}
 		setInterfaces(tiles, interfaceIPs())
 	case "devices":
+		online := g.bus.OnlineSources()
 		for _, dev := range g.store.List() {
 			kind := dev.Kind
 			if kind == "" {
 				kind = "local"
 			}
-			resp.Devices = append(resp.Devices, OwnerDevice{dev.ID, dev.Label, kind, dev.Revoked, dev.RevokedAt})
+			resp.Devices = append(resp.Devices, OwnerDevice{
+				DeviceID: dev.ID, Label: dev.Label, Kind: kind, Online: online[dev.ID] && !dev.Revoked,
+				Revoked: dev.Revoked, RevokedAt: dev.RevokedAt,
+			})
 		}
 	case "open":
 		var win pairing.Window
@@ -169,8 +174,12 @@ func setInterfaces(tiles []bus.TileStatus, ips map[netip.Addr]string) {
 		if path == nil {
 			continue
 		}
-		if ap, err := netip.ParseAddrPort(path.LocalAddress); err == nil {
-			ip := ap.Addr().Unmap()
+		host, _, err := net.SplitHostPort(path.LocalAddress)
+		if err != nil {
+			continue
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ip = ip.Unmap()
 			path.Interface = ip.Zone()
 			if path.Interface == "" {
 				path.Interface = ips[ip]

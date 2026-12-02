@@ -24,6 +24,20 @@ To report orientation changes, a source may add `"size":{"width":1080,"height":1
 
 Close the source on a broken command exchange or heartbeat timeout (the Go adapter times out after 1.25 s without commands). On loss, release all held input and stop the orphaned stream. For Go integrations, `OpenPath` establishes the native media/control transport before attachment, with the selected local IP and wired/Wi-Fi/relay class. A ready HTTP socket alone is not a restored media session.
 
+## Mobile viewport and touch (opt-in)
+
+A paired Android or iOS source can include a `mobile_viewport` object in `source.attach` and in subsequent `source.ping` acknowledgments. This extends only the source link, not Contract 3. A peer omitting the field keeps the original protocol. A desktop, Miracast or local IPC adapter cannot opt in.
+
+The object follows [`LumeMobileViewport`](../mobile/bridge/include/lume_mobile_touch.h): positive `display_width` and `display_height` in physical pixels; clockwise `rotation` (0, 90, 180 or 270); and `content_x0`, `content_y0`, `content_x1`, `content_y1` for the active video rectangle in tile-normalized coordinates. Use 0/0/1/1 for full-frame video. When rotating or changing the rectangle, report the new viewport and any changed encoded `size` in the same acknowledgment. The hub cancels a held touch before applying the geometry and keeps the existing tile ID and focus. A new stroke needs a fresh pointer position and press.
+
+Only an opted-in Android tile without a physical binding receives software touch. For it, the Hub maps absolute pointer, left/right buttons and vertical wheel (`ny`) to the [C11 touch actions](../mobile/PROTOCOL.md#2-rotation--touch-mapping-mobilebridge). Right press is Android BACK; its release is a no-op. A hover updates the cursor without injecting a touch. Other input kinds are rejected for this mode. iOS may send viewport metadata, but software input never reaches it; it uses a physical binding or is view-only.
+
+Touch commands are NDJSON `{"v":1,"type":"mobile.touch","data":"BASE64"}`. The decoded payload matches the 40-byte little-endian AMD64/ARM64 `LumeMobileTouchEvent` layout: action at offset 0 (uint32), x/y and vertical scroll at offsets 8/16/24 (IEEE 754 doubles), and system action at offset 32 (uint32). Padding at 4–7 and 36–39 is zero. Action values are down=1, move=2, up=3, cancel=4, scroll=5, system=6; BACK is system action 1. Apply each command before sending the usual ack.
+
+The Hub sends CANCEL on focus loss or an active geometry change. On teardown it attempts one final CANCEL if a stroke may be active, without waiting for an ack. A device must also cancel locally on a broken link or heartbeat timeout: a severed cable cannot carry the final frame. Never replay the old stroke on reconnect.
+
+## LAN discovery
+
 LAN resolution uses UDP group `239.255.77.77:39444` on configured interfaces. Discovery v2 uses a fresh client nonce and a signed, single-use hub challenge bound to the sender's IP and port. The challenge expires on the hub's local timer; the peers do not need synchronized clocks. Both ends must speak discovery v2, or use an explicit address. Use [`internal/discovery`](./internal/discovery/) as the reference implementation and verify TLS again on the chosen path.
 
 The Lume self-signed certificates carry pinned/trusted Ed25519 keys, so an unset wall clock does not block their TLS proof. This does not relax PKI verification for the private CrossDesk HTTPS backend.

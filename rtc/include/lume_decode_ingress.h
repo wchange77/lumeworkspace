@@ -81,10 +81,15 @@ typedef struct LumeDecodeIngressStats {
  * hardware decoder: there is no software fallback) or another -errno. */
 int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool* pool, LumeDecodeIngress** out);
 
-/* One complete Annex-B access unit. seq is strictly increasing per tile;
- * capture_ts_us uses CLOCK_MONOTONIC. Returns 0 when decoded, a positive
- * LumeQosAuVerdict when refused by policy (hidden, gated, stale), or -errno
- * when the decoder rejected it (the tile then gates to the next IDR). */
+/* Largest seq push_au accepts: the backend passes seq as the presentation
+ * time in microseconds, which the platform turns into int64 nanoseconds. */
+#define LUME_DECODE_INGRESS_MAX_SEQ ((1ull << 53) - 1u)
+
+/* One complete Annex-B access unit. seq is strictly increasing per tile and
+ * at most LUME_DECODE_INGRESS_MAX_SEQ; capture_ts_us uses CLOCK_MONOTONIC.
+ * Returns 0 when decoded, a positive LumeQosAuVerdict when refused by policy
+ * (hidden, gated, stale), -EINVAL / -ERANGE for bad arguments, or -errno when
+ * the decoder rejected it (the tile then gates to the next IDR). */
 int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au,
                                 size_t len);
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# LumeWorkspace public repository hygiene & compliance audit script.
+# SPDX-License-Identifier: GPL-3.0-only
+# LumeWorkspace public repository hygiene, compliance, and contract audit gate.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,9 +21,14 @@ if ! grep -q "GNU GENERAL PUBLIC LICENSE" LICENSE 2>/dev/null; then
   FAIL=1
 fi
 
+if ! grep -q "usbmmidd_v2" THIRD_PARTY_NOTICES.md 2>/dev/null; then
+  echo "  FAIL: THIRD_PARTY_NOTICES.md is missing Amyuni usbmmidd_v2 attribution"
+  FAIL=1
+fi
+
 echo "[audit] Scanning tracked/non-ignored files for sensitive leaks..."
-# Exclude this script itself and THIRD_PARTY_NOTICES/BRANDING_SPEC/README attribution mentions
 FILES=$(find . -type f \
+  -not -path './.git' \
   -not -path './.git/*' \
   -not -path './target/*' \
   -not -path '*/target/*' \
@@ -33,29 +39,50 @@ FILES=$(find . -type f \
   -not -name '*.pyc' \
   -not -path './tools/audit-public.sh')
 
-# 1. Check for hardcoded private LAN IPs (10.x.x.x / 192.168.x.x)
+# 1. Hardcoded private LAN IPs (10.x.x.x / 192.168.x.x)
 if echo "$FILES" | xargs grep -En '(^|[^0-9])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})([^0-9]|$)' 2>/dev/null; then
   echo "  FAIL: found hardcoded private LAN IP"
   FAIL=1
 fi
 
-# 2. Check for local personal workstation paths
+# 2. Local personal workstation paths
 if echo "$FILES" | xargs grep -En '(/Users/[a-zA-Z0-9._-]+|C:\\Users\\[a-zA-Z0-9._-]+|/home/data_[0-9])' 2>/dev/null; then
   echo "  FAIL: found local workstation path"
   FAIL=1
 fi
 
-# 3. Check for non-noreply personal/university email addresses
+# 3. Non-noreply personal/university email addresses
 if echo "$FILES" | xargs grep -En '[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.edu\.cn|gmail\.com|qq\.com|163\.com)' 2>/dev/null; then
   echo "  FAIL: found personal/academic email address"
   FAIL=1
 fi
 
-# 4. Check for accidental upstream production endpoints outside docs/notices
+# 4. Private key material (PEM blocks)
+if echo "$FILES" | xargs grep -En '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' 2>/dev/null; then
+  echo "  FAIL: found private key PEM block in repository"
+  FAIL=1
+fi
+
+# 5. Proprietary hardware codenames, NDA glasses USB VID/PID, or legacy private branding
+if echo "$FILES" | xargs grep -En '(0483:5743|PGlass2P|chimetahub|chimeta-esp-|com\.chimeta)' 2>/dev/null; then
+  echo "  FAIL: found restricted hardware identifier or legacy internal branding"
+  FAIL=1
+fi
+
+# 6. Accidental upstream production endpoints outside docs/notices
 CODE_FILES=$(echo "$FILES" | grep -Ev '^\./(README\.md|THIRD_PARTY_NOTICES\.md|docs/)' || true)
 if [[ -n "$CODE_FILES" ]]; then
-  if echo "$CODE_FILES" | xargs grep -En '(api\.crossdesk\.cn|web\.crossdesk\.cn)' 2>/dev/null; then
+  if echo "$CODE_FILES" | xargs grep -En '(api\.crossdesk\.cn|web\.crossdesk\.cn|relay\.crossdesk\.cn|update\.crossdesk\.cn)' 2>/dev/null; then
     echo "  FAIL: found hardcoded upstream crossdesk.cn endpoint in code"
+    FAIL=1
+  fi
+fi
+
+# 7. Cross-subsystem contract conformance verification (Contract 1/2/3)
+if [[ -f "./tools/verify_contracts.py" ]]; then
+  echo "[audit] Running cross-subsystem contract conformance checks..."
+  if ! python3 ./tools/verify_contracts.py --root "$ROOT"; then
+    echo "  FAIL: cross-subsystem contract conformance failed"
     FAIL=1
   fi
 fi

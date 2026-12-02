@@ -1,0 +1,12 @@
+# LumeWorkspace Code Ownership
+# All changes to main require a Pull Request and green CI checks.
+
+* @wchange77
+
+# Frozen cross-module contracts, branding spec, license, and CI gates
+/docs/CONTRACTS.md @wchange77
+/docs/BRANDING_SPEC.md @wchange77
+/tools/audit-public.sh @wchange77
+/LICENSE @wchange77
+/THIRD_PARTY_NOTICES.md @wchange77
+/.github/ @wchange77

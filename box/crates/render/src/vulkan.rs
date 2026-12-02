@@ -194,6 +194,20 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
         now_ns: u64,
         provider: &mut (impl PoseProvider + ?Sized),
     ) -> Result<Option<SubmittedFrame>, RenderError<B::Error>> {
+        self.render_with_video(vsync_ns, now_ns, provider, |_| true, |_| None)
+    }
+
+    /// Pulls at most one fresh lease per visible tile after late-latching pose.
+    /// The source runs only for a tick with room for another presentation.
+    /// A false result from the QoS callback cancels the draw before checkout.
+    pub fn render_with_video(
+        &mut self,
+        vsync_ns: u64,
+        now_ns: u64,
+        provider: &mut (impl PoseProvider + ?Sized),
+        before_video: impl FnOnce(&[TileQosDirective]) -> bool,
+        consume_latest: impl FnMut(u32) -> Option<FrameLease>,
+    ) -> Result<Option<SubmittedFrame>, RenderError<B::Error>> {
         self.retire_completed()
             .map_err(|source| RenderError::Backend {
                 source,
@@ -201,7 +215,7 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
             })?;
         let Some(frame) = self
             .compositor
-            .prepare_frame(vsync_ns, now_ns, provider)
+            .prepare_frame_with_video(vsync_ns, now_ns, provider, before_video, consume_latest)
             .map_err(RenderError::Pose)?
         else {
             return Ok(None);
@@ -230,6 +244,20 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
                 })
             }
         }
+    }
+
+    /// Waits for GPU use to finish, releases every lease, and clears imported
+    /// images before the caller reconfigures the backend.
+    pub fn quiesce(&mut self) -> &mut B {
+        self.backend.wait_idle();
+        self.images.clear();
+        for flight in self.flights.drain(..) {
+            let vsync_ns = flight.vsync_ns;
+            drop(flight);
+            self.compositor.complete_frame(vsync_ns);
+        }
+        self.compositor.discard_pending_video();
+        &mut self.backend
     }
 
     fn draw(

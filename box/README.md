@@ -10,7 +10,7 @@ Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`), an
 
 ## Workspace Crates
 
-All four crates build on a headless host without the Vulkan SDK.
+All five crates build on a headless host without a Vulkan installation.
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
@@ -18,28 +18,54 @@ All four crates build on a headless host without the Vulkan SDK.
 | `lume-glasses` | [`crates/glasses`](./crates/glasses) | Runtime display profile and attachment to a host-supplied `PoseProvider`. |
 | `lume-scene` | [`crates/scene`](./crates/scene) | Curved tile placement, gaze hit-testing, visibility and Contract 3 NDJSON. |
 | `lume-render` | [`crates/render`](./crates/render) | Contract 1 frame leases, stereo tile draws, native surface hooks and fence retirement. |
+| `lume-box` | [`crates/runtime`](./crates/runtime) | Pose and display setup, bounded Hub I/O, frame scheduling and the native C ABI. |
 
 ## Runtime display profiles
 
-The native shell opens an external profile and passes a reader to `DisplayProfile::read`. Supply each of the six keys once in a UTF-8 file of up to 4 KiB. Use positive panel dimensions in pixels, a nominal refresh rate in Hz, and horizontal and vertical FOV in degrees between 0 and 180. Stereo layout is `mono`, `sbs_half` or `sbs_full`. Side-by-side layouts require an even panel width.
+`lume_box_create` loads an external JSON file of up to 4 KiB using `GlassesProfile::read_json`. It requires a display description and two eye positions in head coordinates, in meters. This profile uses synthetic geometry for replay.
 
-```ini
-# Synthetic geometry for offline use
-panel_width = 800
-panel_height = 480
-refresh_hz = 60
-horizontal_fov_deg = 50
-vertical_fov_deg = 30
-stereo_layout = mono
+```json
+{
+  "display": {
+    "panel_width": 800,
+    "panel_height": 480,
+    "refresh_hz": 60,
+    "horizontal_fov_deg": 50,
+    "vertical_fov_deg": 30,
+    "stereo_layout": "sbs_full"
+  },
+  "eye_offsets_m": [[0, 0, 0], [0, 0, 0]]
+}
 ```
 
-Pass the profile and a Contract 2 provider to `Glasses::attach`. A concrete provider is owned by `Glasses`, and a mutable reference can be used for a borrowed provider. Device selection, eye offsets, calibration and optical warp data come from external runtime configuration or an out-of-tree backend.
+Use positive dimensions and refresh, and FOV angles between 0 and 180 degrees. Stereo layout is `mono`, `sbs_half` or `sbs_full`. Side-by-side layouts require even panel width. Rust shells can pass their own `PoseProvider` to `BoxRuntime::new` or load the six display fields in key/value format with `DisplayProfile::read`. The native host supplies device selection, sensor orientation and display correction through external configuration.
 
-## Native shell integration
+## Android ARM64 bringup
 
-Enable `lume-render/native-vulkan` for live surface creation and Android hardware-buffer queries. Construct `StereoProjection` using the runtime display and eye offsets. A `VulkanBackend` supplies external-image import, draw submission and fence polling. The default compositor prepares draw data on the CPU and can run against a mock backend.
+Set `ANDROID_NDK`, `CC` (the ARM64 Android API 28 Clang driver from the NDK), `BUILD` and `CARGO_TARGET_DIR` for your build environment. Run the following from the repository root with the `aarch64-linux-android` Rust target installed.
 
-After authentication and watch acknowledgement, feed `TileUpdates::next_update` into `VulkanCompositor::upsert_tile`. On each successful `render`, use `tile_bus::write_qos` to send changed directives. A backend error carries any changes already computed for that tick. Use `tile_bus::write_pointer` with the current scene and a gaze or pointer ray. The shell manages the authenticated connections and drains command acknowledgements.
+```sh
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" \
+  cargo build --manifest-path box/Cargo.toml -p lume-box --release \
+  --target aarch64-linux-android --features native-vulkan
+cmake -S rtc -B "$BUILD/rtc" \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DLUME_RTC_BUILD_TESTS=OFF
+cmake --build "$BUILD/rtc" --target lume_decode_ingress
+"$CC" -shared -o "$BUILD/liblume_rtc.so" -Wl,--whole-archive \
+  "$BUILD/rtc/liblume_decode_ingress.a" "$BUILD/rtc/liblume_frame_ingress.a" \
+  "$BUILD/rtc/liblume_tile_qos.a" "$BUILD/rtc/liblume_annexb.a" \
+  -Wl,--no-whole-archive -lmediandk -lnativewindow
+(cd hub && GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC" \
+  go build -o "$BUILD/lumehub" ./cmd/lumehub)
+```
+
+1. Package `liblume_box.so` from the Cargo target's Android release directory and `liblume_rtc.so` in the same native process. Compile the host against `box/include` and `rtc/include`. Start `lumehub` under the app's OS identity with its Unix socket in an owner-only directory. Enroll the renderer with `lumehub admin … trust-local` and supply the corresponding Ed25519 signer, device ID, socket path and JSON profile path in `LumeBoxConfig`. The runtime authenticates separate watch and command connections. An empty socket path selects standalone mode and enables `lume_box_set_local_tile`. [Hub local bus and identity setup](../hub/README.md#local-tilecontrolbus)
+2. On the render thread, pass the host's Vulkan callbacks to `lume_box_create`. Obtain `ANativeWindow*` from the Android Surface bridge and pass it to `lume_box_attach_window`. The runtime retains the window and calls `set_window` to let the host create its surface and swapchain. Enable `VK_KHR_surface` and `VK_KHR_android_surface` on the instance, and `VK_ANDROID_external_memory_android_hardware_buffer` and `VK_EXT_queue_family_foreign` on the device. Import buffers with their queried format and matching YCbCr conversion. The host synchronizes each producer handoff and submits the supplied meshes and eye matrices to its Vulkan queue, returning a fence that covers all reads.
+3. In the same process, create a `LumeFramePool` and `LumeDecodeIngress` per tile. Register `{pool, lume_frame_pool_consume_latest, lume_frame_pool_release}` with `lume_box_set_frame_source`. Route the Hub's QoS from the source adapter to `lume_decode_ingress_set_visibility` using the focus, peripheral and hidden tiers. RTC pauses hidden decode and requests a clean keyframe on resume. The renderer pulls only visible tiles and returns each checkout token after its fence or immediately when it rejects an unused frame. [RTC frame pool](../rtc/include/lume_frame_ingress.h) · [Decode ingress](../rtc/include/lume_decode_ingress.h)
+4. Queue timestamped IMU samples from the sensor layer onto the render thread and call `lume_box_push_imu`. Convert samples and display callbacks to the same monotonic clock before feeding the runtime. Call `lume_box_step` in the render window before vsync with the current time and the display's upcoming vsync. The runtime processes up to eight watch updates per step, predicts pose to the scanout midpoint and sends only changed QoS. `lume_box_gaze_button` queues mouse button changes for the current gaze and preserves release in a sticky gap. Commands wait for prior acknowledgements. `lume_box_get_stats` reports submitted draws, active tiles, returned tokens, sample age at late latch and an estimated sample-to-scanout interval.
+5. On Hub failure, the runtime closes both sockets, quiesces the GPU and returns all checked-out tokens before reporting `LUME_BOX_HUB_ERROR`. Create a new runtime to establish a fresh Hub watch. At surface loss call `lume_box_detach_window` so the host destroys its swapchain and surface after leases retire. Stop stepping and call `lume_box_destroy` before freeing callback contexts, pools or Vulkan device state. JNI should store the numeric handle as a `jlong` and pass copied samples. The native host provides trusted callback tables and window references.
 
 ## Building & Testing
 
@@ -49,4 +75,4 @@ RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo test --workspace --all-features
 ```
 
-The workspace tests replay stationary yaw, model late latching, and exercise four video streams. They also check stereo geometry, import and fence lifetimes, and Hub-compatible NDJSON. Live import and display latency require a native backend and a device.
+The workspace tests replay stationary yaw and late latching, and exercise stereo geometry and import and fence lifetimes. The Unix host integration runs the C ABI against a real Unix socket and four synthetic frame pools. It verifies byte-exact QoS and gap release, Android buffer descriptors, token return on fences and disconnect, and stale handle rejection. Live import and photon timing require device tests.

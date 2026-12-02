@@ -9,7 +9,8 @@ use crate::{
     TILE_CONTROL_BUS_VERSION,
 };
 
-const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Maximum NDJSON frame size, including the newline.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_LABEL_BYTES: usize = 128;
 
 #[derive(Deserialize)]

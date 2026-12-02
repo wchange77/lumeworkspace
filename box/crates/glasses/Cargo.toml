@@ -7,3 +7,5 @@ description = "Runtime display profiles and the hardware-agnostic glasses pose b
 
 [dependencies]
 lume-pose = { path = "../pose" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

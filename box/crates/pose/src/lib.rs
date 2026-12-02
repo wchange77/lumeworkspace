@@ -17,6 +17,9 @@ use std::f32::consts::TAU;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+mod tracker;
+pub use tracker::HeadTracker;
+
 /// Bit 0 of [`LumePoseSample::flags`]: set when a recenter command has been acknowledged.
 pub const POSE_FLAG_RECENTER_ACK: u32 = 1 << 0;
 

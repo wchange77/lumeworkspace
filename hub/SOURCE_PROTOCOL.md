@@ -16,9 +16,11 @@ The desktop signaling client presents the same paired key on its WSS connection 
 | Message | Native adapter action |
 | --- | --- |
 | `tile.qos` | Apply the cap and visibility. Hidden means zero video packets, not just a UI overlay. Leave control alive. Send an IDR on first visible policy after attach or after resume. |
-| `input.event` | Apply to this tile only. Do not replay on reconnect. Android accessibility, iOS hardware HID, and Miracast input support are owned by the native bridge. |
+| `input.event` | Apply to this tile only. Do not replay on reconnect. Physically bound tiles are routed by the hub instead; an iOS tile does not receive software input. |
 | `{"v":1,"type":"source.reset"}` | Release all keys/buttons held by this control session. |
 | `{"v":1,"type":"source.ping"}` | Acknowledge liveness; no media or input side effect. |
+
+To report orientation changes, a source may add `"size":{"width":1080,"height":1920}` to its `source.ping` acknowledgment. The authenticated, current source can change only its own dimensions. The hub emits a normal `tile.upsert` without changing its slot, focus, or QoS. Go adapters can embed `source.Geometry` and call `SetSize` from the capture callback. A newly attached adapter advertises its latest dimensions. Omit the extension when talking to a hub that predates live sizing.
 
 Close the source on a broken command exchange or heartbeat timeout (the Go adapter times out after 1.25 s without commands). On loss, release all held input and stop the orphaned stream. For Go integrations, `OpenPath` establishes the native media/control transport before attachment, with the selected local IP and wired/Wi-Fi/relay class. A ready HTTP socket alone is not a restored media session.
 

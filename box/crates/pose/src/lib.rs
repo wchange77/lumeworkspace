@@ -14,6 +14,8 @@ use core::fmt;
 use core::ops::{Add, Mul, Neg, Sub};
 use std::error::Error;
 use std::f32::consts::TAU;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Bit 0 of [`LumePoseSample::flags`]: set when a recenter command has been acknowledged.
 pub const POSE_FLAG_RECENTER_ACK: u32 = 1 << 0;
@@ -35,6 +37,18 @@ pub const MAX_RECENTER_DURATION_NS: u64 = 15_000_000;
 
 /// Default smooth recenter Slerp duration (12 ms).
 pub const DEFAULT_RECENTER_DURATION_NS: u64 = 12_000_000;
+
+/// Host monotonic clock shared by in-process [`PoseProvider`]s and the compositor, in
+/// nanoseconds since this process first called it.
+///
+/// `sensor_ts_ns`, `predicted_for_ns` and render-side scanout targets must come from the same
+/// clock, or prediction horizons are meaningless.
+// shortcut: process-local epoch, upgrade to raw CLOCK_MONOTONIC when an out-of-process pose daemon lands.
+pub fn monotonic_now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Contract 2 shared ABI pose sample produced by any [`PoseProvider`].
 ///
@@ -1124,6 +1138,14 @@ impl PoseProvider for SyntheticPoseProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monotonic_clock_never_goes_backwards() {
+        let a = monotonic_now_ns();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = monotonic_now_ns();
+        assert!(b >= a + 1_000_000, "clock advanced only {} ns", b - a);
+    }
     use core::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4};
 
     #[test]

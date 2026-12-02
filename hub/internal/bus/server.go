@@ -91,6 +91,7 @@ type Server struct {
 	tiles         map[uint32]*TileState
 	focusedTileID uint32
 	sources       map[uint32]*sourceLink
+	physical      map[uint32]physicalBinding
 	watchers      map[*tileWatcher]struct{}
 	inputOwner    *connSession
 
@@ -112,6 +113,7 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 		hooks:      hooks,
 		tiles:      make(map[uint32]*TileState),
 		sources:    make(map[uint32]*sourceLink),
+		physical:   make(map[uint32]physicalBinding),
 		watchers:   make(map[*tileWatcher]struct{}),
 		conns:      make(map[net.Conn]struct{}),
 	}, nil
@@ -426,13 +428,15 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
 
-	if s.hooks.RequireSource || s.sources[msg.TileID] != nil {
+	if s.hooks.RequireSource || s.sources[msg.TileID] != nil || !s.canOwnPhysical(msg.TileID, deviceID) {
 		return errAck(ErrCodeUnauthorized, "tile updates must come from its source adapter")
 	}
 
 	var focusChange *FocusChange
 	if !msg.Online && s.focusedTileID == msg.TileID {
 		s.resetInput(msg.TileID)
+	} else if !msg.Online {
+		s.releasePhysical(msg.TileID)
 	}
 
 	s.stateMu.Lock()
@@ -599,7 +603,20 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 			return errAck(ErrCodeInvalidPayload, "too many simultaneous pressed keys/buttons")
 		}
 	}
-	if !s.deliver(msg.TileID, msg) {
+	if binding, ok := s.physical[msg.TileID]; ok {
+		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		err := binding.sink.Input(ctx, msg)
+		cancel()
+		if errors.Is(err, ErrPhysicalInputRejected) {
+			return errAck(ErrCodeInvalidPayload, err.Error())
+		}
+		if err != nil {
+			s.clearHeldInput()
+			return errAck(ErrCodeSourceUnavailable, "physical HID delivery failed; do not replay")
+		}
+	} else if ts.Tile.Kind == TileKindIOS {
+		return errAck(ErrCodeSourceUnavailable, "iOS tile has no physical HID binding")
+	} else if !s.deliver(msg.TileID, msg) {
 		return errAck(ErrCodeSourceUnavailable, "input delivery not confirmed; do not replay")
 	}
 	if msg.isButton() {
@@ -623,9 +640,9 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 }
 
 func (s *Server) resetInput(id uint32) {
-	if s.inputOwner != nil {
-		s.inputOwner.suppressHeld()
-		s.inputOwner = nil
+	held := s.inputOwner != nil
+	s.clearHeldInput()
+	if !s.releasePhysical(id) && held {
 		s.deliver(id, Envelope{ProtocolVersion, TypeSourceReset})
 	}
 }

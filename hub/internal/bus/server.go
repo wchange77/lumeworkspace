@@ -97,7 +97,7 @@ type Server struct {
 
 	connMu   sync.Mutex
 	listener net.Listener
-	conns    map[net.Conn]struct{}
+	conns    map[net.Conn]string // last successfully authenticated local device ID
 	closed   bool
 
 	wg sync.WaitGroup
@@ -115,7 +115,7 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 		sources:    make(map[uint32]*sourceLink),
 		physical:   make(map[uint32]physicalBinding),
 		watchers:   make(map[*tileWatcher]struct{}),
-		conns:      make(map[net.Conn]struct{}),
+		conns:      make(map[net.Conn]string),
 	}, nil
 }
 
@@ -250,7 +250,7 @@ func (s *Server) trackConn(c net.Conn) bool {
 		return false
 	}
 	s.wg.Add(1)
-	s.conns[c] = struct{}{}
+	s.conns[c] = ""
 	return true
 }
 
@@ -261,6 +261,7 @@ func (s *Server) untrackConn(c net.Conn) {
 }
 
 type connSession struct {
+	conn            net.Conn
 	authenticatedID string
 	held            map[button]struct{}
 	blocked         map[button]struct{}
@@ -272,7 +273,7 @@ type connSession struct {
 func (s *Server) handleConn(conn net.Conn) {
 	reader := bufio.NewReaderSize(conn, 4096)
 	writer := bufio.NewWriterSize(conn, 4096)
-	sess := &connSession{}
+	sess := &connSession{conn: conn}
 	defer s.releaseController(sess)
 
 	for {
@@ -415,6 +416,13 @@ func (s *Server) handleAuthVerify(sess *connSession, line []byte) Ack {
 		return errAck(ErrCodeUnauthorized, "signature verification failed")
 	}
 
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	// Recheck under the same lock DropDevice uses to close local sessions.
+	if s.closed || s.authorizer.Authorize(req.DeviceID) != nil {
+		return errAck(ErrCodeUnauthorized, "device is not authorized")
+	}
+	s.conns[sess.conn] = req.DeviceID
 	sess.authenticatedID = req.DeviceID
 	return okAck()
 }
@@ -665,9 +673,17 @@ func (s *Server) releaseController(sess *connSession) {
 	}
 }
 
-// DropDevice closes owned adapter connections and releases held input for a
-// revoked controller. The caller must persist revocation before calling this.
+// DropDevice closes local sessions and owned adapters and releases held input.
+// The caller must persist revocation before calling this.
 func (s *Server) DropDevice(id string) {
+	s.connMu.Lock()
+	for conn, deviceID := range s.conns {
+		if deviceID == id {
+			_ = conn.Close()
+		}
+	}
+	s.connMu.Unlock()
+
 	s.dispatchMu.Lock()
 	defer s.dispatchMu.Unlock()
 	if s.inputOwner != nil && s.inputOwner.authenticatedID == id {

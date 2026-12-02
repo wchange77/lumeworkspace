@@ -52,6 +52,13 @@ type Bridge struct {
 
 func New(dial Dialer) *Bridge { return &Bridge{dial: dial} }
 
+// Connected reports whether the physical link is ready for writes.
+func (b *Bridge) Connected() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.conn != nil
+}
+
 // Run owns the physical link. An endpoint is not ready for input until it
 // has received a RELEASE_ALL write, including after an otherwise idle drop.
 func (b *Bridge) Run(ctx context.Context, onDisconnect func()) {

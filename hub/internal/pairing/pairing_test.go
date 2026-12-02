@@ -132,6 +132,28 @@ func TestPairingWindowOneTimeConsumption(t *testing.T) {
 	}
 }
 
+func TestPairingWindowShorterOperatorTTL(t *testing.T) {
+	clk := newFakeClock(time.Now())
+	mgr, err := NewManager(NewMemoryTrustStore(), WithClock(clk.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	win, err := mgr.OpenFor(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ttl := range []time.Duration{-time.Second, 0, DefaultWindowDuration + time.Second} {
+		if _, err := mgr.OpenFor(ttl); err == nil || mgr.Status().ExpiresAt != win.ExpiresAt {
+			t.Fatalf("invalid TTL %s changed the current window", ttl)
+		}
+	}
+	clk.Advance(time.Minute)
+	pub, _ := mustKeypair(t)
+	if _, err := mgr.Complete(win.Code, "fixture", "Fixture", pub); !errors.Is(err, ErrPairingExpired) {
+		t.Fatalf("custom pairing window did not expire at its TTL: %v", err)
+	}
+}
+
 func TestPairingBruteForceLockout(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
 	store := NewMemoryTrustStore(WithTrustClock(clk.Now))

@@ -1,0 +1,132 @@
+name: Desktop Packages
+
+on:
+  pull_request:
+    paths:
+      - desktop/**
+      - .github/workflows/desktop-packages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and smoke test (${{ matrix.os }})
+    timeout-minutes: 120
+    concurrency:
+      group: desktop-packages-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            args: ""
+          - os: macos-26
+            args: --adhoc-mac-test
+          - os: macos-26-intel
+            args: --adhoc-mac-test
+          - os: ubuntu-24.04
+            args: --wayland
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.1"
+      - name: Install Rust 1.92.0
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@3334128f4a3bea6d0d6718ee50ff473f7f275e31 # 1.92.0
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libatspi2.0-dev libdbus-1-dev libdrm-dev libfreetype-dev \
+            libfribidi-dev libfuse-dev libfuse3-dev libgl-dev libpipewire-0.3-dev \
+            libpcre2-dev libpulse-dev libsndio-dev libwayland-dev wayland-protocols libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev \
+            libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xkb-dev libxcb-xtest0-dev \
+            libxcursor-dev libxext-dev libxfixes-dev libxft-dev libxi-dev libxinerama-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxrender-dev libxss-dev \
+            libxtst-dev libxv-dev xutils-dev
+      - name: Windows installer tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\7-Zip" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Select macOS SDK
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+      - name: Apply layers to pinned upstream desktop twice
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --prepare-only
+          python3 desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --prepare-only
+          git -C "$RUNNER_TEMP/lume/source" diff --check
+      - name: Build Windows installer and test payload
+        if: runner.os == 'Windows'
+        env:
+          LUME_USE_PREINSTALLED_RUST: "1"
+        shell: pwsh
+        run: |
+          $rust = rustc --version
+          if ($LASTEXITCODE -ne 0 -or $rust -notmatch '^rustc 1\.92\.0 ') {
+            throw 'The preinstalled Rust 1.92.0 toolchain is required.'
+          }
+          Write-Output $rust
+          python desktop/scripts/build_desktop.py --work-dir 'C:\lume' --output "$env:RUNNER_TEMP/lume/dist" --jobs 4
+      - name: Build native installer and test payload
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --jobs 4 ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumeworkspace-desktop-${{ matrix.os }}
+          path: ${{ runner.temp }}/lume/dist/*
+          if-no-files-found: error
+      - name: Verify service registration on a clean Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $installer = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/lume/dist" -Filter '*.exe'
+          if (@($installer).Count -ne 1) { throw 'Expected one installer.' }
+          ./desktop/scripts/smoke_windows_service.ps1 -Installer $installer.FullName

@@ -368,13 +368,18 @@ static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
 static void mc_release(void* p, void* priv) {
     McDec* d = p;
     McImage* m = priv;
-    AHardwareBuffer_release(m->ahb);
-    AImage_delete(m->img); /* returns the buffer to the decoder */
+    /* Free the slot before the image goes back to the reader: once
+     * AImage_delete returns it, the output thread can acquire the next image
+     * at once, and it must find a free slot (else a spurious -EIO and IDR). */
     pthread_mutex_lock(&d->mu);
+    AImage* img = m->img;
+    AHardwareBuffer* ahb = m->ahb;
     m->img = NULL;
     m->ahb = NULL;
     m->used = false;
     pthread_mutex_unlock(&d->mu);
+    AHardwareBuffer_release(ahb);
+    AImage_delete(img); /* returns the buffer to the decoder */
 }
 
 const LumeDecBackend lume_backend_mediacodec = {

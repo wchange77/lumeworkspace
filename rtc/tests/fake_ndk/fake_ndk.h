@@ -53,6 +53,10 @@ void fake_ndk_clear_faults(void);
 /* AHardwareBuffer_release sleeps this long before dropping the reference, to
  * widen races between a release in progress and teardown. */
 void fake_ndk_set_release_delay_us(uint32_t us);
+/* AImage_delete returns the image to its reader at once, then sleeps this long
+ * before returning: widens the window between "the reader can hand out another
+ * image" and whatever the caller does after the delete. */
+void fake_ndk_set_image_delete_delay_us(uint32_t us);
 /* AHardwareBuffer_describe reports stride 0, like opaque (AFBC) gralloc buffers. */
 void fake_ndk_set_stride_zero(bool on);
 /* Picture size of frames decoded from now on (an in-band resolution change).

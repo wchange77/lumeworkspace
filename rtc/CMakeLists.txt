@@ -36,10 +36,27 @@ add_library(lume_tile_qos STATIC src/tile_qos.c)
 target_include_directories(lume_tile_qos PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_options(lume_tile_qos PRIVATE ${LUME_RTC_WARNINGS})
 
+# LAU1 network AU receiver: bring-up transport before MiniRTC (portable POSIX sockets).
+add_library(lume_au_receiver STATIC src/au_receiver.c)
+target_include_directories(lume_au_receiver
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(lume_au_receiver PUBLIC Threads::Threads)
+target_compile_options(lume_au_receiver PRIVATE ${LUME_RTC_WARNINGS})
+
+# Bring-up sender for it: streams an Annex-B file, honours key-frame requests.
+add_executable(lume-au-send tools/lume_au_send.c)
+target_link_libraries(lume-au-send PRIVATE lume_au_receiver lume_annexb)
+target_compile_options(lume-au-send PRIVATE ${LUME_RTC_WARNINGS})
+
 # Android box path (ADR-001 rev 4): in-process decode ingress with the
 # AMediaCodec -> AImageReader -> AHardwareBuffer backend. Public NDK only, API 28+.
 if(ANDROID)
+    # Everything below ends up in liblume_rtc.so.
+    set_target_properties(lume_frame_ingress lume_annexb lume_tile_qos lume_au_receiver
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(lume_decode_ingress STATIC src/decode_ingress.c src/backend_mediacodec.c)
+    set_target_properties(lume_decode_ingress PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(lume_decode_ingress
         PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -48,6 +65,16 @@ if(ANDROID)
         PUBLIC lume_frame_ingress lume_tile_qos Threads::Threads
         PRIVATE lume_annexb mediandk nativewindow)
     target_compile_options(lume_decode_ingress PRIVATE ${LUME_RTC_WARNINGS})
+
+    # liblume_rtc.so: tile C ABI (lume_rtc_android.h) + JNI (org.lumeworkspace.rtc.LumeRtc).
+    # Exports only lume_rtc_tile_* and the JNI entry points (android/liblume_rtc.map).
+    add_library(lume_rtc_android SHARED src/rtc_android.c src/lume_rtc_jni.c)
+    set_target_properties(lume_rtc_android PROPERTIES OUTPUT_NAME lume_rtc)
+    target_link_libraries(lume_rtc_android PRIVATE lume_decode_ingress lume_au_receiver)
+    target_link_options(lume_rtc_android PRIVATE -Wl,--no-undefined
+        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
+    set_property(TARGET lume_rtc_android APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
+    target_compile_options(lume_rtc_android PRIVATE ${LUME_RTC_WARNINGS})
 endif()
 
 set(LUME_RTC_LINUX OFF)
@@ -118,6 +145,21 @@ if(LUME_RTC_BUILD_TESTS)
         target_compile_options(test_mediacodec_ingress PRIVATE ${LUME_RTC_WARNINGS})
         add_test(NAME mediacodec_ingress COMMAND test_mediacodec_ingress)
         set_tests_properties(mediacodec_ingress PROPERTIES TIMEOUT 60)
+
+        # LAU1 receiver over real loopback sockets, alone and feeding the tile
+        # (lume_rtc_android.h -> ingress -> backend) on the fake NDK.
+        add_executable(test_au_receiver tests/test_au_receiver.c src/rtc_android.c src/decode_ingress.c
+                       src/backend_mediacodec.c tests/fake_ndk/fake_ndk.c)
+        target_include_directories(test_au_receiver BEFORE PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(test_au_receiver PRIVATE LUME_HAVE_MEDIACODEC=1)
+        target_link_libraries(test_au_receiver PRIVATE lume_au_receiver lume_frame_ingress lume_tile_qos lume_annexb
+                              Threads::Threads)
+        target_compile_options(test_au_receiver PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME au_receiver COMMAND test_au_receiver)
+        set_tests_properties(au_receiver PROPERTIES TIMEOUT 60)
     endif()
 
     if(LUME_RTC_LINUX)

@@ -583,6 +583,64 @@ static void test_resume_needs_accepted_frame(void) {
     rig_close(&r, "resume needs accepted frame");
 }
 
+static FakeNdkStats fake_stats(void) {
+    FakeNdkStats f;
+    fake_ndk_get_stats(&f);
+    return f;
+}
+
+/* PR #8 P2: the pool is saturated (the renderer holds all 3 frames) and the
+ * renderer releases one on its own thread. Its image goes back to the reader
+ * and the output thread takes the next ones at once: the backend slot must
+ * already be free, or the second frame fails with a spurious decode error. */
+static void test_saturated_release(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    LumeFrameDescriptor d;
+    LumeFrameToken held[3];
+    for (int i = 0; i < 3; ++i) {
+        CHECK(rig_push(&r, i == 0) == 0);
+        CHECK(rig_take(&r, &d, &held[i], 500000));
+    }
+    CHECK(rig_push(&r, false) == 0); /* saturated: the pool refuses it */
+    for (int i = 0; i < 500 && (rig_stats(&r).dropped_full == 0 || fake_stats().images_live != 3); ++i) {
+        sleep_us(1000);
+    }
+    CHECK(rig_stats(&r).dropped_full == 1 && fake_stats().images_live == 3);
+
+    fake_ndk_set_image_delete_delay_us(200000);
+    Releaser x = {r.pool, held[0]};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, releaser_main, &x) == 0);
+    for (int i = 0; i < 500 && fake_stats().images_live != 2; ++i) {
+        sleep_us(1000); /* until held[0]'s image is back in the reader */
+    }
+    CHECK(fake_stats().images_live == 2);
+    uint64_t last = r.s.seq + 1;
+    CHECK(rig_push(&r, false) == 0); /* takes the 4th backend slot */
+    CHECK(rig_push(&r, false) == 0); /* needs held[0]'s slot, released concurrently */
+    for (int i = 0; i < 500 && rig_stats(&r).frames_submitted < 5; ++i) {
+        sleep_us(1000);
+    }
+    pthread_join(th, NULL);
+    fake_ndk_set_image_delete_delay_us(0);
+
+    LumeDecodeIngressStats st = rig_stats(&r);
+    CHECK(st.frames_submitted == 5);
+    CHECK(st.qos.decode_errors == 0);
+    CHECK(requests(&r.s, LUME_QOS_IDR_DECODE_ERROR) == 0);
+    LumeFrameToken tok;
+    bool got = rig_take(&r, &d, &tok, 500000);
+    CHECK(got && d.frame_seq == last);
+    if (got) {
+        lume_frame_pool_release(r.pool, tok);
+    }
+    lume_frame_pool_release(r.pool, held[1]);
+    lume_frame_pool_release(r.pool, held[2]);
+    rig_close(&r, "saturated release");
+}
+
 /* P1-3: a codec stuck in error must not spin the output thread. */
 static void test_error_backoff(void) {
     fake_ndk_reset();
@@ -660,6 +718,7 @@ int main(void) {
     test_destroy_waits_for_release();
     test_rapid_toggle_no_stale_frame();
     test_resume_needs_accepted_frame();
+    test_saturated_release();
     test_error_backoff();
     test_opaque_stride_zero();
     test_upward_resize();

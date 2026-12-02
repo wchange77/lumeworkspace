@@ -78,10 +78,29 @@ Focused regression tests in the same binary (PR #8 review):
 - **Codec stuck in error:** 32–39 `dequeueOutputBuffer` calls in 200 ms with the back-off (3,735 without it, in an ASan build), and at most 4 IDR requests.
 - **Opaque buffers:** frames that report stride 0 flow with stride = width.
 - **Size change:** 720p → 1080p switches without a codec error.
+- **Saturated release (PR #8 P2):** the renderer holds all 3 frames and releases one on its own thread while the decoder keeps producing. 0 decode errors and 0 IDR requests. With the old release order there is 1 spurious decode error, 1 IDR request and a lost frame.
+
+### Bring-up receiver (`test_au_receiver`, plus a manual run)
+
+`test_au_receiver` uses real loopback sockets on macOS and Linux, under ASan/UBSan and under TSan:
+- **UDP reassembly:** reordered fragments, a duplicate fragment, a lost fragment, and an AU that arrives after a newer one.
+- **Rejections:** an oversize datagram, an oversize AU, malformed packets, and packets for another tile or codec.
+- **TCP:** message framing; a connection is closed on an oversize or malformed header.
+- **Sender restart:** a new `stream_id` continues after a deliberate gap.
+- **Key-frame requests:** each one reaches the sender, including the one made before any sender connected.
+- **Full path:** UDP → `LumeRtcTile` → ingress → fake MediaCodec delivers 20 AUs and 12 frames, with 0 corrupt frames and 0 decode work while hidden. The start, gap and resume key-frame requests all reach the sender.
+
+Manual run on macOS loopback: `tools/gen-test-streams.sh` 1080p60 output sent through `lume-au-send` → receiver.
+
+| Stream | Transport | AUs received / sent | Packets | Incomplete / late / rejected | Key-frame request |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| H.264, ≈8.6 Mbps | UDP | 180 / 180 (×3 runs) | 2788 | 0 / 0 / 0 | sent once; the sender jumped to the next IRAP |
+| H.265, ≈19 Mbps | UDP | 240 / 240 | 8186 | 0 / 0 / 0 | same |
+| H.264 / H.265 | TCP | 240 / 240 each | 240 | 0 / 0 / 0 | same |
 
 ## RK3566 results
 
-**Pending.** The box runs Android ARM64. Measuring the Android path on it needs adb access and an on-device runner for `lume_decode_ingress`, the next step after this phase. The procedure below applies to RK356x boards that run Linux with MPP:
+**Pending.** The box runs Android ARM64. Measuring the Android path on it needs adb access and an app (or test runner) that loads `liblume_rtc.so`, fed by `lume-au-send` ([android/README.md](android/README.md)). The procedure below applies to RK356x boards that run Linux with MPP:
 
 ```sh
 tools/gen-test-streams.sh streams 30

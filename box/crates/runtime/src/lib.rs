@@ -120,6 +120,7 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
 
     /// Registers one Contract 1 pool per tile. Removing or replacing a source
     /// drains checked-out tokens before the old pool can be destroyed.
+    /// A failed drain leaves the old source unregistered and skips replacement.
     ///
     /// # Safety
     /// Keep the pool and callbacks valid until removal or runtime destruction.
@@ -139,12 +140,10 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
         if source.is_some() && !replacing && self.sources.len() == MAX_TILES {
             return Err(RuntimeError::FrameSource);
         }
-        if replacing {
+        if self.sources.remove(&tile_id).is_some() {
             let failures = self.token_counts.failed.get();
             self.renderer.quiesce();
-            if self.token_counts.failed.get() != failures {
-                return Err(RuntimeError::FrameSource);
-            }
+            let release_failed = self.token_counts.failed.get() != failures;
             if let Some(tile) = self
                 .scene()
                 .tiles()
@@ -163,7 +162,9 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
                     .upsert_tile(tile)
                     .map_err(RuntimeError::Scene)?;
             }
-            self.sources.remove(&tile_id);
+            if release_failed {
+                return Err(RuntimeError::FrameSource);
+            }
         }
         if let Some(source) = source {
             self.sources.insert(tile_id, source);

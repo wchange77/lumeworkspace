@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "native-vulkan", not(target_os = "android")))]
+#![cfg(all(unix, not(target_os = "android")))]
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -30,8 +31,10 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("box-{}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("box-{}-{serial}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("profile.json"), PROFILE).unwrap();
         Self(dir)
@@ -118,6 +121,8 @@ struct Ledger {
     images: BTreeSet<u64>,
     reads: BTreeMap<u64, Vec<u64>>,
     ready: bool,
+    fail_import: bool,
+    fail_submit: bool,
     idle_count: u32,
     last_tiles: Vec<u32>,
 }
@@ -126,6 +131,24 @@ struct Pool {
     id: u32,
     calls: Cell<u64>,
     ledger: Rc<RefCell<Ledger>>,
+}
+
+impl Pool {
+    fn new(id: u32, ledger: &Rc<RefCell<Ledger>>) -> Self {
+        Self {
+            id,
+            calls: Cell::new(0),
+            ledger: Rc::clone(ledger),
+        }
+    }
+
+    fn source(&self) -> LumeBoxFrameSource {
+        LumeBoxFrameSource {
+            pool: ptr::from_ref(self).cast_mut().cast(),
+            consume_latest: Some(consume),
+            release_frame: Some(release),
+        }
+    }
 }
 
 fn token(tile: u32, seq: u64) -> LumeFrameToken {
@@ -202,6 +225,9 @@ unsafe extern "C" fn import_image(
         return -1;
     }
     let mut ledger = unsafe { ledger(ctx) }.borrow_mut();
+    if ledger.fail_import {
+        return -1;
+    }
     ledger.next_id += 1;
     let id = ledger.next_id;
     ledger.images.insert(id);
@@ -226,11 +252,13 @@ unsafe extern "C" fn submit(ctx: *mut c_void, draw: *const LumeBoxDraw, out: *mu
     let mut ledger = unsafe { ledger(ctx) }.borrow_mut();
     let mut reads = Vec::new();
     for tile in tiles {
-        if tile.vertex_count != 34
-            || tile.index_count != 96
-            || tile.frame.is_null()
-            || !ledger.images.contains(&tile.image)
-        {
+        if tile.vertex_count != 34 || tile.index_count != 96 {
+            return -1;
+        }
+        if tile.frame.is_null() && tile.image == 0 {
+            continue;
+        }
+        if tile.frame.is_null() || !ledger.images.contains(&tile.image) {
             return -1;
         }
         let desc = unsafe { &*tile.frame };
@@ -247,6 +275,9 @@ unsafe extern "C" fn submit(ctx: *mut c_void, draw: *const LumeBoxDraw, out: *mu
     ledger.next_id += 1;
     let fence = ledger.next_id;
     ledger.reads.insert(fence, reads);
+    if ledger.fail_submit {
+        return -1;
+    }
     unsafe { out.write(fence) };
     0
 }
@@ -269,6 +300,20 @@ unsafe extern "C" fn wait_idle(ctx: *mut c_void) {
     ledger.reads.clear();
 }
 
+fn gpu_table(ledger: &Rc<RefCell<Ledger>>) -> LumeBoxGpu {
+    LumeBoxGpu {
+        context: Rc::as_ptr(ledger).cast_mut().cast(),
+        allocation_id: None,
+        import_image: Some(import_image),
+        destroy_image: Some(destroy_image),
+        submit: Some(submit),
+        fence_status: Some(fence_status),
+        destroy_fence: Some(destroy_fence),
+        wait_idle: Some(wait_idle),
+        set_window: None,
+    }
+}
+
 fn bytes(value: &[u8]) -> LumeBoxBytes {
     LumeBoxBytes {
         data: value.as_ptr(),
@@ -284,8 +329,8 @@ impl Drop for RuntimeId {
     }
 }
 
-fn create(profile: &Path, socket: Option<&Path>, gpu: &LumeBoxGpu) -> RuntimeId {
-    let config = LumeBoxConfig {
+fn config(profile: &Path, socket: Option<&Path>) -> LumeBoxConfig {
+    LumeBoxConfig {
         abi_version: LUME_BOX_ABI_VERSION,
         imu_rate_hz: 500,
         profile_path: bytes(profile.as_os_str().as_encoded_bytes()),
@@ -293,7 +338,11 @@ fn create(profile: &Path, socket: Option<&Path>, gpu: &LumeBoxGpu) -> RuntimeId 
         hub_device_id: bytes(b"box-test"),
         sign_context: ptr::null_mut(),
         sign: Some(mock_sign),
-    };
+    }
+}
+
+fn create(profile: &Path, socket: Option<&Path>, gpu: &LumeBoxGpu) -> RuntimeId {
+    let config = config(profile, socket);
     let mut handle = 0;
     assert_eq!(
         unsafe { lume_box_create(&config, gpu, &mut handle) },
@@ -344,10 +393,11 @@ impl Replay {
     }
 
     fn frame(&self) {
-        assert_eq!(
-            lume_box_step(self.handle, self.ts + 1_000_000, self.ts + 4_000_000),
-            LUME_BOX_OK
-        );
+        assert_eq!(self.step(), LUME_BOX_OK);
+    }
+
+    fn step(&self) -> i32 {
+        lume_box_step(self.handle, self.ts + 1_000_000, self.ts + 4_000_000)
     }
 
     fn control_only(&self) {
@@ -359,11 +409,15 @@ impl Replay {
 
     fn expect_commands(&self, socket: &mut BufReader<UnixStream>, expected: &[String]) {
         for line in expected {
-            self.control_only();
-            assert_eq!(read_line(socket), *line);
-            socket.get_mut().write_all(ACK).unwrap();
+            self.expect_command(socket, line, ACK);
         }
         self.control_only();
+    }
+
+    fn expect_command(&self, socket: &mut BufReader<UnixStream>, line: &str, ack: &[u8]) {
+        self.control_only();
+        assert_eq!(read_line(socket), line);
+        socket.get_mut().write_all(ack).unwrap();
     }
 }
 
@@ -380,33 +434,13 @@ fn unix_hub_and_four_ahardwarebuffer_sources_retire_through_the_c_abi() {
         (watch, authenticate(&listener))
     });
     let ledger = Rc::new(RefCell::new(Ledger::default()));
-    let gpu = LumeBoxGpu {
-        context: Rc::as_ptr(&ledger).cast_mut().cast(),
-        allocation_id: None,
-        import_image: Some(import_image),
-        destroy_image: Some(destroy_image),
-        submit: Some(submit),
-        fence_status: Some(fence_status),
-        destroy_fence: Some(destroy_fence),
-        wait_idle: Some(wait_idle),
-        set_window: None,
-    };
-    let pools: Vec<_> = (1..=4)
-        .map(|id| Pool {
-            id,
-            calls: Cell::new(0),
-            ledger: Rc::clone(&ledger),
-        })
-        .collect();
+    let gpu = gpu_table(&ledger);
+    let pools: Vec<_> = (1..=4).map(|id| Pool::new(id, &ledger)).collect();
     let runtime = create(&profile, Some(&socket_path), &gpu);
     let handle = runtime.0;
     let (mut watch, mut command) = mock.join().unwrap();
     for pool in &pools {
-        let source = LumeBoxFrameSource {
-            pool: ptr::from_ref(pool).cast_mut().cast(),
-            consume_latest: Some(consume),
-            release_frame: Some(release),
-        };
+        let source = pool.source();
         assert_eq!(
             unsafe { lume_box_set_frame_source(handle, pool.id, &source) },
             LUME_BOX_OK
@@ -423,11 +457,19 @@ fn unix_hub_and_four_ahardwarebuffer_sources_retire_through_the_c_abi() {
     };
     replay.turn(0.0);
     replay.frame();
+    replay.expect_command(
+        &mut command,
+        &qos(1, "hidden", 0, 0, 0),
+        b"{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"source_unavailable\"}\n",
+    );
+    replay.expect_command(
+        &mut command,
+        &qos(2, "peripheral", 15, 1280, 2000),
+        b"{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"tile_offline\"}\n",
+    );
     replay.expect_commands(
         &mut command,
         &[
-            qos(1, "hidden", 0, 0, 0),
-            qos(2, "peripheral", 15, 1280, 2000),
             qos(3, "peripheral", 15, 1280, 2000),
             qos(4, "hidden", 0, 0, 0),
         ],
@@ -441,6 +483,7 @@ fn unix_hub_and_four_ahardwarebuffer_sources_retire_through_the_c_abi() {
         [0, 1, 1, 0]
     );
     assert_eq!(stats(handle).active_tiles, 2);
+    assert_eq!(ledger.borrow().idle_count, 0);
     assert_eq!(stats(handle).released_tokens, 0);
     assert_eq!(stats(handle).late_latch_delta_ns, 1_000_000);
     assert_eq!(stats(handle).sensor_to_scanout_ns, 12_333_333);
@@ -557,4 +600,138 @@ fn unix_hub_and_four_ahardwarebuffer_sources_retire_through_the_c_abi() {
         pools.iter().map(|pool| pool.calls.get()).sum::<u64>()
     );
     assert_eq!(ledger.idle_count, 3);
+}
+
+unsafe extern "C" fn release_with_error(pool: *mut LumeFramePool, token: LumeFrameToken) -> i32 {
+    unsafe { release(pool, token) };
+    -5
+}
+
+#[test]
+fn unregister_removes_old_pool_even_if_returning_a_token_fails() {
+    let fixture = Fixture::new();
+    let ledger = Rc::new(RefCell::new(Ledger::default()));
+    let old = Pool::new(1, &ledger);
+    old.calls.set(20);
+    let replacement = Pool::new(1, &ledger);
+    let runtime = create(&fixture.0.join("profile.json"), None, &gpu_table(&ledger));
+    let handle = runtime.0;
+    assert_eq!(
+        lume_box_set_local_tile(handle, 1, 1600, 900, 1),
+        LUME_BOX_OK
+    );
+    let mut source = old.source();
+    source.release_frame = Some(release_with_error);
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(handle, 1, &source) },
+        LUME_BOX_OK
+    );
+    let mut replay = Replay {
+        handle,
+        ts: 0,
+        yaw: 0.0,
+    };
+    replay.sample(0.0);
+    replay.frame();
+
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(handle, 1, ptr::null()) },
+        LUME_BOX_FRAME_SOURCE_ERROR
+    );
+    assert_eq!(stats(handle).release_errors, 1);
+    assert_eq!(ledger.borrow().producer_callbacks, [token(1, 21)].into());
+    replay.sample(0.0);
+    replay.frame();
+    assert_eq!(old.calls.get(), 21);
+    assert!(ledger.borrow().retained.is_empty());
+
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(handle, 1, &replacement.source()) },
+        LUME_BOX_OK
+    );
+    replay.sample(0.0);
+    replay.frame();
+    assert_eq!(ledger.borrow().retained, [token(1, 1)].into());
+}
+
+#[test]
+fn import_and_submit_failures_each_return_the_checked_out_token() {
+    let fixture = Fixture::new();
+    let ledger = Rc::new(RefCell::new(Ledger::default()));
+    let pool = Pool::new(1, &ledger);
+    let runtime = create(&fixture.0.join("profile.json"), None, &gpu_table(&ledger));
+    let handle = runtime.0;
+    assert_eq!(
+        lume_box_set_local_tile(handle, 1, 1600, 900, 1),
+        LUME_BOX_OK
+    );
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(handle, 1, &pool.source()) },
+        LUME_BOX_OK
+    );
+    let mut replay = Replay {
+        handle,
+        ts: 0,
+        yaw: 0.0,
+    };
+    for (fail_import, fail_submit) in [(true, false), (false, true)] {
+        {
+            let mut ledger = ledger.borrow_mut();
+            ledger.fail_import = fail_import;
+            ledger.fail_submit = fail_submit;
+        }
+        replay.sample(0.0);
+        assert_eq!(replay.step(), LUME_BOX_RENDER_ERROR);
+        let ledger = ledger.borrow();
+        assert!(ledger.retained.is_empty() && ledger.images.is_empty() && ledger.reads.is_empty());
+        assert_eq!(ledger.producer_callbacks.len() as u64, pool.calls.get());
+        assert_eq!(stats(handle).released_tokens, pool.calls.get());
+        assert_eq!(stats(handle).release_errors, 0);
+    }
+    assert_eq!(pool.calls.get(), 2);
+}
+
+#[test]
+fn create_rejects_null_arguments_bad_version_and_invalid_text() {
+    let fixture = Fixture::new();
+    let profile = fixture.0.join("profile.json");
+    let socket = fixture.0.join("hub.sock");
+    let ledger = Rc::new(RefCell::new(Ledger::default()));
+    let gpu = gpu_table(&ledger);
+    let config = config(&profile, Some(&socket));
+    assert_eq!(
+        unsafe { lume_box_create(&config, &gpu, ptr::null_mut()) },
+        LUME_BOX_INVALID_ARGUMENT
+    );
+    let mut handle = u64::MAX;
+    assert_eq!(
+        unsafe { lume_box_create(ptr::null(), &gpu, &mut handle) },
+        LUME_BOX_INVALID_ARGUMENT
+    );
+    assert_eq!(handle, 0);
+    for bad_config in [
+        LumeBoxConfig {
+            abi_version: 0,
+            ..config
+        },
+        LumeBoxConfig {
+            profile_path: bytes(b"\xff"),
+            ..config
+        },
+        LumeBoxConfig {
+            hub_device_id: bytes(b"\xff"),
+            ..config
+        },
+        LumeBoxConfig {
+            hub_device_id: bytes(b"bad\nid"),
+            ..config
+        },
+    ] {
+        handle = u64::MAX;
+        assert_eq!(
+            unsafe { lume_box_create(&bad_config, &gpu, &mut handle) },
+            LUME_BOX_INVALID_ARGUMENT
+        );
+        assert_eq!(handle, 0);
+    }
 }

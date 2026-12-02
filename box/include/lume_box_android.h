@@ -24,7 +24,8 @@ enum {
     LUME_BOX_POSE_ERROR = -5,
     LUME_BOX_RENDER_ERROR = -6,
     LUME_BOX_FRAME_SOURCE_ERROR = -7,
-    LUME_BOX_UNSUPPORTED = -8
+    LUME_BOX_UNSUPPORTED = -8,
+    LUME_BOX_PANIC = -9          /* The runtime caught an unwinding Rust panic. */
 };
 
 typedef struct LumeBoxBytes {
@@ -120,13 +121,19 @@ typedef struct LumeBoxGpu {
     int32_t (*set_window)(void*, ANativeWindow*);   /* Required for Android native Vulkan. */
 } LumeBoxGpu;
 
-/* Call on the creating render thread. Callbacks must return without re-entering
- * the runtime. Use a copied numeric handle and copied samples in JNI.
+/* Call on the creating render thread. Callbacks must return normally without
+ * re-entering the runtime. After LUME_BOX_PANIC on a live handle, destroy it.
+ * Use a copied numeric handle and copied samples in JNI.
  */
 int32_t lume_box_create(const LumeBoxConfig*, const LumeBoxGpu*, LumeBoxHandle* out);
+/* Consumes the handle even if detaching the window or returning a token fails. */
 int32_t lume_box_destroy(LumeBoxHandle);
 int32_t lume_box_push_imu(LumeBoxHandle, LumeBoxImuSample);
-/* A null source unregisters it. Keep a registered pool alive through destroy. */
+/* A null source unregisters it. Keep a pool alive until it is unregistered
+ * or the runtime is destroyed. A token return failure during unregister or
+ * replacement still removes the old source and leaves the replacement
+ * unregistered. Invalid arguments leave an existing source registered.
+ */
 int32_t lume_box_set_frame_source(LumeBoxHandle, uint32_t tile_id, const LumeBoxFrameSource*);
 int32_t lume_box_set_local_tile(LumeBoxHandle, uint32_t tile_id, uint32_t width,
                                 uint32_t height, uint32_t online);

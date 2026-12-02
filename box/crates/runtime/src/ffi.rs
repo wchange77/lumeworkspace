@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,6 +29,7 @@ pub const LUME_BOX_POSE_ERROR: i32 = -5;
 pub const LUME_BOX_RENDER_ERROR: i32 = -6;
 pub const LUME_BOX_FRAME_SOURCE_ERROR: i32 = -7;
 pub const LUME_BOX_UNSUPPORTED: i32 = -8;
+pub const LUME_BOX_PANIC: i32 = -9;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -66,17 +68,30 @@ thread_local! {
     static RUNTIMES: RefCell<BTreeMap<LumeBoxHandle, Runtime>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+fn ffi_status(operation: impl FnOnce() -> i32) -> i32 {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(status) => status,
+        Err(payload) => {
+            // Dropping an arbitrary panic payload can itself panic.
+            std::mem::forget(payload);
+            LUME_BOX_PANIC
+        }
+    }
+}
+
 fn with_runtime(handle: LumeBoxHandle, operation: impl FnOnce(&mut Runtime) -> i32) -> i32 {
-    RUNTIMES
-        .try_with(|cell| {
-            let Ok(mut runtimes) = cell.try_borrow_mut() else {
-                return LUME_BOX_BUSY;
-            };
-            runtimes
-                .get_mut(&handle)
-                .map_or(LUME_BOX_INVALID_HANDLE, operation)
-        })
-        .unwrap_or(LUME_BOX_INVALID_HANDLE)
+    ffi_status(|| {
+        RUNTIMES
+            .try_with(|cell| {
+                let Ok(mut runtimes) = cell.try_borrow_mut() else {
+                    return LUME_BOX_BUSY;
+                };
+                runtimes
+                    .get_mut(&handle)
+                    .map_or(LUME_BOX_INVALID_HANDLE, operation)
+            })
+            .unwrap_or(LUME_BOX_INVALID_HANDLE)
+    })
 }
 
 fn error_status(error: RuntimeError<()>) -> i32 {
@@ -149,7 +164,10 @@ unsafe fn create(config: LumeBoxConfig, gpu: LumeBoxGpu) -> Result<LumeBoxHandle
                 }
                 Ok(signature)
             })
-            .map_err(|_| LUME_BOX_HUB_ERROR)?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => LUME_BOX_INVALID_ARGUMENT,
+                _ => LUME_BOX_HUB_ERROR,
+            })?;
             runtime.attach_hub(hub);
         }
     }
@@ -178,47 +196,46 @@ pub unsafe extern "C" fn lume_box_create(
     gpu: *const LumeBoxGpu,
     out: *mut LumeBoxHandle,
 ) -> i32 {
-    if out.is_null() || !out.is_aligned() {
-        return LUME_BOX_INVALID_ARGUMENT;
-    }
-    unsafe { out.write(0) };
-    if config.is_null() || !config.is_aligned() || gpu.is_null() || !gpu.is_aligned() {
-        return LUME_BOX_INVALID_ARGUMENT;
-    }
-    match unsafe { create(config.read(), gpu.read()) } {
-        Ok(handle) => {
-            unsafe { out.write(handle) };
-            LUME_BOX_OK
+    ffi_status(|| {
+        if out.is_null() || !out.is_aligned() {
+            return LUME_BOX_INVALID_ARGUMENT;
         }
-        Err(status) => status,
-    }
+        unsafe { out.write(0) };
+        if config.is_null() || !config.is_aligned() || gpu.is_null() || !gpu.is_aligned() {
+            return LUME_BOX_INVALID_ARGUMENT;
+        }
+        match unsafe { create(config.read(), gpu.read()) } {
+            Ok(handle) => {
+                unsafe { out.write(handle) };
+                LUME_BOX_OK
+            }
+            Err(status) => status,
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn lume_box_destroy(handle: LumeBoxHandle) -> i32 {
-    RUNTIMES
-        .try_with(|cell| {
-            let Ok(mut runtimes) = cell.try_borrow_mut() else {
-                return LUME_BOX_BUSY;
-            };
-            let Some(runtime) = runtimes.get_mut(&handle) else {
-                return LUME_BOX_INVALID_HANDLE;
-            };
-            let previous_errors = runtime.stats().release_errors;
-            let _backend = runtime.quiesce();
-            #[cfg(all(feature = "native-vulkan", target_os = "android"))]
-            if _backend.detach_window().is_err() {
-                return LUME_BOX_RENDER_ERROR;
-            }
-            let failed = runtime.stats().release_errors != previous_errors;
-            runtimes.remove(&handle);
-            if failed {
-                LUME_BOX_FRAME_SOURCE_ERROR
-            } else {
-                LUME_BOX_OK
-            }
-        })
-        .unwrap_or(LUME_BOX_INVALID_HANDLE)
+    ffi_status(|| {
+        RUNTIMES
+            .try_with(|cell| {
+                let Ok(mut runtimes) = cell.try_borrow_mut() else {
+                    return LUME_BOX_BUSY;
+                };
+                let Some(mut runtime) = runtimes.remove(&handle) else {
+                    return LUME_BOX_INVALID_HANDLE;
+                };
+                let previous_errors = runtime.stats().release_errors;
+                if runtime.quiesce().finish_window().is_err() {
+                    LUME_BOX_RENDER_ERROR
+                } else if runtime.stats().release_errors != previous_errors {
+                    LUME_BOX_FRAME_SOURCE_ERROR
+                } else {
+                    LUME_BOX_OK
+                }
+            })
+            .unwrap_or(LUME_BOX_INVALID_HANDLE)
+    })
 }
 
 #[no_mangle]
@@ -368,14 +385,16 @@ pub unsafe extern "C" fn lume_box_get_stats(handle: LumeBoxHandle, out: *mut Lum
     })
 }
 
-#[cfg(all(test, target_pointer_width = "64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use lume_render::vulkan::{EyeView, Vertex};
-    use std::mem::{align_of, offset_of, size_of};
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn shell_abi_layout_matches_the_header() {
+        use lume_render::vulkan::{EyeView, Vertex};
+        use std::mem::{align_of, offset_of, size_of};
+
         macro_rules! layout {
             ($ty:ty, $size:literal, $align:literal, $($field:ident: $offset:literal),+) => {
                 assert_eq!(size_of::<$ty>(), $size);
@@ -400,5 +419,102 @@ mod tests {
         layout!(LumeBoxGpu, 72, 8, context: 0, allocation_id: 8, import_image: 16,
             destroy_image: 24, submit: 32, fence_status: 40, destroy_fence: 48,
             wait_idle: 56, set_window: 64);
+    }
+
+    #[test]
+    fn panic_is_returned_as_an_abi_status() {
+        assert_eq!(ffi_status(|| panic!("synthetic panic")), LUME_BOX_PANIC);
+    }
+
+    #[test]
+    fn failed_window_detach_consumes_handle_and_releases_window_once() {
+        use lume_glasses::{DisplayProfile, StereoLayout};
+        use lume_render::LumeFrameDescriptor;
+        use std::cell::Cell;
+        use std::ptr;
+
+        #[derive(Default)]
+        struct State {
+            handle: Cell<LumeBoxHandle>,
+            reentry: Cell<i32>,
+            events: RefCell<Vec<&'static str>>,
+        }
+
+        unsafe extern "C" fn import(
+            _: *mut c_void,
+            _: *const LumeFrameDescriptor,
+            _: u32,
+            _: *mut u64,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn submit(_: *mut c_void, _: *const LumeBoxDraw, _: *mut u64) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn release_resource(_: *mut c_void, _: u64) {}
+        unsafe extern "C" fn fence_status(_: *mut c_void, _: u64) -> i32 {
+            0
+        }
+
+        unsafe extern "C" fn idle(ctx: *mut c_void) {
+            let state = unsafe { &*ctx.cast::<State>() };
+            state.events.borrow_mut().push("idle");
+            state.reentry.set(lume_box_step(state.handle.get(), 0, 0));
+        }
+        unsafe extern "C" fn fail_detach(ctx: *mut c_void, window: *mut c_void) -> i32 {
+            let state = unsafe { &*ctx.cast::<State>() };
+            state
+                .events
+                .borrow_mut()
+                .push(if window.is_null() { "detach" } else { "attach" });
+            -1
+        }
+        unsafe extern "C" fn release_window(window: *mut c_void) {
+            let state = unsafe { &*window.cast::<State>() };
+            state.events.borrow_mut().push("release");
+        }
+
+        let state = State::default();
+        let context = ptr::from_ref(&state).cast_mut().cast();
+        let mut backend = CBackend::new(LumeBoxGpu {
+            context,
+            allocation_id: None,
+            import_image: Some(import),
+            destroy_image: Some(release_resource),
+            submit: Some(submit),
+            fence_status: Some(fence_status),
+            destroy_fence: Some(release_resource),
+            wait_idle: Some(idle),
+            set_window: Some(fail_detach),
+        })
+        .unwrap();
+        unsafe { backend.set_test_window(context, release_window) };
+        let profile = GlassesProfile {
+            display: DisplayProfile {
+                panel_width: 800,
+                panel_height: 480,
+                refresh_hz: 60.0,
+                horizontal_fov_deg: 28.0,
+                vertical_fov_deg: 40.0,
+                stereo_layout: StereoLayout::Mono,
+            },
+            eye_offsets_m: [[0.0; 3]; 2],
+        };
+        let runtime = Runtime::new(profile, HeadTracker::new(500).unwrap(), backend).unwrap();
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        state.handle.set(handle);
+        let previous = RUNTIMES.with(|cell| cell.borrow_mut().insert(handle, runtime));
+        assert!(previous.is_none());
+
+        let status = lume_box_destroy(handle);
+        let stale_status = lume_box_step(handle, 0, 0);
+        let repeated_status = lume_box_destroy(handle);
+        // Keep even a broken implementation's callback context alive through drop.
+        RUNTIMES.with(|cell| drop(cell.borrow_mut().remove(&handle)));
+        assert_eq!(status, LUME_BOX_RENDER_ERROR);
+        assert_eq!(stale_status, LUME_BOX_INVALID_HANDLE);
+        assert_eq!(repeated_status, LUME_BOX_INVALID_HANDLE);
+        assert_eq!(state.reentry.get(), LUME_BOX_BUSY);
+        assert_eq!(*state.events.borrow(), ["idle", "detach", "release"]);
     }
 }

@@ -23,6 +23,8 @@ lumehub devices --json
 
 `status` reports registered tiles, focus, QoS, actual Hub-side network endpoints and interface names when identifiable, and configured HID bindings with their link state. Offline tiles have no active path; local tiles use IPC rather than a network path. It does not guess which NIC a remote peer selected.
 
+Opted-in mobile sources also report their live viewport and supported software touch in `status --json`; `devices` distinguishes an attached source from a trusted but offline device. See [mobile source framing](./SOURCE_PROTOCOL.md#mobile-viewport-and-touch-opt-in). iOS input still requires a physical HID binding.
+
 ## Local TileControlBus
 
 Examples here use NDJSON and `"v":1`; the three frozen messages are unchanged. `lumehub identity -key KEY_FILE` creates an adapter identity and prints only its base64 public key. The owner provisions a local renderer or bridge with `lumehub admin -id DEVICE_ID -label LABEL -public-key PUBLIC_KEY trust-local`. Remote pairing credentials do not grant this permission.
@@ -75,7 +77,7 @@ bash ../tools/audit-public.sh
 
 The failover integration test drops all traffic on an existing path and new dials to it, then measures until the same focused tile applies input on the next path. This is a simulated network fault, not a physical cable test.
 
-On Linux the HID tests also use a temporary pseudo-terminal for binary serial I/O and a local TCP dongle fixture. With a C11 compiler (`cc`) available, Go tests compile the repository's `hw/esp-hid` reference and compare emitted wire bytes.
+On Linux the HID tests also use a temporary pseudo-terminal for binary serial I/O and a local TCP dongle fixture. With a C11 compiler (`cc`) available, Go tests compile the repository's `hw/esp-hid` and `mobile/bridge` references and compare emitted bytes. The paired mobile fixture covers rotation, focus-loss cancellation, and disconnect without replay; it does not run native screen capture or the phone OS.
 
 `TestMixedSourcesControlPlaneEndToEnd` runs the real Hub, its local NDJSON bus and paired source sessions, with a self-hosted WSS protocol fixture, four source adapters and a virtual HID endpoint. It measures recovery through the first applied input, not just a TCP handshake. This does not run the native desktop or mobile capture apps.
 

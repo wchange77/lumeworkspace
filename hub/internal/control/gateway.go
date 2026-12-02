@@ -177,6 +177,9 @@ func (g *Gateway) Revoke(id string) error {
 	if err := g.store.Revoke(id); err != nil {
 		return err
 	}
+	if dev, ok := g.store.Get(id); ok && dev.Kind == "android" {
+		g.bus.CloseMobileTouch(id)
+	}
 	g.mu.Lock()
 	for conn, owner := range g.live {
 		if owner == id {
@@ -196,6 +199,9 @@ func (g *Gateway) Revoke(id string) error {
 func (g *Gateway) Close() {
 	g.mu.Lock()
 	g.closed = true
+	g.mu.Unlock()
+	g.bus.CloseMobileTouch("")
+	g.mu.Lock()
 	for conn := range g.live {
 		conn.Close()
 	}

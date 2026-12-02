@@ -11,6 +11,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/mobile"
 )
 
 const (
@@ -26,6 +28,16 @@ type sourceLink struct {
 	reader  *bufio.Reader
 	writer  *bufio.Writer
 	allowed func() bool
+
+	// Mobile geometry and gesture state are serialized by Server.dispatchMu.
+	viewport     *mobile.Viewport
+	touch        *mobile.Machine
+	touchPending mobile.Event
+}
+
+type sourceAttach struct {
+	TileUpsert
+	Viewport *mobile.Viewport `json:"mobile_viewport,omitempty"`
 }
 
 type tileSize struct {
@@ -35,7 +47,8 @@ type tileSize struct {
 
 type sourceAck struct {
 	Ack
-	Size *tileSize `json:"size,omitempty"`
+	Size     *tileSize        `json:"size,omitempty"`
+	Viewport *mobile.Viewport `json:"mobile_viewport,omitempty"`
 }
 
 func (size tileSize) valid() bool { return size.Width > 0 && size.Height > 0 }
@@ -76,23 +89,33 @@ func (s *Server) ServeSource(conn net.Conn, rw *bufio.ReadWriter, id, kind strin
 
 func (s *Server) attachFrame(conn net.Conn, r *bufio.Reader, w *bufio.Writer, id, typ, kind string, line []byte, allowed func() bool) {
 	_ = conn.SetDeadline(time.Now().Add(commandTimeout))
-	var tile TileUpsert
-	if decodeStrict(line, &tile) != nil || tile.Type != typ {
+	var req sourceAttach
+	if decodeStrict(line, &req) != nil || req.Type != typ || req.V != ProtocolVersion || !req.Online {
 		_ = writeAck(w, errAck(ErrCodeInvalidPayload, "invalid source.attach"))
 		return
 	}
-	tile.Type = TypeTileUpsert
-	if tile.Validate() != nil || !tile.Online || (kind != "" && tile.Kind != TileKind(kind)) {
+	tile, err := PrepareSourceTile(req.TileUpsert, nil)
+	if err != nil || (kind != "" && tile.Kind != TileKind(kind)) {
 		_ = writeAck(w, errAck(ErrCodeInvalidPayload, "invalid source tile"))
 		return
 	}
-	link := &sourceLink{conn: conn, reader: r, writer: w, allowed: allowed}
+	if req.Viewport != nil && ((TileKind(kind) != TileKindAndroid && TileKind(kind) != TileKindIOS) || req.Viewport.Validate() != nil) {
+		_ = writeAck(w, errAck(ErrCodeInvalidPayload, "invalid mobile viewport or source kind"))
+		return
+	}
+	link := &sourceLink{conn: conn, reader: r, writer: w, allowed: allowed, viewport: req.Viewport}
 	if !s.attach(link, id, tile) {
 		return
 	}
 	ticker := time.NewTicker(heartbeatEvery)
 	defer ticker.Stop()
 	for range ticker.C {
+		if link.viewport != nil {
+			if !s.pingMobile(tile.TileID, link) {
+				return
+			}
+			continue
+		}
 		ack, err := link.exchange(Envelope{ProtocolVersion, TypeSourcePing})
 		if err == nil {
 			if ack.Size != nil {
@@ -114,6 +137,10 @@ func (s *Server) updateSourceSize(id uint32, link *sourceLink, size tileSize) {
 	if !size.valid() || s.sources[id] != link || !link.allowed() {
 		return
 	}
+	s.setTileSize(id, size)
+}
+
+func (s *Server) setTileSize(id uint32, size tileSize) {
 	s.stateMu.Lock()
 	ts := s.tiles[id]
 	if ts.Tile.Width == size.Width && ts.Tile.Height == size.Height {
@@ -151,6 +178,9 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 		link.conn.Close()
 		return false
 	}
+	if tile.Kind == TileKindAndroid && link.viewport != nil && s.physical[tile.TileID].sink == nil {
+		link.touch, _ = mobile.New(*link.viewport)
+	}
 
 	if old := s.sources[tile.TileID]; old != nil {
 		if s.focusedTileID == tile.TileID {
@@ -158,7 +188,7 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 		} else {
 			s.releasePhysical(tile.TileID)
 		}
-		old.conn.Close()
+		old.close()
 	}
 	s.sources[tile.TileID] = link
 	s.stateMu.Lock()
@@ -193,7 +223,7 @@ func (s *Server) detach(id uint32, link *sourceLink) {
 		return
 	}
 	delete(s.sources, id)
-	link.conn.Close()
+	link.close()
 	s.releasePhysical(id)
 	s.stateMu.Lock()
 	ts := s.tiles[id]

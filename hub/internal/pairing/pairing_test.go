@@ -154,6 +154,23 @@ func TestPairingWindowShorterOperatorTTL(t *testing.T) {
 	}
 }
 
+func TestOperatorTTLCannotExtendConfiguredWindow(t *testing.T) {
+	for _, duration := range []time.Duration{2 * time.Minute, 20 * time.Minute} {
+		mgr, err := NewManager(NewMemoryTrustStore(), WithWindowDuration(duration))
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit := min(duration, DefaultWindowDuration)
+		win, err := mgr.OpenFor(limit)
+		if err != nil || win.ExpiresAt.Sub(win.OpenedAt) != limit {
+			t.Fatalf("configured %s: limit %s failed: %v", duration, limit, err)
+		}
+		if _, err := mgr.OpenFor(limit + time.Second); err == nil || mgr.Status().ExpiresAt != win.ExpiresAt {
+			t.Fatalf("configured %s: over-limit request changed live window", duration)
+		}
+	}
+}
+
 func TestPairingBruteForceLockout(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
 	store := NewMemoryTrustStore(WithTrustClock(clk.Now))

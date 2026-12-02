@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -22,21 +24,28 @@ func hidJobs(ctx context.Context, b *bus.Server, bindings []string) ([]func() er
 		if err != nil || n == 0 || !assigned || !hasOwner || owner == "" || len(owner) > 128 || strings.TrimSpace(owner) != owner {
 			return nil, fmt.Errorf("-hid: expected TILE_ID@DEVICE_ID=serial:DEVICE or tcp:LOOPBACK:PORT")
 		}
-		if used[endpoint] {
-			return nil, fmt.Errorf("-hid: one physical endpoint cannot own multiple tiles")
-		}
 		mode, addr, _ := strings.Cut(endpoint, ":")
 		var dial esphid.Dialer
 		switch mode {
 		case "serial":
+			addr = filepath.Clean(addr)
 			dial, err = esphid.Serial(addr)
 		case "tcp":
+			ap, parseErr := netip.ParseAddrPort(addr)
+			if parseErr != nil {
+				return nil, fmt.Errorf("-hid: invalid TCP endpoint for tile %d: %w", n, parseErr)
+			}
+			addr = netip.AddrPortFrom(ap.Addr().Unmap().WithZone(""), ap.Port()).String()
 			dial, err = esphid.TCP(addr)
 		default:
 			return nil, fmt.Errorf("-hid: unknown transport for tile %d", n)
 		}
 		if err != nil {
 			return nil, err
+		}
+		endpoint = mode + ":" + addr
+		if used[endpoint] {
+			return nil, fmt.Errorf("-hid: one physical endpoint cannot own multiple tiles")
 		}
 		id, bridge := uint32(n), esphid.New(dial)
 		if err := b.BindPhysical(id, owner, bridge); err != nil {

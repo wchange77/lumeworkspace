@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* Decoder backends of lume-decode-worker. Only the worker links them. */
+/* Decoder backends. Linked by the Linux lume-decode-worker (one process per
+ * tile) and by the in-process decode ingress (lume_decode_ingress.h, Android). */
 
 #ifndef LUME_DECODE_BACKEND_H
 #define LUME_DECODE_BACKEND_H
@@ -9,14 +10,17 @@
 
 typedef struct LumeDecOpts {
     uint32_t codec;     /* LumeCodec */
-    uint32_t width;     /* null backend only: output geometry */
+    uint32_t width;     /* null: output geometry; mediacodec: initial coded size */
     uint32_t height;
     uint32_t decode_us; /* null backend only: simulated decode time */
+    uint32_t max_width; /* mediacodec: adaptive-playback ceiling (0 = default) */
+    uint32_t max_height;
 } LumeDecOpts;
 
 typedef struct LumeDecFrame {
     uint64_t seq; /* seq passed to put_au for the AU this frame came from */
-    int fd;       /* owned by the backend until release() */
+    int fd;       /* fd handle kinds: owned by the backend until release(); else -1 */
+    int64_t native_handle; /* LUME_HANDLE_AHARDWAREBUFFER: AHardwareBuffer*, one reference held until release() */
     uint32_t width;
     uint32_t height;
     uint32_t stride[2];
@@ -27,8 +31,8 @@ typedef struct LumeDecFrame {
     void* priv;           /* non-NULL backend handle for release() */
 } LumeDecFrame;
 
-/* put_au runs on the worker's input thread, get_frame on its output thread and
- * release on its release thread, concurrently. */
+/* put_au, get_frame and release run concurrently on different threads (input,
+ * output, and whichever thread retires the frame). */
 typedef struct LumeDecBackend {
     const char* name;
     int (*open)(const LumeDecOpts* opts, void** out);
@@ -43,6 +47,9 @@ typedef struct LumeDecBackend {
 extern const LumeDecBackend lume_backend_null; /* tests only: CPU_SHM frames, no decoding */
 #ifdef LUME_HAVE_RKMPP
 extern const LumeDecBackend lume_backend_rkmpp;
+#endif
+#ifdef LUME_HAVE_MEDIACODEC
+extern const LumeDecBackend lume_backend_mediacodec; /* Android: AMediaCodec -> AHardwareBuffer */
 #endif
 
 #endif /* LUME_DECODE_BACKEND_H */

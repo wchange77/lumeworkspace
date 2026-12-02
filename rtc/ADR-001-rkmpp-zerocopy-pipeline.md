@@ -1,10 +1,32 @@
 # ADR-001: ARM64 Zero-Copy Hardware Decode Pipeline (`MiniRTC` -> `MediaCodec` / `RKMPP` -> `Vulkan`)
 
-- **Status**: Accepted, revision 5 (2026-12-02): Android is the primary box path, Linux RKMPP an optional backend. Revision 5 adds the Android packaging (`liblume_rtc.so`, C ABI + JNI) and a bring-up network AU receiver. A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (AHardwareBuffer import with an external-format YCbCr conversion on Android; `tools/box-bench.sh` writes `vulkan.txt` on Linux).
+- **Status**: Accepted, revision 6 (2026-12-03). Revision 6 adds transport adapters, Android tile admission and codec recovery. A2 remains conditional on the device's Vulkan import capabilities.
 - **Target**: RK3566 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder) running **Android ARM64** (primary). RK356x boards running Linux use the optional RKMPP worker.
 - **Scope**: `rtc/`: MiniRTC export boundary, Android decode ingress (`lume_decode_ingress.h`), Android tile surface (`lume_rtc_android.h`, JNI), bring-up AU receiver (`lume_au_receiver.h`), per-tile QoS controller (`lume_tile_qos.h`), `lume-decode-worker` + ingress bridge (Linux), `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
 - **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; Android NDK platform libraries (`libmediandk`, `libnativewindow`); `librockchip_mpp` Apache-2.0
 - **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until they have been measured on the box.
+
+## Revision 6 — Transport, decode admission and recovery
+
+`LumeVideoTransport` hands complete Annex-B AUs to the tile's existing ingress and converts the same QoS key-frame request into transport feedback. LAU1 uses its key request packet. A WebRTC adapter can do depacketization, authentication and loss repair in the transport, then send RTCP PLI or FIR through the same callback. Each adapter provides a single AU producer, monotonic receive timestamps and increasing sequence numbers with gaps for lost AUs. The tile C config, stats, JNI records and Contract 1 frame ABI keep their layouts.
+
+Three UDP gap policies were prototyped with the same loopback receiver. Each trial delivered AU 1, then AU 3. In the reorder case AU 2 followed 2 ms later. In the loss case AU 2 stayed missing. Ranges cover five trials per policy.
+
+| Policy | AUs delivered with reorder | Added wait with loss | Trade-off |
+| :--- | :---: | :---: | :--- |
+| Completion order | 2 of 3 | <0.01 ms | Immediate gap detection discards the reordered AU and interrupts the reference chain. |
+| Fixed 20 ms hold | 3 of 3 | 20.06–20.13 ms | Recovers reorder at the cost of waiting the full window for each real gap. |
+| Adaptive three-slot window | 3 of 3 | 4.06–4.10 ms | Recovers the same reorder and spends more time waiting only when arrival jitter warrants it. |
+
+The adaptive receiver emits contiguous AUs immediately. A gap waits for 4 ms plus twice the EWMA of transit variation in focus, capped at 20 ms. Peripheral uses an 8 ms floor and a 40 ms cap. Expiry or slot pressure advances to the oldest complete AU and signals a gap. Pacing stats expose the estimate, chosen wait, actual hold and reorder or expiry counts. LAU1 retains its loopback default and is for trusted links.
+
+The native scheduler admits one focus and five peripheral slots across at most six attached tiles. Sources provide 1080p60 focus and 720p15 peripheral streams. Tier changes that exceed admission leave the previous tier active. The hidden tier pauses the pool and source, parks decoder polling and releases the codec instance. The reader survives until the renderer returns any outstanding image. This releases the decode slot on hide while preserving the frame lease. Keeping codecs warm would avoid reconfiguration on wake at the cost of retaining decoder sessions for hidden tiles.
+
+Android tiles send requests from the output thread with at least 40 ms between requests on a tile and 6 ms between dispatches across a scheduler. They retry twice at 45 ms intervals, then every second while the gate is closed. Shortening the former 60 ms interval put the third request inside the tested 150 ms recovery budget. A received IRAP or a hide cancels pending QoS feedback. Standalone Linux workers keep the original retry cadence.
+
+MediaCodec recovery closes the output gate and pauses codec input. It first tries a flush after 5 ms, then can recreate the codec with 10 ms and 20 ms backoffs. The reader and any renderer leases survive these attempts. Input reports `-EAGAIN` during recovery and `-EIO` after the budget is exhausted. A hide and wake opens a fresh session. A valid post-recovery frame resets the attempt budget.
+
+The host impairment lab measures a 200 ms blackout from the point at which delivery resumes. The host soak exercises four simultaneous losses and four simultaneous wakes with six active tiles. Device decode throughput and the SRTP adapter remain open verification items. See [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Revision 5: Android packaging and a bring-up AU receiver
 
@@ -121,7 +143,7 @@ MiniRTC export shim ── push_au(seq, ts, AU) ──▶ lume_decode_ingress �
 - **Parameter sets.** IDR AUs carry SPS/PPS(/VPS) inline (A3).
 - **Threads.** `push_au` runs on the RTC decode thread and waits at most 4 ms for an input buffer; on timeout the AU counts as lost and the tile gates to an IDR. Frames are submitted from the ingress's own output thread.
 - **Visibility vs. submit.** A visibility change and a frame submit never interleave, so no frame decoded before a hide enters the pool after the next resume. A resume ends with the first frame the pool accepts.
-- **Errors.** After a decoder error the output thread backs off 5 ms; a codec stuck in error costs a few calls per frame interval, not a core.
+- **Errors.** Revision 6 bounds recovery and parks a codec that exhausts its attempts.
 - **Size changes.** `max-width`/`max-height` default to the 1920x1080 focus tier (or the config's own maximum), so promoting a tile from 720p to 1080p needs no codec reset.
 
 **No software fallback.** AOSP software decoders (`c2.android.*`, `OMX.google.*`, `c2.google.*`) are refused at open (`-ENODEV`). This is a name check, because the NDK has no "is hardware" query before API 36 (`AMediaCodecInfo_getKind`); the check moves to that query once the box image is API 36+.
@@ -260,7 +282,8 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 | RKMPP backend | **compiled only against a local API stub** | needs a Linux box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
 | Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on the RK3566 (Android) | **pending** | needs the box over adb: an app (or test runner) loading `liblume_rtc.so`, fed by `lume-au-send` |
 | 35 ms glass-to-glass | **pending** | needs sender + `box/crates/render` + camera/photodiode rig |
-| MiniRTC export shim + jitter policy | **pending** | needs the MiniRTC source in `rtc/` |
+| Transport seam and adaptive gap policy | Host loopback and adapter tests | `test_network_lab`, `test_tile_scheduler` |
+| MiniRTC SRTP adapter | **pending** | The adapter supplies the `LumeVideoTransport` callbacks |
 
 ## Consequences
 

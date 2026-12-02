@@ -36,6 +36,7 @@ typedef struct HandleSlot {
     uint32_t gen;      /* changes every time the slot is freed */
     uint32_t calls;    /* JNI calls in flight on this tile */
     bool closing;      /* nativeDestroy in progress */
+    bool retired;      /* exhausted the generation space */
 } HandleSlot;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -126,7 +127,7 @@ JNIEXPORT jlong JNICALL LUME_JNI(nativeCreate)(JNIEnv* env, jclass cls, jint til
     pthread_mutex_lock(&g_mu);
     for (uint32_t i = 0; i < MAX_TILES && h == 0; ++i) {
         HandleSlot* s = &g_slots[i];
-        if (s->tile == NULL && !s->closing) {
+        if (s->tile == NULL && !s->closing && !s->retired) {
             s->gen = s->gen != 0 ? s->gen : 1u;
             s->tile = t;
             s->calls = 0;
@@ -316,7 +317,11 @@ JNIEXPORT jint JNICALL LUME_JNI(nativeDestroy)(JNIEnv* env, jclass cls, jlong ti
     s->closing = false;
     if (rc == 0) {
         s->tile = NULL;
-        s->gen = s->gen + 1u != 0 ? s->gen + 1u : 1u; /* every old handle is now stale */
+        if (s->gen == UINT32_MAX) {
+            s->retired = true;
+        } else {
+            s->gen++;
+        }
     }
     pthread_mutex_unlock(&g_mu);
     return rc;

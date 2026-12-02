@@ -138,6 +138,12 @@ static void test_degenerate_inputs(void) {
     free(au);
     EXPECT(!lume_annexb_is_key(NULL, 0, LUME_CODEC_H264));
     EXPECT(!lume_annexb_is_key(junk, sizeof junk, LUME_CODEC_H265));
+    static const uint8_t forbidden[] = {0, 0, 1, 0xE5, 0x88};
+    static const uint8_t reserved_irap[] = {0, 0, 1, 0x2C, 0x01, 0x80};
+    static const uint8_t invalid_temporal_id[] = {0, 0, 1, 0x26, 0, 0x80};
+    EXPECT(!lume_annexb_is_key(forbidden, sizeof forbidden, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_key(reserved_irap, sizeof reserved_irap, LUME_CODEC_H265));
+    EXPECT(!lume_annexb_is_key(invalid_temporal_id, sizeof invalid_temporal_id, LUME_CODEC_H265));
 }
 
 /* Random bytes with planted start codes must never crash or break tiling. */
@@ -151,17 +157,28 @@ static void test_random_streams(void) {
             uint8_t v = (uint8_t)(x >> 24);
             buf[i] = (v < 0x30) ? 0 : (v < 0x38 ? 1 : v);
         }
+        /* An exact-sized allocation lets ASan catch even a one-byte overread. */
+        uint8_t* input = malloc(len);
+        EXPECT(input != NULL);
+        if (input == NULL) {
+            return;
+        }
+        memcpy(input, buf, len);
         for (uint32_t codec = LUME_CODEC_H264; codec <= LUME_CODEC_H265; ++codec) {
             LumeAu* au = NULL;
-            long n = lume_annexb_split(buf, len, codec, &au);
+            long n = lume_annexb_split(input, len, codec, &au);
             EXPECT(n >= 0);
             check_tiling(au, n, len);
             for (long i = 0; i < n; ++i) {
-                EXPECT(au[i].len > 0 && au[i].off < len);
-                (void)lume_annexb_is_key(buf + au[i].off, au[i].len, codec);
+                bool bounded = au[i].len > 0 && au[i].off < len && au[i].len <= len - au[i].off;
+                EXPECT(bounded);
+                if (bounded) {
+                    EXPECT(lume_annexb_is_key(input + au[i].off, au[i].len, codec) == au[i].key);
+                }
             }
             free(au);
         }
+        free(input);
     }
 }
 

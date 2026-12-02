@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include "fake_ndk.h"
+#include "wait_for.h"
 #include "lume_decode_ingress.h"
 #include "lume_frame_ingress.h"
 #include "lume_rtc_wire.h"
@@ -482,13 +483,13 @@ static void test_destroy_waits_for_release(void) {
     CHECK(rig_take(&r, &d, &x.tok, 500000));
     lume_decode_ingress_stop(r.s.in);
 
-    fake_ndk_set_release_delay_us(100000); /* the release is slow ... */
+    fake_ndk_hold(FAKE_CALL_RELEASE, true);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, releaser_main, &x) == 0);
-    sleep_us(20000);
+    WAIT_FOR(fake_ndk_held(FAKE_CALL_RELEASE));
     CHECK(lume_decode_ingress_destroy(r.s.in) == -EBUSY); /* ... and destroy must wait for it */
+    fake_ndk_hold(FAKE_CALL_RELEASE, false);
     pthread_join(th, NULL);
-    fake_ndk_set_release_delay_us(0);
     rig_close(&r, "destroy vs release");
 }
 
@@ -553,8 +554,6 @@ static void test_rapid_toggle_no_stale_frame(void) {
     CHECK(rig_push(&r, false) == 0); /* decoded while visible; the toggle hits its delivery */
     pthread_join(th, NULL);
     CHECK(g_toggle.fired);
-    sleep_us(20000);
-
     /* Nothing from before the resume may be on offer: the IDR has not been sent. */
     bool stale = lume_frame_pool_consume_latest(r.pool, &d, &tok) == LUME_POOL_OK;
     CHECK(!stale);
@@ -656,8 +655,8 @@ static void test_saturated_release(void) {
     rig_close(&r, "saturated release");
 }
 
-/* P1-3: a codec stuck in error must not spin the output thread. */
-static void test_error_backoff(void) {
+/* Recover either by flushing or by reopening. Keep a GPU lease across both. */
+static void test_codec_recovery(bool reopen) {
     fake_ndk_reset();
     Rig r;
     CHECK(rig_open(&r, W, H));
@@ -665,20 +664,50 @@ static void test_error_backoff(void) {
     LumeFrameDescriptor d;
     LumeFrameToken tok;
     CHECK(rig_take(&r, &d, &tok, 500000));
-    lume_frame_pool_release(r.pool, tok);
-
-    FakeNdkStats f0, f1;
-    fake_ndk_inject(FAKE_FAULT_DEQUEUE_OUTPUT, 1 << 30); /* persistent */
-    fake_ndk_get_stats(&f0);
-    sleep_us(200000);
-    fake_ndk_get_stats(&f1);
-    fake_ndk_clear_faults();
-    uint64_t calls = f1.dequeue_output_calls - f0.dequeue_output_calls;
-    printf("codec in error for 200 ms: %llu dequeueOutputBuffer calls\n", (unsigned long long)calls);
-    CHECK(calls >= 10 && calls <= 100); /* ~5 ms backoff, not a busy loop */
-    CHECK(requests(&r.s, LUME_QOS_IDR_DECODE_ERROR) <= 4); /* 60 ms x3 retry schedule, not per error */
+    LumeFrameToken held = tok;
+    int64_t handle = d.native_handle;
+    if (reopen) {
+        fake_ndk_inject(FAKE_FAULT_FLUSH, 1);
+        fake_ndk_inject(FAKE_FAULT_CONFIGURE, 1);
+    }
+    uint64_t fault = now_us();
+    fake_ndk_inject(FAKE_FAULT_DEQUEUE_OUTPUT, 1);
+    WAIT_FOR(requests(&r.s, LUME_QOS_IDR_DECODE_ERROR) == 1);
+    CHECK(now_us() - fault >= (reopen ? 35000u : 5000u));
+    FakeNdkStats f = fake_stats();
+    CHECK(f.codec_flushes == 1 && f.codec_creates == (reopen ? 3u : 1u));
+    CHECK(f.codecs_live == 1 && f.readers_live == 1);
+    FakeAhbInfo info;
+    CHECK(fake_ndk_ahb_info((void*)(uintptr_t)handle, &info) && info.refs >= 1 && !info.corrupt);
+    CHECK(rig_push(&r, false) == LUME_QOS_AU_GATED);
 
     CHECK(rig_push(&r, true) == 0); /* recovers with the next IRAP */
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    CHECK(d.frame_seq == 3);
+    CHECK(fake_ndk_ahb_info((void*)(uintptr_t)d.native_handle, &info) && !info.corrupt);
+    lume_frame_pool_release(r.pool, tok);
+    lume_frame_pool_release(r.pool, held);
+    rig_close(&r, "codec recovery");
+}
+
+static void test_error_backoff(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    uint64_t start = now_us();
+    fake_ndk_inject(FAKE_FAULT_DEQUEUE_OUTPUT, 1 << 30);
+    FakeNdkStats f;
+    WAIT_FOR((f = fake_stats()).codec_creates == 3 && f.codecs_live == 0);
+    CHECK(now_us() - start >= 35000u);
+    CHECK(f.codec_flushes == 1 && f.codec_creates == 3 && f.dequeue_output_calls <= 20);
+    CHECK(rig_push(&r, true) == -EIO);
+    fake_ndk_clear_faults();
+    CHECK(rig_push(&r, true) == -EIO); /* an explicit hide/wake rearms the codec */
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
     CHECK(rig_take(&r, &d, &tok, 500000));
     lume_frame_pool_release(r.pool, tok);
     rig_close(&r, "error backoff");
@@ -734,6 +763,8 @@ int main(void) {
     test_rapid_toggle_no_stale_frame();
     test_resume_needs_accepted_frame();
     test_saturated_release();
+    test_codec_recovery(false);
+    test_codec_recovery(true);
     test_error_backoff();
     test_opaque_stride_zero();
     test_upward_resize();

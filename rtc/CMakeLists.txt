@@ -37,7 +37,7 @@ target_include_directories(lume_tile_qos PUBLIC $<BUILD_INTERFACE:${CMAKE_CURREN
 target_compile_options(lume_tile_qos PRIVATE ${LUME_RTC_WARNINGS})
 
 # LAU1 network AU receiver: bring-up transport before MiniRTC (portable POSIX sockets).
-add_library(lume_au_receiver STATIC src/au_receiver.c)
+add_library(lume_au_receiver STATIC src/au_receiver.c src/au_wire.c)
 target_include_directories(lume_au_receiver
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -68,7 +68,7 @@ if(ANDROID)
 
     # liblume_rtc.so: tile C ABI (lume_rtc_android.h) + JNI (org.lumeworkspace.rtc.LumeRtc).
     # Exports only lume_rtc_tile_* and the JNI entry points (android/liblume_rtc.map).
-    add_library(lume_rtc_android SHARED src/rtc_android.c src/lume_rtc_jni.c)
+    add_library(lume_rtc_android SHARED src/rtc_android.c src/lume_rtc_jni.c src/tile_scheduler.c)
     set_target_properties(lume_rtc_android PROPERTIES OUTPUT_NAME lume_rtc)
     target_include_directories(lume_rtc_android PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
     target_link_libraries(lume_rtc_android PRIVATE lume_decode_ingress lume_au_receiver)
@@ -132,6 +132,14 @@ if(LUME_RTC_BUILD_TESTS)
     add_test(NAME tile_qos COMMAND test_tile_qos)
 
     if(NOT ANDROID)
+        enable_language(CXX)
+        add_executable(test_rtc_headers tests/test_rtc_headers.c tests/test_rtc_headers.cpp)
+        set_target_properties(test_rtc_headers PROPERTIES
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        target_include_directories(test_rtc_headers PRIVATE include)
+        target_compile_options(test_rtc_headers PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME rtc_headers COMMAND test_rtc_headers)
+
         # The real Android backend and ingress, built against a fake NDK so the
         # AHardwareBuffer lifecycle and QoS behaviour run on Linux/macOS CI.
         add_executable(test_mediacodec_ingress tests/test_mediacodec_ingress.c src/decode_ingress.c
@@ -149,33 +157,48 @@ if(LUME_RTC_BUILD_TESTS)
 
         # LAU1 receiver over real loopback sockets, alone and feeding the tile
         # (lume_rtc_android.h -> ingress -> backend) on the fake NDK.
-        add_executable(test_au_receiver tests/test_au_receiver.c src/rtc_android.c src/decode_ingress.c
-                       src/backend_mediacodec.c tests/fake_ndk/fake_ndk.c)
-        target_include_directories(test_au_receiver BEFORE PRIVATE
+        add_library(lume_rtc_host STATIC src/rtc_android.c src/decode_ingress.c
+                    src/backend_mediacodec.c src/tile_scheduler.c tests/fake_ndk/fake_ndk.c)
+        target_include_directories(lume_rtc_host BEFORE PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_definitions(test_au_receiver PRIVATE LUME_HAVE_MEDIACODEC=1)
-        target_link_libraries(test_au_receiver PRIVATE lume_au_receiver lume_frame_ingress lume_tile_qos lume_annexb
+        target_compile_definitions(lume_rtc_host PRIVATE LUME_HAVE_MEDIACODEC=1)
+        target_link_libraries(lume_rtc_host PUBLIC lume_au_receiver lume_frame_ingress lume_tile_qos lume_annexb
                               Threads::Threads)
+        target_compile_options(lume_rtc_host PRIVATE ${LUME_RTC_WARNINGS})
+
+        add_executable(test_au_receiver tests/test_au_receiver.c)
+        target_link_libraries(test_au_receiver PRIVATE lume_rtc_host)
         target_compile_options(test_au_receiver PRIVATE ${LUME_RTC_WARNINGS})
         add_test(NAME au_receiver COMMAND test_au_receiver)
         set_tests_properties(au_receiver PROPERTIES TIMEOUT 60)
+
+        add_executable(test_tile_scheduler tests/test_tile_scheduler.c)
+        target_link_libraries(test_tile_scheduler PRIVATE lume_rtc_host)
+        target_compile_options(test_tile_scheduler PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME tile_scheduler COMMAND test_tile_scheduler)
+        set_tests_properties(tile_scheduler PROPERTIES TIMEOUT 60)
+
+        add_executable(test_network_lab tests/test_network_lab.c)
+        target_link_libraries(test_network_lab PRIVATE lume_rtc_host)
+        target_compile_options(test_network_lab PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME network_lab COMMAND test_network_lab)
+        set_tests_properties(network_lab PROPERTIES TIMEOUT 60)
+
+        add_executable(test_au_corpus tests/test_au_corpus.c)
+        target_link_libraries(test_au_corpus PRIVATE lume_au_receiver)
+        target_compile_options(test_au_corpus PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME au_corpus COMMAND test_au_corpus)
+        set_tests_properties(au_corpus PROPERTIES TIMEOUT 60)
 
         # The JNI layer (handle table, argument checks, records) with a fake
         # JNIEnv, when a JDK's <jni.h> is available (CI runners have one).
         find_package(JNI QUIET)
         if(JAVA_INCLUDE_PATH AND JAVA_INCLUDE_PATH2)
-            add_executable(test_rtc_jni tests/test_rtc_jni.c src/rtc_android.c src/decode_ingress.c
-                           src/backend_mediacodec.c tests/fake_ndk/fake_ndk.c)
-            target_include_directories(test_rtc_jni BEFORE PRIVATE
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
-                ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            add_executable(test_rtc_jni tests/test_rtc_jni.c)
             target_include_directories(test_rtc_jni SYSTEM PRIVATE ${JAVA_INCLUDE_PATH} ${JAVA_INCLUDE_PATH2})
-            target_compile_definitions(test_rtc_jni PRIVATE LUME_HAVE_MEDIACODEC=1)
-            target_link_libraries(test_rtc_jni PRIVATE lume_au_receiver lume_frame_ingress lume_tile_qos lume_annexb
-                                  Threads::Threads)
+            target_link_libraries(test_rtc_jni PRIVATE lume_rtc_host)
             target_compile_options(test_rtc_jni PRIVATE ${LUME_RTC_WARNINGS})
             add_test(NAME rtc_jni COMMAND test_rtc_jni)
             set_tests_properties(rtc_jni PROPERTIES TIMEOUT 60)

@@ -12,8 +12,8 @@
  *   - seq gap or decoder error while visible: same gate + IDR request;
  *   - frames decoded from AUs before the gate reopened are never shown, so no
  *     corrupt ("green") frame and no black frame reaches the renderer;
- *   - IDR requests are retried every LUME_QOS_IDR_RETRY_MS for
- *     LUME_QOS_IDR_FAST_ATTEMPTS attempts, then every LUME_QOS_IDR_SLOW_RETRY_MS.
+ *   - IDR retries use the fast interval for the first three attempts, then
+ *     the slow interval. Paced tiles also enforce a minimum dispatch interval.
  *
  * Dwell/hysteresis between tiers is applied upstream by `scene` (ADR-002), so
  * directives are taken as they come. focus <-> peripheral needs no gate: the
@@ -35,6 +35,7 @@ extern "C" {
 #endif
 
 #define LUME_QOS_IDR_RETRY_MS 60u
+#define LUME_QOS_IDR_PACED_RETRY_MS 45u
 #define LUME_QOS_IDR_FAST_ATTEMPTS 3u
 #define LUME_QOS_IDR_SLOW_RETRY_MS 1000u
 #define LUME_QOS_RESUME_BUDGET_US 150000u /* hidden -> first frame (ADR-001 A3) */
@@ -93,8 +94,10 @@ typedef struct LumeTileQos {
     uint64_t expect_seq;  /* next seq in a gap-free stream */
     uint64_t min_out_seq; /* frames from earlier AUs are stale */
     uint32_t idr_reason;
-    uint32_t idr_attempt; /* 0 = no outstanding request */
+    uint32_t idr_attempt; /* 0 until the first request in this outage */
     uint64_t idr_deadline_us;
+    uint32_t idr_min_interval_us;
+    uint64_t idr_earliest_us;
     bool resume_pending;
     uint64_t resume_t0_us;
     LumeTileQosStats st;
@@ -102,6 +105,11 @@ typedef struct LumeTileQos {
 
 /* Starts the tile. Visible: gate closed, IDR request (START). Hidden: pause. */
 LumeQosActions lume_tile_qos_init(LumeTileQos* q, LumeTileVisibility initial, uint64_t now_us);
+
+/* With a nonzero interval, all feedback goes through poll(), including the
+ * first request. A closed gate is armed only while an IRAP is needed. */
+LumeQosActions lume_tile_qos_init_paced(LumeTileQos* q, LumeTileVisibility initial, uint64_t now_us,
+                                        uint32_t min_interval_us);
 
 /* Applies a Contract 3 visibility directive. */
 LumeQosActions lume_tile_qos_set_visibility(LumeTileQos* q, LumeTileVisibility v, uint64_t now_us);

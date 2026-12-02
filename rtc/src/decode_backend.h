@@ -6,6 +6,7 @@
 #define LUME_DECODE_BACKEND_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct LumeDecOpts {
@@ -50,6 +51,10 @@ extern const LumeDecBackend lume_backend_rkmpp;
 #endif
 #ifdef LUME_HAVE_MEDIACODEC
 extern const LumeDecBackend lume_backend_mediacodec; /* Android: AMediaCodec -> AHardwareBuffer */
+/* Called with input and output quiesced. Renderer releases remain legal. */
+int lume_mediacodec_activate(void* dec);
+void lume_mediacodec_suspend(void* dec);
+int lume_mediacodec_recover(void* dec, bool flush);
 #endif
 
 #endif /* LUME_DECODE_BACKEND_H */

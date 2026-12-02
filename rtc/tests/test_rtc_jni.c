@@ -18,6 +18,7 @@
 
 #include "fake_ndk.h"
 #include "lume_rtc_wire.h" /* LUME_CODEC_* */
+#include "wait_for.h"
 
 static int g_failures;
 
@@ -186,6 +187,7 @@ typedef struct Hammer {
     jlong h;
     uint64_t ok, busy;
     jint last;
+    atomic_bool entered;
 } Hammer;
 
 /* Calls into the tile until its handle goes stale under it. */
@@ -197,6 +199,7 @@ static void* hammer_main(void* arg) {
     while (now_us() < end) {
         jint r = LUME_JNI(nativeGetStats)(g_env, NULL, x->h, JLONGS(arr));
         x->last = r;
+        atomic_store(&x->entered, true);
         if (r == -EINVAL) {
             break;
         }
@@ -267,34 +270,34 @@ static void test_handles_and_records(void) {
     CHECK(LUME_JNI(nativeGetStats)(g_env, NULL, h, JLONGS(three)) == 3);
 
     /* Destroy while another call on the tile is in flight: -EBUSY. */
-    fake_ndk_set_release_delay_us(150000);
+    fake_ndk_hold(FAKE_CALL_RELEASE, true);
     Call rel = {h, fr[0], -1};
     pthread_t th;
     CHECK(pthread_create(&th, NULL, release_main, &rel) == 0);
-    sleep_us(30000);
+    WAIT_FOR(fake_ndk_held(FAKE_CALL_RELEASE));
     CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == -EBUSY);
+    fake_ndk_hold(FAKE_CALL_RELEASE, false);
     pthread_join(th, NULL);
-    fake_ndk_set_release_delay_us(0);
     CHECK(rel.rc == 0);
     CHECK(LUME_JNI(nativeReleaseFrame)(g_env, NULL, h, fr[0]) == -EINVAL); /* already released */
 
     /* The same with a push held inside the decoder. Here the tile itself would
      * allow destroy (no frame out), so only the handle table stands between
      * that push and a freed codec. */
-    fake_ndk_set_queue_delay_us(150000);
+    fake_ndk_hold(FAKE_CALL_QUEUE, true);
     Call push = {h, 2 /* seq */, -1};
     CHECK(pthread_create(&th, NULL, push_main, &push) == 0);
-    sleep_us(30000);
+    WAIT_FOR(fake_ndk_held(FAKE_CALL_QUEUE));
     CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == -EBUSY);
+    fake_ndk_hold(FAKE_CALL_QUEUE, false);
     pthread_join(th, NULL);
-    fake_ndk_set_queue_delay_us(0);
     CHECK(push.rc == 0);
 
     /* A thread keeps calling while the control thread destroys: every call
      * either runs on a live tile or is refused; none touches freed memory. */
-    Hammer hm = {h, 0, 0, 0};
+    Hammer hm = {.h = h};
     CHECK(pthread_create(&th, NULL, hammer_main, &hm) == 0);
-    sleep_us(20000);
+    WAIT_FOR(atomic_load(&hm.entered));
     LUME_JNI(nativeStop)(g_env, NULL, h);
     jint rc = -EBUSY;
     for (uint64_t end = now_us() + 2000000u; rc == -EBUSY && now_us() < end;) {
@@ -335,12 +338,55 @@ static void test_table_full(void) {
     check_no_leaks("table full");
 }
 
+static void test_handle_corpus(void) {
+    uint64_t state = 0x271bd15d6213d3a5ull;
+    jlong stale = 0;
+    jlong st[STATS_FIELDS];
+    FakeLongs stats = {st, STATS_FIELDS};
+    for (unsigned round = 0; round < 512; ++round) {
+        jlong live = create_tile();
+        CHECK(live != 0 && live != stale);
+        CHECK(LUME_JNI(nativeGetStats)(g_env, NULL, live, JLONGS(stats)) == STATS_FIELDS);
+        CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, stale) == -EINVAL);
+        for (unsigned i = 0; i < 32; ++i) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            /* A mix of invalid slot numbers and well-formed, wrong generations. */
+            uint64_t bits = i % 2 == 0 ? state : (state & 0xffffffff00000000ull) | (uint32_t)live;
+            if (bits != (uint64_t)live) {
+                CHECK(LUME_JNI(nativeGetStats)(g_env, NULL, (jlong)bits, JLONGS(stats)) == -EINVAL);
+            }
+        }
+        CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, live) == 0);
+        stale = live;
+    }
+
+    /* Model the last generation in an exhausted slot. Ancient handles must
+     * stay invalid even if all 32 generation bits have been used. */
+    uint32_t idx, gen;
+    CHECK(decode_handle(stale, &idx, &gen));
+    pthread_mutex_lock(&g_mu);
+    g_slots[idx].gen = UINT32_MAX;
+    pthread_mutex_unlock(&g_mu);
+    jlong ancient = (jlong)((1ull << 32) | (idx + 1u));
+    jlong last = create_tile();
+    CHECK((uint64_t)last >> 32 == UINT32_MAX);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, last) == 0);
+    jlong live = create_tile();
+    CHECK(live != 0 && (uint32_t)live != (uint32_t)last);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, ancient) == -EINVAL);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, live) == 0);
+    check_no_leaks("handle corpus");
+}
+
 int main(void) {
     init_env();
     build_key();
     test_create_errors();
     test_handles_and_records();
     test_table_full();
+    test_handle_corpus();
     if (g_failures != 0) {
         fprintf(stderr, "test_rtc_jni: %d check(s) failed\n", g_failures);
         return 1;

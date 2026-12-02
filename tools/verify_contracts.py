@@ -325,6 +325,91 @@ def verify_contracts(root: Path) -> List[str]:
                     f"ESP-HID wire parity drift: {c_macro}={cm.group(1)} vs {go_const}={gm.group(1)}"
                 )
 
+    # --- Mobile Touch Wire Parity (mobile/bridge C11 vs hub/internal/mobile Go) ---
+    c_mob = root / "mobile/bridge/include/lume_mobile_touch.h"
+    go_mob_ev = root / "hub/internal/mobile/event.go"
+    go_mob_touch = root / "hub/internal/mobile/touch.go"
+    if c_mob.is_file() and go_mob_ev.is_file() and go_mob_touch.is_file():
+        c_mob_text = c_mob.read_text(encoding="utf-8")
+        go_ev_text = go_mob_ev.read_text(encoding="utf-8")
+        go_touch_text = go_mob_touch.read_text(encoding="utf-8")
+        c_actions = _extract_c_enum(c_mob_text, "LumeMobileTouchAction")
+        c_sys = _extract_c_enum(c_mob_text, "LumeMobileSysAction")
+        iota_m = re.search(r"const\s*\(\s*([^)]*Action\s*=\s*iota[^)]*)\)", go_ev_text, flags=re.DOTALL)
+        go_actions: Dict[str, int] = {}
+        if iota_m:
+            idx = 0
+            for raw_line in iota_m.group(1).splitlines():
+                line = re.sub(r"//.*", "", raw_line).strip()
+                if not line:
+                    continue
+                name = line.split()[0]
+                go_actions[name] = idx
+                idx += 1
+        action_pairs = [
+            ("LUME_TOUCH_NONE", "TouchNone"),
+            ("LUME_TOUCH_DOWN", "TouchDown"),
+            ("LUME_TOUCH_MOVE", "TouchMove"),
+            ("LUME_TOUCH_UP", "TouchUp"),
+            ("LUME_TOUCH_CANCEL", "TouchCancel"),
+            ("LUME_TOUCH_SCROLL", "TouchScroll"),
+            ("LUME_TOUCH_SYS_ACTION", "TouchSystem"),
+        ]
+        for c_name, go_name in action_pairs:
+            if c_name not in c_actions or go_name not in go_actions:
+                errors.append(f"Mobile touch wire parity: missing {c_name} or {go_name}")
+            elif c_actions[c_name] != go_actions[go_name]:
+                errors.append(
+                    f"Mobile touch wire parity drift: {c_name}={c_actions[c_name]} vs {go_name}={go_actions[go_name]}"
+                )
+        sys_back_m = re.search(r"\bSystemBack\s+uint32\s*=\s*(\d+)", go_ev_text)
+        if not sys_back_m or c_sys.get("LUME_SYS_BACK") != int(sys_back_m.group(1), 0):
+            errors.append("Mobile touch wire parity drift: LUME_SYS_BACK vs Go SystemBack")
+        c_clamp_m = re.search(r"#define\s+LUME_MOBILE_SCROLL_CLAMP\s+([0-9]+(?:\.[0-9]+)?)", c_mob_text)
+        go_clamp_m = re.search(r"\bScrollClamp\s*=\s*([0-9]+(?:\.[0-9]+)?)", go_touch_text)
+        if not c_clamp_m or not go_clamp_m or float(c_clamp_m.group(1)) != float(go_clamp_m.group(1)):
+            errors.append("Mobile touch wire parity drift: LUME_MOBILE_SCROLL_CLAMP vs Go ScrollClamp")
+
+    # --- Android Shell C ABI Parity (box/include/lume_box_android.h vs box/crates/runtime/src/ffi.rs) ---
+    box_h = root / "box/include/lume_box_android.h"
+    box_ffi = root / "box/crates/runtime/src/ffi.rs"
+    if box_h.is_file() and box_ffi.is_file():
+        h_clean = _strip_c_comments(box_h.read_text(encoding="utf-8"))
+        rs_clean = _strip_c_comments(box_ffi.read_text(encoding="utf-8"))
+        h_consts = {
+            k: int(v, 0)
+            for k, v in re.findall(r"\b(LUME_BOX_(?:ABI_VERSION|[A-Z0-9_]+))\s*=\s*(-?\d+)\b", h_clean)
+            if not k.startswith("LUME_BOX_SAMPLE_")
+        }
+        rs_consts = {
+            k: int(v, 0)
+            for k, v in re.findall(r"pub\s+const\s+(LUME_BOX_[A-Z0-9_]+)\s*:\s*(?:u32|i32)\s*=\s*(-?\d+)\s*;", rs_clean)
+        }
+        if not h_consts or h_consts != rs_consts:
+            errors.append(f"Box Android C ABI drift: header constants={h_consts} vs rust={rs_consts}")
+        h_fns = sorted(re.findall(r"\bint32_t\s+(lume_box_[a-z0-9_]+)\s*\(", h_clean))
+        rs_fns = sorted(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(lume_box_[a-z0-9_]+)\s*\(', rs_clean))
+        if not h_fns or h_fns != rs_fns:
+            errors.append(f"Box Android C ABI drift: header fns={h_fns} vs rust={rs_fns}")
+        fs_fields = _extract_c_struct_fields(h_clean, "LumeBoxFrameSource")
+        joined_fs = " ".join(fs_fields)
+        for token in ("LumeFramePool*", "LumeFrameDescriptor*", "LumeFrameToken"):
+            if token not in joined_fs:
+                errors.append(f"Box Android C ABI drift: LumeBoxFrameSource missing Contract 1 type {token}")
+
+    # --- RTC Android C ABI Parity (rtc/include/lume_rtc_android.h vs rtc/android/liblume_rtc.map) ---
+    rtc_h = root / "rtc/include/lume_rtc_android.h"
+    rtc_map = root / "rtc/android/liblume_rtc.map"
+    if rtc_h.is_file() and rtc_map.is_file():
+        rh_clean = _strip_c_comments(rtc_h.read_text(encoding="utf-8"))
+        rmap_clean = _strip_c_comments(rtc_map.read_text(encoding="utf-8"))
+        rtc_exports = re.findall(r"LUME_RTC_EXPORT\s+[A-Za-z0-9_* ]+\s+(lume_rtc_tile_[a-z0-9_]+)\s*\(", rh_clean)
+        for req_fn in ("lume_rtc_tile_create", "lume_rtc_tile_consume_latest_ahb", "lume_rtc_tile_release_frame", "lume_rtc_tile_destroy"):
+            if req_fn not in rtc_exports:
+                errors.append(f"RTC Android C ABI drift: missing LUME_RTC_EXPORT {req_fn}")
+        if "lume_rtc_tile_*;" not in rmap_clean or "Java_org_lumeworkspace_rtc_LumeRtc_*;" not in rmap_clean:
+            errors.append("RTC Android C ABI drift: liblume_rtc.map missing lume_rtc_tile_* or JNI export pattern")
+
     return errors
 
 
@@ -339,7 +424,7 @@ def main(argv: List[str] | None = None) -> int:
             print(f"  CONTRACT FAIL: {err}", file=sys.stderr)
         return 1
 
-    print("[contracts] OK — Contract 1 (C11), Contract 2 (Rust), Contract 3 (Rust <-> Go NDJSON) aligned.")
+    print("[contracts] OK — Contracts 1-3, ESP-HID, Mobile Touch, and Android Box/RTC C ABIs aligned.")
     return 0
 
 

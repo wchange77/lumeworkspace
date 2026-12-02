@@ -107,6 +107,76 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("ESP-HID wire parity drift" in e for e in errors), errors)
 
+    def test_detects_mobile_touch_c_vs_go_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            for rel in (
+                "mobile/bridge/include/lume_mobile_touch.h",
+                "hub/internal/mobile/event.go",
+                "hub/internal/mobile/touch.go",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            ev = root / "hub/internal/mobile/event.go"
+            ev.write_text(
+                ev.read_text(encoding="utf-8").replace("SystemBack uint32 = 1", "SystemBack uint32 = 9"),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Mobile touch wire parity drift" in e for e in errors), errors)
+
+    def test_detects_box_android_c_abi_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            for rel in (
+                "box/include/lume_box_android.h",
+                "box/crates/runtime/src/ffi.rs",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            ffi = root / "box/crates/runtime/src/ffi.rs"
+            ffi.write_text(
+                ffi.read_text(encoding="utf-8").replace("LUME_BOX_PANIC: i32 = -9;", "LUME_BOX_PANIC: i32 = -99;"),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Box Android C ABI drift" in e for e in errors), errors)
+
+    def test_detects_missing_box_android_ffi_fn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            for rel in (
+                "box/include/lume_box_android.h",
+                "box/crates/runtime/src/ffi.rs",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            ffi = root / "box/crates/runtime/src/ffi.rs"
+            ffi.write_text(
+                ffi.read_text(encoding="utf-8").replace("fn lume_box_step(", "fn lume_box_step_renamed("),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("header fns=" in e for e in errors), errors)
+
+    def test_detects_rtc_android_export_map_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            for rel in (
+                "rtc/include/lume_rtc_android.h",
+                "rtc/android/liblume_rtc.map",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            vmap = root / "rtc/android/liblume_rtc.map"
+            vmap.write_text("{\n  local: *;\n};\n", encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("RTC Android C ABI drift" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

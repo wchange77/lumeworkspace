@@ -4,6 +4,7 @@
 //! Native waits, texture import, draw submission, and fences belong to the host.
 
 mod frame;
+pub mod vulkan;
 
 pub use frame::{
     FrameLease, FrameRelease, LumeFrameDescriptor, LUME_FMT_BGRA8, LUME_FMT_NV12, LUME_FMT_P010,
@@ -109,6 +110,19 @@ impl Compositor {
             presenting: [None, None],
             last_vsync_ns: None,
         }
+    }
+
+    pub fn scene(&self) -> &SpatialScene {
+        &self.scene
+    }
+
+    pub fn pacer(&self) -> FramePacer {
+        self.pacer
+    }
+
+    /// Changes the timing of future presentations. Existing leases remain fenced.
+    pub fn set_pacer(&mut self, pacer: FramePacer) {
+        self.pacer = pacer;
     }
 
     pub fn upsert_tile(&mut self, tile: TileDescriptor) -> Result<(), SceneError> {

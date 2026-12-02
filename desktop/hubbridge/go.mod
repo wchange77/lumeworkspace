@@ -1,4 +1,5 @@
-module github.com/wchange77/lumeworkspace/desktop/hubbridge
+// The command's integration tests exercise Hub's internal TileControlBus.
+module github.com/wchange77/lumeworkspace/hub/desktopbridge
 
 go 1.22
 

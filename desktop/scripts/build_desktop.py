@@ -83,7 +83,7 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool) -> Pa
     flags = ["--USE_CUDA=false", f"--USE_WAYLAND={'true' if wayland else 'false'}"]
     if os_tag == "macosx":
         flags += ["--target_minver=14.0"]
-    run(xmake, "f", "-m", "release", "-a", arch, "-vy", *root,
+    run(xmake, "f", "-p", os_tag, "-m", "release", "-a", arch, "-vy", *root,
         f"--CROSSDESK_VERSION={version}", *flags, cwd=source)
     run(xmake, "b", "-vy", "-j", str(jobs), *root, "crossdesk", cwd=source)
     return source / "build" / os_tag / arch / "release"

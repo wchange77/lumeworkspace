@@ -65,7 +65,12 @@ jobs:
       - name: Select macOS SDK
         if: runner.os == 'macOS'
         run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+      - name: Build Windows installer and test payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python desktop/scripts/build_desktop.py --work-dir "$env:RUNNER_TEMP/lume" --jobs 4
       - name: Build native installer and test payload
+        if: runner.os != 'Windows'
         shell: bash
         run: python desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --jobs 4 ${{ matrix.args }}
       - uses: actions/upload-artifact@v4

@@ -62,6 +62,18 @@ class DesktopLayersTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Legacy endpoint"):
                 scan_payload(root, self.config)
 
+    def test_payload_audit_detects_driver_files_and_directories(self):
+        for name in ("USBMMIDD.inf", "vendor-usbMmidD64.dll", "USBMMIDD-v3"):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = root / name
+                if target.suffix:
+                    target.touch()
+                else:
+                    target.mkdir()
+                with self.assertRaisesRegex(ValueError, "Optional display driver"):
+                    scan_payload(root, self.config)
+
     def test_unspaced_japanese_and_korean_product_names_are_replaced(self):
         path = "apps/desktop/src/gui/assets/localization/localization_data.h"
         original = (

@@ -11,7 +11,10 @@ namespace {
 class Observer final : public crossdesk::WgcSession::wgc_session_observer {
  public:
   void OnFrame(const crossdesk::WgcSession::wgc_session_frame& frame, int) override {
-    if (!frame.data) return;
+    if (!frame.data) {
+      ++empty_frames;
+      return;
+    }
     width = frame.width;
     ++frames;
   }
@@ -19,6 +22,7 @@ class Observer final : public crossdesk::WgcSession::wgc_session_observer {
   void RepeatFrame(int) override {}
 
   std::atomic<unsigned> frames{0};
+  std::atomic<unsigned> empty_frames{0};
   std::atomic<unsigned> width{0};
 };
 
@@ -85,13 +89,19 @@ int main() {
             "Could not resize the test window");
     Require(sample([&] { return observer.width != original_width; }, 400, true),
             "WGC frame size did not follow the test window");
-    ShowWindow(window, SW_MINIMIZE);
-    const unsigned minimized = observer.frames;
-    Require(!sample([&] { return observer.frames != minimized; }, 25, false),
-            "WGC emitted frames while the test window was minimized");
-    ShowWindow(window, SW_RESTORE);
-    Require(sample([&] { return observer.frames > minimized; }, 400, true),
-            "WGC did not resume after restoring the test window");
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      const unsigned minimized = observer.frames;
+      const unsigned blank = observer.empty_frames;
+      ShowWindow(window, SW_MINIMIZE);
+      Require(sample([&] { return observer.empty_frames > blank; }, 40, false),
+              "WGC did not report the minimized transition");
+      Require(!sample([&] { return observer.frames != minimized ||
+                                   observer.empty_frames != blank + 1; }, 25, false),
+              "WGC repeated a frame or transition while minimized");
+      ShowWindow(window, SW_RESTORE);
+      Require(sample([&] { return observer.frames > minimized; }, 400, true),
+              "WGC did not resume after restoring the test window");
+    }
     DestroyWindow(window);
     const unsigned closed = observer.frames;
     Require(!sample([&] { return observer.frames != closed; }, 30, false),

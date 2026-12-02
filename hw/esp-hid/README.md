@@ -29,4 +29,5 @@ ctest --test-dir hw/esp-hid/build --output-on-failure
 ## Notes
 
 - Zero external dependencies; strict C11 (`-Wall -Wextra -Werror -Wpedantic`).
-- ESP-IDF device firmware porting is tracked separately once verified on target ESP-IDF toolchains (`ESP_HID_TOOLS` defaults to user cache rather than machine-specific paths).
+- Includes `lume-ehid-sim` (`tools/lume_ehid_sim.c`), a POSIX PTY dongle simulator (`--self-test` runs in CTest; `--pty` exposes a virtual serial device for end-to-end `lumehub` testing without physical hardware).
+- Includes a sanitized ESP-IDF + TinyUSB reference entrypoint in `firmware/esp32s3_hid_main.c` using Kconfig USB VID/PID macros.

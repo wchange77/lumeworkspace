@@ -123,24 +123,30 @@ fn four_tile_replay_bounds_in_flight_frames_and_retires_every_lease() {
     let released: [RefCell<Vec<u64>>; 4] = std::array::from_fn(|_| RefCell::default());
     let mut submitted = [0_u64; 4];
     let mut compositor = Compositor::new(scene, pacer);
-    for tile in 0..4 {
+    for tile_id in 1..=4 {
         compositor
-            .upsert_tile(TileDescriptor::desktop(tile, "Synthetic screen", 1280, 720))
+            .upsert_tile(TileDescriptor::desktop(
+                tile_id,
+                "Synthetic screen",
+                1280,
+                720,
+            ))
             .unwrap();
     }
     let mut provider = replay(Quat::from_axis_angle(Vec3::Y, 0.33), 0.0);
     let mut glasses = Glasses::attach(profile, &mut provider).unwrap();
-    let focus_tile = 1;
+    let focus_slot = 1;
+    let focus_tile_id = focus_slot as u32 + 1;
 
     for tick in 1..=120 {
-        for (tile, seq) in submitted.iter_mut().enumerate() {
-            if tile == focus_tile || tick % 4 == 1 {
+        for (slot, seq) in submitted.iter_mut().enumerate() {
+            if slot == focus_slot || tick % 4 == 1 {
                 *seq += 1;
-                let descriptor = frame(tile as u32, *seq, &released[tile]);
+                let descriptor = frame(slot as u32 + 1, *seq, &released[slot]);
                 // The recorder outlives all accepted and rejected leases.
                 let lease = unsafe { FrameLease::from_descriptor(descriptor) };
                 compositor.submit(lease).unwrap();
-                assert!(*seq - released[tile].borrow().len() as u64 <= 3);
+                assert!(*seq - released[slot].borrow().len() as u64 <= 3);
             }
         }
 
@@ -160,7 +166,7 @@ fn four_tile_replay_bounds_in_flight_frames_and_retires_every_lease() {
             .unwrap()
             .unwrap();
         assert_eq!(prepared.scene.placements.len(), 4);
-        assert_eq!(prepared.scene.focused_tile_id, Some(focus_tile as u32));
+        assert_eq!(prepared.scene.focused_tile_id, Some(focus_tile_id));
         assert!(prepared
             .scene
             .placements
@@ -173,11 +179,9 @@ fn four_tile_replay_bounds_in_flight_frames_and_retires_every_lease() {
                 .map(|frame| (frame.tile_id, frame.frame_seq))
                 .collect::<Vec<_>>(),
             if tick % 4 == 1 {
-                (0..4)
-                    .map(|tile| (tile, submitted[tile as usize]))
-                    .collect()
+                (1..=4).zip(submitted).collect()
             } else {
-                vec![(focus_tile as u32, submitted[focus_tile])]
+                vec![(focus_tile_id, submitted[focus_slot])]
             }
         );
     }
@@ -243,6 +247,27 @@ fn supports_contract_handles_and_rejects_bad_or_stale_submissions() {
         Err(SubmitError::HiddenTile)
     );
     assert_eq!(&*released.borrow(), &[1, 2, 3, 4, 6, 3, 5, 7]);
+}
+
+#[test]
+fn reconnect_accepts_a_restarted_frame_sequence() {
+    let released = RefCell::new(Vec::new());
+    let scene = SpatialScene::new(ArcLayoutConfig::default(), QosPolicy::default()).unwrap();
+    let pacer = FramePacer::new(INTERVAL_NS, RENDER_BUDGET_NS).unwrap();
+    let mut compositor = Compositor::new(scene, pacer);
+    let mut tile = TileDescriptor::desktop(1, "Synthetic screen", 1280, 720);
+    compositor.upsert_tile(tile.clone()).unwrap();
+    let before_disconnect = unsafe { FrameLease::from_descriptor(frame(1, 100, &released)) };
+    compositor.submit(before_disconnect).unwrap();
+
+    tile.online = false;
+    compositor.upsert_tile(tile.clone()).unwrap();
+    assert_eq!(&*released.borrow(), &[100]);
+
+    tile.online = true;
+    compositor.upsert_tile(tile).unwrap();
+    let after_reconnect = unsafe { FrameLease::from_descriptor(frame(1, 1, &released)) };
+    assert_eq!(compositor.submit(after_reconnect), Ok(()));
 }
 
 #[test]

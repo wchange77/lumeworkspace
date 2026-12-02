@@ -116,7 +116,9 @@ impl Compositor {
         let online = tile.online;
         self.scene.upsert_tile(tile)?;
         if !online {
-            self.streams.entry(tile_id).or_default().pending = None;
+            let stream = self.streams.entry(tile_id).or_default();
+            stream.pending = None;
+            stream.newest_seq = None;
         }
         Ok(())
     }
@@ -129,8 +131,9 @@ impl Compositor {
     }
 
     /// Takes ownership even on rejection. Rejected or superseded leases are
-    /// retired on this thread before returning, with no lock held. A tile's
-    /// sequence is monotonic until the tile is removed.
+    /// retired on this thread before returning, with no lock held. Frame
+    /// sequences must increase while a tile is online. Going offline or
+    /// removing the tile resets its sequence.
     pub fn submit(&mut self, frame: FrameLease) -> Result<(), SubmitError> {
         let desc = frame.descriptor();
         let tile = self

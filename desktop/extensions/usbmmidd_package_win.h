@@ -43,15 +43,20 @@ inline bool IsPackageAt(const crossdesk::UsbmmiddPackage& package,
 
 }  // namespace usbmmidd_detail
 
-inline bool IsProtectedUsbmmiddPackage(const crossdesk::UsbmmiddPackage& package) {
+inline std::filesystem::path ProgramFilesRoot() {
   PWSTR program_files = nullptr;
   if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, 0, nullptr, &program_files))) {
-    return false;
+    return {};
   }
   std::error_code error;
   const auto root = std::filesystem::canonical(program_files, error);
   CoTaskMemFree(program_files);
-  return !error && usbmmidd_detail::IsPackageAt(
+  return error ? std::filesystem::path{} : root;
+}
+
+inline bool IsProtectedUsbmmiddPackage(const crossdesk::UsbmmiddPackage& package) {
+  const auto root = ProgramFilesRoot();
+  return !root.empty() && usbmmidd_detail::IsPackageAt(
       package, root / LUME_PRODUCT_NAME / L"usbmmidd_v2");
 }
 

@@ -50,17 +50,22 @@ def validate_manifests(brand: dict, locked: dict) -> None:
 
 def known_folder(folder_id: str) -> Path:
     import ctypes
+    from ctypes import wintypes
 
     guid = (ctypes.c_ubyte * 16).from_buffer_copy(UUID(folder_id).bytes_le)
     path = ctypes.c_wchar_p()
+    lookup = ctypes.windll.shell32.SHGetKnownFolderPath
+    lookup.argtypes = [
+        ctypes.POINTER(type(guid)), wintypes.DWORD, wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    lookup.restype = ctypes.c_int32  # HRESULT
     free = ctypes.windll.ole32.CoTaskMemFree
     free.argtypes = [ctypes.c_void_p]
     free.restype = None
     try:
         # KF_FLAG_DONT_VERIFY allows inspecting a clean profile without creating folders.
-        result = ctypes.windll.shell32.SHGetKnownFolderPath(
-            ctypes.byref(guid), 0x4000, None, ctypes.byref(path)
-        )
+        result = lookup(ctypes.byref(guid), 0x4000, None, ctypes.byref(path))
         if result != 0 or not path.value:
             raise OSError("Windows could not resolve a desktop profile directory")
         return Path(path.value)
@@ -128,7 +133,9 @@ def macos_signing_status(brand: dict) -> str:
 
 
 def windows_service_status(brand: dict) -> str:
-    name = brand["windows_service_name"]
+    name = brand.get("windows_service_name")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,255}", name):
+        return "invalid Windows service name"
     output = local_query([
         "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
         f"$s = Get-Service -Name '{name}' -ErrorAction SilentlyContinue\n"

@@ -1,13 +1,16 @@
 import copy
+import ctypes
+from ctypes import wintypes
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config
 from bringup_check import (
-    check_isolation, local_query, macos_signing_status, profile_roots,
+    check_isolation, known_folder, local_query, macos_signing_status, profile_roots,
     validate_manifests, windows_service_status,
 )
 
@@ -79,6 +82,40 @@ class BringupCheckTest(unittest.TestCase):
                                  (None, "Service Control Manager query unavailable")]:
             with self.subTest(output=output), patch("bringup_check.local_query", return_value=output):
                 self.assertTrue(windows_service_status(self.brand).startswith(expected))
+
+    def test_independent_service_query_rejects_nonliteral_names(self):
+        with patch("bringup_check.local_query") as query:
+            for name in (None, 42, "", "*", "LumeWorkspaceService\n", "name' ; <invalid>"):
+                with self.subTest(name=name):
+                    self.assertEqual(windows_service_status({"windows_service_name": name}),
+                                     "invalid Windows service name")
+            query.assert_not_called()
+
+    def test_known_folder_uses_typed_win32_functions_and_releases_memory(self):
+        guid_type = ctypes.c_ubyte * 16
+        folder = ctypes.create_unicode_buffer("Profile")
+
+        def set_path(guid, flags, token, out_path):
+            self.assertEqual(ctypes.sizeof(guid._obj), 16)
+            self.assertEqual((flags, token), (0x4000, None))
+            ctypes.cast(out_path, ctypes.POINTER(ctypes.c_wchar_p))[0] = ctypes.cast(
+                folder, ctypes.c_wchar_p
+            )
+            return 0
+
+        lookup, free = Mock(side_effect=set_path), Mock()
+        api = SimpleNamespace(shell32=SimpleNamespace(SHGetKnownFolderPath=lookup),
+                              ole32=SimpleNamespace(CoTaskMemFree=free))
+        with patch.object(ctypes, "windll", api, create=True):
+            self.assertEqual(known_folder("3EB685DB-65F9-4CF6-A03A-E3EF65729F3D"), Path("Profile"))
+        self.assertEqual(lookup.argtypes, [ctypes.POINTER(guid_type), wintypes.DWORD,
+                                          wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)])
+        self.assertIs(lookup.restype, ctypes.c_int32)
+        self.assertEqual(free.argtypes, [ctypes.c_void_p])
+        self.assertIsNone(free.restype)
+        free.assert_called_once()
+        self.assertEqual(ctypes.cast(free.call_args.args[0], ctypes.c_void_p).value,
+                         ctypes.addressof(folder))
 
     def test_unavailable_host_probe_is_reported_without_an_exception(self):
         with patch("bringup_check.subprocess.run", side_effect=FileNotFoundError):

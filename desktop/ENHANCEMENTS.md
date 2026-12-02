@@ -104,11 +104,31 @@ Headless or single-monitor Windows hosts need 1–4 virtual displays to project 
 
 #### MIT Virtual Display Driver migration
 
-`extensions/vdd_mit_win.h` implements the provider's status and count operations with the same `0..4` range used by `--virtual-displays`. The provider is built and tested independently. A release installer must record its exact PnP instance ID in administrator-owned state before the session helper can select it.
+`extensions/vdd_mit_win.h` implements the MIT backend for `--virtual-displays status|0..4`. Standard builds use the existing provider. A build with MIT support selects it only when the session helper reads an administrator-managed device binding.
+
+1. Build on Windows with `python desktop/scripts/build_desktop.py --work-dir "$env:LUME_BUILD_DIR" --mit-vdd`. In a prepared source tree, the equivalent Xmake option is `--LUME_ENABLE_MIT_VDD=true`.
+2. Provision one signed MttVDD device for LumeWorkspace. Use `Get-PnpDevice -PresentOnly -Class Display` to find the instance ID of the provisioned device and assign it to `$OwnedInstanceId`. From an elevated PowerShell session, write that ID as one ASCII line. The file and its parent directories must have privileged owners and DACLs that grant write access only to privileged identities.
+
+   ```powershell
+   $binding = Join-Path $env:ProgramFiles 'LumeWorkspace\vdd-mit-device.txt'
+   Set-Content -LiteralPath $binding -Value $OwnedInstanceId -Encoding Ascii
+   icacls $binding /setowner '*S-1-5-32-544'
+   ```
+
+3. Restart the session helper through the service and run `lumeworkspace.exe --virtual-displays status`. Look for `"provider":"mit_vdd"`. Use `--virtual-displays 1..4` to set a count and `--virtual-displays 0` to drain the device before switching providers. An absent binding selects the existing provider. An invalid, redirected or writable binding fails closed. The MIT selection handles manual counts through the helper pipe.
 
 The provider requires a single present MttVDD instance matching that ID. It sends UTF-16LE `PING` and `SETDISPLAYCOUNT 1..4` to the fixed local pipe, verifies the Windows driver host and limits named-pipe impersonation to identification. SetupAPI monitor enumeration confirms the count for the owned device before the operation succeeds. [MIT license](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/master/LICENSE) · [Driver pipe implementation](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2220-L2253)
 
-An explicit `0` disables the owned PnP device and waits for zero attached monitors, including after the session helper restarts. The upstream settings loader treats a configured zero as one. A nonzero request re-enables the device as needed. Matching counts avoid a reload, and the provider attempts to restore the previous count or disabled state after failure. The commercial package must restrict write access to the driver's pipe and settings. [Driver count handling](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2596-L2602)
+An explicit `0` disables the owned PnP device and waits for zero attached monitors, including after the session helper restarts. The upstream settings loader treats a configured zero as one. A nonzero request re-enables the device as needed. Matching counts avoid a reload, and the provider attempts to restore the previous count or disabled state after failure. [Driver count handling](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2596-L2602)
+
+Commercial driver pipe DACL checklist
+
+The upstream pipe grants Everyone full access. Apply this checklist to the signed driver build selected for commercial deployment. [Upstream pipe security descriptor](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2274-L2293)
+
+- [ ] Use a signed driver build that creates `MTTVirtualDisplayPipe` with an explicit protected DACL and `PIPE_REJECT_REMOTE_CLIENTS`. Allow the approved driver host and the SYSTEM helper identities needed to serve and issue commands.
+- [ ] Inspect the pipe owner and effective DACL on a connected handle via `GetSecurityInfo`. Confirm that ordinary user, Authenticated Users, Everyone and anonymous tokens lack connection, write, DACL change, ownership change and pipe-instance creation rights. `FILE_GENERIC_WRITE` includes `FILE_CREATE_PIPE_INSTANCE`. [Windows named-pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+- [ ] On a clean release image, verify the approved helper can send `PING` and set a count. Verify a standard user and a remote client cannot open the vendor pipe. Check that a local process posing as the endpoint fails the helper's driver-host check. Repeat after driver restart and upgrade.
+- [ ] Protect the device binding and driver settings with administrator-owned ACLs. Record the verified driver package hash, approved pipe DACL and access test results for the release.
 
 After preparing the pinned source, run the provider test from the repo root in an x64 MSVC Developer Command Prompt. Set `LUME_BUILD_DIR` to the build workspace. The test compiles the Windows transport and exercises the provider with a fake device.
 

@@ -1,174 +1,149 @@
 # ADR-001: ARM64 Zero-Copy Hardware Decode Pipeline (`MiniRTC` -> `RKMPP` -> `Vulkan`)
 
-- **Status**: Accepted
-- **Scope**: `rtc/` media transport, hardware decode boundary, and `FrameIngress` v0.1 (`../docs/CONTRACTS.md`)
-- **License Context**: LumeWorkspace core (`GPL-3.0-only`), upstream MiniRTC (`LGPL-3.0-only`)
-- **Related Docs**: [ARCHITECTURE.md](../docs/ARCHITECTURE.md), [CONTRACTS.md](../docs/CONTRACTS.md)
+- **Status**: Accepted, revision 3 (2026-12-02). A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (`tools/box-bench.sh` writes `vulkan.txt`).
+- **Target**: RK3566 Linux ARM64 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder)
+- **Box OS update**: the RK3566 box currently runs Android ARM64. Contract 1 now has `LUME_HANDLE_AHARDWAREBUFFER = 5`, and the next phase targets Android MediaCodec → AHardwareBuffer on the box. That path gets its own revision. This revision keeps the Linux RKMPP backend as an optional backend; the worker boundary, wire protocol and `LumeFramePool` are shared.
+- **Scope**: `rtc/`: MiniRTC export boundary, `lume-decode-worker`, ingress bridge, `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
+- **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; `librockchip_mpp` Apache-2.0
+- **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until `box-bench.sh` has run on the box.
+
+## Revision 3: review hardening (PR #4)
+
+| Item | Rev 2 | Rev 3 | Why |
+| :--- | :--- | :--- | :--- |
+| AU `seq` | Gaps detected; a repeat or step back counted as a gap | Strictly increasing. A repeated or backwards `seq` is rejected as malformed and never reaches the decoder. A decoder that outputs a `seq` already in flight has that frame dropped | RELEASE matches frames by `seq`, so an aliased `seq` could free the wrong buffer or pull `min_out_seq` back |
+| Failed FRAME send | Worker always reclaimed the slot | Reclaims only if the slot still holds that buffer | A RELEASE racing the failed send would otherwise free the buffer twice |
+| Release backlog | Retried by 2 ms polling, only while the bridge thread already knew about it | `eventfd` wakeup when the backlog goes 0 → 1, then `POLLOUT`. `stop`/`destroy` flush with a bounded wait (250 ms) | A `release_cb` that hit EAGAIN on the renderer thread could wait forever |
+| 0-byte message with fds | Read as EOF; fd leaked | Rejected (`-EPROTO`), fds closed | A SEQPACKET 0-byte read is indistinguishable from EOF |
+| Bridge geometry | Chroma row = `width` samples; modifier unchecked | Chroma row = `ceil(width/2) × 2` samples; only `modifier == 0` accepted | Odd widths; v0.1 describes linear layouts only |
+| MPP setup | Output-timeout result ignored | Open fails without it; buffer group freed if attach fails; plane offset computed in 64 bits with overflow check | Without the timeout the worker cannot shut down |
+
+## Revision 2 at a glance
+
+| Item | Rev 1 | Rev 2 | Why |
+| :--- | :--- | :--- | :--- |
+| AU transport | `memfd` ring + `SOCK_SEQPACKET` metadata | AUs as ≤128 KB fragments directly over `SOCK_SEQPACKET` | No shared memory across the fault boundary, no ring reclamation protocol. The copy costs well under a millisecond (host: whole worker round trip p99 0.15–0.22 ms) |
+| Frame handoff | `buf_id` registry + one-time `SCM_RIGHTS` | One `SCM_RIGHTS` fd per frame, closed on `release_cb` | The handle lives exactly as long as Contract 1 says. No registry, no generations, no fd-number reuse hazard in the renderer's import cache |
+| Worker topology | Unspecified | One worker process per tile | One crash or VPU wedge costs one tile |
+| Loss handling | PLI retry every 150 ms | Seq-gap → IDR gate; retries at 60 ms ×3, then every 1 s | One lost IDR with a 150 ms retry breaks the 150 ms SLA by itself |
+| VPU load table | RK3588 figures | RK3566 figures | Wrong target |
+| A2 fallback | RGA only | Two-plane zero-copy shader path first, RGA last | Keeps zero-copy if the driver lacks `samplerYcbcrConversion` |
+| 10-bit | Unpack inside worker | v0.1 box profile is 8-bit only | Unpacking 1080p60 on the CPU would eat about one A55 core |
+| Jitter buffer | Not specified | Per-tier policy (A3) | Required by the assignment |
 
 ---
 
-## 核心决策摘要（中文速览）
+## Decision A1: Raw AU export to an isolated per-tile decode worker
 
-为了让 ARM64 眼镜盒在 3–4 块虚拟屏并发下做到 **焦点屏端到端 <= 35 ms、转头零卡顿、不黑屏且开源合规**，本 ADR 拍板以下三项架构决策：
+**Decision.** MiniRTC gets a thin export decoder (`LumeNaluExportDecoder`, about 150 LOC) in `video_decoder_factory`. It hands each reassembled Annex-B access unit to `lume-decode-worker`, a separate process per tile. MiniRTC never links `librockchip_mpp` or any SoC SDK.
 
-1. **A1（解码进程隔离，而非硬塞进 MiniRTC）**：不在 MiniRTC 内部直接链接 `rkmpp` 或芯片厂商 SDK，而是只在 MiniRTC `video_decoder_factory` 里加一个极薄的“裸码流导出插件”，把拼好的 H.264/H.265/AV1 帧通过共享内存交给独立的解码工作进程（`lume-decode-worker`）。这样既彻底隔离 `GPL-3.0` 与闭源/NDA 芯片驱动，又避免单路解码异常拖垮整个 3DoF 渲染进程，且几乎不改动上游 MiniRTC，额外跨进程开销仅约 `0.08–0.25 ms`。
-2. **A2（`DMA-BUF` 直进 Vulkan 采样，跳过 RGA，每屏严格 <= 3 帧在途）**：硬件解码产出的 `NV12` / `P010` 图像不经过 RGA 转成 RGBA，而是通过 `DMA-BUF` 文件描述符直接导入 Vulkan（`VK_KHR_sampler_ycbcr_conversion`），由 GPU 在 3DoF 曲面合成时一次完成色彩转换，省下约 3 倍内存带宽并消除一次额外延迟。每块屏通过固定 3 槽位有界帧池（`lume_frame_pool`）管理在途帧：新帧到达立即淘汰未消费的旧帧并触发 `release_cb`，确保零内存泄漏、零阻塞解码线程。
-3. **A3（三档动态 QoS 与 <= 150 ms 无黑屏关键帧恢复）**：按视野将每块屏分为 `focus`（焦点 1080p60）、`peripheral`（余光 720p15）和 `hidden`（视野外暂停发流、0 码率）。隐藏前由渲染器留存一份轻量级冻结帧副本，立即释放全部硬解 `DMA-BUF`；转头回看时通过“视野边缘 +15° 提前预唤醒 + RTCP PLI 与控制通道双路催发 IDR 关键帧 + 冻帧无缝衔接”，将恢复时间压在 `<= 150 ms`（典型 35–45 ms），全程不黑屏、不闪烁。
-
----
-
-## Context & Hard Budgets
-
-Per [ARCHITECTURE.md](../docs/ARCHITECTURE.md) and [CONTRACTS.md](../docs/CONTRACTS.md), the primary ARM64 AR Box must sustain:
-
-- **Focus tile glass-to-glass latency (LAN)**: `<= 35 ms` at `1080p60`.
-- **3DoF motion-to-photon latency**: `<= 15 ms` (target `<= 10 ms`), completely decoupled from remote decode stalls.
-- **Concurrent load**: 1 `focus` tile (`1080p60`) + 2–3 `peripheral` tiles (`720p15`), with `hidden` tiles paused at `0` video packets and zero software H.264/H.265 fallback under normal load.
-- **Contract 1 (`FrameIngress` v0.1)**: Zero-copy `DMA-BUF` handles, bounded `<= 3` in-flight frames per tile, and non-blocking `release_cb` (`<= 1 ms`).
-- **Open-source & NDA isolation**: `GPL-3.0-only` application code MUST NOT depend on NDA-encumbered vendor blobs at compile or link time, and upstream MiniRTC (`kunkundi/minirtc`, `LGPL-3.0-only`) deltas must stay minimal for easy upstream merges.
-
----
-
-## Decision A1: Raw Access-Unit Export to an Isolated Decode Worker
-
-### Decision
-
-**Adopt a thin `LumeNaluExportDecoder` shim inside MiniRTC's `video_decoder_factory` that exports reassembled Annex-B Access Units (AUs) to an isolated out-of-process decode worker (`lume-decode-worker`), instead of linking `librockchip_mpp` directly inside MiniRTC.**
-
-### Alternatives Considered
-
-| Criterion | Option 1: In-Process `rkmpp` in MiniRTC `video_decoder_factory` | Option 2 (Chosen): `LumeNaluExportDecoder` Shim + Isolated Decode Worker |
+| Criterion | In-process `rkmpp` in MiniRTC | **Chosen**: export shim + worker process |
 | :--- | :--- | :--- |
-| **GPL-3.0 / NDA Isolation** | Fails Architecture Principle 3 whenever a SoC BSP ships NDA decode SDKs or non-GPL-compatible media libraries alongside or instead of Apache-2.0 `librockchip_mpp`. | Clean OS process boundary over an open IPC protocol (Annex-B AUs + Contract 1 metadata + `DMA-BUF` FDs). Open-source `lume-decode-worker-rkmpp` links `librockchip_mpp` out-of-process; proprietary/NDA SoC workers can implement the same wire contract out-of-tree without linking into GPL-3.0 binaries. |
-| **Upstream MiniRTC Maintenance** | High merge burden: MiniRTC's native video pipeline assumes CPU NV12 / CUDA / `CVPixelBuffer` ownership and lacks Linux `DMA-BUF` release-fence lifecycles. | Minimal (~150 LOC) passthrough backend registered in `video_decoder_factory`, plus PLI/IDR and pause hooks. SRTP, FEC, NACK, jitter buffer, and RTP depacketization remain untouched in upstream MiniRTC. |
-| **Fault Blast Radius** | A VPU driver hang, firmware timeout, or malformed bitstream crash kills the entire AR compositor (freezing 3DoF head tracking). | Worker crash or VPU wedge is isolated per-worker; supervisor restarts the worker and requests a fresh IDR while 3DoF rendering continues uninterrupted at display refresh rate. |
-| **Handoff Latency** | ~0 ms (direct function call). | ~0.08–0.25 ms (`memfd` AU write + `SOCK_SEQPACKET` / `eventfd` wakeup), `< 0.8%` of the 35 ms focus budget. |
+| License / NDA isolation | Workable for Apache-2.0 MPP, but any NDA SoC SDK would end up inside a GPL-3.0 binary | Vendor code exists only in the worker. `librockchip_mpp` is linked **dynamically** (CMake accepts only `librockchip_mpp.so`). An NDA SoC backend is a separate program speaking [`lume_rtc_wire.h`](include/lume_rtc_wire.h) and is never linked into GPL-3.0 code |
+| Upstream merge cost | High (MiniRTC assumes CPU/CUDA/CVPixelBuffer frames) | Minimal: SRTP, NACK/FEC, jitter buffer and depacketization stay upstream |
+| Fault blast radius | VPU hang or malformed stream kills the compositor (3DoF freezes) | One tile freezes on its last frame; supervisor restarts the worker, which asks for an IDR on start |
+| Added latency | ~0 | Measured on host: AU IPC + worker + frame IPC + pool submit p99 0.14–0.84 ms (the upper end on a loaded shared host), max ≤ 4.1 ms. A55 *estimate*: ≤ 1 ms, which leaves ≥ 9 ms of the 10 ms budget for decode |
 
-### Wire & Buffer Ownership Protocol
+**Wire protocol** ([`include/lume_rtc_wire.h`](include/lume_rtc_wire.h), v1). Two AF_UNIX `SOCK_SEQPACKET` channels per worker:
 
-1. **Ingress Path (MiniRTC -> Worker)**:
-   - MiniRTC runs normal SRTP decryption, NACK/FEC recovery, jitter buffering, and RTP depacketization.
-   - `LumeNaluExportDecoder` writes the assembled Access Unit (Annex-B framing with inline SPS/PPS/VPS on keyframes) into a per-tile lock-free POSIX `memfd_create` ring buffer and notifies the worker via a 32-byte metadata packet `(tile_id, frame_seq, codec, flags, au_offset, au_len, capture_ts_us)` over a local Unix `SOCK_SEQPACKET` socket.
-2. **Decode & Zero-Copy Egress (Worker -> `FrameIngress` Pool -> Vulkan)**:
-   - On Rockchip ARM64 Linux, `lume-decode-worker-rkmpp` feeds packets to `RKMPP` (`MPP_DEC_SET_ENABLE_FAST_PLAY`, low-latency immediate output, zero B-frame reordering delay) backed by a bounded `MppBufferGroup`.
-   - **One-time `DMA-BUF` registration**: Whenever a new `MppBuffer` is allocated (startup or resolution `INFO_CHANGE`), the worker registers `(buf_id, dmabuf_fd)` once via `SCM_RIGHTS` with the renderer bridge. Hot-path frame handoffs send only a 64-byte `LumeFrameDescriptor` envelope referencing `buf_id` (zero per-frame `SCM_RIGHTS` FD dup/close churn!).
-   - When `release_cb(ctx, frame_seq)` fires from `lume_frame_pool`, the bridge sends a non-blocking 16-byte ack `(tile_id, frame_seq)` back to the worker, which decrements the `MppFrame` / `MppBuffer` reference count.
+1. **AU channel** (RTC ⇄ worker). `LUME_WIRE_AU` fragments (40-byte header + ≤128 KB payload), `LUME_WIRE_CTRL` (pause / resume / stats), and `LUME_WIRE_IDR_REQUEST` back to the RTC side, which forwards it as RTCP PLI. All sends are `MSG_DONTWAIT`. EAGAIN drops the AU and never blocks the RTC thread.
+2. **Frame channel** (worker ⇄ renderer bridge). `LUME_WIRE_FRAME` (72 bytes) carries exactly one DMA-BUF fd via `SCM_RIGHTS`. `LUME_WIRE_RELEASE` (16 bytes) returns it. The bridge ([`lume_ingress_bridge.h`](include/lume_ingress_bridge.h)) checks geometry against the buffer size (`lseek(fd, 0, SEEK_END)`), because the worker parses untrusted bitstreams. It then calls `lume_frame_pool_submit_direct()`. `release_cb` closes the fd and queues the RELEASE message, a few microseconds and never blocking. If the worker is not reading, the message waits in a bounded backlog; the bridge thread is woken through an `eventfd` and sends it as soon as the socket is writable (`POLLOUT`).
 
----
+**Loss model.** AU `seq` is contiguous and strictly increasing. A repeated or backwards `seq` is rejected as malformed. Any gap, whether a dropped, truncated or network-lost AU, closes the worker's IDR gate. The worker discards AUs until the next IRAP and sends an IDR request. Frames decoded before the gate reopened are dropped (`min_out_seq`), so nothing stale reaches the screen.
 
-## Decision A2: Direct Vulkan `DMA-BUF` Import (`VK_KHR_sampler_ycbcr_conversion`) & Bounded `<= 3` Frame Pool
+**Zero software fallback.** This is structural. The worker contains no software decoder. Backends are `rkmpp` and `null`; the null backend is test-only, has to be requested explicitly, and emits `LUME_HANDLE_CPU_SHM`. `--gates` requires `backend == rkmpp`. When MPP fails, the worker reports decode errors, asks for an IDR, or exits for the supervisor. It never quietly burns CPU.
 
-### Decision
-
-**Import decoded `NV12` / `P010` `DMA-BUF` surfaces directly into Vulkan using `VK_KHR_sampler_ycbcr_conversion` (no RGA color-conversion pass), backed by a strict bounded `<= 3` in-flight per-tile frame pool (`lume_frame_pool`).**
-
-### Why Direct Vulkan YCbCr Beats RGA Conversion
-
-For a single `1080p` (`1920x1080`) frame:
-
-- **RGA YUV->RGBA path (Rejected as primary path)**:
-  - VPU writes NV12 (`3.11 MB`) -> RGA reads NV12 (`3.11 MB`) + writes RGBA8888 (`8.29 MB`) -> Mali GPU reads RGBA8888 (`8.29 MB`) = **`22.8 MB` DRAM traffic/frame**.
-  - Adds a full synchronous RGA hardware queue hop (`+1.5–3.5 ms`), an extra 3-slot RGBA buffer pool (`~25 MB/tile` at 1080p, `~100 MB/tile` at 4K), and tight coupling to Rockchip-specific `librga` (including legacy DMA32 4 GB address constraints on older RGA cores).
-- **Direct Vulkan `VK_KHR_sampler_ycbcr_conversion` (Chosen)**:
-  - VPU writes NV12 (`3.11 MB`) -> Mali GPU samples bi-planar Y+UV directly inside the 3DoF curved-quad fragment shader (`3.11 MB` read) = **`6.22 MB` DRAM traffic/frame (~3.6x less bandwidth)**.
-  - **0 extra hardware passes**, **0 extra intermediate RGBA surfaces**, and vendor-neutral Vulkan 1.1+ standard extensions (`VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_KHR_sampler_ycbcr_conversion`).
-
-### Pixel Formats, Strides, Modifiers & Cache Rules
-
-1. **Vulkan Format Mapping**:
-   - `LUME_FMT_NV12` -> `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` (`DRM_FORMAT_NV12`).
-   - `LUME_FMT_P010` -> `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` (`DRM_FORMAT_P010`).
-   - YCbCr conversion objects are immutable and cached per `(format, color_model=BT.709, range=ITU_NARROW|ITU_FULL)` parsed from stream VUI/SPS.
-2. **Rockchip Compact 10-bit Handling**:
-   - Some Rockchip VPU cores emit tightly packed 10-bit YUV420SP rather than MSB-aligned 16-bit-container `P010`. When a 10-bit stream cannot be emitted directly in standard `DRM_FORMAT_P010`, the **isolated decode worker** either negotiates 8-bit `NV12` output or performs the single-purpose unpack to standard `P010` internally before crossing Contract 1—guaranteeing `LUME_FMT_P010` is strictly standard MSB-aligned P010 for all Vulkan renderers.
-3. **DRM Modifiers**:
-   - Baseline interoperable layout is **linear (`modifier = 0`, `DRM_FORMAT_MOD_LINEAR`)** with explicit hardware-aligned `stride[2]` and `offset[2]` (`offset[0] = 0`, `offset[1] = hor_stride * ver_stride`).
-   - AFBC (`DRM_FORMAT_MOD_ARM_AFBC(...)`) is opt-in at runtime only when `vkGetPhysicalDeviceImageFormatProperties2` reports `VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT` for the exact modifier.
-4. **Zero Per-Frame Vulkan Import Churn**:
-   - `box/crates/render` caches `(VkDeviceMemory, VkImage, VkImageView)` keyed by `(buf_id, width, height, format, modifier)` and destroys cached entries only on `INFO_CHANGE` reallocation or tile teardown.
-
-### Bounded `<= 3` In-Flight Per-Tile Frame Pool (`lume_frame_pool`)
-
-To enforce Contract 1's hard invariant (*max 3 in-flight frames per tile, immediate `release_cb` on supersede or scanout completion, `< 1 ms` non-blocking callback*), `rtc/include/lume_frame_ingress.h` and `rtc/src/frame_pool.c` define a deterministic 4-state slot pool (`capacity` in `1..3`, default `3`):
-
-```
-                    acquire()                  submit()
-  [ FREE ]  ----------------------> [ ACQUIRED ] -------------> [ PENDING ] (max 1)
-     ^                                   |                         |    |
-     |        cancel_acquire() /         |                         |    | supersede / pause / drain
-     |        stale epoch on submit      |                         |    +--> release_cb() -> [ FREE ]
-     +-----------------------------------+                         |
-     |                                                             | consume_latest()
-     |                      release(token)                         v
-     +<------------------ (after GPU VkFence) ---------------- [ CONSUMED ]
-```
-
-Key design invariants:
-- **Strict capacity bound**: `acquired + pending + consumed <= capacity <= 3` at all times.
-- **Latest-frame mailbox (`pending <= 1`)**: Submitting a newer frame immediately supersedes any unconsumed `PENDING` frame and fires its `release_cb` so stale buffers return to RKMPP immediately rather than waiting for the next vsync.
-- **Non-blocking under GPU backpressure**: If all `capacity` slots are actively `CONSUMED` by GPU scanout (zero `FREE`, zero `PENDING`), `acquire`/`submit` returns `LUME_POOL_ERR_FULL` immediately—never blocking the decode thread and never freeing a `DMA-BUF` currently sampled by Vulkan.
-- **Callback execution outside lock**: `release_cb` is ALWAYS invoked after releasing the pool mutex, preventing deadlocks and keeping mutex hold time `< 2 µs`.
-- **Generational `LumeFrameToken` + monotonic `epoch`**: Tokens encode `(generation << 32) | (slot_index + 1)`, preventing double-release (`LUME_POOL_ERR_INVALID_TOKEN`). `pause()`, `resume()`, and `drain()` increment `epoch`, ensuring pre-pause acquired slots cannot inject stale frames after resume (`LUME_POOL_ERR_STALE_EPOCH`).
+**Renderer obligations (documented in the bridge header).** `vkAllocateMemory` with `VkImportMemoryFdInfoKHR` takes ownership of the fd it is given, so the renderer must `dup()` first. It caches imports by dma-buf inode (`fstat().st_ino`), not by fd number. MPP cycles a small fixed set of buffers, so after warm-up there is zero per-frame Vulkan import work.
 
 ---
 
-## Decision A3: Multi-Stream QoS Transitions & `<= 150 ms` Flicker-Free IDR Recovery
+## Decision A2: Direct DMA-BUF import into Vulkan, bounded pools
 
-### Decision
+**Decision.** Decoded linear NV12 DMA-BUFs go straight into Vulkan, with no RGA pass:
 
-**Drive per-tile codec and pool state strictly from Contract 3 (`tile.qos`) with asymmetric anti-thrash hysteresis, predictive `+15°` FOV pre-wake, dual-path IDR signaling, and a renderer-owned freeze-frame snapshot during `hidden` and resolution transitions.**
+1. **Primary**: a `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM` image over the imported DMA-BUF (`VK_EXT_external_memory_dma_buf` + `VK_EXT_image_drm_format_modifier`, explicit `stride[]`/`offset[]`), sampled through `VkSamplerYcbcrConversion` (BT.709, range taken from the VUI).
+2. **Fallback, still zero-copy**: if the driver lacks `samplerYcbcrConversion` for this format, import the same DMA-BUF as two linear images, `R8` (Y at `offset[0]`) and `R8G8` (CbCr at `offset[1]`), and convert in the tile fragment shader. This needs only DMA-BUF import plus explicit-layout modifiers.
+3. **Last resort**: RGA NV12→RGBA. It adds a hardware hop of about 1.5–3.5 ms and roughly 3.6x DRAM traffic per frame (22.8 MB vs 6.2 MB at 1080p).
 
-### Tier Allocation & Resource Budget
+Which path ships is decided by `vulkan.txt` from `box-bench.sh` on the actual box image (vendor `libmali` or Mesa PanVK on Mali-G52). That check is the condition attached to this ADR.
 
-| Visibility Tier | Resolution / FPS Target | Bitrate Share | Pool & Decode State | VPU Load (RK3588) |
-| :--- | :--- | :--- | :--- | :--- |
-| `focus` (1 tile) | `1920x1080 @ 60 fps` | Priority (`8–12 Mbps`, ~65–70% budget) | Active; immediate IDR on promotion if resolution/tier changes | ~124 MP/s (~6% RKVDEC2) |
-| `peripheral` (2–3 tiles) | `1280x720 @ 15 fps` | Bounded (`1.5–2.5 Mbps` each) | Active; latest-frame mailbox absorbs cadence mismatch | ~14 MP/s each (~2% total) |
-| `hidden` (off-FOV) | `0 fps` (paused) | `0 kbps` video (`~2 kbps` SRTP/RTCP keepalive) | `lume_frame_pool_pause()` drains pending; renderer releases consumed `DMA-BUF` after freeze copy -> `0` in-flight buffers | `0 MP/s` |
+**Formats.** Linear (`modifier = 0`; the bridge rejects any other modifier in v0.1), `offset[1] = hor_stride * ver_stride`. The v0.1 box profile is **8-bit only**. RK356x emits Rockchip compact 10-bit, which is not MSB-aligned P010, and repacking 1080p60 on A55 cores costs roughly one core. So the worker rejects 10-bit and AFBC output as a decode error, and senders encode 8-bit for the box. `LUME_FMT_P010` stays in the contract for other producers.
 
-### Anti-Thrash Hysteresis & Predictive Pre-Wake
+**Bounded memory (deterministic latency, no OOM):**
 
-- **Immediate promotion**: `peripheral -> focus` promotes immediately (`0 ms` delay) upon gaze/pointer focus lock.
-- **Demotion damping**:
-  - `focus -> peripheral`: `1500 ms` hold timer prevents brief head glances from churning encoder resolution.
-  - `peripheral -> hidden`: `2500 ms` off-FOV grace timer before pausing stream and releasing VPU buffers.
-- **Predictive `+15°` pre-wake band**: `box/crates/scene` monitors an expanded frustum (`FOV + 15°` margin). When a `hidden` tile enters the outer ring while rotating toward the viewport, `scene` proactively emits `tile.qos` (`visibility: "peripheral"`), overlapping 50–100 ms of IDR round-trip latency with head rotation before the tile pixels physically cross the display edge.
+| Stage | Bound | Enforced by |
+| :--- | :--- | :--- |
+| FrameIngress pool | 3 frames per tile (≤1 pending + ≤2 held by GPU in the reference renderer cadence) | `lume_frame_pool` (supersede, never block) |
+| Bridge | 8 fd slots per tile, 64-entry release backlog | `ingress_bridge.c` |
+| Worker → bridge | ≤6 outstanding frames; excess frames are dropped, never queued | `decode_worker.c` `MAX_OUT` |
+| MPP DRM buffer group | ≤20 buffers per tile (DPB ≤15 + 3 + 2). Worst case ≈ 62 MB focus + 3×28 MB peripheral | `mpp_buffer_group_limit_config` |
 
-### `<= 150 ms` IDR Recovery Latency Budget (`hidden -> focus/peripheral`)
+**RK3566 VPU budget (estimate).** A 4K60-class decoder is about 498 MP/s. Focus 1080p60 is 124 MP/s (25%) and three 720p15 peripheral tiles are 41 MP/s (8%), so about 33% total. Headroom covers IDR bursts and resolution switches.
 
-| Pipeline Stage | Typical (p50) | Congested LAN / Wi-Fi (p95) | Mechanism |
+---
+
+## Decision A3: Focus QoS, off-FOV pause and ≤150 ms flicker-free recovery
+
+**Tiers** (driven by Contract 3 `tile.qos`; sender encodes CBR, no B-frames, zero-latency, 1-frame VBV):
+
+| Tier | Resolution / FPS | H.264 / H.265 bitrate | Decode state |
+| :--- | :--- | :--- | :--- |
+| `focus` (1 tile) | 1920x1080 @ 60 | 8–12 / 5–8 Mbps | Active |
+| `peripheral` (2–3) | 1280x720 @ 15 | 1.5–2.5 / 1–1.5 Mbps | Active; the pool mailbox absorbs cadence |
+| `hidden` | 0 fps | 0 video (SRTP/RTCP keepalive only) | Paused, 0 DMA-BUFs pinned |
+
+- **Hysteresis**: promotion to `focus` is immediate. `focus → peripheral` waits 1500 ms and `peripheral → hidden` waits 2500 ms. `scene` pre-wakes a hidden tile to `peripheral` when it enters an FOV+15° ring while the head is turning toward it.
+- **Bandwidth shortfall order**: peripheral 720p15 → 540p10 → hidden (least recently focused first), then focus 60 → 30 fps. Focus resolution never drops. The bandwidth estimate is smoothed with an EWMA and asymmetric hysteresis: step down after a ≥10% drop and ≥300 ms; step up after a ≥25% rise and ≥2 s.
+- **Thermal**: SoC ≥ 85 °C caps peripheral at 10 fps; ≥ 95 °C hides peripheral tiles (they show their freeze frame). Focus is touched last.
+
+**IDR (keyframe) policy.** There is no periodic IDR, because periodic IDRs put bitrate spikes on the focus tile. IDRs are on demand only: worker start, resume, seq gap and decode error. The receiver retries at 60 ms ×3 and then every 1 s until a key frame arrives. The sender coalesces requests that arrive within 40 ms of its last forced IDR and must emit the IDR on the next frame. IDR AUs carry inline SPS/PPS(/VPS). If an encoder only provides them out of band, the MiniRTC shim prepends the cached copies.
+
+**Jitter buffer per tier** (MiniRTC side, implemented with the export shim):
+
+| Tier | Target delay | Missing-packet wait | On transition |
+| :--- | :--- | :--- | :--- |
+| `focus` | 0 playout delay (render on completion); jitter estimate capped at 1 frame (16.7 ms) and decays back | min(RTT + 5 ms, 20 ms), then drop the frame → gap → IDR | `peripheral → focus`: drop queued frames older than the new target immediately |
+| `peripheral` | ≤ 1 frame (66 ms at 15 fps) | 2 × RTT | — |
+| `hidden` | — | — | Flush the jitter buffer and NACK/RTX history; send no PLI |
+| resume | Reset estimator to tier defaults | — | Discard everything before the IDR (the worker gate enforces this too) |
+
+The cap and decay are deliberate. A receiver that lets its jitter buffer grow after a loss burst and never shrinks it back gets stuck at 60–100 ms of glass-to-glass latency, which breaks the 35 ms focus budget silently.
+
+**≤150 ms recovery budget (`hidden → focus`):**
+
+| Stage | p50 | p95 | Status |
 | :--- | :---: | :---: | :--- |
-| 1. `scene` -> `hub` -> `rtc` QoS IPC | `< 1 ms` | `2 ms` | Local NDJSON Unix socket (`TileControlBus`) |
-| 2. Pool resume + dual-path IDR request | `1 ms` | `4 ms` | `lume_frame_pool_resume()`, arm worker IDR gate; send both **RTCP PLI (RFC 4585)** and reliable control-channel resume/IDR request |
-| 3. Remote hardware IDR encode | `10 ms` | `20 ms` | NVENC / VideoToolbox / VAAPI forced immediate IDR (zero B-frames, low-latency CBR/VBR) |
-| 4. LAN IDR transmission (60–150 KB) | `6 ms` | `25 ms` | Paced RTP packetization; Ethernet preferred over Wi-Fi |
-| 5. MiniRTC reassembly + RKMPP IDR decode | `8 ms` | `18 ms` | `memfd` handoff + VPU single-frame decode (`FAST_PLAY`), non-IDR tail packets discarded by IDR gate |
-| 6. Pool submit -> Vulkan scanout | `8 ms` | `16 ms` | Next display vsync (`60–90 Hz`) |
-| **Total Recovery Time** | **~34 ms** | **~85 ms** | **Hard SLA ceiling: `<= 150 ms`** (PLI retry debounce at `150 ms`, max 3 retries) |
+| `scene → hub → rtc` QoS IPC | <1 ms | 2 ms | estimate |
+| Resume + IDR request (in-band CTRL, PLI) | 1 ms | 4 ms | estimate |
+| Remote IDR encode | 10 ms | 20 ms | estimate (sender) |
+| LAN transfer of 60–150 KB IDR | 6 ms | 25 ms | estimate |
+| Worker IDR gate + RKMPP decode + handoff | ≤ 10 ms | — | host-measured pipeline overhead; RK3566 decode pending |
+| Next vsync | ≤ 16.7 ms | 16.7 ms | measured (host) |
+| **Total** | **~45 ms** | **~85 ms** | SLA 150 ms |
 
-### Eliminating Black-Screen Flicker
+Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode): worst resume to first displayed frame 66.7 ms over 19 cycles ([BENCHMARKS.md](BENCHMARKS.md)).
 
-1. **`visible -> hidden -> visible` transitions**:
-   - Right before releasing the last `CONSUMED` `DMA-BUF` upon `hidden`, `box/crates/render` blits one downscaled freeze-frame copy (e.g., `480x270` RGBA, `~500 KB` in GPU VRAM) into a tile-owned fallback `VkImage` and immediately calls `lume_frame_pool_release()`.
-   - Result: **`0` RKMPP `DMA-BUF`s pinned during `hidden`**, yet when the user turns back toward the tile, the compositor renders the cached freeze-frame immediately (optionally with a subtle dim/resuming cue) and atomically swaps to live video the instant the first fresh IDR frame arrives via `consume_latest()`.
-2. **`peripheral <-> focus` resolution transitions**:
-   - When the remote encoder steps between `720p15` and `1080p60`, RKMPP signals `MPP_FRAME_FLAG_INFO_CHANGE` and reallocates its `MppBufferGroup`.
-   - The compositor continues sampling the last `CONSUMED` frame (or freeze copy) during reconfiguration and swaps seamlessly once the new-resolution IDR frame is submitted—guaranteeing zero blank/black frames on resolution changes.
+**No black frames.**
+- Before hiding, the renderer keeps a small freeze-frame copy (e.g. 480x270 RGBA), then pauses the pool and releases every held frame: 0 DMA-BUFs pinned while hidden. The self-test checks that 0 AUs reach the worker while hidden.
+- On resume, the freeze frame stays on screen and is swapped in one step for the first post-IDR frame. Pre-pause frames cannot surface, because the worker sets `min_out_seq = ∞` on pause and the bridge drops anything the pool rejects.
+- On `peripheral ↔ focus` resolution changes, MPP reports `info_change`. The renderer keeps sampling the last frame it holds until the new-resolution IDR arrives.
 
 ---
 
-## Consequences & Verification Plan
+## Verification status
 
-### Positive Consequences
-- Full compliance with `GPL-3.0-only` and NDA vendor isolation across Rockchip and future ARM64 SoCs.
-- ~3.6x lower memory bandwidth on ARM64 SoCs vs RGA RGB conversion, leaving thermal headroom for 3–4 concurrent tiles.
-- Strictly bounded memory and leak-free frame ownership enforced by unit-tested C11 primitives.
+| Claim | Verified where | How |
+| :--- | :--- | :--- |
+| ≤3 in flight, exact `release_cb` accounting, pause/drain/resume | mac (clang) + Linux (gcc), ASan/UBSan, TSan | `tests/test_frame_pool.c` |
+| AU splitting matches the encoder's frame count | mac, real x264/x265 streams (AUD, SEI, repeated headers) | `tests/test_annexb.c` + ffprobe cross-check |
+| End-to-end zero-copy identity, no fd/frame/memory leaks, 0 traffic while hidden, recovery after every resume and every simulated loss, multi-fragment AU reassembly | Linux, ASan/UBSan and TSan, CI | `lume-rtc-selftest` (`ctest`) |
+| IPC edge cases: 0-byte `SCM_RIGHTS`, duplicate and backwards `seq`, release backlog wakeup and teardown drain | Linux, ASan/UBSan and TSan, CI. Each case fails when its fix is reverted | `tests/test_ipc.c` |
+| RKMPP backend | **compiled only against a local API stub** | needs a box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
+| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on RK3566 | **pending** | The box runs Android, so these move to the MediaCodec phase. `tools/box-bench.sh` stays for Linux RKMPP boards |
+| 35 ms glass-to-glass | **pending** | needs sender + `box/crates/render` + camera/photodiode rig |
+| MiniRTC export shim + jitter policy | **pending** | needs the MiniRTC source in `rtc/` |
 
-### Trade-offs & Mitigations
-- **Extra worker process lifecycle management**: Mitigated by a lightweight supervisor in `rtc/` that monitors worker health and auto-respawns on crash with an immediate IDR request.
-- **Compact 10-bit SoC quirks**: Mitigated by keeping any vendor-specific 10-bit repack strictly inside `lume-decode-worker-rkmpp` so `FrameIngress` v0.1 stays clean.
+## Consequences
 
-### Phase-1 Verification
-- Canonical C11/C++17 header: [include/lume_frame_ingress.h](include/lume_frame_ingress.h).
-- Reference bounded pool implementation: [src/frame_pool.c](src/frame_pool.c).
-- Sanitizer-verified unit tests (ASan + UBSan): [tests/test_frame_pool.c](tests/test_frame_pool.c) verifying `<= 3` in-flight bound, exact `release_cb` accounting with zero leaks, concurrent producer/consumer safety, and `hidden` pause/drain/resume semantics.
+- Positive: GPL/NDA isolation by process boundary; one faulty tile can't freeze 3DoF; memory and latency are bounded at every stage; the whole receive path is testable offline without hardware.
+- Costs: one process per tile (host Release RSS about 1.8 MB per worker); a supervisor must restart workers; a 10-bit box profile is deferred until a zero-copy P010 path exists.

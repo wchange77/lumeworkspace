@@ -17,6 +17,13 @@ impl PoseProvider for ReplayPose {
         Ok(LumePoseSample::identity(1, 1000))
     }
 
+    fn predicted_pose(&mut self, target_ns: u64) -> Result<LumePoseSample, PoseError> {
+        let mut sample = self.latest_pose()?;
+        sample.seq = 2;
+        sample.predicted_for_ns = target_ns;
+        Ok(sample)
+    }
+
     fn recenter(&mut self) -> Result<(), PoseError> {
         Ok(())
     }
@@ -37,10 +44,15 @@ fn attaches_an_external_profile_and_contract_two_provider() {
     assert_eq!(profile.stereo_layout, StereoLayout::SideBySideFull);
 
     let mut provider = ReplayPose(200);
-    let mut glasses = Glasses::attach(profile, &mut provider).unwrap();
+    let mut glasses = Glasses::attach(profile, &mut provider as &mut dyn PoseProvider).unwrap();
     assert_eq!(glasses.profile(), &profile);
     let predicted = glasses.pose_provider().predicted_pose(8000).unwrap();
     assert_eq!(predicted.predicted_for_ns, 8000);
+    assert_eq!(predicted.seq, 2);
+
+    let mut owned = Glasses::attach(profile, ReplayPose(500)).unwrap();
+    assert_eq!(owned.pose_provider().nominal_rate_hz(), 500);
+    assert_eq!(owned.pose_provider().predicted_pose(8000).unwrap().seq, 2);
 
     let mut slow_provider = ReplayPose(199);
     assert!(matches!(

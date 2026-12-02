@@ -71,7 +71,7 @@ impl DisplayProfile {
         if !fields.is_empty() {
             return Err(invalid_profile("unknown display profile field"));
         }
-        if !profile.valid() {
+        if !profile.is_valid() {
             return Err(invalid_profile(
                 "display geometry or refresh is out of range",
             ));
@@ -79,7 +79,7 @@ impl DisplayProfile {
         Ok(profile)
     }
 
-    fn valid(&self) -> bool {
+    pub fn is_valid(&self) -> bool {
         self.panel_width > 0
             && self.panel_height > 0
             && (self.stereo_layout == StereoLayout::Mono || self.panel_width.is_multiple_of(2))
@@ -102,14 +102,14 @@ fn invalid_profile(message: impl Into<String>) -> io::Error {
 }
 
 /// An external display profile paired with a pose provider on the host clock.
-pub struct Glasses<'a, P: PoseProvider + ?Sized> {
+pub struct Glasses<P: PoseProvider> {
     profile: DisplayProfile,
-    provider: &'a mut P,
+    provider: P,
 }
 
-impl<'a, P: PoseProvider + ?Sized> Glasses<'a, P> {
-    pub fn attach(profile: DisplayProfile, provider: &'a mut P) -> Result<Self, PoseError> {
-        if !profile.valid() || provider.nominal_rate_hz() < MIN_SAMPLING_RATE_HZ {
+impl<P: PoseProvider> Glasses<P> {
+    pub fn attach(profile: DisplayProfile, provider: P) -> Result<Self, PoseError> {
+        if !profile.is_valid() || provider.nominal_rate_hz() < MIN_SAMPLING_RATE_HZ {
             return Err(PoseError::InvalidConfig);
         }
         Ok(Self { profile, provider })
@@ -120,6 +120,6 @@ impl<'a, P: PoseProvider + ?Sized> Glasses<'a, P> {
     }
 
     pub fn pose_provider(&mut self) -> &mut P {
-        self.provider
+        &mut self.provider
     }
 }

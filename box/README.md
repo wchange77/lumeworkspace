@@ -2,7 +2,7 @@
 
 Shared Rust spatial workspace (`GPL-3.0-only`) for the RK3566 Android ARM64 box and direct-plug Windows/macOS. Linux DRM/KMS is an optional native backend.
 
-Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`), and emits Contract 3 (`TileControlBus`) QoS directives defined in [../docs/CONTRACTS.md](../docs/CONTRACTS.md).
+Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`), and reads and writes Contract 3 (`TileControlBus`) messages. [Interface contracts](../docs/CONTRACTS.md)
 
 ## Architecture Decision Record
 
@@ -10,14 +10,14 @@ Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`), an
 
 ## Workspace Crates
 
-All four crates build on a headless host with the Rust standard library.
+All four crates build on a headless host without the Vulkan SDK.
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
 | `lume-pose` | [`crates/pose`](./crates/pose) | Contract 2, monotonic clock, drift suppression, recenter, prediction and synthetic pose input. |
 | `lume-glasses` | [`crates/glasses`](./crates/glasses) | Runtime display profile and attachment to a host-supplied `PoseProvider`. |
-| `lume-scene` | [`crates/scene`](./crates/scene) | Curved tile placement, gaze hit-testing, visibility and Contract 3 QoS. |
-| `lume-render` | [`crates/render`](./crates/render) | Contract 1 descriptors, bounded video leases, presentation pacing and late-latched scene evaluation. |
+| `lume-scene` | [`crates/scene`](./crates/scene) | Curved tile placement, gaze hit-testing, visibility and Contract 3 NDJSON. |
+| `lume-render` | [`crates/render`](./crates/render) | Contract 1 frame leases, stereo tile draws, native surface hooks and fence retirement. |
 
 ## Runtime display profiles
 
@@ -33,13 +33,20 @@ vertical_fov_deg = 30
 stereo_layout = mono
 ```
 
-Pass the profile and a Contract 2 provider to `Glasses::attach`. Device selection, calibration and optical warp data come from external runtime configuration or an out-of-tree backend.
+Pass the profile and a Contract 2 provider to `Glasses::attach`. A concrete provider is owned by `Glasses`, and a mutable reference can be used for a borrowed provider. Device selection, eye offsets, calibration and optical warp data come from external runtime configuration or an out-of-tree backend.
+
+## Native shell integration
+
+Enable `lume-render/native-vulkan` for live surface creation and Android hardware-buffer queries. Construct `StereoProjection` using the runtime display and eye offsets. A `VulkanBackend` supplies external-image import, draw submission and fence polling. The default compositor prepares draw data on the CPU and can run against a mock backend.
+
+After authentication and watch acknowledgement, feed `TileUpdates::next_update` into `VulkanCompositor::upsert_tile`. On each successful `render`, use `tile_bus::write_qos` to send changed directives. A backend error carries any changes already computed for that tick. Use `tile_bus::write_pointer` with the current scene and a gaze or pointer ray. The shell manages the authenticated connections and drains command acknowledgements.
 
 ## Building & Testing
 
 ```bash
 cd box
 RUSTFLAGS="-D warnings" cargo test --workspace
+RUSTFLAGS="-D warnings" cargo test --workspace --all-features
 ```
 
-The workspace tests replay 15 simulated minutes of stationary yaw, model late latching at 60/90/120 Hz, and exercise four streams with slow presentation completion. On-device display latency is a native-shell acceptance test.
+The workspace tests replay stationary yaw, model late latching, and exercise four video streams. They also check stereo geometry, import and fence lifetimes, and Hub-compatible NDJSON. Live import and display latency require a native backend and a device.

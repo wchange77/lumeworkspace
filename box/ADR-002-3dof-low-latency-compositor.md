@@ -1,10 +1,10 @@
 # ADR-002: 3DoF Sensor Fusion, Low-Latency Compositor Pacing & Hardware Isolation Boundary
 
-- **Status**: Accepted (Android ARM64 primary, portable core)
+- **Status**: Accepted (Android ARM64 primary, portable Vulkan compositor and control bus)
 - **Date**: 2026-12-02
 - **Owner**: Principal Spatial Systems, 3DoF & Low-Latency Compositor Architect
 - **Scope**: `box/crates/pose`, `box/crates/scene`, `box/crates/render`, `box/crates/glasses`
-- **Contracts**: Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`), emits Contract 3 (`TileControlBus` QoS directives), obeys Contract 4 (Public Hygiene Gate).
+- **Contracts**: Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`) and reads and writes Contract 3 (`TileControlBus`) messages under Contract 4.
 
 ---
 
@@ -20,7 +20,7 @@
 
 2. **决策 B2（Android ARM64 显示与低延迟节拍）**：
    - **RK3566 主路走 Android**。MediaCodec 硬解输出 `AHardwareBuffer`，由 Vulkan 导入，并通过 `ANativeWindow` 向眼镜显示。根据平台的显示节拍安排渲染，在提交前读姿态并预测到扫描中点。
-   - **视频更新与姿态刷新独立**。离线回放覆盖 60/90/120 Hz 姿态刷新和四路视频输入。M2P ≤ 15 ms（目标 ≤ 10 ms）留给硬件验证。
+   - **视频更新与姿态刷新独立**。合成器按姿态生成双眼视图和弧面网格，用 GPU 围栏确认读完才归还帧。M2P ≤ 15 ms（目标 ≤ 10 ms）留给硬件验证。
 
 3. **决策 B3（硬件保密隔离与跨平台 Vulkan 边界）**：
    - **开源仓库零私有信息**：公开代码绝不包含任何眼镜厂商的 USB VID/PID、私有 HID 协议、保密光学畸变表或校准文件。
@@ -78,7 +78,7 @@ Because virtual screens contain dense code and text, even modest rotational late
 
 ### B2.1 Shared timing
 
-The platform shell supplies the next presentation time, display interval, and render budget. The portable `FramePacer` schedules wakeup at `vsync - render_budget` and prediction at `vsync + interval / 2`. `Compositor::prepare_frame` reads the current `PoseProvider` at that wakeup, predicts to the scanout midpoint, and evaluates the curved scene and QoS changes. A missed presentation is skipped and the next timestamp comes from the platform.
+The platform shell supplies the next presentation time, display interval, and render budget. The portable `FramePacer` schedules wakeup at `vsync - render_budget` and prediction at `vsync + interval / 2`. `Compositor::prepare_frame` reads the current `PoseProvider` at that wakeup, predicts to the scanout midpoint, and evaluates the curved scene and QoS changes. `set_pacer` applies display refresh and thermal budget changes to future ticks. A missed presentation is skipped and the next timestamp comes from the platform.
 
 Pose timestamps and presentation targets use the same monotonic clock. `lume_pose::monotonic_now_ns()` provides a process-local epoch for in-process adapters. Platform clocks and out-of-process providers require an explicit mapping to that epoch.
 
@@ -86,13 +86,21 @@ Pose timestamps and presentation targets use the same monotonic clock. `lume_pos
 
 The compositor owns one pending update per tile and accepts up to two unretired presentations. A newer sequence replaces a pending update immediately. Hidden tiles discard pending updates and reject new submissions until visible. Every submission transfers a frame lease, so rejected and superseded updates release their handles. Prepared updates keep their leases until the platform signals the final GPU read fence or cancels before submission.
 
-A presentation includes the latest predicted pose and scene even when a tile has no fresh video. The native backend owns any reuse of previous output and must keep live references for each GPU read. The Linux adapter returns C pool checkout tokens via the lease retirement path. Each native import validates its actual resource and synchronization before use.
+A presentation includes the latest predicted pose and scene even when a tile has no fresh video. The native backend may reuse its own previous output. The Linux adapter returns C pool checkout tokens via the lease retirement path.
 
-### B2.3 Hardware acceptance
+### B2.3 Vulkan draws and buffer lifetime
+
+`VulkanCompositor` turns each `PreparedFrame` into visible tile meshes using `TilePlacement::point_at_uv`, the same cylinder used by pointer hit-testing. Each eye gets a view from the late-latched quaternion and externally supplied eye offset. The projection uses Vulkan's zero-to-one depth and a viewport for each eye in the packed output. Both SBS modes split the declared output width in half.
+
+The backend borrows ready descriptors and imports their memory without a staging copy. Imports are cached per tile by allocation identity and layout metadata. A file descriptor number or pointer alone cannot establish identity. The backend can request a fresh import when identity is unavailable. Cache hits still synchronize each producer handoff before sampling.
+
+The driver returns a fence for all GPU reads. `VulkanCompositor` pins the import and frame lease through that fence, including after cache eviction. An import failure or rejected submission cancels the prepared frame. The backend settles any uncertain submission before returning an error. Shutdown quiesces outstanding work before releasing leases.
+
+### B2.4 Hardware acceptance
 
 The Android shell should target one curved-quad render pass with a view update immediately before GPU submission. Use platform presentation deadlines and bound queued presents, requesting the smallest supported swapchain depth. Rotational reprojection of the last completed output is a later fallback for missed deadlines. The display path, queue depth and M2P budget (≤ 15 ms, target ≤ 10 ms) require measurement on the glasses.
 
-The headless replays check stationary yaw over 15 simulated minutes, pose prediction at 60/90/120 Hz, and four asynchronous video streams. Their timing is an input to the model. Native USB, video decode, GPU import, display deadlines and photon timings require device tests.
+The headless replays check stationary yaw over 15 simulated minutes, pose prediction at 60/90/120 Hz, and four asynchronous video streams. Mock submission also checks geometry, Vulkan projection, import reuse and out-of-order fence retirement. Native USB, video decode, GPU import, display deadlines and photon timings require device tests.
 
 ---
 
@@ -107,12 +115,12 @@ Open-source crates (`lume-pose`, `lume-scene`, `lume-render`, `lume-glasses`) **
 ### B3.2 Runtime profiles and pose drivers
 
 - `lume_glasses::DisplayProfile::read` accepts [external display geometry](README.md#runtime-display-profiles). The platform loads private optical warp and calibration parameters through its external profile or out-of-tree backend.
-- `lume_glasses::Glasses::attach` accepts a Contract 2 `PoseProvider`. Hardware backends normalize private IMU reports and calibration into `LumePoseSample`. An Android backend uses the [Android USB Host API](https://developer.android.com/develop/connectivity/usb/host) to enumerate devices and obtain permission. Device selection and packet decoding live in the out-of-tree backend.
+- `lume_glasses::Glasses::attach` can own a Contract 2 `PoseProvider` or borrow it through `&mut P`. Hardware backends normalize private IMU reports and calibration into `LumePoseSample`. An Android backend uses the [Android USB Host API](https://developer.android.com/develop/connectivity/usb/host) to enumerate devices and obtain permission. Device selection and packet decoding live in the out-of-tree backend.
 - A local pose service or runtime plugin can implement the same contract. `lume_pose::SyntheticPoseProvider` supplies deterministic input for the public tests.
 
 ### B3.3 Native shell targets
 
-The portable crates provide scene geometry, frame leases, pacing and pose prediction. The platform shell owns Vulkan surfaces, imports, synchronization and presentation. A native handle belongs to its receiving process. IPC adapters use the OS buffer transport to obtain an owned handle in that process before building the descriptor.
+The `native-vulkan` feature exposes live surface creation through the host's Vulkan dispatch. The host provides the window, layer or display plane and implements image import, GPU submission and presentation through `VulkanBackend`. A native handle belongs to its receiving process. IPC adapters obtain a local handle through OS buffer transport before building the descriptor.
 
 | Platform | Display output | Zero-copy `FrameIngress` import | Timing source |
 | :--- | :--- | :--- | :--- |
@@ -121,16 +129,24 @@ The portable crates provide scene geometry, frame leases, pacing and pose predic
 | **macOS (Direct-Plug)** | MoltenVK with `VK_EXT_metal_surface` and `CAMetalLayer` | `LUME_HANDLE_IOSURFACE` (`3`), via Metal/MoltenVK | Display link |
 | **Linux ARM64 (optional)** | DRM/KMS with Vulkan display extensions | `LUME_HANDLE_DMABUF_FD` (`1`), via Vulkan DMA-BUF import | Hardware CRTC VBlank |
 
-Android import uses the buffer's queried format and usage, including external-format YCbCr conversion when required. The shell waits for the producer's acquire fence and retires the buffer after the final renderer read. `LUME_HANDLE_CPU_SHM` (`4`) is available for headless tests and the low-FPS fallback allowed by Contract 1.
+For Android, query `AHardwareBuffer` allocation size, memory types and format properties before creating and binding the sampled image. For an external format, use its token in the image and the sampler conversion. The query helper builds conversion parameters from the returned color model, range, swizzles and chroma offsets. Enable `samplerYcbcrConversion` when needed and use the same conversion on the sampler and image view. The shell waits for the producer's acquire fence before reading the buffer.
+
+Windows imports the shared DXGI handle with its producer's Win32 external-memory handle type. MoltenVK uses the IOSurface through Metal objects. Linux duplicates the lease's file descriptor before Vulkan takes ownership and uses modifier support when the buffer is non-linear. `LUME_HANDLE_CPU_SHM` (`4`) is available for headless tests and the low-FPS fallback allowed by Contract 1.
 
 [Android Vulkan surfaces](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_android_surface.html) · [Android Vulkan buffer import](https://docs.vulkan.org/refpages/latest/refpages/source/VK_ANDROID_external_memory_android_hardware_buffer.html) · [Android frame timelines](https://developer.android.com/ndk/reference/group/choreographer) · [Win32 Vulkan surfaces](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_win32_surface.html) · [MoltenVK guide](https://github.com/KhronosGroup/MoltenVK/blob/main/Docs/MoltenVK_Runtime_UserGuide.md)
 
 ---
 
+## Decision B4 — TileControlBus event pump
+
+`TileUpdates` reads the authenticated `tile.watch` stream after the Hub acknowledges subscription. It enforces the v1 schema and 64 KiB line limit. The shell applies each `tile.upsert` through the compositor. A mobile rotation changes the existing tile's width and height. An offline update discards pending video and resets the frame sequence for reconnect.
+
+On the authenticated command connection, send `tile.qos` from the frame's changed directives before forwarding input for its focus. Derive a gaze ray from the late-latched pose or pass a pointer ray. A focused hit becomes a `pointer_abs` or `mouse_btn` event with normalized tile coordinates. The shell owns transport, response handling and resubscription.
+
 ## Consequences & Trade-Offs
 
 ### Positive
-- All four Rust crates run headlessly and have zero third-party crate dependencies. Native frame retirement is confined to the Contract 1 callback on the compositor thread.
+- The default workspace builds and runs without a Vulkan SDK. The control bus uses Serde for JSON decoding, and Vulkan dispatch through Ash is opt-in.
 - Strict runtime profile + IPC/ABI driver isolation ensures the public `GPL-3.0-only` repository passes Contract 4 (`tools/audit-public.sh`) cleanly while still supporting arbitrary third-party or vendor-supplied AR glasses.
 
 ### Risks & Mitigations

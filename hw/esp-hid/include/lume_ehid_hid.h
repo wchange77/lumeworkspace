@@ -1,0 +1,73 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * LumeWorkspace ESP-HID command frame to USB/BLE HID report mapper.
+ *
+ * Interface 0: Boot Keyboard (no report ID, 8-byte input report).
+ * Interface 1: Composite mouse/consumer:
+ *   Report 2 = relative mouse (4 bytes)
+ *   Report 3 = 15-bit absolute pointer (5 bytes, 0..32767)
+ *   Report 4 = consumer usage (2 bytes, 0..0x3FF)
+ */
+
+#ifndef LUME_EHID_HID_H
+#define LUME_EHID_HID_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LUME_EHID_ITF_KEYBOARD 0u
+#define LUME_EHID_ITF_MOUSE    1u
+
+#define LUME_EHID_REPORT_KEYBOARD 1u
+#define LUME_EHID_REPORT_REL      2u
+#define LUME_EHID_REPORT_ABS      3u
+#define LUME_EHID_REPORT_CONSUMER 4u
+
+#define LUME_EHID_ABS_RANGE            32767u
+#define LUME_EHID_CONSUMER_MAX         0x3FFu
+#define LUME_EHID_MAX_REPORTS_PER_FRAME 4u
+
+typedef struct LumeEhidUsbReport {
+    uint8_t itf;
+    uint8_t id;
+    uint8_t len;
+    uint8_t data[8];
+} LumeEhidUsbReport;
+
+typedef struct LumeEhidState {
+    uint8_t rel_buttons;
+    uint8_t abs_buttons;
+    uint16_t abs_x;
+    uint16_t abs_y;
+    bool abs_valid;
+} LumeEhidState;
+
+void lume_ehid_hid_init(LumeEhidState* st);
+
+/*
+ * Maps one command payload to 0..LUME_EHID_MAX_REPORTS_PER_FRAME USB reports.
+ * Sets *out_handled = false for link-layer commands (status/echo/heartbeat).
+ * Sets *out_nak != 0 on protocol validation rejection.
+ */
+int lume_ehid_hid_map(LumeEhidState* st,
+                      uint8_t cmd,
+                      const uint8_t* data,
+                      size_t len,
+                      LumeEhidUsbReport out[LUME_EHID_MAX_REPORTS_PER_FRAME],
+                      uint8_t* out_nak,
+                      bool* out_handled);
+
+/* Generates reports releasing all keys, mouse buttons, and consumer controls. */
+int lume_ehid_hid_release_all(LumeEhidState* st,
+                              LumeEhidUsbReport out[LUME_EHID_MAX_REPORTS_PER_FRAME]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LUME_EHID_HID_H */

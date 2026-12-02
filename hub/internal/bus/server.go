@@ -624,6 +624,14 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 		}
 	} else if ts.Tile.Kind == TileKindIOS {
 		return errAck(ErrCodeSourceUnavailable, "iOS tile has no physical HID binding")
+	} else if link := s.sources[msg.TileID]; link != nil && link.touch != nil {
+		if ack := s.dispatchTouch(link, msg); !ack.OK {
+			if msg.Kind == InputKindMouseBtn && !msg.Down && ack.ErrorCode == ErrCodeSourceUnavailable {
+				// The physical release already arrived; do not suppress the next click.
+				delete(sess.blocked, key)
+			}
+			return ack
+		}
 	} else if !s.deliver(msg.TileID, msg) {
 		return errAck(ErrCodeSourceUnavailable, "input delivery not confirmed; do not replay")
 	}
@@ -650,7 +658,16 @@ func (s *Server) handleInputEvent(sess *connSession, line []byte) Ack {
 func (s *Server) resetInput(id uint32) {
 	held := s.inputOwner != nil
 	s.clearHeldInput()
-	if !s.releasePhysical(id) && held {
+	if s.releasePhysical(id) {
+		return
+	}
+	if link := s.sources[id]; link != nil && link.touch != nil {
+		e := link.touch.Cancel()
+		link.touch.Clear()
+		if err := link.sendTouch(e); err != nil {
+			s.detach(id, link)
+		}
+	} else if held {
 		s.deliver(id, Envelope{ProtocolVersion, TypeSourceReset})
 	}
 }

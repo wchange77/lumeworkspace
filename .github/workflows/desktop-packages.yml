@@ -10,14 +10,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-packages-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   package:
     name: Package and smoke test (${{ matrix.os }})
     timeout-minutes: 120
+    concurrency:
+      group: desktop-packages-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

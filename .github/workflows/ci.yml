@@ -25,6 +25,9 @@ jobs:
       - name: Run public hygiene audit
         run: bash ./tools/audit-public.sh
 
+      - name: Run contract verifier negative-control unit tests
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
+
   desktop-branding:
     name: Desktop Branding Scripts (Python unittest)
     runs-on: ubuntu-latest
@@ -113,3 +116,45 @@ jobs:
       - name: Run go test with race detector
         working-directory: hub
         run: go test -race -v ./...
+
+  hw-esp-hid:
+    name: HW Physical HID Bridge (C11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test hw/esp-hid with ASan/UBSan
+        working-directory: hw/esp-hid
+        run: |
+          cmake -S . -B build -DCMAKE_C_STANDARD=11 -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+  direct-plug-bridge:
+    name: Direct-Plug Local Capture ABI (C11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test direct/ with ASan/UBSan
+        working-directory: direct
+        run: |
+          cmake -S . -B build -DCMAKE_C_STANDARD=11 -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+  mobile-bridge:
+    name: Mobile Cast & Touch Bridge (C11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test mobile/bridge with ASan/UBSan
+        working-directory: mobile/bridge
+        run: |
+          cmake -S . -B build -DCMAKE_C_STANDARD=11 -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build
+          ctest --test-dir build --output-on-failure

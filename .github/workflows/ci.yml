@@ -96,9 +96,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run cargo test
+      - name: Run cargo test (all features)
         working-directory: box
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
 
   hub-go:
     name: Hub Control Plane (Go race tests)
@@ -115,6 +115,23 @@ jobs:
 
       - name: Run go test with race detector
         working-directory: hub
+        run: go test -race -v ./...
+
+  desktop-hubbridge-go:
+    name: Desktop Hub Bridge (Go race tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: desktop/hubbridge/go.mod
+
+      - name: Run desktop/hubbridge go test with race detector
+        working-directory: desktop/hubbridge
         run: go test -race -v ./...
 
   hw-esp-hid:

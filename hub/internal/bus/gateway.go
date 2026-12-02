@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/mobile"
@@ -23,13 +22,13 @@ const (
 )
 
 type sourceLink struct {
-	mu      sync.Mutex
 	conn    net.Conn
 	reader  *bufio.Reader
 	writer  *bufio.Writer
 	allowed func() bool
 
-	// Mobile geometry and gesture state are serialized by Server.dispatchMu.
+	// The owning tile lock serializes the stream and mobile gesture state.
+	// stateMu also protects the viewport snapshot used by diagnostics.
 	viewport     *mobile.Viewport
 	touch        *mobile.Machine
 	touchPending mobile.Event
@@ -54,8 +53,6 @@ type sourceAck struct {
 func (size tileSize) valid() bool { return size.Width > 0 && size.Height > 0 }
 
 func (l *sourceLink) exchange(msg any) (sourceAck, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	var ack sourceAck
 	if !l.allowed() {
 		return ack, errors.New("device revoked")
@@ -110,63 +107,71 @@ func (s *Server) attachFrame(conn net.Conn, r *bufio.Reader, w *bufio.Writer, id
 	ticker := time.NewTicker(heartbeatEvery)
 	defer ticker.Stop()
 	for range ticker.C {
-		if link.viewport != nil {
-			if !s.pingMobile(tile.TileID, link) {
-				return
-			}
-			continue
+		if !s.pingSource(tile.TileID, link) {
+			return
 		}
-		ack, err := link.exchange(Envelope{ProtocolVersion, TypeSourcePing})
-		if err == nil {
-			if ack.Size != nil {
-				s.updateSourceSize(tile.TileID, link, *ack.Size)
-			}
-			continue
-		}
-		link.conn.Close()
-		s.dispatchMu.Lock()
-		s.detach(tile.TileID, link)
-		s.dispatchMu.Unlock()
-		return
 	}
 }
 
-func (s *Server) updateSourceSize(id uint32, link *sourceLink, size tileSize) {
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	if !size.valid() || s.sources[id] != link || !link.allowed() {
-		return
-	}
-	s.setTileSize(id, size)
+func (s *Server) source(id uint32) *sourceLink {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.sources[id]
 }
 
-func (s *Server) setTileSize(id uint32, size tileSize) {
+func (s *Server) updateGeometry(id uint32, link *sourceLink, viewport *mobile.Viewport, size *tileSize) {
 	s.stateMu.Lock()
+	changed := viewport != nil && *link.viewport != *viewport
+	if changed {
+		*link.viewport = *viewport
+	}
+	// Fire after unlocking state, regardless of whether the dimensions changed.
+	if changed && s.hooks.OnViewport != nil {
+		defer s.hooks.OnViewport(id, *viewport)
+	}
 	ts := s.tiles[id]
-	if ts.Tile.Width == size.Width && ts.Tile.Height == size.Height {
+	if size == nil || !size.valid() || (ts.Tile.Width == size.Width && ts.Tile.Height == size.Height) {
 		s.stateMu.Unlock()
 		return
 	}
 	ts.Tile.Width, ts.Tile.Height = size.Width, size.Height
 	tile, owner := ts.Tile, ts.owner
+	s.queueTileLocked(tile)
 	s.stateMu.Unlock()
-	s.publishTile(owner, tile)
+	s.notifyTile(owner, tile)
 }
 
 func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	ts, exists := s.Tile(tile.TileID)
-	if !link.allowed() || !s.canOwnPhysical(tile.TileID, id) || (exists && (ts.owner != id || ts.Tile.Kind != tile.Kind)) {
+	unlock := s.lockTile(tile.TileID)
+	defer unlock()
+	s.stateMu.Lock()
+	prior := s.tiles[tile.TileID]
+	physical := s.physical[tile.TileID].sink != nil
+	if !s.canOwnPhysicalLocked(tile.TileID, id) || (prior != nil && (prior.owner != id || prior.Tile.Kind != tile.Kind)) {
+		s.stateMu.Unlock()
 		_ = writeAck(link.writer, errAck(ErrCodeUnauthorized, "tile belongs to another source"))
 		return false
 	}
-	if !exists && len(s.tiles) >= maxTiles {
+	if prior == nil && s.tileCountLocked() >= maxTiles {
+		s.stateMu.Unlock()
 		_ = writeAck(link.writer, errAck(ErrCodeInvalidPayload, "tile limit reached"))
 		return false
 	}
-	if !exists {
-		ts = TileState{owner: id, Visibility: VisibilityHidden, Paused: true}
+	ts := TileState{owner: id, Visibility: VisibilityHidden, Paused: true}
+	if prior != nil {
+		ts = *prior
+	}
+	s.attaching[tile.TileID] = id
+	s.stateMu.Unlock()
+	defer func() {
+		s.stateMu.Lock()
+		delete(s.attaching, tile.TileID)
+		s.stateMu.Unlock()
+	}()
+	// Reserve before checking trust: revocation must see an in-flight attach.
+	if _, allowed := s.sourceProfile(id, tile.TileID); !link.allowed() || !allowed {
+		_ = writeAck(link.writer, notAuthorized())
+		return false
 	}
 	ts.Tile = tile
 	// An unconfirmed attachment never owns a slot or changes the published tile.
@@ -174,27 +179,30 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 		link.conn.Close()
 		return false
 	}
-	if _, err := link.exchange(ts.directive()); err != nil {
+	if _, err := link.exchange(ts.directive()); err != nil || !link.allowed() {
 		link.conn.Close()
 		return false
 	}
-	if tile.Kind == TileKindAndroid && link.viewport != nil && s.physical[tile.TileID].sink == nil {
+	if alias, allowed := s.sourceProfile(id, tile.TileID); !allowed {
+		link.close()
+		return false
+	} else if alias != "" {
+		tile.Label, ts.Tile.Label = alias, alias
+	}
+	if tile.Kind == TileKindAndroid && link.viewport != nil && !physical {
 		link.touch, _ = mobile.New(*link.viewport)
 	}
 
-	if old := s.sources[tile.TileID]; old != nil {
-		if s.focusedTileID == tile.TileID {
-			s.resetInput(tile.TileID)
-		} else {
-			s.releasePhysical(tile.TileID)
-		}
+	if old := s.source(tile.TileID); old != nil {
+		s.resetInput(tile.TileID)
 		old.close()
 	}
-	s.sources[tile.TileID] = link
 	s.stateMu.Lock()
+	s.sources[tile.TileID] = link
 	s.tiles[tile.TileID] = &ts
+	s.queueTileLocked(tile)
 	s.stateMu.Unlock()
-	s.publishTile(id, tile)
+	s.notifyTile(id, tile)
 	return true
 }
 
@@ -205,9 +213,9 @@ func (ts TileState) directive() TileQoS {
 	}
 }
 
-// deliver and detach require dispatchMu, never stateMu.
+// deliver and detach require the tile lock, never stateMu.
 func (s *Server) deliver(tileID uint32, msg any) bool {
-	link := s.sources[tileID]
+	link := s.source(tileID)
 	if link == nil {
 		return !s.hooks.RequireSource
 	}
@@ -219,54 +227,57 @@ func (s *Server) deliver(tileID uint32, msg any) bool {
 }
 
 func (s *Server) detach(id uint32, link *sourceLink) {
-	if s.sources[id] != link {
+	if s.source(id) != link {
 		return
 	}
-	delete(s.sources, id)
 	link.close()
 	s.releasePhysical(id)
 	s.stateMu.Lock()
+	delete(s.sources, id)
 	ts := s.tiles[id]
 	ts.Tile.Online = false
 	tile, owner := ts.Tile, ts.owner
 	// Keep desired visibility/focus for reattachment. Offline tiles never get input.
-	if s.focusedTileID == id {
-		s.clearHeldInput()
-	}
+	s.clearTileInputLocked(id)
+	s.queueTileLocked(tile)
 	s.stateMu.Unlock()
-	s.publishTile(owner, tile)
+	s.notifyTile(owner, tile)
 }
 
 type tileWatcher struct {
-	conn  net.Conn
 	tiles chan TileUpsert
+	drop  chan struct{}
 }
 
-func (s *Server) publishTile(id string, tile TileUpsert) {
+func (s *Server) notifyTile(id string, tile TileUpsert) {
 	if s.hooks.OnTileUpsert != nil {
 		s.hooks.OnTileUpsert(id, tile)
 	}
+}
+
+func (s *Server) queueTileLocked(tile TileUpsert) {
 	for w := range s.watchers {
 		select {
 		case w.tiles <- tile:
 		default:
-			w.conn.Close()
+			delete(s.watchers, w)
+			close(w.drop)
 		}
 	}
 }
 
 func (s *Server) watchTiles(conn net.Conn, id string, wr *bufio.Writer) {
-	w := &tileWatcher{conn, make(chan TileUpsert, maxTiles)}
-	s.dispatchMu.Lock()
+	w := &tileWatcher{make(chan TileUpsert, maxTiles), make(chan struct{})}
+	s.stateMu.Lock()
 	s.watchers[w] = struct{}{}
-	for _, ts := range s.Tiles() {
+	for _, ts := range s.tilesLocked() {
 		w.tiles <- ts.Tile
 	}
-	s.dispatchMu.Unlock()
+	s.stateMu.Unlock()
 	defer func() {
-		s.dispatchMu.Lock()
+		s.stateMu.Lock()
 		delete(s.watchers, w)
-		s.dispatchMu.Unlock()
+		s.stateMu.Unlock()
 	}()
 
 	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -279,11 +290,17 @@ func (s *Server) watchTiles(conn net.Conn, id string, wr *bufio.Writer) {
 		var b [1]byte
 		_, _ = conn.Read(b[:])
 	}()
+	defer func() {
+		_ = conn.Close()
+		<-done
+	}()
 	ticker := time.NewTicker(heartbeatEvery)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-done:
+			return
+		case <-w.drop:
 			return
 		case <-ticker.C:
 			if s.authorizer.Authorize(id) != nil {

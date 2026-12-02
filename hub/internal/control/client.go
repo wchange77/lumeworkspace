@@ -140,30 +140,50 @@ func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile b
 	if err != nil {
 		return err
 	}
+	var plan failover.RetryPlan
+	var promote, fallback failover.Endpoint
 	for ctx.Err() == nil {
-		for _, ep := range paths.Ordered() {
+		for _, ep := range plan.Candidates(paths.Ordered(), promote, fallback, time.Now()) {
+			if ctx.Err() != nil {
+				break
+			}
 			conn, reader, err := c.request(ctx, ep, true)
 			if err != nil {
+				plan.Fail(ep, time.Now())
 				continue
 			}
 			openCtx, stopOpen := context.WithTimeout(ctx, pathTimeout)
 			err = a.OpenPath(openCtx, ep)
 			stopOpen()
 			if err != nil {
+				plan.Fail(ep, time.Now())
 				conn.Close()
 				a.ClosePath()
 				continue
 			}
 			linkCtx, cancel := context.WithCancel(ctx)
 			done := make(chan struct{})
+			var selected failover.Endpoint
+			var planned bool
 			go func() {
 				defer close(done)
-				c.watchPreferred(linkCtx, paths, ep, cancel)
+				c.watchPreferred(linkCtx, paths, ep, &plan, func(next failover.Endpoint) {
+					if !planned {
+						selected, planned = next, true
+						cancel()
+					}
+				})
 			}()
 			active, _ := bus.RunAdapter(linkCtx, conn, reader, tile, a)
 			cancel()
 			a.ClosePath()
 			<-done
+			promote, fallback = failover.Endpoint{}, failover.Endpoint{}
+			if planned && active {
+				promote, fallback = selected, ep
+			} else {
+				plan.Fail(ep, time.Now())
+			}
 			// Re-read the registry before choosing a new path.
 			if active {
 				break
@@ -177,14 +197,17 @@ func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile b
 	return ctx.Err()
 }
 
-func (c *Client) watchPreferred(ctx context.Context, paths *failover.Registry, active failover.Endpoint, reconnect func()) {
+func (c *Client) watchPreferred(ctx context.Context, paths *failover.Registry, active failover.Endpoint, plan *failover.RetryPlan, reconnect func(failover.Endpoint)) {
 	m, err := failover.NewManager(paths, func(ctx context.Context, ep failover.Endpoint) error {
 		if ep.ID == active.ID {
 			if ep != active {
-				reconnect()
+				reconnect(ep)
 			}
 			// A real source heartbeat, not the probe, owns active link health.
 			return nil
+		}
+		if !plan.Ready(ep, time.Now()) {
+			return errors.New("path is cooling down")
 		}
 		conn, _, err := c.request(ctx, ep, false)
 		if err == nil {
@@ -194,7 +217,13 @@ func (c *Client) watchPreferred(ctx context.Context, paths *failover.Registry, a
 	}, failover.Config{
 		ProbeInterval: 250 * time.Millisecond,
 		ProbeTimeout:  pathTimeout,
-		OnSwitch:      func(failover.Transition) { reconnect() },
+		OnSwitch: func(tr failover.Transition) {
+			if tr.To != nil {
+				reconnect(*tr.To)
+			} else {
+				reconnect(failover.Endpoint{})
+			}
+		},
 	})
 	if err == nil {
 		m.Adopt(active)

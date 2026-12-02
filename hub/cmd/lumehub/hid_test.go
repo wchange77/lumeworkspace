@@ -26,7 +26,7 @@ func TestHIDRejectsEquivalentEndpoints(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = hidJobs(context.Background(), b, []string{"1@first=" + tc.first, "2@second=" + tc.second})
+			_, err = hidJobs(context.Background(), b, []string{"1@first=" + tc.first, "2@second=" + tc.second}, nil)
 			if err == nil || !strings.Contains(err.Error(), "one physical endpoint") {
 				t.Fatalf("equivalent endpoints were not detected: %v", err)
 			}

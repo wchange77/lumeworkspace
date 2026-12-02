@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lume_glasses::GlassesProfile;
 use lume_pose::{HeadTracker, Vec3};
-use lume_scene::{TileDescriptor, TileKind};
+use lume_render::vulkan::{WarpPush, WarpVertex};
+use lume_scene::{TileAnchor, TileDescriptor, TileKind, WorkspaceLayout, WorkspaceSettings};
 
 use crate::backend::CBackend;
 pub use crate::backend::{LumeBoxDraw, LumeBoxGpu, LumeBoxTileDraw};
@@ -30,6 +31,10 @@ pub const LUME_BOX_RENDER_ERROR: i32 = -6;
 pub const LUME_BOX_FRAME_SOURCE_ERROR: i32 = -7;
 pub const LUME_BOX_UNSUPPORTED: i32 = -8;
 pub const LUME_BOX_PANIC: i32 = -9;
+pub const LUME_BOX_LAYOUT_THEATER_ARC: u32 = 0;
+pub const LUME_BOX_LAYOUT_DUAL_ROW: u32 = 1;
+pub const LUME_BOX_TILE_FOCUSED: u32 = 1;
+pub const LUME_BOX_TILE_HEAD_LOCKED: u32 = 2;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -59,6 +64,36 @@ pub struct LumeBoxImuSample {
     pub accel_m_s2: [f32; 3],
     pub timestamp_ns: u64,
 }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LumeBoxWorkspace {
+    pub layout: u32,
+    pub distance_m: f32,
+    pub scale: f32,
+    pub snap_rad: f32,
+    pub dwell_ns: u64,
+}
+
+#[repr(C)]
+pub struct LumeBoxWarpEye {
+    pub viewport: [u32; 4],
+    pub vertices: *const WarpVertex,
+    pub vertex_count: u32,
+    pub indices: *const u16,
+    pub index_count: u32,
+    pub push: WarpPush,
+}
+
+#[repr(C)]
+pub struct LumeBoxWarpDraw {
+    pub source_vsync_ns: u64,
+    pub display_vsync_ns: u64,
+    pub eyes: *const LumeBoxWarpEye,
+    pub eye_count: u32,
+}
+
+pub type LumeBoxPresentWarp = unsafe extern "C" fn(*mut c_void, *const LumeBoxWarpDraw) -> i32;
 
 type Runtime = BoxRuntime<CBackend, HeadTracker>;
 
@@ -314,6 +349,60 @@ pub extern "C" fn lume_box_set_local_tile(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn lume_box_configure_workspace(
+    handle: LumeBoxHandle,
+    workspace: LumeBoxWorkspace,
+) -> i32 {
+    with_runtime(handle, |runtime| {
+        let layout = match workspace.layout {
+            LUME_BOX_LAYOUT_THEATER_ARC => WorkspaceLayout::TheaterArc,
+            LUME_BOX_LAYOUT_DUAL_ROW => WorkspaceLayout::DualRow,
+            _ => return LUME_BOX_INVALID_ARGUMENT,
+        };
+        let settings = WorkspaceSettings {
+            layout,
+            distance_m: workspace.distance_m,
+            scale: workspace.scale,
+            dwell_ns: workspace.dwell_ns,
+            snap_rad: workspace.snap_rad,
+        };
+        if runtime.configure_workspace(settings).is_ok() {
+            LUME_BOX_OK
+        } else {
+            LUME_BOX_INVALID_ARGUMENT
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn lume_box_recenter_workspace(handle: LumeBoxHandle) -> i32 {
+    with_runtime(handle, |runtime| {
+        runtime.recenter_workspace();
+        LUME_BOX_OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn lume_box_set_tile_anchor(
+    handle: LumeBoxHandle,
+    tile_id: u32,
+    head_locked: u32,
+) -> i32 {
+    with_runtime(handle, |runtime| {
+        let anchor = match head_locked {
+            0 => TileAnchor::World,
+            1 => TileAnchor::Head,
+            _ => return LUME_BOX_INVALID_ARGUMENT,
+        };
+        if runtime.set_tile_anchor(tile_id, anchor) {
+            LUME_BOX_OK
+        } else {
+            LUME_BOX_INVALID_ARGUMENT
+        }
+    })
+}
+
 /// Retains a native window produced by the host on the render thread.
 ///
 /// # Safety
@@ -356,6 +445,53 @@ pub extern "C" fn lume_box_step(handle: LumeBoxHandle, now_ns: u64, display_vsyn
     })
 }
 
+/// Late-latches a final pose and lends a warp draw for the latest completed scene.
+///
+/// # Safety
+/// The host callback and context must be valid during the call. Array pointers
+/// are borrowed for the callback. The host owns layer images and GPU synchronization.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_present_warp(
+    handle: LumeBoxHandle,
+    display_vsync_ns: u64,
+    present: Option<LumeBoxPresentWarp>,
+    context: *mut c_void,
+) -> i32 {
+    with_runtime(handle, |runtime| {
+        let Some(present) = present else {
+            return LUME_BOX_INVALID_ARGUMENT;
+        };
+        let frame = match runtime.prepare_warp(display_vsync_ns) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return LUME_BOX_SKIPPED,
+            Err(error) => return error_status(error),
+        };
+        let eyes: Vec<_> = frame
+            .eyes
+            .iter()
+            .map(|eye| LumeBoxWarpEye {
+                viewport: eye.viewport,
+                vertices: eye.mesh.vertices.as_ptr(),
+                vertex_count: eye.mesh.vertices.len() as u32,
+                indices: eye.mesh.indices.as_ptr(),
+                index_count: eye.mesh.indices.len() as u32,
+                push: eye.push,
+            })
+            .collect();
+        let draw = LumeBoxWarpDraw {
+            source_vsync_ns: frame.source_vsync_ns,
+            display_vsync_ns: frame.display_vsync_ns,
+            eyes: eyes.as_ptr(),
+            eye_count: eyes.len() as u32,
+        };
+        if unsafe { present(context, &draw) } == 0 {
+            LUME_BOX_OK
+        } else {
+            LUME_BOX_RENDER_ERROR
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn lume_box_gaze_button(handle: LumeBoxHandle, code: u32, down: u32) -> i32 {
     with_runtime(handle, |_runtime| {
@@ -395,6 +531,11 @@ mod tests {
         use lume_render::vulkan::{EyeView, Vertex};
         use std::mem::{align_of, offset_of, size_of};
 
+        assert_eq!(LUME_BOX_TILE_FOCUSED, lume_render::vulkan::TILE_FOCUSED);
+        assert_eq!(
+            LUME_BOX_TILE_HEAD_LOCKED,
+            lume_render::vulkan::TILE_HEAD_LOCKED
+        );
         macro_rules! layout {
             ($ty:ty, $size:literal, $align:literal, $($field:ident: $offset:literal),+) => {
                 assert_eq!(size_of::<$ty>(), $size);
@@ -406,19 +547,27 @@ mod tests {
         layout!(LumeBoxConfig, 72, 8, abi_version: 0, imu_rate_hz: 4, profile_path: 8,
             hub_path: 24, hub_device_id: 40, sign_context: 56, sign: 64);
         layout!(LumeBoxImuSample, 32, 8, gyro_rad_s: 0, accel_m_s2: 12, timestamp_ns: 24);
+        layout!(LumeBoxWorkspace, 24, 8, layout: 0, distance_m: 4, scale: 8, snap_rad: 12, dwell_ns: 16);
         layout!(LumeBoxFrameSource, 24, 8, pool: 0, consume_latest: 8, release_frame: 16);
         layout!(LumeBoxStats, 48, 8, frames_submitted: 0, sensor_to_scanout_ns: 8,
             late_latch_delta_ns: 16, released_tokens: 24, release_errors: 32,
             active_tiles: 40, reserved: 44);
         layout!(Vertex, 20, 4, position: 0, uv: 12);
         layout!(EyeView, 144, 4, viewport: 0, clip_from_eye: 16, eye_from_world: 80);
-        layout!(LumeBoxTileDraw, 56, 8, tile_id: 0, image: 8, frame: 16, vertices: 24,
+        layout!(LumeBoxTileDraw, 56, 8, tile_id: 0, flags: 4, image: 8, frame: 16, vertices: 24,
             vertex_count: 32, indices: 40, index_count: 48);
         layout!(LumeBoxDraw, 48, 8, vsync_ns: 0, scanout_midpoint_ns: 8, eyes: 16,
             eye_count: 24, tiles: 32, tile_count: 40);
         layout!(LumeBoxGpu, 72, 8, context: 0, allocation_id: 8, import_image: 16,
             destroy_image: 24, submit: 32, fence_status: 40, destroy_fence: 48,
             wait_idle: 56, set_window: 64);
+        layout!(lume_render::vulkan::TilePush, 80, 4, clip_from_world: 0, style: 64);
+        layout!(WarpPush, 80, 4, render_clip_from_final_ndc: 0, source_rect: 64);
+        layout!(WarpVertex, 16, 4, display_ndc: 0, optical_uv: 8);
+        layout!(LumeBoxWarpEye, 128, 8, viewport: 0, vertices: 16, vertex_count: 24,
+            indices: 32, index_count: 40, push: 44);
+        layout!(LumeBoxWarpDraw, 32, 8, source_vsync_ns: 0, display_vsync_ns: 8,
+            eyes: 16, eye_count: 24);
     }
 
     #[test]
@@ -499,6 +648,7 @@ mod tests {
                 stereo_layout: StereoLayout::Mono,
             },
             eye_offsets_m: [[0.0; 3]; 2],
+            distortion: Default::default(),
         };
         let runtime = Runtime::new(profile, HeadTracker::new(500).unwrap(), backend).unwrap();
         let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);

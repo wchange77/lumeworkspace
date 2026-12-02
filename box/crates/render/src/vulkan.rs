@@ -3,15 +3,23 @@
 mod geometry;
 #[cfg(feature = "native-vulkan")]
 pub mod native;
+mod warp;
 
 pub use geometry::{CurvedTileMesh, EyeView, Matrix4, StereoProjection, Vertex};
+pub use warp::{
+    DistortionMesh, TilePush, WarpEye, WarpFrame, WarpPush, WarpVertex, TILE_FRAGMENT_SHADER,
+    TILE_VERTEX_SHADER, WARP_FRAGMENT_SHADER, WARP_VERTEX_SHADER,
+};
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use lume_glasses::StereoLayout;
+use lume_glasses::{LensDistortion, StereoLayout};
 use lume_pose::{LumePoseSample, PoseError, PoseProvider};
-use lume_scene::{SceneError, SpatialScene, TileDescriptor, TileQosDirective, TileVisibility};
+use lume_scene::{
+    SceneError, SpatialScene, TileAnchor, TileDescriptor, TileQosDirective, TileVisibility,
+    WorkspaceSettings,
+};
 
 use crate::{
     Compositor, FrameLease, FramePacer, LumeFrameDescriptor, PreparedFrame, ScanoutPlan,
@@ -31,9 +39,13 @@ pub struct ImageImport<'a> {
 
 pub struct TileDraw<'a, I> {
     pub tile_id: u32,
+    pub flags: u32,
     pub mesh: CurvedTileMesh,
     image: Option<(&'a LumeFrameDescriptor, Rc<I>)>,
 }
+
+pub const TILE_FOCUSED: u32 = 1;
+pub const TILE_HEAD_LOCKED: u32 = 2;
 
 impl<I> TileDraw<'_, I> {
     /// Fresh video to sample. An imported image without a new lease is never supplied.
@@ -97,6 +109,7 @@ type ImageCache<I> = BTreeMap<u32, Vec<(ImageKey, Rc<I>)>>;
 
 struct Flight<F, I> {
     vsync_ns: u64,
+    warp_pose: Option<LumePoseSample>,
     fence: F,
     _images: Vec<Rc<I>>,
 }
@@ -121,6 +134,8 @@ pub struct VulkanCompositor<B: VulkanBackend> {
     images: ImageCache<B::Image>,
     compositor: Compositor,
     projection: StereoProjection,
+    warp: Option<warp::WarpStage>,
+    completed: Option<(u64, LumePoseSample)>,
     backend: B,
 }
 
@@ -136,12 +151,26 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
             images: BTreeMap::new(),
             compositor: Compositor::new(scene, pacer),
             projection,
+            warp: None,
+            completed: None,
             backend,
         }
     }
 
     pub fn scene(&self) -> &SpatialScene {
         self.compositor.scene()
+    }
+
+    pub fn configure_workspace(&mut self, settings: WorkspaceSettings) -> Result<(), SceneError> {
+        self.compositor.scene_mut().configure_workspace(settings)
+    }
+
+    pub fn recenter_workspace(&mut self) {
+        self.compositor.scene_mut().recenter_workspace();
+    }
+
+    pub fn set_tile_anchor(&mut self, tile_id: u32, anchor: TileAnchor) -> bool {
+        self.compositor.scene_mut().set_tile_anchor(tile_id, anchor)
     }
 
     pub fn pacer(&self) -> FramePacer {
@@ -152,18 +181,40 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
         self.compositor.set_pacer(pacer);
     }
 
+    /// Builds the optical mesh once per profile. Invalid or folded maps are rejected.
+    pub fn configure_warp(&mut self, eyes: [LensDistortion; 2]) -> bool {
+        let Some(stage) = warp::WarpStage::new(eyes) else {
+            return false;
+        };
+        self.warp = Some(stage);
+        self.invalidate_warp();
+        true
+    }
+
+    fn invalidate_warp(&mut self) {
+        self.completed = None;
+        for flight in &mut self.flights {
+            flight.warp_pose = None;
+        }
+    }
+
     pub fn upsert_tile(&mut self, tile: TileDescriptor) -> Result<(), SceneError> {
         let (id, online) = (tile.tile_id, tile.online);
         self.compositor.upsert_tile(tile)?;
         if !online {
             self.images.remove(&id);
+            self.invalidate_warp();
         }
         Ok(())
     }
 
     pub fn remove_tile(&mut self, tile_id: u32) -> bool {
         self.images.remove(&tile_id);
-        self.compositor.remove_tile(tile_id)
+        let removed = self.compositor.remove_tile(tile_id);
+        if removed {
+            self.invalidate_warp();
+        }
+        removed
     }
 
     pub fn submit_video(&mut self, frame: FrameLease) -> Result<(), SubmitError> {
@@ -178,6 +229,14 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
             if self.backend.fence_complete(&self.flights[index].fence)? {
                 let flight = self.flights.swap_remove(index);
                 let vsync_ns = flight.vsync_ns;
+                if let Some(pose) = flight.warp_pose {
+                    if self
+                        .completed
+                        .is_none_or(|(previous, _)| vsync_ns > previous)
+                    {
+                        self.completed = Some((vsync_ns, pose));
+                    }
+                }
                 drop(flight);
                 self.compositor.complete_frame(vsync_ns);
                 retired += 1;
@@ -186,6 +245,38 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
             }
         }
         Ok(retired)
+    }
+
+    /// Called at the final presentation deadline independently of scene submission.
+    /// The host keeps both undistorted layers for the returned source timestamp.
+    pub fn prepare_warp(
+        &mut self,
+        display_vsync_ns: u64,
+        provider: &mut (impl PoseProvider + ?Sized),
+    ) -> Result<Option<WarpFrame<'_>>, RenderError<B::Error>> {
+        self.retire_completed()
+            .map_err(|source| RenderError::Backend {
+                source,
+                qos_changes: Vec::new(),
+            })?;
+        let (Some(stage), Some((source_vsync_ns, render_pose)), Some(plan)) = (
+            &self.warp,
+            self.completed,
+            self.pacer().plan(display_vsync_ns),
+        ) else {
+            return Ok(None);
+        };
+        if display_vsync_ns < source_vsync_ns {
+            return Ok(None);
+        }
+        let final_pose = provider
+            .predicted_pose(plan.scanout_midpoint_ns)
+            .map_err(RenderError::Pose)?;
+        Ok(Some(WarpFrame {
+            source_vsync_ns,
+            display_vsync_ns,
+            eyes: stage.eyes(&self.projection, render_pose, final_pose),
+        }))
     }
 
     pub fn render(
@@ -250,6 +341,7 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
     /// images before the caller reconfigures the backend.
     pub fn quiesce(&mut self) -> &mut B {
         self.backend.wait_idle();
+        self.completed = None;
         self.images.clear();
         for flight in self.flights.drain(..) {
             let vsync_ns = flight.vsync_ns;
@@ -287,8 +379,16 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
                 Some(desc) => Some((desc, Self::image(backend, cache, desc)?)),
                 None => None,
             };
+            let mut flags = 0;
+            if tile.visibility == TileVisibility::Focus {
+                flags |= TILE_FOCUSED;
+            }
+            if tile.anchor == TileAnchor::Head {
+                flags |= TILE_HEAD_LOCKED;
+            }
             tiles.push(TileDraw {
                 tile_id: tile.tile_id,
+                flags,
                 mesh: CurvedTileMesh::from_placement(tile),
                 image,
             });
@@ -302,6 +402,7 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
         })?;
         Ok(Flight {
             vsync_ns: frame.plan.vsync_ns,
+            warp_pose: Some(frame.pose),
             fence,
             _images: tiles
                 .into_iter()

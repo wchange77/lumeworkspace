@@ -131,6 +131,10 @@ impl Compositor {
         &self.scene
     }
 
+    pub(crate) fn scene_mut(&mut self) -> &mut SpatialScene {
+        &mut self.scene
+    }
+
     pub fn pacer(&self) -> FramePacer {
         self.pacer
     }

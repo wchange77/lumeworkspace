@@ -21,6 +21,21 @@ Examples here use NDJSON and `"v":1`; the three frozen messages are unchanged. `
 - A new tile is paused until the scene sends a visible QoS directive. Hidden sets width, frame rate, and bitrate to zero, without terminating the session. Resume requests an IDR. Focus can use the scene's higher bitrate cap; the previous focus goes back to its peripheral cap.
 - The old focus releases held keys/buttons before the new focus receives input. A held key stays suppressed across the switch until the corresponding physical release. Input is not replayed on reconnect. If a link loses an ack, the hub reports unconfirmed delivery and the adapter must release held input when the connection goes away.
 
+## Physical input for an iPhone or another tile
+
+Run the hub with a repeatable owner-only binding:
+
+```sh
+lumehub -listen :9443 -hid '3@DEVICE_ID=serial:/dev/ttyUSB0'
+lumehub -listen :9443 -hid '3@DEVICE_ID=tcp:127.0.0.1:9240'
+```
+
+`DEVICE_ID` is the source's paired fingerprint or the provisioned local adapter ID. A different paired identity cannot claim the bound tile. iOS without a physical binding remains view-only; a failed HID write does not fall back to software input. Use one dedicated dongle/endpoint per binding.
+
+Serial uses a Linux raw TTY at 115200 baud, 8N1 and no flow control. TCP works on all supported hub platforms but only to a literal loopback address; do not expose the unauthenticated HID wire to the LAN. The endpoint is a dongle or a trusted local serial forwarder. Input uses USB HID usages for keys and button codes 0–2. Text is not translated into keystrokes.
+
+The hub sends `RELEASE_ALL` on focus loss and video source loss, clears held inputs on a HID transport failure, and sends `RELEASE_ALL` first after every HID reconnect. A physically disconnected link cannot carry a release frame; dongle firmware must also clear its reports on loss of the host link. A successful bus acknowledgment means the entire frame was written, not that a USB/BLE recipient acknowledged it.
+
 ## Network paths and self-hosting
 
 Configure discovery with `-listen :9443 -discover LAN_INTERFACE,SECOND_LAN_INTERFACE`, and classify the source's eligible interface names as wired or Wi-Fi. Discovery answers signed queries from paired devices only. It is IPv4 link-local multicast; prioritize explicit paths or configure a public relay when multicast is unavailable. The source binds LAN dials to the matching interface address. Selection is wired, then Wi-Fi, then the configured relay. After a broken link, the same device reattaches the same tile and its last QoS is reapplied. A better path must stay healthy for the recovery hold before returning to it.
@@ -39,3 +54,5 @@ bash ../tools/audit-public.sh
 ```
 
 The failover integration test drops all traffic on an existing path and new dials to it, then measures until the same focused tile applies input on the next path. This is a simulated network fault, not a physical cable test.
+
+On Linux the HID tests also use a temporary pseudo-terminal for binary serial I/O and a local TCP dongle fixture. With a C11 compiler (`cc`) available, Go tests compile the repository's `hw/esp-hid` reference and compare emitted wire bytes.

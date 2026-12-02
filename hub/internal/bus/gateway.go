@@ -28,26 +28,38 @@ type sourceLink struct {
 	allowed func() bool
 }
 
-func (l *sourceLink) exchange(msg any) error {
+type tileSize struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+type sourceAck struct {
+	Ack
+	Size *tileSize `json:"size,omitempty"`
+}
+
+func (size tileSize) valid() bool { return size.Width > 0 && size.Height > 0 }
+
+func (l *sourceLink) exchange(msg any) (sourceAck, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	var ack sourceAck
 	if !l.allowed() {
-		return errors.New("device revoked")
+		return ack, errors.New("device revoked")
 	}
 	if err := l.conn.SetDeadline(time.Now().Add(commandTimeout)); err != nil {
-		return err
+		return ack, err
 	}
 	if err := writeMessage(l.writer, msg); err != nil {
-		return err
+		return ack, err
 	}
-	var ack Ack
 	if err := readMessage(l.reader, &ack); err != nil {
-		return err
+		return ack, err
 	}
 	if ack.V != ProtocolVersion || ack.Type != TypeAck || !ack.OK {
-		return errors.New("source did not apply command")
+		return ack, errors.New("source did not apply command")
 	}
-	return nil
+	return ack, nil
 }
 
 // ServeSource takes over a connection whose remote key has already been verified.
@@ -81,7 +93,11 @@ func (s *Server) attachFrame(conn net.Conn, r *bufio.Reader, w *bufio.Writer, id
 	ticker := time.NewTicker(heartbeatEvery)
 	defer ticker.Stop()
 	for range ticker.C {
-		if link.exchange(Envelope{ProtocolVersion, TypeSourcePing}) == nil {
+		ack, err := link.exchange(Envelope{ProtocolVersion, TypeSourcePing})
+		if err == nil {
+			if ack.Size != nil {
+				s.updateSourceSize(tile.TileID, link, *ack.Size)
+			}
 			continue
 		}
 		link.conn.Close()
@@ -92,11 +108,29 @@ func (s *Server) attachFrame(conn net.Conn, r *bufio.Reader, w *bufio.Writer, id
 	}
 }
 
+func (s *Server) updateSourceSize(id uint32, link *sourceLink, size tileSize) {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	if !size.valid() || s.sources[id] != link || !link.allowed() {
+		return
+	}
+	s.stateMu.Lock()
+	ts := s.tiles[id]
+	if ts.Tile.Width == size.Width && ts.Tile.Height == size.Height {
+		s.stateMu.Unlock()
+		return
+	}
+	ts.Tile.Width, ts.Tile.Height = size.Width, size.Height
+	tile, owner := ts.Tile, ts.owner
+	s.stateMu.Unlock()
+	s.publishTile(owner, tile)
+}
+
 func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 	s.dispatchMu.Lock()
 	defer s.dispatchMu.Unlock()
 	ts, exists := s.Tile(tile.TileID)
-	if !link.allowed() || (exists && (ts.owner != id || ts.Tile.Kind != tile.Kind)) {
+	if !link.allowed() || !s.canOwnPhysical(tile.TileID, id) || (exists && (ts.owner != id || ts.Tile.Kind != tile.Kind)) {
 		_ = writeAck(link.writer, errAck(ErrCodeUnauthorized, "tile belongs to another source"))
 		return false
 	}
@@ -109,7 +143,11 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 	}
 	ts.Tile = tile
 	// An unconfirmed attachment never owns a slot or changes the published tile.
-	if writeAck(link.writer, okAck()) != nil || link.exchange(ts.directive()) != nil {
+	if err := writeAck(link.writer, okAck()); err != nil {
+		link.conn.Close()
+		return false
+	}
+	if _, err := link.exchange(ts.directive()); err != nil {
 		link.conn.Close()
 		return false
 	}
@@ -117,6 +155,8 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 	if old := s.sources[tile.TileID]; old != nil {
 		if s.focusedTileID == tile.TileID {
 			s.resetInput(tile.TileID)
+		} else {
+			s.releasePhysical(tile.TileID)
 		}
 		old.conn.Close()
 	}
@@ -141,7 +181,7 @@ func (s *Server) deliver(tileID uint32, msg any) bool {
 	if link == nil {
 		return !s.hooks.RequireSource
 	}
-	if link.exchange(msg) == nil {
+	if _, err := link.exchange(msg); err == nil {
 		return true
 	}
 	s.detach(tileID, link)
@@ -154,14 +194,14 @@ func (s *Server) detach(id uint32, link *sourceLink) {
 	}
 	delete(s.sources, id)
 	link.conn.Close()
+	s.releasePhysical(id)
 	s.stateMu.Lock()
 	ts := s.tiles[id]
 	ts.Tile.Online = false
 	tile, owner := ts.Tile, ts.owner
 	// Keep desired visibility/focus for reattachment. Offline tiles never get input.
-	if s.focusedTileID == id && s.inputOwner != nil {
-		s.inputOwner.suppressHeld()
-		s.inputOwner = nil
+	if s.focusedTileID == id {
+		s.clearHeldInput()
 	}
 	s.stateMu.Unlock()
 	s.publishTile(owner, tile)
@@ -260,6 +300,18 @@ type Adapter interface {
 	Reset()
 }
 
+type SizeReporter interface {
+	TileSize() (width, height int)
+}
+
+func currentSize(adapter Adapter) tileSize {
+	if reporter, ok := adapter.(SizeReporter); ok {
+		width, height := reporter.TileSize()
+		return tileSize{width, height}
+	}
+	return tileSize{}
+}
+
 // RunAdapter attaches one tile for the life of conn. No input is replayed
 // after a broken link; QoS is replayed by the hub as part of reattachment.
 func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileUpsert, adapter Adapter) (bool, error) {
@@ -272,6 +324,9 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 	}
 	wr := bufio.NewWriter(conn)
 	tile.V, tile.Type, tile.Online = ProtocolVersion, TypeTileUpsert, true
+	if size := currentSize(adapter); size.valid() {
+		tile.Width, tile.Height = size.Width, size.Height
+	}
 	if err := tile.Validate(); err != nil {
 		return false, err
 	}
@@ -308,7 +363,14 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 			_ = writeAck(wr, errAck(ErrCodeSourceUnavailable, "adapter rejected command"))
 			return active, err
 		}
-		if err := writeAck(wr, okAck()); err != nil {
+		reply := sourceAck{Ack: okAck()}
+		if env.Type == TypeSourcePing {
+			if size := currentSize(adapter); size.valid() && (size.Width != tile.Width || size.Height != tile.Height) {
+				reply.Size = &size
+				tile.Width, tile.Height = size.Width, size.Height
+			}
+		}
+		if err := writeMessage(wr, reply); err != nil {
 			return active, err
 		}
 		active = active || env.Type == TypeTileQoS
@@ -321,6 +383,9 @@ func applyAdapterCommand(ctx context.Context, a Adapter, id uint32, typ string, 
 		var q TileQoS
 		if decodeStrict(raw, &q) == nil && q.Validate() == nil && q.TileID == id {
 			hidden := q.Visibility == VisibilityHidden
+			if hidden {
+				q.TargetFPS, q.MaxWidth, q.MaxBitrateKbps = 0, 0, 0
+			}
 			err := a.QoS(ctx, q, *paused && !hidden)
 			*paused = hidden
 			return err

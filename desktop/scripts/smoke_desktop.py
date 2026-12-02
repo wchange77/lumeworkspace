@@ -40,10 +40,11 @@ def scan_payload(root: Path, config: dict) -> None:
     needles = tuple(value.encode(encoding) for value in (domain, "signpath")
                     for encoding in ("utf-8", "utf-16le"))
     for path in root.rglob("*"):
+        name = path.name.casefold()
+        require("usbmmidd" not in name, f"Optional display driver bundled in installer: {path.name}")
         if path.is_symlink():
             continue
-        require("crossdesk" not in path.name.lower(), f"Legacy name in package: {path.name}")
-        require(path.name != "usbmmidd_v2", "Optional display driver bundled in installer")
+        require("crossdesk" not in name, f"Legacy name in package: {path.name}")
         if path.is_file():
             with path.open("rb") as payload:
                 while block := payload.read(1024 * 1024):

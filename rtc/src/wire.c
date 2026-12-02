@@ -136,7 +136,10 @@ ssize_t lume_wire_recv(int fd, void* buf, size_t cap, int* out_fd, int flags) {
     }
 
     bool truncated = (mh.msg_flags & MSG_TRUNC) != 0;
-    bool bad_fds = (mh.msg_flags & MSG_CTRUNC) != 0 || nfds > 1 || (nfds == 1 && out_fd == NULL);
+    /* A 0-byte SEQPACKET message reads like EOF; one carrying fds must not
+     * hand them to a caller that is about to treat it as end of stream. */
+    bool bad_fds = (mh.msg_flags & MSG_CTRUNC) != 0 || nfds > 1 || (nfds == 1 && out_fd == NULL) ||
+                   (n == 0 && nfds > 0);
     if (truncated || bad_fds) {
         for (int i = 0; i < nfds; ++i) {
             close(fds[i]);

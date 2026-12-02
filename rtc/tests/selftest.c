@@ -102,6 +102,7 @@ typedef struct Tile {
 
     /* feeder thread only (read after join) */
     uint64_t aus_sent, aus_eagain, aus_lost, bytes_sent, idr_seen;
+    uint64_t aus_fragmented; /* sent AUs larger than LUME_WIRE_MAX_FRAG */
 
     /* renderer (main thread) only */
     bool shown;
@@ -137,13 +138,16 @@ static void sleep_until_us(uint64_t t) {
 
 /* Structurally valid Annex-B (parameter sets + IDR every gop, two slices per
  * picture) with filler payload: enough for the splitter, the worker's IDR gate
- * and the null backend, not for a real decoder. */
+ * and the null backend, not for a real decoder. Each IDR is ~180 KB, larger
+ * than LUME_WIRE_MAX_FRAG, so every run exercises fragment reassembly. */
+#define SYNTH_KEY_SLICE 90000u
+_Static_assert(2u * SYNTH_KEY_SLICE > LUME_WIRE_MAX_FRAG, "synthetic IDR must span several fragments");
 static uint8_t* synth_stream(uint32_t codec, uint32_t frames, uint32_t gop, size_t* out_len) {
     static const uint8_t sc[4] = {0, 0, 0, 1};
     static const uint8_t h264_ps[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80};
     static const uint8_t h265_ps[] = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01,
                                       0x01, 0x60, 0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72};
-    size_t cap = (size_t)frames * 70000u;
+    size_t cap = (size_t)frames * (2u * (SYNTH_KEY_SLICE + 7u) + 64u);
     uint8_t* b = malloc(cap);
     size_t n = 0;
     if (b == NULL) {
@@ -151,7 +155,7 @@ static uint8_t* synth_stream(uint32_t codec, uint32_t frames, uint32_t gop, size
     }
     for (uint32_t i = 0; i < frames; ++i) {
         bool key = (i % gop) == 0;
-        size_t slice = key ? 30000u : 4500u + (i % 7u) * 250u;
+        size_t slice = key ? SYNTH_KEY_SLICE : 4500u + (i % 7u) * 250u;
         if (key) {
             const uint8_t* ps = codec == LUME_CODEC_H265 ? h265_ps : h264_ps;
             size_t ps_len = codec == LUME_CODEC_H265 ? sizeof h265_ps : sizeof h264_ps;
@@ -382,6 +386,7 @@ static void* feeder_main(void* arg) {
         if (rc == 0) {
             t->aus_sent++;
             t->bytes_sent += au->len;
+            t->aus_fragmented += au->len > LUME_WIRE_MAX_FRAG;
         } else {
             t->aus_eagain++;
         }
@@ -814,8 +819,9 @@ static int report(Tile** tiles, int nt, const SysAgg* sys, int fds0, int fds1, d
 
     printf("checks:\n");
     bool backend_ok = true, exit_ok = true, worker_leak = false, bridge_leak = false, bound_ok = true,
-         hidden_ok = true, flow_ok = true, resume_ok = true, verify_ok = true, release_ok = true, errors_ok = true;
-    uint64_t resume_max = 0;
+         hidden_ok = true, flow_ok = true, resume_ok = true, verify_ok = true, release_ok = true, errors_ok = true,
+         reasm_ok = true;
+    uint64_t resume_max = 0, fragmented = 0;
     for (int i = 0; i < nt; ++i) {
         Tile* t = tiles[i];
         backend_ok &= t->ws_ok && strncmp(t->ws.backend, g.backend, sizeof t->ws.backend) == 0;
@@ -829,6 +835,10 @@ static int report(Tile** tiles, int nt, const SysAgg* sys, int fds0, int fds1, d
         verify_ok &= t->verify_fail == 0;
         release_ok &= t->bs.releases_lost == 0 && t->bs.dropped_invalid == 0;
         errors_ok &= t->ws.decode_errors == 0;
+        /* A send that hits EAGAIN after the first fragment leaves one partial
+         * AU; anything beyond that is a reassembly bug. */
+        reasm_ok &= t->ws.aus_malformed <= t->aus_eagain;
+        fragmented += t->aus_fragmented;
         if (t->resume.max_us > resume_max) {
             resume_max = t->resume.max_us;
         }
@@ -843,6 +853,11 @@ static int report(Tile** tiles, int nt, const SysAgg* sys, int fds0, int fds1, d
     check(&r, flow_ok, true, "frames_flow", "every tile displayed frames");
     check(&r, resume_ok, true, "resume_recovers", "every hidden -> visible transition showed a frame");
     check(&r, release_ok, true, "release_protocol", "0 lost releases, 0 invalid frames");
+    /* Synthetic streams always carry multi-fragment IDRs; files may not. */
+    bool synthetic = g.focus_file == NULL && g.periph_file == NULL;
+    check(&r, reasm_ok && (fragmented > 0 || !synthetic), true, "fragment_reassembly",
+          "%llu AUs > %u KB sent as several fragments, 0 malformed at the worker", (unsigned long long)fragmented,
+          LUME_WIRE_MAX_FRAG / 1024u);
     if (g.verify > 0) {
         check(&r, verify_ok, true, "zero_copy_identity", "every displayed buffer carried its own frame_seq");
     }

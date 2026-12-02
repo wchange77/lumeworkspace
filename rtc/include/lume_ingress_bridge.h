@@ -14,7 +14,9 @@
  *
  * All bridge work is non-blocking: frames rejected by the pool (paused, full,
  * malformed) are released back to the worker at once, and release_cb only
- * closes an fd and queues a 16-byte message.
+ * closes an fd and queues a 16-byte message. If the worker is not reading, the
+ * message waits in a bounded backlog that the receive thread flushes as soon
+ * as the socket is writable.
  */
 
 #ifndef LUME_INGRESS_BRIDGE_H
@@ -52,12 +54,14 @@ typedef struct LumeIngressBridgeStats {
 int lume_ingress_bridge_start(LumeFramePool* pool, uint32_t tile_id, int frame_fd,
                               LumeIngressBridge** out);
 
-/* Stops the receive thread (idempotent). Releases still flow to the worker, so
- * the pool can be drained or destroyed afterwards. */
+/* Stops the receive thread (idempotent) and flushes deferred releases, waiting
+ * at most a few hundred ms for a stalled worker. Releases still flow to the
+ * worker afterwards, so the pool can be drained or destroyed after this. */
 void lume_ingress_bridge_stop(LumeIngressBridge* bridge);
 
-/* Stops and frees the bridge. Returns -EBUSY (and frees nothing) while frames
- * from this bridge are still in the pool: destroy or drain the pool first. */
+/* Stops the bridge, flushes deferred releases (bounded wait) and frees it.
+ * Returns -EBUSY (and frees nothing) while frames from this bridge are still in
+ * the pool: destroy or drain the pool first. */
 int lume_ingress_bridge_destroy(LumeIngressBridge* bridge);
 
 void lume_ingress_bridge_get_stats(LumeIngressBridge* bridge, LumeIngressBridgeStats* out);

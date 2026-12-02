@@ -74,7 +74,12 @@ static int rk_open(const LumeDecOpts* o, void** out) {
      * a 32-bit MppPollType depending on version; an RK_S64 holding a small
      * value is correct for both on little-endian targets. */
     RK_S64 timeout_ms = 20;
-    d->mpi->control(d->ctx, MPP_SET_OUTPUT_TIMEOUT, &timeout_ms);
+    if (d->mpi->control(d->ctx, MPP_SET_OUTPUT_TIMEOUT, &timeout_ms) != MPP_OK) {
+        /* Without it get_frame blocks forever and the worker cannot shut down. */
+        fprintf(stderr, "lume-decode-worker: rkmpp: MPP_SET_OUTPUT_TIMEOUT failed\n");
+        rk_close(d);
+        return -ENODEV;
+    }
 
     MppCodingType type = (o->codec == LUME_CODEC_H265) ? MPP_VIDEO_CodingHEVC : MPP_VIDEO_CodingAVC;
     if (mpp_init(d->ctx, MPP_CTX_DEC, type) != MPP_OK) {
@@ -123,6 +128,9 @@ static int rk_info_change(RkDec* d, MppFrame f) {
             return -ENOMEM;
         }
         if (d->mpi->control(d->ctx, MPP_DEC_SET_EXT_BUF_GROUP, d->grp) != MPP_OK) {
+            /* Not attached: drop it so the next info change starts over. */
+            mpp_buffer_group_put(d->grp);
+            d->grp = NULL;
             return -EIO;
         }
     } else {
@@ -179,8 +187,9 @@ static int rk_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
     }
     RK_U32 hor = mpp_frame_get_hor_stride(f);
     RK_U32 ver = mpp_frame_get_ver_stride(f);
+    uint64_t uv_off = (uint64_t)hor * ver; /* the wire carries a 32-bit plane offset */
     int fd = mpp_buffer_get_fd(buf);
-    if (fd < 0) {
+    if (fd < 0 || hor == 0 || ver == 0 || uv_off > UINT32_MAX) {
         mpp_frame_deinit(&f);
         return -EIO;
     }
@@ -191,7 +200,7 @@ static int rk_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
     out->height = mpp_frame_get_height(f);
     out->stride[0] = out->stride[1] = hor;
     out->offset[0] = 0;
-    out->offset[1] = hor * ver;
+    out->offset[1] = (uint32_t)uv_off;
     out->modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
     out->format = LUME_FMT_NV12;
     out->handle_kind = LUME_HANDLE_DMABUF_FD;

@@ -21,7 +21,8 @@
  * SEQPACKET keeps every message atomic. Senders on latency-critical threads
  * use MSG_DONTWAIT and treat EAGAIN as a dropped message; they never block.
  *
- * Loss model: AU seq is contiguous per tile. Any gap (an AU dropped or
+ * Loss model: AU seq is contiguous and strictly increasing per tile; a
+ * repeated or backwards seq is rejected as malformed. Any gap (an AU dropped or
  * truncated anywhere) makes the worker discard AUs until the next IRAP/IDR
  * access unit and send LUME_WIRE_IDR_REQUEST, repeated every
  * LUME_WIRE_IDR_RETRY_MS for LUME_WIRE_IDR_FAST_ATTEMPTS attempts and every
@@ -111,7 +112,7 @@ typedef struct LumeWireStats {
     uint64_t aus_decoded;      /* AUs handed to the decoder */
     uint64_t aus_gated;        /* dropped while waiting for an IDR after loss/resume */
     uint64_t aus_while_paused; /* AUs that arrived between PAUSE and RESUME (must be 0) */
-    uint64_t aus_malformed;    /* bad or incomplete fragments */
+    uint64_t aus_malformed;    /* bad or incomplete fragments, repeated or backwards seq */
     uint64_t frames_sent;
     uint64_t frames_dropped;   /* decoded but not forwarded (paused, stale, backpressure) */
     uint64_t decode_errors;

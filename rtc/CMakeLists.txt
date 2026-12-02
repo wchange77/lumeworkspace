@@ -92,6 +92,14 @@ if(LUME_RTC_BUILD_TESTS)
                         --worker $<TARGET_FILE:lume-decode-worker>)
             set_tests_properties(selftest_ci_${codec} PROPERTIES TIMEOUT 60)
         endforeach()
+        # IPC edge cases: 0-byte SCM_RIGHTS, duplicate seq, release backlog wakeup and drain.
+        add_executable(test_ipc tests/test_ipc.c)
+        target_link_libraries(test_ipc PRIVATE lume_rtc_ipc)
+        target_compile_options(test_ipc PRIVATE ${LUME_RTC_WARNINGS})
+        add_dependencies(test_ipc lume-decode-worker)
+        add_test(NAME ipc COMMAND test_ipc $<TARGET_FILE:lume-decode-worker>)
+        set_tests_properties(ipc PROPERTIES TIMEOUT 60)
+
         add_test(NAME selftest_loss
             COMMAND lume-rtc-selftest --scenario focus --duration-s 3 --drop-every 40 --idr-delay-ms 20
                     --verify 1 --worker $<TARGET_FILE:lume-decode-worker>)

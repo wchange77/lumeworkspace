@@ -101,7 +101,20 @@ static void close_gate_locked(Worker* w, uint32_t reason) {
     }
 }
 
+static void malformed(Worker* w) {
+    pthread_mutex_lock(&w->mu);
+    w->st.aus_malformed++;
+    pthread_mutex_unlock(&w->mu);
+}
+
 static void on_au(Worker* w, Reasm* r, const uint8_t* au, size_t len, uint64_t seq, uint64_t ts) {
+    if (r->have_expect && seq < r->expect_seq) {
+        /* seq is strictly increasing on the channel. A repeated or backwards
+         * one would alias a frame still in flight (RELEASE matches by seq) and
+         * could pull min_out_seq back, so it never reaches the decoder. */
+        malformed(w);
+        return;
+    }
     bool key = lume_annexb_is_key(au, len, w->codec);
     bool gap = r->have_expect && seq != r->expect_seq;
     r->expect_seq = seq + 1;
@@ -139,12 +152,6 @@ static void on_au(Worker* w, Reasm* r, const uint8_t* au, size_t len, uint64_t s
         w->st.decode_errors++;
         close_gate_locked(w, LUME_IDR_DECODE_ERROR);
     }
-    pthread_mutex_unlock(&w->mu);
-}
-
-static void malformed(Worker* w) {
-    pthread_mutex_lock(&w->mu);
-    w->st.aus_malformed++;
     pthread_mutex_unlock(&w->mu);
 }
 
@@ -238,9 +245,10 @@ static void* output_main(void* arg) {
         pthread_mutex_lock(&w->mu);
         bool drop = w->paused || f.seq < w->min_out_seq;
         for (uint32_t i = 0; !drop && i < MAX_OUT; ++i) {
-            if (!w->out[i].used) {
+            if (w->out[i].used && w->out[i].seq == f.seq) {
+                drop = true; /* decoder repeated a seq: it would alias that frame's RELEASE */
+            } else if (!w->out[i].used && slot < 0) {
                 slot = (int)i;
-                break;
             }
         }
         drop = drop || slot < 0;
@@ -275,16 +283,22 @@ static void* output_main(void* arg) {
         m.handle_kind = f.handle_kind;
         int rc = lume_wire_send(w->frame_fd, &m, sizeof m, f.fd);
 
+        /* The bridge may already have sent a RELEASE for this seq (a misbehaving
+         * or racing peer), in which case release_main owns the buffer now. */
+        bool mine = false;
         pthread_mutex_lock(&w->mu);
         if (rc == 0) {
             w->st.frames_sent++;
         } else {
-            w->out[slot].used = false;
-            w->outstanding--;
             w->st.frames_dropped++;
+            mine = w->out[slot].used && w->out[slot].priv == f.priv;
+            if (mine) {
+                w->out[slot].used = false;
+                w->outstanding--;
+            }
         }
         pthread_mutex_unlock(&w->mu);
-        if (rc != 0) {
+        if (mine) {
             w->be->release(w->dec, f.priv);
         }
     }

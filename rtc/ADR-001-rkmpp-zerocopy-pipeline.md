@@ -1,10 +1,22 @@
 # ADR-001: ARM64 Zero-Copy Hardware Decode Pipeline (`MiniRTC` -> `RKMPP` -> `Vulkan`)
 
-- **Status**: Accepted, revision 2 (2026-12-02). A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (`tools/box-bench.sh` writes `vulkan.txt`).
+- **Status**: Accepted, revision 3 (2026-12-02). A1 and A3 accepted. A2 accepted on condition that the box Vulkan driver passes the capability check (`tools/box-bench.sh` writes `vulkan.txt`).
 - **Target**: RK3566 Linux ARM64 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder)
+- **Box OS update**: the RK3566 box currently runs Android ARM64. Contract 1 now has `LUME_HANDLE_AHARDWAREBUFFER = 5`, and the next phase targets Android MediaCodec → AHardwareBuffer on the box. That path gets its own revision. This revision keeps the Linux RKMPP backend as an optional backend; the worker boundary, wire protocol and `LumeFramePool` are shared.
 - **Scope**: `rtc/`: MiniRTC export boundary, `lume-decode-worker`, ingress bridge, `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
 - **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; `librockchip_mpp` Apache-2.0
 - **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until `box-bench.sh` has run on the box.
+
+## Revision 3: review hardening (PR #4)
+
+| Item | Rev 2 | Rev 3 | Why |
+| :--- | :--- | :--- | :--- |
+| AU `seq` | Gaps detected; a repeat or step back counted as a gap | Strictly increasing. A repeated or backwards `seq` is rejected as malformed and never reaches the decoder. A decoder that outputs a `seq` already in flight has that frame dropped | RELEASE matches frames by `seq`, so an aliased `seq` could free the wrong buffer or pull `min_out_seq` back |
+| Failed FRAME send | Worker always reclaimed the slot | Reclaims only if the slot still holds that buffer | A RELEASE racing the failed send would otherwise free the buffer twice |
+| Release backlog | Retried by 2 ms polling, only while the bridge thread already knew about it | `eventfd` wakeup when the backlog goes 0 → 1, then `POLLOUT`. `stop`/`destroy` flush with a bounded wait (250 ms) | A `release_cb` that hit EAGAIN on the renderer thread could wait forever |
+| 0-byte message with fds | Read as EOF; fd leaked | Rejected (`-EPROTO`), fds closed | A SEQPACKET 0-byte read is indistinguishable from EOF |
+| Bridge geometry | Chroma row = `width` samples; modifier unchecked | Chroma row = `ceil(width/2) × 2` samples; only `modifier == 0` accepted | Odd widths; v0.1 describes linear layouts only |
+| MPP setup | Output-timeout result ignored | Open fails without it; buffer group freed if attach fails; plane offset computed in 64 bits with overflow check | Without the timeout the worker cannot shut down |
 
 ## Revision 2 at a glance
 
@@ -30,14 +42,14 @@
 | License / NDA isolation | Workable for Apache-2.0 MPP, but any NDA SoC SDK would end up inside a GPL-3.0 binary | Vendor code exists only in the worker. `librockchip_mpp` is linked **dynamically** (CMake accepts only `librockchip_mpp.so`). An NDA SoC backend is a separate program speaking [`lume_rtc_wire.h`](include/lume_rtc_wire.h) and is never linked into GPL-3.0 code |
 | Upstream merge cost | High (MiniRTC assumes CPU/CUDA/CVPixelBuffer frames) | Minimal: SRTP, NACK/FEC, jitter buffer and depacketization stay upstream |
 | Fault blast radius | VPU hang or malformed stream kills the compositor (3DoF freezes) | One tile freezes on its last frame; supervisor restarts the worker, which asks for an IDR on start |
-| Added latency | ~0 | Measured on host: AU IPC + worker + frame IPC + pool submit p99 0.15–0.22 ms, max ≤ 1.7 ms. A55 *estimate*: ≤ 1 ms, which leaves ≥ 9 ms of the 10 ms budget for decode |
+| Added latency | ~0 | Measured on host: AU IPC + worker + frame IPC + pool submit p99 0.14–0.84 ms (the upper end on a loaded shared host), max ≤ 4.1 ms. A55 *estimate*: ≤ 1 ms, which leaves ≥ 9 ms of the 10 ms budget for decode |
 
 **Wire protocol** ([`include/lume_rtc_wire.h`](include/lume_rtc_wire.h), v1). Two AF_UNIX `SOCK_SEQPACKET` channels per worker:
 
 1. **AU channel** (RTC ⇄ worker). `LUME_WIRE_AU` fragments (40-byte header + ≤128 KB payload), `LUME_WIRE_CTRL` (pause / resume / stats), and `LUME_WIRE_IDR_REQUEST` back to the RTC side, which forwards it as RTCP PLI. All sends are `MSG_DONTWAIT`. EAGAIN drops the AU and never blocks the RTC thread.
-2. **Frame channel** (worker ⇄ renderer bridge). `LUME_WIRE_FRAME` (72 bytes) carries exactly one DMA-BUF fd via `SCM_RIGHTS`. `LUME_WIRE_RELEASE` (16 bytes) returns it. The bridge ([`lume_ingress_bridge.h`](include/lume_ingress_bridge.h)) checks geometry against the buffer size (`lseek(fd, 0, SEEK_END)`), because the worker parses untrusted bitstreams. It then calls `lume_frame_pool_submit_direct()`. `release_cb` closes the fd and queues the RELEASE message, a few microseconds and never blocking.
+2. **Frame channel** (worker ⇄ renderer bridge). `LUME_WIRE_FRAME` (72 bytes) carries exactly one DMA-BUF fd via `SCM_RIGHTS`. `LUME_WIRE_RELEASE` (16 bytes) returns it. The bridge ([`lume_ingress_bridge.h`](include/lume_ingress_bridge.h)) checks geometry against the buffer size (`lseek(fd, 0, SEEK_END)`), because the worker parses untrusted bitstreams. It then calls `lume_frame_pool_submit_direct()`. `release_cb` closes the fd and queues the RELEASE message, a few microseconds and never blocking. If the worker is not reading, the message waits in a bounded backlog; the bridge thread is woken through an `eventfd` and sends it as soon as the socket is writable (`POLLOUT`).
 
-**Loss model.** AU `seq` is contiguous. Any gap, whether a dropped, truncated or network-lost AU, closes the worker's IDR gate. The worker discards AUs until the next IRAP and sends an IDR request. Frames decoded before the gate reopened are dropped (`min_out_seq`), so nothing stale reaches the screen.
+**Loss model.** AU `seq` is contiguous and strictly increasing. A repeated or backwards `seq` is rejected as malformed. Any gap, whether a dropped, truncated or network-lost AU, closes the worker's IDR gate. The worker discards AUs until the next IRAP and sends an IDR request. Frames decoded before the gate reopened are dropped (`min_out_seq`), so nothing stale reaches the screen.
 
 **Zero software fallback.** This is structural. The worker contains no software decoder. Backends are `rkmpp` and `null`; the null backend is test-only, has to be requested explicitly, and emits `LUME_HANDLE_CPU_SHM`. `--gates` requires `backend == rkmpp`. When MPP fails, the worker reports decode errors, asks for an IDR, or exits for the supervisor. It never quietly burns CPU.
 
@@ -55,7 +67,7 @@
 
 Which path ships is decided by `vulkan.txt` from `box-bench.sh` on the actual box image (vendor `libmali` or Mesa PanVK on Mali-G52). That check is the condition attached to this ADR.
 
-**Formats.** Linear (`modifier = 0`), `offset[1] = hor_stride * ver_stride`. The v0.1 box profile is **8-bit only**. RK356x emits Rockchip compact 10-bit, which is not MSB-aligned P010, and repacking 1080p60 on A55 cores costs roughly one core. So the worker rejects 10-bit and AFBC output as a decode error, and senders encode 8-bit for the box. `LUME_FMT_P010` stays in the contract for other producers.
+**Formats.** Linear (`modifier = 0`; the bridge rejects any other modifier in v0.1), `offset[1] = hor_stride * ver_stride`. The v0.1 box profile is **8-bit only**. RK356x emits Rockchip compact 10-bit, which is not MSB-aligned P010, and repacking 1080p60 on A55 cores costs roughly one core. So the worker rejects 10-bit and AFBC output as a decode error, and senders encode 8-bit for the box. `LUME_FMT_P010` stays in the contract for other producers.
 
 **Bounded memory (deterministic latency, no OOM):**
 
@@ -124,9 +136,10 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 | :--- | :--- | :--- |
 | ≤3 in flight, exact `release_cb` accounting, pause/drain/resume | mac (clang) + Linux (gcc), ASan/UBSan, TSan | `tests/test_frame_pool.c` |
 | AU splitting matches the encoder's frame count | mac, real x264/x265 streams (AUD, SEI, repeated headers) | `tests/test_annexb.c` + ffprobe cross-check |
-| End-to-end zero-copy identity, no fd/frame/memory leaks, 0 traffic while hidden, recovery after every resume and every simulated loss | Linux, ASan/UBSan and TSan, CI | `lume-rtc-selftest` (`ctest`) |
+| End-to-end zero-copy identity, no fd/frame/memory leaks, 0 traffic while hidden, recovery after every resume and every simulated loss, multi-fragment AU reassembly | Linux, ASan/UBSan and TSan, CI | `lume-rtc-selftest` (`ctest`) |
+| IPC edge cases: 0-byte `SCM_RIGHTS`, duplicate and backwards `seq`, release backlog wakeup and teardown drain | Linux, ASan/UBSan and TSan, CI. Each case fails when its fix is reverted | `tests/test_ipc.c` |
 | RKMPP backend | **compiled only against a local API stub** | needs a box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
-| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on RK3566 | **pending** | `tools/box-bench.sh` |
+| Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on RK3566 | **pending** | The box runs Android, so these move to the MediaCodec phase. `tools/box-bench.sh` stays for Linux RKMPP boards |
 | 35 ms glass-to-glass | **pending** | needs sender + `box/crates/render` + camera/photodiode rig |
 | MiniRTC export shim + jitter policy | **pending** | needs the MiniRTC source in `rtc/` |
 

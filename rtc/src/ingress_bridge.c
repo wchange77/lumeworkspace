@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -18,6 +19,7 @@
 #define BRIDGE_SLOTS 8u    /* > pool capacity (3) + the frame being submitted */
 #define BRIDGE_BACKLOG 64u /* bounded by the worker's outstanding-frame limit */
 #define BRIDGE_MAX_DIM 8192u
+#define BRIDGE_DRAIN_MS 250 /* stop/destroy: how long to wait for a stalled worker */
 
 typedef struct BridgeSlot {
     uint64_t seq;
@@ -29,6 +31,7 @@ struct LumeIngressBridge {
     LumeFramePool* pool;
     uint32_t tile_id;
     int fd;
+    int wake_fd; /* eventfd: backlog went 0 -> 1 on a thread other than ours */
     pthread_t thread;
     bool thread_running;
     pthread_mutex_t mu; /* guards everything below */
@@ -74,9 +77,37 @@ static void send_release_locked(LumeIngressBridge* b, uint64_t seq) {
     if (b->backlog_len < BRIDGE_BACKLOG) {
         b->backlog[b->backlog_len++] = seq;
         b->st.releases_deferred++;
+        if (b->backlog_len == 1) {
+            /* The receive thread may be asleep in poll() without POLLOUT. */
+            uint64_t one = 1;
+            (void)!write(b->wake_fd, &one, sizeof one);
+        }
     } else {
         b->st.releases_lost++;
     }
+}
+
+/* Bounded blocking flush for stop/destroy, once no receive thread is left to
+ * retry. Whatever is still queued afterwards the worker frees on exit. */
+static void drain_backlog(LumeIngressBridge* b, int timeout_ms) {
+    uint64_t deadline = lume_wire_now_us() + (uint64_t)timeout_ms * 1000u;
+    pthread_mutex_lock(&b->mu);
+    flush_backlog_locked(b);
+    while (b->backlog_len > 0) {
+        uint64_t now = lume_wire_now_us();
+        if (now >= deadline) {
+            break;
+        }
+        pthread_mutex_unlock(&b->mu);
+        struct pollfd p = {b->fd, POLLOUT, 0};
+        int r = poll(&p, 1, (int)((deadline - now) / 1000u) + 1);
+        pthread_mutex_lock(&b->mu);
+        if (r < 0 && errno != EINTR) {
+            break;
+        }
+        flush_backlog_locked(b);
+    }
+    pthread_mutex_unlock(&b->mu);
 }
 
 /* Contract 1 release_cb: runs on whichever thread retires the frame. */
@@ -107,6 +138,9 @@ static bool frame_ok(const LumeWireFrame* m, uint32_t tile_id, int fd) {
     if (m->handle_kind != LUME_HANDLE_DMABUF_FD && m->handle_kind != LUME_HANDLE_CPU_SHM) {
         return false;
     }
+    if (m->modifier != 0) {
+        return false; /* v0.1 is linear only (DRM_FORMAT_MOD_LINEAR); tiled/AFBC layouts are not described */
+    }
     uint64_t bytes_per_sample;
     if (m->format == LUME_FMT_NV12) {
         bytes_per_sample = 1;
@@ -115,8 +149,10 @@ static bool frame_ok(const LumeWireFrame* m, uint32_t tile_id, int fd) {
     } else {
         return false;
     }
-    uint64_t row = (uint64_t)m->width * bytes_per_sample;
-    if (m->stride[0] < row || m->stride[1] < row) {
+    /* Interleaved CbCr: ceil(width / 2) pairs, so an odd width needs width + 1 samples. */
+    uint64_t y_row = (uint64_t)m->width * bytes_per_sample;
+    uint64_t uv_row = (((uint64_t)m->width + 1u) / 2u) * 2u * bytes_per_sample;
+    if (m->stride[0] < y_row || m->stride[1] < uv_row) {
         return false;
     }
     uint64_t y_end = (uint64_t)m->offset[0] + (uint64_t)m->stride[0] * m->height;
@@ -211,15 +247,22 @@ static void* bridge_main(void* arg) {
         bool backlog = b->backlog_len > 0;
         pthread_mutex_unlock(&b->mu);
 
-        /* shortcut: backlog retried by 2 ms polling; it only fills if the
-         * worker stops reading, which the supervisor treats as a hang. */
-        struct pollfd p = {b->fd, POLLIN, 0};
-        int r = poll(&p, 1, backlog ? 2 : -1);
+        /* Sleep until a frame arrives, the queued releases can be sent
+         * (POLLOUT), or release_cb on another thread queued the first one. */
+        struct pollfd p[2] = {{b->fd, (short)(POLLIN | (backlog ? POLLOUT : 0)), 0}, {b->wake_fd, POLLIN, 0}};
+        int r = poll(p, 2, -1);
         if (r < 0 && errno != EINTR) {
             break;
         }
         if (r <= 0) {
             continue;
+        }
+        if (p[1].revents & POLLIN) {
+            uint64_t v;
+            (void)!read(b->wake_fd, &v, sizeof v);
+        }
+        if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            continue; /* only POLLOUT or a wakeup: flush at the top of the loop */
         }
         LumeWireFrame m;
         int fd = -1;
@@ -234,6 +277,9 @@ static void* bridge_main(void* arg) {
             continue;
         }
         if (n <= 0) {
+            if (fd >= 0) {
+                close(fd); /* lume_wire_recv never returns one here; stay safe if that changes */
+            }
             pthread_mutex_lock(&b->mu);
             b->st.worker_eof = 1;
             pthread_mutex_unlock(&b->mu);
@@ -257,13 +303,21 @@ int lume_ingress_bridge_start(LumeFramePool* pool, uint32_t tile_id, int frame_f
     b->pool = pool;
     b->tile_id = tile_id;
     b->fd = frame_fd;
+    b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (b->wake_fd < 0) {
+        int err = errno;
+        free(b);
+        return -err;
+    }
     if (pthread_mutex_init(&b->mu, NULL) != 0) {
+        close(b->wake_fd);
         free(b);
         return -ENOMEM;
     }
     int rc = pthread_create(&b->thread, NULL, bridge_main, b);
     if (rc != 0) {
         pthread_mutex_destroy(&b->mu);
+        close(b->wake_fd);
         free(b);
         return -rc;
     }
@@ -279,6 +333,7 @@ void lume_ingress_bridge_stop(LumeIngressBridge* b) {
     shutdown(b->fd, SHUT_RD); /* wakes the receive thread; sending still works */
     pthread_join(b->thread, NULL);
     b->thread_running = false;
+    drain_backlog(b, BRIDGE_DRAIN_MS);
 }
 
 int lume_ingress_bridge_destroy(LumeIngressBridge* b) {
@@ -286,14 +341,15 @@ int lume_ingress_bridge_destroy(LumeIngressBridge* b) {
         return 0;
     }
     lume_ingress_bridge_stop(b);
+    drain_backlog(b, BRIDGE_DRAIN_MS); /* releases queued by a pool drained after stop */
     pthread_mutex_lock(&b->mu);
-    flush_backlog_locked(b);
     uint32_t outstanding = b->st.outstanding;
     pthread_mutex_unlock(&b->mu);
     if (outstanding != 0) {
         return -EBUSY;
     }
     close(b->fd);
+    close(b->wake_fd);
     pthread_mutex_destroy(&b->mu);
     free(b);
     return 0;

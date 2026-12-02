@@ -33,7 +33,9 @@ typedef struct FakeNdkStats {
     uint64_t bad_calls;         /* use of a dead buffer, bad index, reader deleted with images out */
     uint64_t inputs_decoded;    /* non-empty AUs queued to a codec: decode work */
     uint64_t frames_rendered;
-    uint64_t corrupt_rendered; /* decoded without a valid reference */
+    uint64_t corrupt_rendered;     /* decoded without a valid reference */
+    uint64_t dequeue_output_calls; /* AMediaCodec_dequeueOutputBuffer */
+    uint64_t codec_errors;         /* codec entered its error state (e.g. size beyond max-width/height) */
 } FakeNdkStats;
 
 typedef struct FakeAhbInfo {
@@ -47,6 +49,16 @@ void fake_ndk_get_stats(FakeNdkStats* out);
 void fake_ndk_set_codec_name(const char* name);
 void fake_ndk_set_decode_us(uint32_t us);
 void fake_ndk_inject(FakeNdkFault f, int count);
+void fake_ndk_clear_faults(void);
+/* AHardwareBuffer_release sleeps this long before dropping the reference, to
+ * widen races between a release in progress and teardown. */
+void fake_ndk_set_release_delay_us(uint32_t us);
+/* AHardwareBuffer_describe reports stride 0, like opaque (AFBC) gralloc buffers. */
+void fake_ndk_set_stride_zero(bool on);
+/* Picture size of frames decoded from now on (an in-band resolution change).
+ * Beyond the codec's max-width/max-height (or its configured size when those
+ * are unset) the codec goes into its error state, as without adaptive playback. */
+void fake_ndk_set_stream_size(int32_t width, int32_t height);
 /* false if ahb is not a buffer the fake made */
 bool fake_ndk_ahb_info(const void* ahb, FakeAhbInfo* out);
 

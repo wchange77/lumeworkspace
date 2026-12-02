@@ -13,6 +13,8 @@ typedef struct LumeDecOpts {
     uint32_t width;     /* null: output geometry; mediacodec: initial coded size */
     uint32_t height;
     uint32_t decode_us; /* null backend only: simulated decode time */
+    uint32_t max_width; /* mediacodec: adaptive-playback ceiling (0 = default) */
+    uint32_t max_height;
 } LumeDecOpts;
 
 typedef struct LumeDecFrame {

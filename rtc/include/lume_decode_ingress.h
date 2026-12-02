@@ -23,8 +23,9 @@
  * Threads: push_au from one thread (the RTC decode thread; it may wait up to
  * ~4 ms for a decoder input buffer, so never the network or render thread);
  * set_visibility from one control thread; frames are submitted from the
- * ingress's own output thread. release_cb is safe from any thread and does not
- * block.
+ * ingress's own output thread. A visibility change and a frame submit never
+ * interleave, so no frame decoded before a hide can enter the pool after the
+ * following resume. release_cb is safe from any thread and does not block.
  */
 
 #ifndef LUME_DECODE_INGRESS_H
@@ -51,8 +52,10 @@ typedef struct LumeDecodeIngressConfig {
     const char* backend;         /* "mediacodec" (Android, or tests with the fake NDK) */
     uint32_t tile_id;
     uint32_t codec;              /* LUME_CODEC_H264 = 1, LUME_CODEC_H265 = 2 */
-    uint32_t width;              /* expected coded size; in-band changes are followed */
+    uint32_t width;              /* initial coded size; in-band changes are followed */
     uint32_t height;
+    uint32_t max_width;          /* largest size the stream may switch to without a codec */
+    uint32_t max_height;         /* reset; 0 = max(initial, 1920x1080), the focus tier */
     LumeTileVisibility initial;  /* Contract 3 visibility at start */
     LumeIdrRequestFn request_idr; /* required */
     void* ctx;

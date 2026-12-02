@@ -17,6 +17,19 @@
 | Errors | Gate + IDR | Gate + IDR, and frames still in the decoder are dropped until the next IRAP | No frame decoded from a broken reference is shown |
 | Linux RKMPP | Primary | Optional backend, unchanged | Kept for Linux boards |
 
+Review fixes on revision 4 (PR #8):
+
+| Issue | Fix |
+| :--- | :--- |
+| `destroy()` could free the ingress while a `release_cb` was still inside the backend release | `release_cb` decrements the outstanding count only after the backend release returns; that decrement is its last touch of the ingress |
+| A focus → hidden → focus toggle between the visibility check and the pool submit could let a pre-hidden frame into the resumed pool | Check + submit and visibility change + pool pause/resume are serialized (lock order `ctl_mu` → `mu`; key-frame requests outside both) |
+| A resume counted as done although the pool refused the frame | A frame counts as shown, and ends a resume, only on `LUME_POOL_OK` |
+| A codec stuck in error made the output thread spin a core | 5 ms back-off after each decoder error (also in the Linux worker) |
+| Opaque (AFBC) buffers may report `AHardwareBuffer_Desc.stride == 0` | Stride falls back to the visible width; the crop is checked on both axes |
+| Image-ready counter could drift; waits used `CLOCK_REALTIME` | A per-render notification flag; condition waits on `CLOCK_MONOTONIC` |
+| peripheral (720p) → focus (1080p) could need a codec reset | `max-width`/`max-height` (default: the 1920x1080 focus tier) enable adaptive playback |
+| An IRAP that revealed a `seq` gap still triggered an IDR request | No request when the AU after the gap is itself an IRAP |
+
 ## Revision 3: review hardening (PR #4)
 
 | Item | Rev 2 | Rev 3 | Why |
@@ -60,13 +73,13 @@ MiniRTC export shim ── push_au(seq, ts, AU) ──▶ lume_decode_ingress �
 
 **Zero copy (A2 on Android).**
 - **Producer.** The decoder renders into an `AImageReader` created with `AIMAGE_FORMAT_PRIVATE` and `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE`. The codec picks the buffer layout, compressed formats included, and the GPU samples the same buffer.
-- **Vulkan import.** `VK_ANDROID_external_memory_android_hardware_buffer` with a `VkExternalFormatANDROID` and an external-format `VkSamplerYcbcrConversion`. The layout comes from `vkGetAndroidHardwareBufferPropertiesANDROID`; the descriptor's stride and offset are informational. Imports are cached per buffer, using `AHardwareBuffer_getId` on API 31+, because the decoder cycles through a small fixed set. The format reported is `NV12`, the 8-bit box profile.
+- **Vulkan import.** `VK_ANDROID_external_memory_android_hardware_buffer` with a `VkExternalFormatANDROID` and an external-format `VkSamplerYcbcrConversion`. The layout comes from `vkGetAndroidHardwareBufferPropertiesANDROID`; the descriptor's stride and offset are informational (opaque buffers that report stride 0 get the visible width, because Contract 1 consumers require a non-zero stride). Imports are cached per buffer, using `AHardwareBuffer_getId` on API 31+, because the decoder cycles through a small fixed set. The format reported is `NV12`, the 8-bit box profile.
 
 **Handle lifecycle.**
 - **Per frame:** one `AImage` (acquired from the reader) and one explicit `AHardwareBuffer_acquire`.
 - **`release_cb`:** `AHardwareBuffer_release`, then `AImage_delete`, which returns the buffer to the decoder. It runs once per frame, from any thread, in microseconds.
 - **Every exit uses `release_cb`:** supersede in the pool, pause, drain, frames rejected by the pool, frames dropped by QoS, decode errors and teardown.
-- **Teardown:** `lume_decode_ingress_destroy()` returns `-EBUSY` while frames are still in the pool, so the decoder never closes under the renderer.
+- **Teardown:** `lume_decode_ingress_destroy()` returns `-EBUSY` while frames are still in the pool, or while a `release_cb` is still running, so the decoder never closes under the renderer.
 
 **Bounded memory.**
 
@@ -82,6 +95,9 @@ MiniRTC export shim ── push_au(seq, ts, AU) ──▶ lume_decode_ingress �
 - **Timestamps.** `pts = seq`, and the surface timestamp carries it back to the image, so each frame keeps its `frame_seq`.
 - **Parameter sets.** IDR AUs carry SPS/PPS(/VPS) inline (A3).
 - **Threads.** `push_au` runs on the RTC decode thread and waits at most 4 ms for an input buffer; on timeout the AU counts as lost and the tile gates to an IDR. Frames are submitted from the ingress's own output thread.
+- **Visibility vs. submit.** A visibility change and a frame submit never interleave, so no frame decoded before a hide enters the pool after the next resume. A resume ends with the first frame the pool accepts.
+- **Errors.** After a decoder error the output thread backs off 5 ms; a codec stuck in error costs a few calls per frame interval, not a core.
+- **Size changes.** `max-width`/`max-height` default to the 1920x1080 focus tier (or the config's own maximum), so promoting a tile from 720p to 1080p needs no codec reset.
 
 **No software fallback.** AOSP software decoders (`c2.android.*`, `OMX.google.*`, `c2.google.*`) are refused at open (`-ENODEV`). This is a name check, because the NDK has no "is hardware" query before API 36 (`AMediaCodecInfo_getKind`); the check moves to that query once the box image is API 36+.
 
@@ -195,10 +211,10 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 | → `hidden` | Pause the pool (pending frames are released), refuse every AU (0 decode work), send no key-frame requests, mark everything decoded so far stale |
 | `hidden` → `focus` / `peripheral` | Resume the pool, request an IDR **immediately** (reason RESUME), refuse non-IRAP AUs until a clean IRAP |
 | `focus` ↔ `peripheral` | Nothing: the sender changes resolution with an IDR of its own |
-| `seq` gap / decoder error | Gate + IDR request (GAP / DECODE_ERROR); on error, frames already inside the decoder are dropped until the IRAP |
+| `seq` gap / decoder error | Gate + IDR request (GAP / DECODE_ERROR); on error, frames already inside the decoder are dropped until the IRAP. No request when the AU after a gap is itself an IRAP |
 | Repeated or backwards `seq` | Refused (STALE) |
 | IDR not arriving | Retry at 60 ms ×3, then every 1 s |
-| First frame after resume | Records the resume latency (count, max, mean, over-budget count against 150 ms) |
+| First frame shown after resume | Records the resume latency (count, max, mean, over-budget count against 150 ms). "Shown" = accepted by the pool (Android) or sent to the bridge (Linux) |
 
 ## Verification status
 
@@ -209,7 +225,7 @@ Self-test, host (null decoder, 40 ms simulated IDR delay, 8 ms simulated decode)
 | End-to-end zero-copy identity, no fd/frame/memory leaks, 0 traffic while hidden, recovery after every resume and every simulated loss, multi-fragment AU reassembly | Linux, ASan/UBSan and TSan, CI | `lume-rtc-selftest` (`ctest`) |
 | IPC edge cases: 0-byte `SCM_RIGHTS`, duplicate and backwards `seq`, release backlog wakeup and teardown drain | Linux, ASan/UBSan and TSan, CI. Each case fails when its fix is reverted | `tests/test_ipc.c` |
 | QoS controller: gate, retries, hidden/resume, stale `seq`, resume metrics | mac + Linux, CI | `tests/test_tile_qos.c` (virtual clock) |
-| Android path: AHardwareBuffer lifecycle on supersede/pause/drain/error/teardown, 0 decode work while hidden, IDR on resume, no corrupt or pre-resume frame shown, software codecs refused | mac + Linux, ASan/UBSan and TSan, CI; 8 mutations of the guarantees each fail a test | `tests/test_mediacodec_ingress.c` (real backend on the fake NDK) |
+| Android path: AHardwareBuffer lifecycle on supersede/pause/drain/error/teardown, 0 decode work while hidden, IDR on resume, no corrupt or pre-resume frame shown, software codecs refused | mac + Linux, ASan/UBSan and TSan, CI; 15 mutations of the guarantees (8 + 7 for the PR #8 review fixes) each fail a test | `tests/test_mediacodec_ingress.c` (real backend on the fake NDK) |
 | Android build against the real NDK | NDK r28, `arm64-v8a`, `android-28`, linked with `--no-undefined` | local cross-build (not in CI: workflows are outside `rtc/`) |
 | RKMPP backend | **compiled only against a local API stub** | needs a Linux box build (`-DLUME_RTC_WITH_RKMPP=ON`) |
 | Decode + handoff ≤ 10 ms, resume ≤ 150 ms, 30 min soak, CPU, thermal on the RK3566 (Android) | **pending** | needs the box over adb and an on-device runner for `lume_decode_ingress` |

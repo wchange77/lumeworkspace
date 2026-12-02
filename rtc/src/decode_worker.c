@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "decode_backend.h"
@@ -92,6 +93,13 @@ static void apply(Worker* w, LumeQosActions a) {
     m.reason = a.idr_reason;
     m.attempt = a.idr_attempt;
     (void)lume_wire_send(w->au_fd, &m, sizeof m, -1); /* best effort; retried on deadline */
+}
+
+/* After a decoder error: a decoder in error state fails immediately, so wait a
+ * little instead of spinning a core; IDR retries keep their own schedule. */
+static void backoff_after_error(void) {
+    struct timespec ts = {0, 5 * 1000 * 1000};
+    nanosleep(&ts, NULL);
 }
 
 static void malformed(Worker* w) {
@@ -212,11 +220,14 @@ static void* output_main(void* arg) {
             pthread_mutex_lock(&w->mu);
             apply(w, lume_tile_qos_on_decode_error(&w->qos, lume_wire_now_us()));
             pthread_mutex_unlock(&w->mu);
+            backoff_after_error(); /* a decoder in error state fails at once: don't spin */
             continue;
         }
         uint64_t done = lume_wire_now_us();
         int slot = -1;
         bool dup = false;
+        /* w->mu is held from the visibility check to the send, so a PAUSE
+         * cannot land in between and let a pre-pause frame out afterwards. */
         pthread_mutex_lock(&w->mu);
         for (uint32_t i = 0; !dup && i < MAX_OUT; ++i) {
             if (w->out[i].used && w->out[i].seq == f.seq) {
@@ -226,26 +237,22 @@ static void* output_main(void* arg) {
             }
         }
         /* Hidden, or decoded from an AU before the gate reopened: never shown. */
-        bool drop = dup || slot < 0 || !lume_tile_qos_on_frame(&w->qos, f.seq, done);
-        if (!drop) {
-            w->out[slot].seq = f.seq;
-            w->out[slot].priv = f.priv;
-            w->out[slot].used = true;
-            w->outstanding++;
-        } else {
+        if (dup || slot < 0 || !lume_tile_qos_frame_wanted(&w->qos, f.seq)) {
             w->st.frames_dropped++;
-        }
-        uint64_t ts = (w->ts_seq[f.seq % TS_RING] == f.seq) ? w->ts_val[f.seq % TS_RING] : done;
-        pthread_mutex_unlock(&w->mu);
-        if (drop) {
+            lume_tile_qos_frame_done(&w->qos, false, done);
+            pthread_mutex_unlock(&w->mu);
             w->be->release(w->dec, f.priv);
             continue;
         }
+        w->out[slot].seq = f.seq;
+        w->out[slot].priv = f.priv;
+        w->out[slot].used = true;
+        w->outstanding++;
 
         LumeWireFrame m;
         memset(&m, 0, sizeof m);
         lume_wire_hdr(&m.h, LUME_WIRE_FRAME, w->tile, f.seq);
-        m.capture_ts_us = ts;
+        m.capture_ts_us = (w->ts_seq[f.seq % TS_RING] == f.seq) ? w->ts_val[f.seq % TS_RING] : done;
         m.decode_done_ts_us = done;
         m.modifier = f.modifier;
         m.width = f.width;
@@ -256,12 +263,11 @@ static void* output_main(void* arg) {
         m.offset[1] = f.offset[1];
         m.format = f.format;
         m.handle_kind = f.handle_kind;
-        int rc = lume_wire_send(w->frame_fd, &m, sizeof m, f.fd);
+        int rc = lume_wire_send(w->frame_fd, &m, sizeof m, f.fd); /* non-blocking */
 
-        /* The bridge may already have sent a RELEASE for this seq (a misbehaving
-         * or racing peer), in which case release_main owns the buffer now. */
+        /* A misbehaving bridge may already have RELEASEd this seq, in which
+         * case release_main owns the buffer now. */
         bool mine = false;
-        pthread_mutex_lock(&w->mu);
         if (rc == 0) {
             w->st.frames_sent++;
         } else {
@@ -272,6 +278,7 @@ static void* output_main(void* arg) {
                 w->outstanding--;
             }
         }
+        lume_tile_qos_frame_done(&w->qos, rc == 0, done);
         pthread_mutex_unlock(&w->mu);
         if (mine) {
             w->be->release(w->dec, f.priv);

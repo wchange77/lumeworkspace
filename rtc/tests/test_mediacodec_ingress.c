@@ -108,6 +108,20 @@ static uint32_t requests(Sender* s, uint32_t reason) {
     return n;
 }
 
+static LumeDecodeIngressConfig config(Sender* s, uint32_t codec, uint32_t w, uint32_t h, LumeTileVisibility vis) {
+    LumeDecodeIngressConfig c;
+    memset(&c, 0, sizeof c);
+    c.backend = "mediacodec";
+    c.tile_id = TILE;
+    c.codec = codec;
+    c.width = w;
+    c.height = h;
+    c.initial = vis;
+    c.request_idr = on_idr;
+    c.ctx = s;
+    return c;
+}
+
 /* Keeps sending even while the tile is hidden: the ingress must refuse it. */
 static void* sender_main(void* arg) {
     Sender* s = arg;
@@ -224,7 +238,7 @@ static void test_pipeline(void) {
     memset(&s, 0, sizeof s);
     pthread_mutex_init(&s.mu, NULL);
     s.seq = 1;
-    LumeDecodeIngressConfig cfg = {"mediacodec", TILE, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS, on_idr, &s};
+    LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS);
     int rc = lume_decode_ingress_create(&cfg, pool, &s.in);
     CHECK(rc == 0);
     if (rc != 0) {
@@ -327,7 +341,7 @@ static void test_start_hidden(void) {
     Sender s;
     memset(&s, 0, sizeof s);
     pthread_mutex_init(&s.mu, NULL);
-    LumeDecodeIngressConfig cfg = {"mediacodec", TILE, LUME_CODEC_H265, 1280, 720, LUME_TILE_HIDDEN, on_idr, &s};
+    LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H265, 1280, 720, LUME_TILE_HIDDEN);
     CHECK(lume_decode_ingress_create(&cfg, pool, &s.in) == 0);
     CHECK(lume_frame_pool_is_paused(pool));
     CHECK(s.requests[LUME_QOS_IDR_START] == 0); /* hidden: nothing goes upstream */
@@ -355,7 +369,7 @@ static void test_refusals(void) {
     memset(&s, 0, sizeof s);
     pthread_mutex_init(&s.mu, NULL);
     LumeDecodeIngress* in = NULL;
-    LumeDecodeIngressConfig cfg = {"mediacodec", TILE, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS, on_idr, &s};
+    LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS);
 
     /* No software fallback: an AOSP software decoder is refused. */
     fake_ndk_set_codec_name("c2.android.avc.decoder");
@@ -378,10 +392,277 @@ static void test_refusals(void) {
     check_no_leaks("refusals");
 }
 
+/* ---- focused regression tests (single-threaded feeding) ------------------------- */
+
+typedef struct Rig {
+    LumeFramePool* pool;
+    Sender s;
+} Rig;
+
+static bool rig_open(Rig* r, uint32_t w, uint32_t h) {
+    memset(r, 0, sizeof *r);
+    pthread_mutex_init(&r->s.mu, NULL);
+    r->s.seq = 1;
+    if (lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &r->pool) != LUME_POOL_OK) {
+        return false;
+    }
+    LumeDecodeIngressConfig cfg = config(&r->s, LUME_CODEC_H264, w, h, LUME_TILE_FOCUS);
+    if (lume_decode_ingress_create(&cfg, r->pool, &r->s.in) != 0) {
+        lume_frame_pool_destroy(r->pool);
+        return false;
+    }
+    return true;
+}
+
+static void rig_close(Rig* r, const char* name) {
+    lume_decode_ingress_stop(r->s.in);
+    lume_frame_pool_destroy(r->pool);
+    CHECK(lume_decode_ingress_destroy(r->s.in) == 0);
+    pthread_mutex_destroy(&r->s.mu);
+    check_no_leaks(name);
+}
+
+static int rig_push(Rig* r, bool key) {
+    return lume_decode_ingress_push_au(r->s.in, r->s.seq++, now_us(), key ? g_key : g_p, key ? g_key_len : g_p_len);
+}
+
+/* Waits up to timeout_us for a frame in the pool and takes it (renderer side). */
+static bool rig_take(Rig* r, LumeFrameDescriptor* d, LumeFrameToken* tok, uint64_t timeout_us) {
+    uint64_t end = now_us() + timeout_us;
+    while (now_us() < end) {
+        if (lume_frame_pool_consume_latest(r->pool, d, tok) == LUME_POOL_OK) {
+            return true;
+        }
+        sleep_us(1000);
+    }
+    return false;
+}
+
+static LumeDecodeIngressStats rig_stats(Rig* r) {
+    LumeDecodeIngressStats st;
+    lume_decode_ingress_get_stats(r->s.in, &st);
+    return st;
+}
+
+typedef struct Releaser {
+    LumeFramePool* pool;
+    LumeFrameToken tok;
+} Releaser;
+
+static void* releaser_main(void* arg) {
+    Releaser* x = arg;
+    lume_frame_pool_release(x->pool, x->tok); /* runs release_cb on this thread */
+    return NULL;
+}
+
+/* P0-1: destroy must not free the ingress (or close the decoder) while a
+ * release_cb is still inside the backend release. */
+static void test_destroy_waits_for_release(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    Releaser x = {r.pool, LUME_FRAME_TOKEN_INVALID};
+    CHECK(rig_take(&r, &d, &x.tok, 500000));
+    lume_decode_ingress_stop(r.s.in);
+
+    fake_ndk_set_release_delay_us(100000); /* the release is slow ... */
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, releaser_main, &x) == 0);
+    sleep_us(20000);
+    CHECK(lume_decode_ingress_destroy(r.s.in) == -EBUSY); /* ... and destroy must wait for it */
+    pthread_join(th, NULL);
+    fake_ndk_set_release_delay_us(0);
+    rig_close(&r, "destroy vs release");
+}
+
+/* P0-2: hidden -> visible landing between deliver()'s check and its pool
+ * submit must not let that (pre-hidden) frame into the resumed pool. */
+extern void (*lume_decode_ingress_test_hook)(uint64_t seq);
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    atomic_bool armed;
+    bool fired, done;
+    uint64_t seq;
+    LumeDecodeIngress* in;
+} g_toggle = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false, false, 0, NULL};
+
+static void toggle_hook(uint64_t seq) {
+    if (!atomic_exchange(&g_toggle.armed, false)) {
+        return;
+    }
+    pthread_mutex_lock(&g_toggle.mu);
+    g_toggle.seq = seq;
+    g_toggle.fired = true;
+    pthread_cond_broadcast(&g_toggle.cv);
+    uint64_t end = now_us() + 100000; /* the toggle may be (correctly) blocked behind us */
+    while (!g_toggle.done && now_us() < end) {
+        pthread_mutex_unlock(&g_toggle.mu);
+        sleep_us(1000);
+        pthread_mutex_lock(&g_toggle.mu);
+    }
+    pthread_mutex_unlock(&g_toggle.mu);
+}
+
+static void* toggler_main(void* arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_toggle.mu);
+    while (!g_toggle.fired) {
+        pthread_cond_wait(&g_toggle.cv, &g_toggle.mu);
+    }
+    pthread_mutex_unlock(&g_toggle.mu);
+    lume_decode_ingress_set_visibility(g_toggle.in, LUME_TILE_HIDDEN); /* focus -> hidden -> focus */
+    lume_decode_ingress_set_visibility(g_toggle.in, LUME_TILE_FOCUS);
+    pthread_mutex_lock(&g_toggle.mu);
+    g_toggle.done = true;
+    pthread_mutex_unlock(&g_toggle.mu);
+    return NULL;
+}
+
+static void test_rapid_toggle_no_stale_frame(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    g_toggle.in = r.s.in;
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, toggler_main, NULL) == 0);
+    atomic_store(&g_toggle.armed, true);
+    CHECK(rig_push(&r, false) == 0); /* decoded while visible; the toggle hits its delivery */
+    pthread_join(th, NULL);
+    CHECK(g_toggle.fired);
+    sleep_us(20000);
+
+    /* Nothing from before the resume may be on offer: the IDR has not been sent. */
+    bool stale = lume_frame_pool_consume_latest(r.pool, &d, &tok) == LUME_POOL_OK;
+    CHECK(!stale);
+    if (stale) {
+        lume_frame_pool_release(r.pool, tok);
+    }
+    LumeDecodeIngressStats st = rig_stats(&r);
+    CHECK(st.qos.resumes == 0); /* still waiting for its first post-resume frame */
+    CHECK(requests(&r.s, LUME_QOS_IDR_RESUME) == 1);
+    rig_close(&r, "rapid toggle");
+}
+
+/* P0-2 (stats): a resume completes only when a frame actually enters the pool. */
+static void test_resume_needs_accepted_frame(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    LumeFrameDescriptor d;
+    LumeFrameToken held[3];
+    for (int i = 0; i < 3; ++i) { /* the renderer holds every pool slot */
+        CHECK(rig_push(&r, i == 0) == 0);
+        CHECK(rig_take(&r, &d, &held[i], 500000));
+    }
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    CHECK(rig_push(&r, true) == 0); /* the resume IDR: decoded, but the pool is full */
+    for (int i = 0; i < 500 && rig_stats(&r).dropped_full == 0; ++i) {
+        sleep_us(1000);
+    }
+    LumeDecodeIngressStats st = rig_stats(&r);
+    CHECK(st.dropped_full == 1);
+    CHECK(st.qos.resumes == 0);
+    for (int i = 0; i < 3; ++i) {
+        lume_frame_pool_release(r.pool, held[i]);
+    }
+    CHECK(rig_push(&r, false) == 0);
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+    CHECK(rig_stats(&r).qos.resumes == 1);
+    rig_close(&r, "resume needs accepted frame");
+}
+
+/* P1-3: a codec stuck in error must not spin the output thread. */
+static void test_error_backoff(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    FakeNdkStats f0, f1;
+    fake_ndk_inject(FAKE_FAULT_DEQUEUE_OUTPUT, 1 << 30); /* persistent */
+    fake_ndk_get_stats(&f0);
+    sleep_us(200000);
+    fake_ndk_get_stats(&f1);
+    fake_ndk_clear_faults();
+    uint64_t calls = f1.dequeue_output_calls - f0.dequeue_output_calls;
+    printf("codec in error for 200 ms: %llu dequeueOutputBuffer calls\n", (unsigned long long)calls);
+    CHECK(calls >= 10 && calls <= 100); /* ~5 ms backoff, not a busy loop */
+    CHECK(requests(&r.s, LUME_QOS_IDR_DECODE_ERROR) <= 4); /* 60 ms x3 retry schedule, not per error */
+
+    CHECK(rig_push(&r, true) == 0); /* recovers with the next IRAP */
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+    rig_close(&r, "error backoff");
+}
+
+/* P1-4: opaque buffers may report stride 0; frames must still flow with a usable stride. */
+static void test_opaque_stride_zero(void) {
+    fake_ndk_reset();
+    fake_ndk_set_stride_zero(true);
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    CHECK(d.stride[0] == W && d.stride[1] == W);
+    lume_frame_pool_release(r.pool, tok);
+    CHECK(rig_stats(&r).qos.decode_errors == 0);
+    rig_close(&r, "stride zero");
+}
+
+/* P1-6: peripheral (720p) -> focus (1080p) size change without a codec error. */
+static void test_upward_resize(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, 1280, 720));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    CHECK(d.width == 1280 && d.height == 720);
+    lume_frame_pool_release(r.pool, tok);
+
+    fake_ndk_set_stream_size(1920, 1080); /* the sender switched to the focus tier */
+    CHECK(rig_push(&r, true) == 0);
+    bool got = rig_take(&r, &d, &tok, 500000);
+    CHECK(got && d.width == 1920 && d.height == 1080);
+    if (got) {
+        lume_frame_pool_release(r.pool, tok);
+    }
+    FakeNdkStats f;
+    fake_ndk_get_stats(&f);
+    CHECK(f.codec_errors == 0);
+    rig_close(&r, "upward resize");
+}
+
 int main(void) {
     build_aus();
+    lume_decode_ingress_test_hook = toggle_hook;
     test_refusals();
     test_start_hidden();
+    test_destroy_waits_for_release();
+    test_rapid_toggle_no_stale_frame();
+    test_resume_needs_accepted_frame();
+    test_error_backoff();
+    test_opaque_stride_zero();
+    test_upward_resize();
     test_pipeline();
     if (g_failures != 0) {
         fprintf(stderr, "test_mediacodec_ingress: %d check(s) failed\n", g_failures);

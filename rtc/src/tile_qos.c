@@ -95,8 +95,8 @@ LumeQosAuVerdict lume_tile_qos_on_au(LumeTileQos* q, uint64_t seq, bool is_irap,
         q->st.aus_hidden++;
         return LUME_QOS_AU_HIDDEN;
     }
-    if (gap) {
-        close_gate(q, LUME_QOS_IDR_GAP, now_us, act);
+    if (gap && !is_irap) {
+        close_gate(q, LUME_QOS_IDR_GAP, now_us, act); /* an IRAP right after the loss needs no request */
     }
     if (q->gate) {
         if (!is_irap) {
@@ -122,10 +122,14 @@ LumeQosActions lume_tile_qos_on_decode_error(LumeTileQos* q, uint64_t now_us) {
     return act;
 }
 
-bool lume_tile_qos_on_frame(LumeTileQos* q, uint64_t seq, uint64_t now_us) {
-    if (q->vis == LUME_TILE_HIDDEN || seq < q->min_out_seq) {
+bool lume_tile_qos_frame_wanted(const LumeTileQos* q, uint64_t seq) {
+    return q->vis != LUME_TILE_HIDDEN && seq >= q->min_out_seq;
+}
+
+void lume_tile_qos_frame_done(LumeTileQos* q, bool shown, uint64_t now_us) {
+    if (!shown) {
         q->st.frames_dropped++;
-        return false;
+        return;
     }
     q->st.frames_shown++;
     if (q->resume_pending) {
@@ -141,7 +145,6 @@ bool lume_tile_qos_on_frame(LumeTileQos* q, uint64_t seq, uint64_t now_us) {
             q->st.resumes_over_budget++;
         }
     }
-    return true;
 }
 
 uint64_t lume_tile_qos_deadline_us(const LumeTileQos* q) {

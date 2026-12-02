@@ -54,7 +54,7 @@ struct AImageReader {
 
 struct AMediaFormat {
     char mime[32];
-    int32_t width, height;
+    int32_t width, height, max_width, max_height;
 };
 
 typedef struct FakeIn {
@@ -66,13 +66,14 @@ typedef struct FakeOut {
     bool used, dequeued, corrupt;
     uint64_t pts;
     uint64_t ready_us;
+    int32_t width, height;
 } FakeOut;
 
 struct AMediaCodec {
     uint32_t codec; /* LUME_CODEC_* */
-    bool configured, started, format_sent;
+    bool configured, started, format_sent, error;
     AImageReader* reader;
-    int32_t width, height;
+    int32_t width, height, max_width, max_height;
     FakeIn in[FAKE_IN_BUFS];
     FakeOut out[FAKE_OUT_BUFS];
     bool ref_valid, have_last;
@@ -86,6 +87,9 @@ static char g_name[64] = "c2.example.video.decoder";
 static uint32_t g_decode_us;
 static int g_faults[FAKE_FAULT_COUNT];
 static AHardwareBuffer* g_all;
+static uint32_t g_release_delay_us;
+static bool g_stride_zero;
+static int32_t g_stream_w, g_stream_h; /* 0 = the configured size */
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -147,6 +151,9 @@ void fake_ndk_reset(void) {
     memset(g_faults, 0, sizeof g_faults);
     strcpy(g_name, "c2.example.video.decoder");
     g_decode_us = 0;
+    g_release_delay_us = 0;
+    g_stride_zero = false;
+    g_stream_w = g_stream_h = 0;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -172,6 +179,31 @@ void fake_ndk_set_decode_us(uint32_t us) {
 void fake_ndk_inject(FakeNdkFault f, int count) {
     pthread_mutex_lock(&g_mu);
     g_faults[f] += count;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_clear_faults(void) {
+    pthread_mutex_lock(&g_mu);
+    memset(g_faults, 0, sizeof g_faults);
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_release_delay_us(uint32_t us) {
+    pthread_mutex_lock(&g_mu);
+    g_release_delay_us = us;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_stride_zero(bool on) {
+    pthread_mutex_lock(&g_mu);
+    g_stride_zero = on;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_stream_size(int32_t width, int32_t height) {
+    pthread_mutex_lock(&g_mu);
+    g_stream_w = width;
+    g_stream_h = height;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -206,6 +238,13 @@ void AHardwareBuffer_acquire(AHardwareBuffer* b) {
 
 void AHardwareBuffer_release(AHardwareBuffer* b) {
     pthread_mutex_lock(&g_mu);
+    uint32_t delay = g_release_delay_us;
+    pthread_mutex_unlock(&g_mu);
+    if (delay != 0) {
+        struct timespec ts = {(time_t)(delay / 1000000u), (long)(delay % 1000000u) * 1000L};
+        nanosleep(&ts, NULL);
+    }
+    pthread_mutex_lock(&g_mu);
     g_st.ahb_release_calls++;
     ahb_unref_locked(b);
     pthread_mutex_unlock(&g_mu);
@@ -218,7 +257,9 @@ void AHardwareBuffer_describe(const AHardwareBuffer* b, AHardwareBuffer_Desc* d)
     d->layers = 1;
     d->format = 0x22; /* implementation-defined YUV */
     d->usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
-    d->stride = b->stride;
+    pthread_mutex_lock(&g_mu);
+    d->stride = g_stride_zero ? 0 : b->stride;
+    pthread_mutex_unlock(&g_mu);
 }
 
 /* ---- AMediaFormat ------------------------------------------------------------ */
@@ -243,6 +284,10 @@ void AMediaFormat_setInt32(AMediaFormat* f, const char* name, int32_t value) {
         f->width = value;
     } else if (strcmp(name, "height") == 0) {
         f->height = value;
+    } else if (strcmp(name, "max-width") == 0) {
+        f->max_width = value;
+    } else if (strcmp(name, "max-height") == 0) {
+        f->max_height = value;
     }
 }
 
@@ -416,6 +461,8 @@ media_status_t AMediaCodec_configure(AMediaCodec* c, const AMediaFormat* f, ANat
     c->reader = surface->reader;
     c->width = f->width;
     c->height = f->height;
+    c->max_width = f->max_width > f->width ? f->max_width : f->width;
+    c->max_height = f->max_height > f->height ? f->max_height : f->height;
     c->configured = true;
     pthread_mutex_unlock(&g_mu);
     return AMEDIA_OK;
@@ -504,6 +551,10 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t idx, off_t of
         return AMEDIA_ERROR_INVALID_PARAMETER;
     }
     c->in[idx].dequeued = false;
+    if (c->error) {
+        pthread_mutex_unlock(&g_mu);
+        return AMEDIA_ERROR_INVALID_OPERATION;
+    }
     if (take_fault(FAKE_FAULT_QUEUE_INPUT)) {
         pthread_mutex_unlock(&g_mu);
         return AMEDIA_ERROR_UNKNOWN;
@@ -513,6 +564,15 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t idx, off_t of
         return AMEDIA_OK;
     }
     g_st.inputs_decoded++;
+    int32_t w = g_stream_w > 0 ? g_stream_w : c->width;
+    int32_t h = g_stream_h > 0 ? g_stream_h : c->height;
+    if (w > c->max_width || h > c->max_height) {
+        c->error = true; /* no adaptive playback this large: the codec fails */
+        g_st.codec_errors++;
+        pthread_cond_broadcast(&g_cv);
+        pthread_mutex_unlock(&g_mu);
+        return AMEDIA_OK;
+    }
     /* A frame decodes cleanly only from an IRAP or from its intact predecessor. */
     bool key = lume_annexb_is_key(c->in[idx].buf + offset, size, c->codec);
     bool valid = key || (c->ref_valid && c->have_last && time == c->last_pts + 1);
@@ -521,7 +581,7 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t idx, off_t of
     c->last_pts = time;
     for (int i = 0; i < FAKE_OUT_BUFS; ++i) {
         if (!c->out[i].used) {
-            c->out[i] = (FakeOut){true, false, !valid, time, now_us() + g_decode_us};
+            c->out[i] = (FakeOut){true, false, !valid, time, now_us() + g_decode_us, w, h};
             break;
         }
     }
@@ -533,7 +593,8 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t idx, off_t of
 ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec* c, AMediaCodecBufferInfo* info, int64_t timeout_us) {
     uint64_t deadline = now_us() + (uint64_t)(timeout_us > 0 ? timeout_us : 0);
     pthread_mutex_lock(&g_mu);
-    if (take_fault(FAKE_FAULT_DEQUEUE_OUTPUT)) {
+    g_st.dequeue_output_calls++;
+    if (c->error || take_fault(FAKE_FAULT_DEQUEUE_OUTPUT)) {
         pthread_mutex_unlock(&g_mu);
         return AMEDIA_ERROR_UNKNOWN;
     }
@@ -593,13 +654,13 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec* c, size_t idx, bool 
             return AMEDIA_ERROR_UNKNOWN;
         }
         /* Coded buffers are padded to 16 rows (1080 -> 1088); the crop is the picture. */
-        *b = (AHardwareBuffer){1, o.pts, o.corrupt, (uint32_t)c->width, ((uint32_t)c->height + 15u) & ~15u,
-                               ((uint32_t)c->width + 63u) & ~63u, g_all};
+        *b = (AHardwareBuffer){1, o.pts, o.corrupt, (uint32_t)o.width, ((uint32_t)o.height + 15u) & ~15u,
+                               ((uint32_t)o.width + 63u) & ~63u, g_all};
         g_all = b;
         g_st.ahb_live++;
         g_st.frames_rendered++;
         g_st.corrupt_rendered += o.corrupt;
-        *img = (AImage){r, b, (int64_t)o.pts * 1000, {0, 0, c->width, c->height}};
+        *img = (AImage){r, b, (int64_t)o.pts * 1000, {0, 0, o.width, o.height}};
         if (r->qlen == FAKE_READER_QUEUE) { /* consumer far behind: the queue drops its oldest */
             image_free_locked(r->queue[0]);
             memmove(r->queue, r->queue + 1, (size_t)(r->qlen - 1) * sizeof r->queue[0]);

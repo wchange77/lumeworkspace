@@ -71,6 +71,14 @@ Sanitizer runs (same scenarios, Linux): ASan + UBSan and TSan both report 0 issu
 | Corrupt or pre-resume frames shown | 0 (the fake decoder produced 0 corrupt frames: every broken reference was gated out) |
 | AHardwareBuffer acquire / release calls | equal; 0 alive after teardown; reader never above 4 images |
 
+Focused regression tests in the same binary (PR #8 review):
+- **Teardown race:** `destroy()` returns `-EBUSY` while a slow release is still running, and succeeds after it.
+- **Rapid toggle:** a focus → hidden → focus toggle aimed between the visibility check and the pool submit leaves no pre-hidden frame in the pool.
+- **Resume counting:** a resume whose first frame meets a full pool is not counted until a frame is accepted.
+- **Codec stuck in error:** 32–39 `dequeueOutputBuffer` calls in 200 ms with the back-off (3,735 without it, in an ASan build), and at most 4 IDR requests.
+- **Opaque buffers:** frames that report stride 0 flow with stride = width.
+- **Size change:** 720p → 1080p switches without a codec error.
+
 ## RK3566 results
 
 **Pending.** The box runs Android ARM64. Measuring the Android path on it needs adb access and an on-device runner for `lume_decode_ingress`, the next step after this phase. The procedure below applies to RK356x boards that run Linux with MPP:

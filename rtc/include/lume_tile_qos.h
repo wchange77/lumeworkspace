@@ -113,8 +113,15 @@ LumeQosAuVerdict lume_tile_qos_on_au(LumeTileQos* q, uint64_t seq, bool is_irap,
 /* The decoder rejected an AU or reported a corrupt frame. */
 LumeQosActions lume_tile_qos_on_decode_error(LumeTileQos* q, uint64_t now_us);
 
-/* A decoded frame (seq of its AU) is ready: true = show it, false = drop it. */
-bool lume_tile_qos_on_frame(LumeTileQos* q, uint64_t seq, uint64_t now_us);
+/* A decoded frame (seq of its AU) is ready: may it be shown? No side effects.
+ * Hold the same lock from this check until the frame is handed over (pool
+ * submit / send), so a visibility change cannot slip in between. */
+bool lume_tile_qos_frame_wanted(const LumeTileQos* q, uint64_t seq);
+
+/* Every decoded frame ends here once: shown = the renderer side accepted it
+ * (pool submit OK / frame sent). The first frame shown after a resume records
+ * the resume latency; a frame that was dropped or refused does not. */
+void lume_tile_qos_frame_done(LumeTileQos* q, bool shown, uint64_t now_us);
 
 /* IDR retry timer: call at or after lume_tile_qos_deadline_us(). */
 LumeQosActions lume_tile_qos_poll(LumeTileQos* q, uint64_t now_us);

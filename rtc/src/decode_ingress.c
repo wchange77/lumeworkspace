@@ -19,6 +19,21 @@
 #define INGRESS_SLOTS (LUME_FRAME_POOL_MAX_IN_FLIGHT + 1u) /* pool + the frame being submitted */
 #define TS_RING 64u
 #define GET_FRAME_MS 20 /* also the IDR retry timer granularity */
+#define ERROR_BACKOFF_US 5000u /* after a decoder error; a codec in error state fails at once */
+
+#ifdef LUME_DECODE_INGRESS_TEST_HOOK
+/* Test-only seam (never defined in product builds): runs in deliver() between
+ * the visibility check and the pool submit. */
+void (*lume_decode_ingress_test_hook)(uint64_t seq);
+#define TEST_HOOK(seq)                              \
+    do {                                            \
+        if (lume_decode_ingress_test_hook != NULL) { \
+            lume_decode_ingress_test_hook(seq);     \
+        }                                           \
+    } while (0)
+#else
+#define TEST_HOOK(seq) ((void)0)
+#endif
 
 typedef struct IngressSlot {
     uint64_t seq;
@@ -37,8 +52,10 @@ struct LumeDecodeIngress {
     pthread_t thread;
     bool thread_running;
     atomic_bool quit;
-    pthread_mutex_t ctl_mu; /* orders visibility changes with their pool pause/resume */
-    pthread_mutex_t mu;     /* guards everything below */
+    /* Lock order ctl_mu -> mu. ctl_mu makes a visibility change (QoS state +
+     * pool pause/resume) atomic with respect to deliver()'s check + submit. */
+    pthread_mutex_t ctl_mu;
+    pthread_mutex_t mu; /* guards everything below */
     LumeTileQos qos;
     IngressSlot slots[INGRESS_SLOTS];
     uint64_t ts_seq[TS_RING];
@@ -64,22 +81,34 @@ static const LumeDecBackend* find_backend(const char* name) {
     return NULL;
 }
 
-/* Carries out the controller's actions; never with in->mu held, because
+static void sleep_us(uint64_t us) {
+    struct timespec ts = {(time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L};
+    nanosleep(&ts, NULL);
+}
+
+/* Pool half of the controller's actions. Caller holds ctl_mu, not mu:
  * pausing the pool runs release_cb synchronously. */
-static void apply(LumeDecodeIngress* in, LumeQosActions a) {
+static void apply_pool(LumeDecodeIngress* in, LumeQosActions a) {
     if (a.pause_pool) {
         lume_frame_pool_pause(in->pool, NULL);
     }
     if (a.resume_pool) {
         lume_frame_pool_resume(in->pool);
     }
+}
+
+/* Key-frame half: called with no ingress lock held. */
+static void apply_idr(LumeDecodeIngress* in, LumeQosActions a) {
     if (a.idr_reason != 0) {
         in->request_idr(in->ctx, in->tile, a.idr_reason, a.idr_attempt);
     }
 }
 
 /* Contract 1 release_cb: drops the frame's AHardwareBuffer reference and
- * returns the image to the decoder. Runs on whichever thread retires it. */
+ * returns the image to the decoder. Runs on whichever thread retires it.
+ * outstanding stays > 0 until the backend release has finished, and its
+ * decrement is the last touch of `in`: destroy() waits for outstanding == 0,
+ * so it can never close the decoder or free `in` under a release in progress. */
 static void ingress_release_cb(void* ctx, uint64_t seq) {
     LumeDecodeIngress* in = ctx;
     void* priv = NULL;
@@ -88,20 +117,27 @@ static void ingress_release_cb(void* ctx, uint64_t seq) {
         if (in->slots[i].used && in->slots[i].seq == seq) {
             priv = in->slots[i].priv;
             in->slots[i].used = false;
-            in->st.outstanding--;
             break;
         }
     }
     pthread_mutex_unlock(&in->mu);
-    if (priv != NULL) {
-        in->be->release(in->dec, priv);
+    if (priv == NULL) {
+        return;
     }
+    in->be->release(in->dec, priv);
+    pthread_mutex_lock(&in->mu);
+    in->st.outstanding--;
+    pthread_mutex_unlock(&in->mu);
 }
 
 static void deliver(LumeDecodeIngress* in, const LumeDecFrame* f) {
     uint64_t done = mono_us();
     int slot = -1;
     bool dup = false;
+    /* ctl_mu is held from the visibility check until the pool has the frame:
+     * a focus -> hidden -> focus toggle cannot slip in between and let a
+     * pre-hidden frame into the resumed pool. */
+    pthread_mutex_lock(&in->ctl_mu);
     pthread_mutex_lock(&in->mu);
     for (uint32_t i = 0; !dup && i < INGRESS_SLOTS; ++i) {
         if (in->slots[i].used && in->slots[i].seq == f->seq) {
@@ -111,21 +147,24 @@ static void deliver(LumeDecodeIngress* in, const LumeDecFrame* f) {
         }
     }
     /* Hidden, or decoded from an AU before the gate reopened: never shown. */
-    bool drop = dup || slot < 0 || !lume_tile_qos_on_frame(&in->qos, f->seq, done);
-    if (!drop) {
-        in->slots[slot].seq = f->seq;
-        in->slots[slot].priv = f->priv;
-        in->slots[slot].used = true;
-        in->st.outstanding++;
-    } else if (dup || slot < 0) {
-        in->st.dropped_invalid++;
-    }
-    uint64_t ts = in->ts_seq[f->seq % TS_RING] == f->seq ? in->ts_val[f->seq % TS_RING] : done;
-    pthread_mutex_unlock(&in->mu);
-    if (drop) {
+    bool wanted = lume_tile_qos_frame_wanted(&in->qos, f->seq);
+    if (dup || slot < 0 || !wanted) {
+        if (dup || slot < 0) {
+            in->st.dropped_invalid++;
+        }
+        lume_tile_qos_frame_done(&in->qos, false, done);
+        pthread_mutex_unlock(&in->mu);
+        pthread_mutex_unlock(&in->ctl_mu);
         in->be->release(in->dec, f->priv);
         return;
     }
+    in->slots[slot].seq = f->seq;
+    in->slots[slot].priv = f->priv;
+    in->slots[slot].used = true;
+    in->st.outstanding++;
+    uint64_t ts = in->ts_seq[f->seq % TS_RING] == f->seq ? in->ts_val[f->seq % TS_RING] : done;
+    pthread_mutex_unlock(&in->mu);
+    TEST_HOOK(f->seq);
 
     LumeFrameDescriptor d;
     memset(&d, 0, sizeof d);
@@ -146,7 +185,7 @@ static void deliver(LumeDecodeIngress* in, const LumeDecFrame* f) {
     d.release_cb = ingress_release_cb;
     d.release_ctx = in;
 
-    /* No ingress lock here: the pool may call ingress_release_cb (supersede). */
+    /* Not under mu: the pool may call ingress_release_cb (supersede). */
     LumePoolStatus s = lume_frame_pool_submit_direct(in->pool, &d);
     uint64_t now = mono_us();
     pthread_mutex_lock(&in->mu);
@@ -160,7 +199,10 @@ static void deliver(LumeDecodeIngress* in, const LumeDecFrame* f) {
     } else {
         in->st.dropped_invalid++;
     }
+    /* Only a frame the pool accepted counts as shown (and ends a resume). */
+    lume_tile_qos_frame_done(&in->qos, s == LUME_POOL_OK, now);
     pthread_mutex_unlock(&in->mu);
+    pthread_mutex_unlock(&in->ctl_mu);
     if (s != LUME_POOL_OK) {
         ingress_release_cb(in, d.frame_seq); /* the pool did not take it */
     }
@@ -172,7 +214,7 @@ static void* output_main(void* arg) {
         pthread_mutex_lock(&in->mu);
         LumeQosActions act = lume_tile_qos_poll(&in->qos, mono_us()); /* IDR retries */
         pthread_mutex_unlock(&in->mu);
-        apply(in, act);
+        apply_idr(in, act);
 
         LumeDecFrame f;
         memset(&f, 0, sizeof f);
@@ -183,7 +225,8 @@ static void* output_main(void* arg) {
             pthread_mutex_lock(&in->mu);
             act = lume_tile_qos_on_decode_error(&in->qos, mono_us());
             pthread_mutex_unlock(&in->mu);
-            apply(in, act);
+            apply_idr(in, act);
+            sleep_us(ERROR_BACKOFF_US); /* don't spin a core on a codec stuck in error */
         }
     }
     return NULL;
@@ -209,7 +252,7 @@ int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool
     in->codec = cfg->codec;
     in->request_idr = cfg->request_idr;
     in->ctx = cfg->ctx;
-    LumeDecOpts opts = {cfg->codec, cfg->width, cfg->height, 0};
+    LumeDecOpts opts = {cfg->codec, cfg->width, cfg->height, 0, cfg->max_width, cfg->max_height};
     int rc = be->open(&opts, &in->dec);
     if (rc != 0) {
         free(in);
@@ -219,6 +262,7 @@ int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool
     pthread_mutex_init(&in->mu, NULL);
     atomic_init(&in->quit, false);
     LumeQosActions act = lume_tile_qos_init(&in->qos, cfg->initial, mono_us());
+    apply_pool(in, act); /* hidden: pause the pool before any frame can arrive */
     rc = pthread_create(&in->thread, NULL, output_main, in);
     if (rc != 0) {
         be->close(in->dec);
@@ -228,7 +272,7 @@ int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool
         return -rc;
     }
     in->thread_running = true;
-    apply(in, act); /* hidden: pause the pool; visible: ask for the first IDR */
+    apply_idr(in, act); /* visible: ask for the first IDR */
     *out = in;
     return 0;
 }
@@ -247,7 +291,7 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
         in->ts_val[seq % TS_RING] = capture_ts_us;
     }
     pthread_mutex_unlock(&in->mu);
-    apply(in, act);
+    apply_idr(in, act); /* AU verdicts never pause or resume the pool */
     if (v != LUME_QOS_AU_DECODE) {
         return (int)v;
     }
@@ -258,7 +302,7 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
         in->st.decoder_rejected++;
         act = lume_tile_qos_on_decode_error(&in->qos, mono_us());
         pthread_mutex_unlock(&in->mu);
-        apply(in, act);
+        apply_idr(in, act);
         return rc < 0 ? rc : -EIO;
     }
     return 0;
@@ -272,8 +316,9 @@ void lume_decode_ingress_set_visibility(LumeDecodeIngress* in, LumeTileVisibilit
     pthread_mutex_lock(&in->mu);
     LumeQosActions act = lume_tile_qos_set_visibility(&in->qos, v, mono_us());
     pthread_mutex_unlock(&in->mu);
-    apply(in, act);
+    apply_pool(in, act);
     pthread_mutex_unlock(&in->ctl_mu);
+    apply_idr(in, act);
 }
 
 void lume_decode_ingress_get_stats(LumeDecodeIngress* in, LumeDecodeIngressStats* out) {

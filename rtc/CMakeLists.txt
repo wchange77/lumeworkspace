@@ -112,7 +112,7 @@ if(LUME_RTC_BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_definitions(test_mediacodec_ingress PRIVATE LUME_HAVE_MEDIACODEC=1)
+        target_compile_definitions(test_mediacodec_ingress PRIVATE LUME_HAVE_MEDIACODEC=1 LUME_DECODE_INGRESS_TEST_HOOK=1)
         target_link_libraries(test_mediacodec_ingress PRIVATE lume_frame_ingress lume_tile_qos lume_annexb
                               Threads::Threads)
         target_compile_options(test_mediacodec_ingress PRIVATE ${LUME_RTC_WARNINGS})

@@ -49,6 +49,10 @@
 #define MC_INPUT_TIMEOUT_US 4000 /* put_au waits at most this long for an input buffer */
 #define MC_OUTPUT_SLICE_US 5000  /* one dequeueOutputBuffer wait inside get_frame */
 #define MC_MAX_INPUT_BYTES (2 * 1024 * 1024)
+/* Default adaptive-playback ceiling: the focus tier (ADR-001 A3). Lets a tile
+ * promoted from peripheral (720p) to focus switch size without a codec reset. */
+#define MC_DEFAULT_MAX_WIDTH 1920u
+#define MC_DEFAULT_MAX_HEIGHT 1080u
 
 typedef struct McImage {
     AImage* img;
@@ -61,8 +65,11 @@ typedef struct McDec {
     AImageReader* reader;
     AImageReader_ImageListener listener; /* must outlive the reader */
     pthread_mutex_t mu;                  /* guards everything below */
-    pthread_cond_t cv;
-    uint32_t images_ready; /* listener signals; get_frame waits on it */
+    pthread_cond_t cv;                   /* CLOCK_MONOTONIC where supported */
+    /* Set by the listener, cleared before each render. A flag rather than a
+     * counter, so asynchronous callbacks cannot accumulate and make the wait
+     * for a later frame return early. */
+    bool image_notified;
     McImage images[MC_MAX_IMAGES];
 } McDec;
 
@@ -91,7 +98,7 @@ static void on_image(void* ctx, AImageReader* reader) {
     (void)reader;
     McDec* d = ctx;
     pthread_mutex_lock(&d->mu);
-    d->images_ready++;
+    d->image_notified = true;
     pthread_cond_signal(&d->cv);
     pthread_mutex_unlock(&d->mu);
 }
@@ -123,6 +130,7 @@ static void mc_close(void* p) {
 
 static int mc_open(const LumeDecOpts* o, void** out) {
     if (o->width == 0 || o->height == 0 || o->width > INT32_MAX || o->height > INT32_MAX ||
+        o->max_width > INT32_MAX || o->max_height > INT32_MAX ||
         (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265)) {
         return -EINVAL;
     }
@@ -131,7 +139,13 @@ static int mc_open(const LumeDecOpts* o, void** out) {
         return -ENOMEM;
     }
     pthread_mutex_init(&d->mu, NULL);
-    pthread_cond_init(&d->cv, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+#if !defined(__APPLE__) /* macOS (host tests only) has no pthread_condattr_setclock */
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); /* immune to wall-clock (NTP) jumps */
+#endif
+    pthread_cond_init(&d->cv, &ca);
+    pthread_condattr_destroy(&ca);
 
     int rc = -ENODEV;
     ANativeWindow* window = NULL;
@@ -174,6 +188,11 @@ static int mc_open(const LumeDecOpts* o, void** out) {
     AMediaFormat_setInt32(fmt, "width", (int32_t)o->width);
     AMediaFormat_setInt32(fmt, "height", (int32_t)o->height);
     AMediaFormat_setInt32(fmt, "max-input-size", MC_MAX_INPUT_BYTES);
+    /* Adaptive playback: in-band size changes up to this ceiling need no reset. */
+    uint32_t max_w = o->max_width != 0 ? o->max_width : MC_DEFAULT_MAX_WIDTH;
+    uint32_t max_h = o->max_height != 0 ? o->max_height : MC_DEFAULT_MAX_HEIGHT;
+    AMediaFormat_setInt32(fmt, "max-width", (int32_t)(max_w > o->width ? max_w : o->width));
+    AMediaFormat_setInt32(fmt, "max-height", (int32_t)(max_h > o->height ? max_h : o->height));
     AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
     AMediaFormat_setInt32(fmt, "priority", 0);    /* realtime */
     media_status_t st = AMediaCodec_configure(d->codec, fmt, window, NULL, 0);
@@ -207,22 +226,32 @@ static int mc_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) {
     return AMediaCodec_queueInputBuffer(d->codec, (size_t)idx, 0, len, seq, 0) == AMEDIA_OK ? 0 : -EIO;
 }
 
+/* Absolute timeout for d->cv from a CLOCK_MONOTONIC deadline. */
+static struct timespec cv_deadline(uint64_t deadline_us) {
+    struct timespec ts;
+#if defined(__APPLE__)
+    /* Host tests only: the condvar runs on CLOCK_REALTIME here. */
+    uint64_t now = mono_us();
+    uint64_t wait = deadline_us > now ? deadline_us - now : 0;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(wait / 1000000u);
+    ts.tv_nsec += (long)(wait % 1000000u) * 1000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+#else
+    ts.tv_sec = (time_t)(deadline_us / 1000000u);
+    ts.tv_nsec = (long)(deadline_us % 1000000u) * 1000L;
+#endif
+    return ts;
+}
+
+/* Waits until the listener reports an image or the deadline passes. */
 static void wait_image(McDec* d, uint64_t deadline_us) {
+    struct timespec ts = cv_deadline(deadline_us);
     pthread_mutex_lock(&d->mu);
-    while (d->images_ready == 0) {
-        uint64_t now = mono_us();
-        if (now >= deadline_us) {
-            break;
-        }
-        uint64_t wait = deadline_us - now;
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts); /* pthread_cond_timedwait's default clock */
-        ts.tv_sec += (time_t)(wait / 1000000u);
-        ts.tv_nsec += (long)(wait % 1000000u) * 1000L;
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
+    while (!d->image_notified && mono_us() < deadline_us) {
         pthread_cond_timedwait(&d->cv, &d->mu, &ts);
     }
     pthread_mutex_unlock(&d->mu);
@@ -255,7 +284,7 @@ static int image_to_frame(McDec* d, AImage* img, LumeDecFrame* out) {
         }
     }
     pthread_mutex_unlock(&d->mu);
-    if (slot == NULL || desc.stride == 0 || crop.right - crop.left <= 0) {
+    if (slot == NULL || crop.right <= crop.left || crop.bottom <= crop.top) {
         if (slot != NULL) {
             pthread_mutex_lock(&d->mu);
             slot->used = false;
@@ -275,8 +304,10 @@ static int image_to_frame(McDec* d, AImage* img, LumeDecFrame* out) {
     out->width = (uint32_t)(crop.right - crop.left);
     out->height = (uint32_t)(crop.bottom - crop.top);
     /* Informational: a PRIVATE buffer's real layout comes from
-     * vkGetAndroidHardwareBufferPropertiesANDROID, not from these fields. */
-    out->stride[0] = out->stride[1] = desc.stride;
+     * vkGetAndroidHardwareBufferPropertiesANDROID, not from these fields.
+     * Opaque (e.g. AFBC) buffers may report stride 0; Contract 1 consumers
+     * require a non-zero stride, so fall back to the width. */
+    out->stride[0] = out->stride[1] = desc.stride != 0 ? desc.stride : out->width;
     out->modifier = 0;
     out->format = LUME_FMT_NV12; /* 8-bit 4:2:0 box profile (ADR-001 A2) */
     out->handle_kind = LUME_HANDLE_AHARDWAREBUFFER;
@@ -291,11 +322,6 @@ static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
         AImage* img = NULL;
         media_status_t st = AImageReader_acquireNextImage(d->reader, &img);
         if (st == AMEDIA_OK && img != NULL) {
-            pthread_mutex_lock(&d->mu);
-            if (d->images_ready > 0) {
-                d->images_ready--;
-            }
-            pthread_mutex_unlock(&d->mu);
             return image_to_frame(d, img, out);
         }
         uint64_t now = mono_us();
@@ -317,6 +343,9 @@ static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
         ssize_t idx = AMediaCodec_dequeueOutputBuffer(d->codec, &info, (int64_t)slice);
         if (idx >= 0) {
             bool render = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) == 0;
+            pthread_mutex_lock(&d->mu);
+            d->image_notified = false; /* reset before the render whose image we wait for */
+            pthread_mutex_unlock(&d->mu);
             if (AMediaCodec_releaseOutputBuffer(d->codec, (size_t)idx, render) != AMEDIA_OK) {
                 return -EIO;
             }

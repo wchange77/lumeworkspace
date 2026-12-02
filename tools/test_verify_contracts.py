@@ -144,6 +144,24 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("Box Android C ABI drift" in e for e in errors), errors)
 
+    def test_detects_missing_box_android_ffi_fn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            for rel in (
+                "box/include/lume_box_android.h",
+                "box/crates/runtime/src/ffi.rs",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            ffi = root / "box/crates/runtime/src/ffi.rs"
+            ffi.write_text(
+                ffi.read_text(encoding="utf-8").replace("fn lume_box_step(", "fn lume_box_step_renamed("),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("header fns=" in e for e in errors), errors)
+
     def test_detects_rtc_android_export_map_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = _copy_contract_fixture(Path(td))

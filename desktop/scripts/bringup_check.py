@@ -110,10 +110,10 @@ def check_isolation(brand: dict, roots: list[tuple[str, Path, str]], *,
             raise ValueError(f"{label} overlaps a legacy CrossDesk directory")
 
 
-def local_query(command: list[str]) -> str | None:
+def local_query(command: list[str], *, env: dict[str, str] | None = None) -> str | None:
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, encoding="utf-8", errors="replace", timeout=8)
+                                text=True, encoding="utf-8", errors="replace", timeout=8, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 else None
@@ -138,9 +138,11 @@ def windows_service_status(brand: dict) -> str:
         return "invalid Windows service name"
     output = local_query([
         "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-        f"$s = Get-Service -Name '{name}' -ErrorAction SilentlyContinue\n"
-        'if ($s) { "{0},{1}" -f ([int]$s.Status), ([int]$s.StartType) }; exit 0',
-    ])
+        "Invoke-Command -ScriptBlock { param([string]$Name)\n"
+        "$s = Get-Service -Name $Name -ErrorAction SilentlyContinue\n"
+        'if ($s) { "{0},{1}" -f ([int]$s.Status), ([int]$s.StartType) }'
+        " } -ArgumentList $env:LUME_BRINGUP_SERVICE_NAME; exit 0",
+    ], env=dict(os.environ, LUME_BRINGUP_SERVICE_NAME=name))
     if output is None:
         return "Service Control Manager query unavailable"
     state = output.strip()

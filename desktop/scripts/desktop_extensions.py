@@ -353,6 +353,7 @@ def virtual_displays(p: Seams) -> None:
     const int target = lume::ParseDisplayCount(
         std::string_view(command).substr(sizeof(lume::kSetDisplayCount) - 1));
     if (target < 0) return BuildErrorJson("invalid_virtual_display_count");
+    if (const char* invalid = lume::VirtualDisplayBindingError()) return BuildErrorJson(invalid);
     return StartVirtualDisplayJob(job, "set-count", [job, target](std::string* error) {
       int owned = 0;
       {

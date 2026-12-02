@@ -1,0 +1,75 @@
+name: Desktop Packages
+
+on:
+  pull_request:
+    paths:
+      - desktop/**
+      - .github/workflows/desktop-packages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package and smoke test (${{ matrix.os }})
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            args: ""
+          - os: macos-26
+            args: --adhoc-mac-test
+          - os: macos-26-intel
+            args: --adhoc-mac-test
+          - os: ubuntu-24.04
+            args: --wayland
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.1"
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libatspi2.0-dev libdbus-1-dev libdrm-dev libfreetype-dev \
+            libfribidi-dev libfuse-dev libfuse3-dev libgl-dev libpipewire-0.3-dev \
+            libpulse-dev libsndio-dev libwayland-dev wayland-protocols libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev \
+            libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xkb-dev libxcb-xtest0-dev \
+            libxcursor-dev libxext-dev libxfixes-dev libxft-dev libxi-dev libxinerama-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxrender-dev libxtst-dev libxv-dev
+      - name: Windows installer tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\7-Zip" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Select macOS SDK
+        if: runner.os == 'macOS'
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+      - name: Build native installer and test payload
+        shell: bash
+        run: python desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --jobs 4 ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumeworkspace-desktop-${{ matrix.os }}
+          path: ${{ runner.temp }}/lume/dist/*
+          if-no-files-found: error

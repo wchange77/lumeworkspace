@@ -40,6 +40,9 @@ jobs:
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: "3.1.1"
+      - name: Install Rust 1.92.0
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@3334128f4a3bea6d0d6718ee50ff473f7f275e31 # 1.92.0
       - name: Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -64,11 +67,52 @@ jobs:
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
       - name: Select macOS SDK
         if: runner.os == 'macOS'
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+        shell: bash
+        run: |
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+      - name: Apply layers to pinned upstream desktop twice
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --prepare-only
+          python3 desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --prepare-only
+          git -C "$RUNNER_TEMP/lume/source" diff --check
       - name: Build Windows installer and test payload
         if: runner.os == 'Windows'
+        env:
+          LUME_USE_PREINSTALLED_RUST: "1"
         shell: pwsh
-        run: python desktop/scripts/build_desktop.py --work-dir "$env:RUNNER_TEMP/lume" --jobs 4
+        run: |
+          $rust = rustc --version
+          if ($LASTEXITCODE -ne 0 -or $rust -notmatch '^rustc 1\.92\.0 ') {
+            throw 'The preinstalled Rust 1.92.0 toolchain is required.'
+          }
+          Write-Output $rust
+          python desktop/scripts/build_desktop.py --work-dir 'C:\lume' --output "$env:RUNNER_TEMP/lume/dist" --jobs 4
       - name: Build native installer and test payload
         if: runner.os != 'Windows'
         shell: bash

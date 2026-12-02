@@ -1,5 +1,6 @@
 #include "wgc_session_impl.h"
 #include "rd_log.h"
+#include "lume_ext/window_capture_win.h"
 
 #include <atomic>
 #include <cstdio>
@@ -41,6 +42,14 @@ LRESULT CALLBACK PaintWindow(HWND window, UINT message, WPARAM wparam, LPARAM lp
 
 int main() {
   try {
+    Require(SetEnvironmentVariableW(lume::kWindowTargetEnv, L"1:1") &&
+                lume::WindowCaptureRequested(),
+            "Nonempty window selection was ignored");
+    Require(SetEnvironmentVariableW(lume::kWindowTargetEnv, L"") &&
+                !lume::WindowCaptureRequested(),
+            "Empty window selection enabled window capture");
+    Require(SetEnvironmentVariableW(lume::kWindowTargetEnv, nullptr),
+            "Could not clear the test window selection");
     winrt::init_apartment();
     crossdesk::InitLogger(".");
     const HINSTANCE instance = GetModuleHandleW(nullptr);

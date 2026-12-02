@@ -13,7 +13,7 @@ from pathlib import Path
 DESKTOP = "apps/desktop/"
 SRC = DESKTOP + "src/"
 CPP = {".c", ".cpp", ".h", ".hpp", ".mm"}
-STRING = re.compile(r'"(?:\\.|[^"\\\r\n])*"')
+STRING_OR_COMMENT = re.compile(r'("(?:\\.|[^"\\\r\n])*")|//[^\r\n]*|/\*.*?(?:\*/|$)')
 BUILT_ASSETS = {"crossdesk_updater", "crossdesk_service", "crossdesk_session_helper",
                 "crossdesk_privacy_cursor_helper", "crossdesk_privacy_window"}
 UPSTREAM_WIRE_FILES = {"network/lan/lan_identity.cpp", "gui/runtime/trusted_devices.cpp"}
@@ -83,7 +83,8 @@ def branded_string(value: str, config: dict, *, preserve_wire: bool = False) -> 
                    config["bundle_ids"]["desktop"], value)
     value = value.replace("CrossDeskService", config["windows_service_name"])
     value = re.sub(r"\bcrossdesk\.exe\b", slug + ".exe", value, flags=re.I)
-    value = re.sub(r"\bCrossDesk", product, value)
+    # Japanese and Korean often join the product name to adjacent words.
+    value = re.sub(r"(?<![A-Za-z0-9_])CrossDesk", product, value)
     for name in sorted(BUILT_ASSETS):
         value = value.replace(name, slug + name[len("crossdesk"):])
     # Lower-case resource names are kept in the source tree. The shipped icon,
@@ -230,16 +231,14 @@ def transform(relative: str, original: str, config: dict) -> str:
                             "MacPermissionMigrationResult MigrateMacPermissions(bool) {\n"
                             "  return {};\n}\n}  // namespace crossdesk\n")
             text = "".join(
-                STRING.sub(lambda m: '"' + branded_string(
-                    m[0][1:-1], config, preserve_wire=local in UPSTREAM_WIRE_FILES) + '"', line)
+                STRING_OR_COMMENT.sub(lambda m: '"' + branded_string(
+                    m[1][1:-1], config, preserve_wire=local in UPSTREAM_WIRE_FILES) + '"'
+                    if m[1] else m[0], line)
                 if not line.lstrip().startswith(("#include", "#import", "//", "/*", "*"))
                 and "GetProcAddress" not in line
                 else line
                 for line in text.splitlines(keepends=True)
             )
-            if local == "gui/assets/localization/localization_data.h":
-                # Japanese and Korean can join the product name to adjacent words.
-                text = text.replace("CrossDesk", product)
             if local == "gui/features/feedback/diagnostic_export.cpp":
                 text = text.replace(r"\nCrossDesk commit:", r"\nUpstream commit:")
                 text = text.replace(r"\nCrossDesk source state:", r"\nUpstream source state:")

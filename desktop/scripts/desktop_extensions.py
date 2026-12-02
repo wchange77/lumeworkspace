@@ -57,6 +57,8 @@ def window_capture(p: Seams) -> None:
              "lume_ext/window_capture_win.h", windows_only=True)
     p.after(app, "int main(int argc, char* argv[]) {\n", r'''
 #ifdef _WIN32
+  const bool capture_window = argc > 1 && std::strcmp(argv[1], "--capture-window") == 0;
+  if (!capture_window) SetEnvironmentVariableW(lume::kWindowTargetEnv, nullptr);
   if (argc == 2 && std::strcmp(argv[1], "--list-windows") == 0) {
     EnsureConsoleForCli();
     auto windows = nlohmann::json::array();
@@ -72,7 +74,7 @@ def window_capture(p: Seams) -> None:
     std::cout << windows.dump(-1, ' ', true) << '\n';
     return 0;
   }
-  if (argc > 1 && std::strcmp(argv[1], "--capture-window") == 0) {
+  if (capture_window) {
     if (argc != 3 || !lume::SelectCaptureWindow(argv[2])) {
       EnsureConsoleForCli();
       std::cerr << "Select a visible window handle from --list-windows.\n";
@@ -280,6 +282,14 @@ def virtual_displays(p: Seams) -> None:
 ''' + anchor)
     helper = WIN + "service/session_helper_main.cpp"
     p.header(helper, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_win.h")
+    driver = WIN + "virtual_display/usbmmidd_virtual_display.cpp"
+    p.header(driver, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/usbmmidd_package_win.h")
+    p.replace(SRC + driver, "  std::wstring command_line =\n",
+              "  if (!lume::IsProtectedUsbmmiddPackage(package)) {\n"
+              '    SetError(error, "usbmmidd_package_untrusted");\n'
+              "    return false;\n"
+              "  }\n"
+              "  std::wstring command_line =\n")
     p.after(SRC + helper, "  int plugged_by_helper = 0;\n", "  int manual_monitors = 0;\n")
     p.after(SRC + helper, "  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n",
             "    std::string error;\n"
@@ -312,7 +322,7 @@ def virtual_displays(p: Seams) -> None:
         }
         owned = job->manual_monitors;
       }
-      const bool ok = lume::SetOwnedDisplayCount(target, owned, error);
+      const bool ok = lume::SetOwnedDisplayCount(target, owned, error, /*clear_orphans=*/target == 0);
       std::lock_guard<std::mutex> lock(job->mutex);
       job->manual_monitors = owned;
       return ok;
@@ -353,6 +363,11 @@ def apply_extensions(root: Path) -> None:
     input_coexistence(provider)
     virtual_displays(provider)
     windows_service_startup(provider)
+    provider.replace("deps/thirdparty/slint/xmake.lua",
+                     '    add_deps("rust 1.92.0", {host = true, private = true, system = false})\n',
+                     '    if not (is_plat("windows") and os.getenv("LUME_USE_PREINSTALLED_RUST") == "1") then\n'
+                     '        add_deps("rust 1.92.0", {host = true, private = true, system = false})\n'
+                     '    end\n')
     provider.after("apps/desktop/xmake/targets.lua",
                    '            add_files("apps/desktop/src/platform/linux/headless/headless_session.cpp")\n',
                    '            -- Static GLib resolves regex symbols from PCRE2.\n'

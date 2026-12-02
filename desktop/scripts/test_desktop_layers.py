@@ -64,8 +64,13 @@ class DesktopLayersTest(unittest.TestCase):
 
     def test_unspaced_japanese_and_korean_product_names_are_replaced(self):
         path = "apps/desktop/src/gui/assets/localization/localization_data.h"
-        original = '{"CrossDesk", {"アプリCrossDeskを起動", "앱CrossDesk가 종료됩니다"}}\n'
+        original = (
+            '// "CrossDesk" describes the original catalog.\n'
+            '{"CrossDesk", {"アプリCrossDeskを起動", "앱CrossDesk가 종료됩니다"}}, // "CrossDesk"\n'
+            '{"credit", {"Based on CrossDesk (GPL-3.0-only)", "Copyright (c) 2026 JUNKUN DI (CrossDesk)"}}\n'
+        )
         transformed = transform(path, original, self.config)
-        self.assertIn('"アプリLumeWorkspaceを起動"', transformed)
-        self.assertIn('"앱LumeWorkspace가 종료됩니다"', transformed)
-        self.assertNotIn("CrossDesk", transformed)
+        self.assertEqual(transformed, original
+                         .replace('{"CrossDesk",', '{"LumeWorkspace",')
+                         .replace("アプリCrossDeskを起動", "アプリLumeWorkspaceを起動")
+                         .replace("앱CrossDesk가 종료됩니다", "앱LumeWorkspace가 종료됩니다"))

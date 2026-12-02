@@ -111,7 +111,7 @@ inline bool SelectCaptureWindow(std::string_view text) {
 }
 
 inline bool WindowCaptureRequested() {
-  return GetEnvironmentVariableW(kWindowTargetEnv, nullptr, 0) != 0;
+  return GetEnvironmentVariableW(kWindowTargetEnv, nullptr, 0) > 1;
 }
 
 inline std::optional<WindowTarget> GetCaptureWindow(bool allow_minimized = false) {

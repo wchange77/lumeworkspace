@@ -1,8 +1,8 @@
 #pragma once
 
+#include "lume_ext/usbmmidd_package_win.h"
 #include "platform/windows/service/named_pipe_deadline.h"
 #include "platform/windows/service/session_helper_shared.h"
-#include "platform/windows/virtual_display/usbmmidd_virtual_display.h"
 
 #include <nlohmann/json.hpp>
 
@@ -18,34 +18,41 @@ inline int ParseDisplayCount(std::string_view value) {
   return value.front() - '0';
 }
 
-// The driver removes displays in its own order. Only operate on a topology
-// that contains exactly the displays this job owns.
-inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error) {
+// The driver removes displays in its own order. An explicit zero can recover
+// a leftover USBMMIDD topology when the restarted helper owns no displays.
+inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
+                                 bool clear_orphans = false) {
   using namespace crossdesk;
-  if (target == owned) {
-    if (target == 0 || CountUsbmmiddMonitors() == owned) return true;
+  const int attached = CountUsbmmiddMonitors();
+  const bool recovering = clear_orphans && target == 0 && owned == 0 && attached > 0;
+  if (attached != owned && !recovering) {
     *error = "virtual_display_topology_changed";
     return false;
   }
-  if (CountUsbmmiddMonitors() != owned) {
-    *error = "virtual_display_topology_changed";
-    return false;
-  }
+  if (attached == target) return true;
+
   const auto package = LocateUsbmmiddPackage();
   if (!package.Available()) {
     *error = "usbmmidd_package_missing";
     return false;
   }
-  if (target > owned && !InstallUsbmmiddDriver(package, error)) return false;
+  if (!IsProtectedUsbmmiddPackage(package)) {
+    *error = "usbmmidd_package_untrusted";
+    return false;
+  }
+  if (target > attached && !InstallUsbmmiddDriver(package, error)) return false;
+
   const int original = owned;
-  while (owned != target && CountUsbmmiddMonitors() == owned) {
-    const bool add = owned < target;
+  int remaining = attached;
+  while (remaining != target && CountUsbmmiddMonitors() == remaining) {
+    const bool add = remaining < target;
     const bool changed = add ? PlugUsbmmiddMonitor(package, 10000, error)
                              : UnplugUsbmmiddMonitor(package, 10000, error);
     if (!changed) break;
-    owned += add ? 1 : -1;
+    remaining += add ? 1 : -1;
   }
-  if (owned == target && CountUsbmmiddMonitors() == owned) return true;
+  if (!recovering) owned = remaining;
+  if (remaining == target && CountUsbmmiddMonitors() == remaining) return true;
   if (error->empty()) *error = "virtual_display_topology_changed";
   while (owned > original && CountUsbmmiddMonitors() == owned) {
     std::string cleanup_error;
@@ -62,7 +69,8 @@ inline nlohmann::json DisplayCountRequest(std::string_view value) {
   using namespace crossdesk;
   using Json = nlohmann::json;
   const bool status_only = value == "status";
-  if (!status_only && ParseDisplayCount(value) < 0)
+  const int target = ParseDisplayCount(value);
+  if (!status_only && target < 0)
     return {{"ok", false}, {"error", "expected_virtual_display_count_0_to_4_or_status"}};
   DWORD session_id = 0;
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id) || !session_id)
@@ -88,7 +96,8 @@ inline nlohmann::json DisplayCountRequest(std::string_view value) {
     if (response.value("busy", false)) continue;
     response["ok"] = response.value("last_action", "") == "set-count" &&
                      response.value("last_error", "").empty() &&
-                     response.value("manual_monitors", -1) == ParseDisplayCount(value);
+                     response.value("manual_monitors", -1) == target &&
+                     (target != 0 || response.value("plugged_monitors", -1) == 0);
     return response;
   }
   return {{"ok", false}, {"error", "virtual_display_job_timeout"}};

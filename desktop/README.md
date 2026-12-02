@@ -13,7 +13,7 @@ python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR"
 | 系统 | 构建工具与产物 |
 | --- | --- |
 | Windows x64 | MSVC 和 Windows SDK、LLVM `clang-cl`、CMake、Ninja、NSIS 3.11、7-Zip。管理员安装时启动 `LumeWorkspaceService`，服务随后随系统开机。无人值守连接需要管理员在设置里显式开启。桌面启动及虚拟屏命令使用当前用户权限。 |
-| macOS arm64 / x86_64 | Xcode 26.6、macOS SDK 26.5。产物是拖放式 `.dmg`，首次启动在系统设置里授予屏幕录制和辅助功能权限。 |
+| macOS arm64 / x86_64 | Xcode 26 或更新版本。产物是拖放式 `.dmg`，首次启动在系统设置里授予屏幕录制和辅助功能权限。 |
 | Ubuntu 24.04 | C++ 工具链和 [CI 所列系统依赖](../.github/workflows/desktop-packages.yml)。产物是标准 `.deb` 和带 Xfce 虚拟桌面依赖的 `.deb`。Wayland 采集构建加 `--wayland`。 |
 
 macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeWorkspace Local Development`。重建和升级沿用同一身份与应用 ID `io.lumeworkspace.desktop`。`APPLE_DEVELOPER_ID` 可选用 Developer ID，`--adhoc-mac-test` 生成带 `adhoc-test` 后缀的 CI 验证镜像。后者只用于载入和启动检查。
@@ -40,7 +40,7 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 
 在 Windows 交互会话中，从生成的 `source/` 目录运行 `xmake run lume_wgc_smoke`，测试窗口缩放、最小化、恢复和关闭。
 
-虚拟屏由已安装服务的会话助手处理。由管理员将正规 `usbmmidd_v2` 驱动包放在安装目录下的 `usbmmidd_v2/`，再用 `--virtual-displays 0..4` 设置数量。命令输出 JSON，服务检测到其他程序已经管理虚拟屏时会拒绝改动。模式与位置可在 Windows 显示设置中调整。
+虚拟屏由已安装服务的会话助手处理。由管理员将正规驱动包放在 `%ProgramFiles%\LumeWorkspace\usbmmidd_v2`，保留安装目录的默认权限。用 `--virtual-displays 1..4` 设置数量。命令输出 JSON，发现已有虚拟屏时会保护现有布局。显式执行 `--virtual-displays 0` 可关闭本次添加的显示器，或在会话助手重启后清理遗留的 usbmmidd 显示器。自动显示任务运行期间会拒绝手动切换。模式与位置可在 Windows 显示设置中调整。
 
 ## 跟进上游与验收
 

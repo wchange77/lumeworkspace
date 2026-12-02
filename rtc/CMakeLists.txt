@@ -31,6 +31,25 @@ target_include_directories(lume_annexb PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
 target_compile_options(lume_annexb PRIVATE ${LUME_RTC_WARNINGS})
 
+# Per-tile QoS controller: Contract 3 visibility -> IDR gate, retries, pool pause (portable).
+add_library(lume_tile_qos STATIC src/tile_qos.c)
+target_include_directories(lume_tile_qos PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_options(lume_tile_qos PRIVATE ${LUME_RTC_WARNINGS})
+
+# Android box path (ADR-001 rev 4): in-process decode ingress with the
+# AMediaCodec -> AImageReader -> AHardwareBuffer backend. Public NDK only, API 28+.
+if(ANDROID)
+    add_library(lume_decode_ingress STATIC src/decode_ingress.c src/backend_mediacodec.c)
+    target_include_directories(lume_decode_ingress
+        PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(lume_decode_ingress PRIVATE LUME_HAVE_MEDIACODEC=1)
+    target_link_libraries(lume_decode_ingress
+        PUBLIC lume_frame_ingress lume_tile_qos Threads::Threads
+        PRIVATE lume_annexb mediandk nativewindow)
+    target_compile_options(lume_decode_ingress PRIVATE ${LUME_RTC_WARNINGS})
+endif()
+
 set(LUME_RTC_LINUX OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(LUME_RTC_LINUX ON)
@@ -45,7 +64,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     # Isolated decode worker (ADR-001 A1). The only binary that touches vendor decode libraries.
     add_executable(lume-decode-worker src/decode_worker.c src/backend_null.c)
-    target_link_libraries(lume-decode-worker PRIVATE lume_rtc_ipc lume_annexb Threads::Threads)
+    target_link_libraries(lume-decode-worker PRIVATE lume_rtc_ipc lume_annexb lume_tile_qos Threads::Threads)
     target_compile_options(lume-decode-worker PRIVATE ${LUME_RTC_WARNINGS})
 
     if(NOT LUME_RTC_WITH_RKMPP STREQUAL "OFF")
@@ -79,10 +98,32 @@ if(LUME_RTC_BUILD_TESTS)
     target_compile_options(test_annexb PRIVATE ${LUME_RTC_WARNINGS})
     add_test(NAME annexb COMMAND test_annexb)
 
+    add_executable(test_tile_qos tests/test_tile_qos.c)
+    target_link_libraries(test_tile_qos PRIVATE lume_tile_qos)
+    target_compile_options(test_tile_qos PRIVATE ${LUME_RTC_WARNINGS})
+    add_test(NAME tile_qos COMMAND test_tile_qos)
+
+    if(NOT ANDROID)
+        # The real Android backend and ingress, built against a fake NDK so the
+        # AHardwareBuffer lifecycle and QoS behaviour run on Linux/macOS CI.
+        add_executable(test_mediacodec_ingress tests/test_mediacodec_ingress.c src/decode_ingress.c
+                       src/backend_mediacodec.c tests/fake_ndk/fake_ndk.c)
+        target_include_directories(test_mediacodec_ingress BEFORE PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(test_mediacodec_ingress PRIVATE LUME_HAVE_MEDIACODEC=1 LUME_DECODE_INGRESS_TEST_HOOK=1)
+        target_link_libraries(test_mediacodec_ingress PRIVATE lume_frame_ingress lume_tile_qos lume_annexb
+                              Threads::Threads)
+        target_compile_options(test_mediacodec_ingress PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME mediacodec_ingress COMMAND test_mediacodec_ingress)
+        set_tests_properties(mediacodec_ingress PROPERTIES TIMEOUT 60)
+    endif()
+
     if(LUME_RTC_LINUX)
         # Offline end-to-end harness; also the on-box benchmark tool (tools/box-bench.sh).
         add_executable(lume-rtc-selftest tests/selftest.c)
-        target_link_libraries(lume-rtc-selftest PRIVATE lume_rtc_ipc lume_annexb)
+        target_link_libraries(lume-rtc-selftest PRIVATE lume_rtc_ipc lume_annexb lume_tile_qos)
         target_include_directories(lume-rtc-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_options(lume-rtc-selftest PRIVATE ${LUME_RTC_WARNINGS})
         add_dependencies(lume-rtc-selftest lume-decode-worker)

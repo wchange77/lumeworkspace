@@ -44,6 +44,7 @@
 #include "lume_hist.h"
 #include "lume_ingress_bridge.h"
 #include "lume_rtc_wire.h"
+#include "lume_tile_qos.h"
 
 extern char** environ;
 
@@ -296,11 +297,12 @@ static bool spawn_tile(Tile* t) {
     return true;
 }
 
-static void send_ctrl(Tile* t, uint32_t cmd) {
+static void send_ctrl(Tile* t, uint32_t cmd, uint32_t arg) {
     LumeWireCtrl c;
     memset(&c, 0, sizeof c);
     lume_wire_hdr(&c.h, LUME_WIRE_CTRL, t->id, 0);
     c.cmd = cmd;
+    c.arg = arg;
     /* Control must not be lost; the feeder may wait briefly here. */
     for (int i = 0; i < 100 && lume_wire_send(t->au_fd, &c, sizeof c, -1) == -EAGAIN; ++i) {
         usleep(1000);
@@ -331,13 +333,13 @@ static void* feeder_main(void* arg) {
         }
         uint64_t now = lume_wire_now_us();
         if (!visible) { /* just hidden: in-band PAUSE after the last AU, then silence */
-            send_ctrl(t, LUME_CTRL_PAUSE);
+            send_ctrl(t, LUME_CTRL_PAUSE, 0);
             was_visible = false;
             idr_pending = false;
             continue;
         }
         if (!was_visible) { /* resumed: the encoder restarts with an IDR */
-            send_ctrl(t, LUME_CTRL_RESUME);
+            send_ctrl(t, LUME_CTRL_RESUME, t->cfg.focus ? LUME_TILE_FOCUS : LUME_TILE_PERIPHERAL);
             was_visible = true;
             idr_pending = hold_until_idr = true;
             idr_ready = now + (uint64_t)g.idr_delay_ms * 1000u;

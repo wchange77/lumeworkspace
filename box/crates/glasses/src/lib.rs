@@ -7,17 +7,22 @@ use std::io::{self, Read};
 use std::str::FromStr;
 
 use lume_pose::{PoseError, PoseProvider, MIN_SAMPLING_RATE_HZ};
+use serde::Deserialize;
 
 const MAX_PROFILE_BYTES: u64 = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum StereoLayout {
+    #[serde(rename = "mono")]
     Mono,
+    #[serde(rename = "sbs_half")]
     SideBySideHalf,
+    #[serde(rename = "sbs_full")]
     SideBySideFull,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DisplayProfile {
     pub panel_width: u32,
     pub panel_height: u32,
@@ -25,6 +30,36 @@ pub struct DisplayProfile {
     pub horizontal_fov_deg: f32,
     pub vertical_fov_deg: f32,
     pub stereo_layout: StereoLayout,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GlassesProfile {
+    pub display: DisplayProfile,
+    pub eye_offsets_m: [[f32; 3]; 2],
+}
+
+impl GlassesProfile {
+    /// Reads a strict JSON profile of at most 4 KiB.
+    pub fn read_json(source: impl Read) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        source.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PROFILE_BYTES {
+            return Err(invalid_profile("glasses profile exceeds 4 KiB"));
+        }
+        let profile: Self =
+            serde_json::from_slice(&bytes).map_err(|_| invalid_profile("invalid glasses JSON"))?;
+        if !profile.display.is_valid()
+            || !profile
+                .eye_offsets_m
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        {
+            return Err(invalid_profile("invalid glasses geometry"));
+        }
+        Ok(profile)
+    }
 }
 
 impl DisplayProfile {

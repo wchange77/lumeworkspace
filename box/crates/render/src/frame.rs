@@ -16,7 +16,7 @@ pub type FrameRelease = unsafe extern "C" fn(ctx: *mut c_void, frame_seq: u64);
 /// Contract 1 descriptor. The C enums use 32-bit integers here so that ingress
 /// can reject unknown discriminants before handing a descriptor to the renderer.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct LumeFrameDescriptor {
     pub tile_id: u32,
     pub frame_seq: u64,
@@ -35,7 +35,8 @@ pub struct LumeFrameDescriptor {
 }
 
 impl LumeFrameDescriptor {
-    pub(crate) fn valid(&self) -> bool {
+    /// Checks the descriptor fields before the backend interprets the handle.
+    pub fn is_valid(&self) -> bool {
         if self.width == 0 || self.height == 0 || self.stride[0] == 0 {
             return false;
         }

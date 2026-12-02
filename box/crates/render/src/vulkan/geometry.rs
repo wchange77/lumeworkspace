@@ -41,6 +41,7 @@ impl CurvedTileMesh {
 pub type Matrix4 = [[f32; 4]; 4];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct EyeView {
     /// Pixel coordinates of the viewport as x, y, width and height.
     pub viewport: [u32; 4],

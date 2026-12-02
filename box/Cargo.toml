@@ -3,6 +3,7 @@ members = [
     "crates/glasses",
     "crates/pose",
     "crates/render",
+    "crates/runtime",
     "crates/scene",
 ]
 resolver = "2"

@@ -70,6 +70,21 @@ struct TileStream {
     pending: Option<FrameLease>,
 }
 
+impl TileStream {
+    fn submit(&mut self, frame: FrameLease) -> Result<(), SubmitError> {
+        let desc = frame.descriptor();
+        if !desc.is_valid() {
+            return Err(SubmitError::InvalidDescriptor);
+        }
+        if self.newest_seq.is_some_and(|seq| desc.frame_seq <= seq) {
+            return Err(SubmitError::StaleFrame);
+        }
+        self.newest_seq = Some(desc.frame_seq);
+        self.pending = Some(frame);
+        Ok(())
+    }
+}
+
 struct Presentation {
     vsync_ns: u64,
     updates: VideoUpdates,
@@ -160,16 +175,7 @@ impl Compositor {
         if stream.hidden || !tile.online {
             return Err(SubmitError::HiddenTile);
         }
-        if !desc.valid() {
-            return Err(SubmitError::InvalidDescriptor);
-        }
-        if stream.newest_seq.is_some_and(|seq| desc.frame_seq <= seq) {
-            return Err(SubmitError::StaleFrame);
-        }
-
-        stream.newest_seq = Some(desc.frame_seq);
-        stream.pending = Some(frame);
-        Ok(())
+        stream.submit(frame)
     }
 
     /// Reads the provider just before submission and predicts to mid-scanout.
@@ -179,6 +185,17 @@ impl Compositor {
         vsync_ns: u64,
         now_ns: u64,
         provider: &mut (impl PoseProvider + ?Sized),
+    ) -> Result<Option<PreparedFrame<'_>>, PoseError> {
+        self.prepare_frame_with_video(vsync_ns, now_ns, provider, |_| true, |_| None)
+    }
+
+    pub(crate) fn prepare_frame_with_video(
+        &mut self,
+        vsync_ns: u64,
+        now_ns: u64,
+        provider: &mut (impl PoseProvider + ?Sized),
+        before_video: impl FnOnce(&[TileQosDirective]) -> bool,
+        mut consume_latest: impl FnMut(u32) -> Option<FrameLease>,
     ) -> Result<Option<PreparedFrame<'_>>, PoseError> {
         let Some(plan) = self.pacer.plan(vsync_ns) else {
             return Ok(None);
@@ -194,13 +211,22 @@ impl Compositor {
 
         let pose = provider.predicted_pose(plan.scanout_midpoint_ns)?;
         let (scene, qos_changes) = self.scene.evaluate_qos_changes(&pose);
+        if !before_video(&qos_changes) {
+            return Ok(None);
+        }
         let mut updates: VideoUpdates = std::array::from_fn(|_| None);
         for (update, tile) in updates.iter_mut().zip(&scene.placements) {
             let stream = self.streams.entry(tile.tile_id).or_default();
             stream.hidden = tile.visibility == TileVisibility::Hidden;
-            let pending = stream.pending.take();
-            if !stream.hidden {
-                *update = pending;
+            if stream.hidden {
+                stream.pending = None;
+            } else {
+                if let Some(lease) = consume_latest(tile.tile_id) {
+                    if lease.descriptor().tile_id == tile.tile_id {
+                        let _ = stream.submit(lease);
+                    }
+                }
+                *update = stream.pending.take();
             }
         }
 
@@ -228,5 +254,11 @@ impl Compositor {
             }
         }
         false
+    }
+
+    pub(crate) fn discard_pending_video(&mut self) {
+        for stream in self.streams.values_mut() {
+            stream.pending = None;
+        }
     }
 }

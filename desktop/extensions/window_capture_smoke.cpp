@@ -25,15 +25,33 @@ void Require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
+LRESULT CALLBACK PaintWindow(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
+  PAINTSTRUCT paint{};
+  HDC dc = BeginPaint(window, &paint);
+  static bool alternate = false;
+  HBRUSH brush = GetSysColorBrush(alternate ? COLOR_HIGHLIGHT : COLOR_WINDOW);
+  FillRect(dc, &paint.rcPaint, brush);
+  EndPaint(window, &paint);
+  alternate = !alternate;
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   try {
     winrt::init_apartment();
     crossdesk::InitLogger(".");
-    HWND window = CreateWindowExW(0, L"STATIC", L"Lume WGC smoke window",
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = PaintWindow;
+    window_class.hInstance = instance;
+    window_class.lpszClassName = L"LumeWgcSmoke";
+    Require(RegisterClassW(&window_class) != 0, "Could not register the test window");
+    HWND window = CreateWindowExW(0, window_class.lpszClassName, L"Lume WGC smoke window",
                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60, 320, 240,
-                                 nullptr, nullptr, nullptr, nullptr);
+                                 nullptr, nullptr, instance, nullptr);
     Require(window != nullptr, "Could not create the test window");
     UpdateWindow(window);
     Observer observer;
@@ -41,8 +59,9 @@ int main() {
     capture.RegisterObserver(&observer);
     Require(capture.Initialize(window) == 0 && capture.Start(false) == 0,
             "WGC could not start on the test window");
-    const auto sample = [&](auto ready, int attempts) {
+    const auto sample = [&](auto ready, int attempts, bool repaint) {
       while (attempts--) {
+        if (repaint) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
         capture.Sample(30);
@@ -51,23 +70,22 @@ int main() {
       }
       return false;
     };
-    Require(sample([&] { return observer.frames != 0; }, 400), "WGC delivered no frames");
+    Require(sample([&] { return observer.frames != 0; }, 400, true), "WGC delivered no frames");
     const unsigned original_width = observer.width;
-    SetWindowPos(window, nullptr, 0, 0, 460, 300, SWP_NOMOVE | SWP_NOZORDER);
-    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-    Require(sample([&] { return observer.width != original_width; }, 400),
+    Require(SetWindowPos(window, nullptr, 0, 0, 460, 300, SWP_NOMOVE | SWP_NOZORDER) != FALSE,
+            "Could not resize the test window");
+    Require(sample([&] { return observer.width != original_width; }, 400, true),
             "WGC frame size did not follow the test window");
     ShowWindow(window, SW_MINIMIZE);
     const unsigned minimized = observer.frames;
-    Require(!sample([&] { return observer.frames != minimized; }, 25),
+    Require(!sample([&] { return observer.frames != minimized; }, 25, false),
             "WGC emitted frames while the test window was minimized");
     ShowWindow(window, SW_RESTORE);
-    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-    Require(sample([&] { return observer.frames > minimized; }, 400),
+    Require(sample([&] { return observer.frames > minimized; }, 400, true),
             "WGC did not resume after restoring the test window");
     DestroyWindow(window);
     const unsigned closed = observer.frames;
-    Require(!sample([&] { return observer.frames != closed; }, 30),
+    Require(!sample([&] { return observer.frames != closed; }, 30, false),
             "WGC emitted frames after the test window closed");
     capture.Stop();
     std::puts("WGC rendered the selected HWND and followed resize, minimize, restore and close");

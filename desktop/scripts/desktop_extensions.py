@@ -174,6 +174,8 @@ def window_capture(p: Seams) -> None:
             "    capture_framepool_.Recreate(d3d11_direct_device_, CapturePixelFormat(),\n"
             "                                2, frame_size);\n",
             "    if (target_.is_window && observer_) observer_->OnFrame({}, id_);\n")
+    p.after(SRC + session, "    if (hdr_changed) hdr_tone_mapper_.reset();\n",
+            "    if (target_.is_window) frame.Close();\n")
     targets = "apps/desktop/xmake/targets.lua"
     p.after(targets, '        target("wgc_plugin")\n            set_kind("shared")\n',
             '            add_syslinks("Dwmapi")\n')

@@ -47,7 +47,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libasound2-dev libatspi2.0-dev libdbus-1-dev libdrm-dev libfreetype-dev \
             libfribidi-dev libfuse-dev libfuse3-dev libgl-dev libpipewire-0.3-dev \
-            libpulse-dev libsndio-dev libwayland-dev wayland-protocols libx11-dev \
+            libpcre2-dev libpulse-dev libsndio-dev libwayland-dev wayland-protocols libx11-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev \
             libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xkb-dev libxcb-xtest0-dev \
             libxcursor-dev libxext-dev libxfixes-dev libxft-dev libxi-dev libxinerama-dev \

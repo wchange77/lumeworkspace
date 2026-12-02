@@ -25,25 +25,23 @@ type Client struct {
 
 // Dial connects to the TileControlBus Unix domain socket at socketPath.
 func Dial(ctx context.Context, socketPath string) (*Client, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", socketPath)
+	conn, err := dialIPC(ctx, socketPath)
 	if err != nil {
 		return nil, fmt.Errorf("bus: dial %q: %w", socketPath, err)
 	}
+	return clientOn(conn), nil
+}
+
+func clientOn(conn net.Conn) *Client {
 	return &Client{
 		conn:   conn,
 		reader: bufio.NewReaderSize(conn, 4096),
 		writer: bufio.NewWriterSize(conn, 4096),
-	}, nil
+	}
 }
 
 // Close closes the underlying Unix domain socket connection.
 func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn == nil {
-		return nil
-	}
 	return c.conn.Close()
 }
 
@@ -52,7 +50,10 @@ func (c *Client) Authenticate(ctx context.Context, deviceID string, priv ed25519
 	if len(priv) != ed25519.PrivateKeySize {
 		return errors.New("bus: invalid Ed25519 private key length")
 	}
+	return c.AuthenticateSigner(ctx, deviceID, func(msg []byte) []byte { return ed25519.Sign(priv, msg) })
+}
 
+func (c *Client) AuthenticateSigner(ctx context.Context, deviceID string, sign func([]byte) []byte) error {
 	ack, err := c.roundTrip(ctx, AuthChallenge{
 		V:        ProtocolVersion,
 		Type:     TypeAuthChallenge,
@@ -68,7 +69,7 @@ func (c *Client) Authenticate(ctx context.Context, deviceID string, priv ed25519
 		return errors.New("bus: server returned empty challenge nonce")
 	}
 
-	sig := ed25519.Sign(priv, AuthSignPayload(deviceID, ack.Nonce))
+	sig := sign(AuthSignPayload(deviceID, ack.Nonce))
 	verifyAck, err := c.roundTrip(ctx, AuthVerify{
 		V:         ProtocolVersion,
 		Type:      TypeAuthVerify,
@@ -82,6 +83,13 @@ func (c *Client) Authenticate(ctx context.Context, deviceID string, priv ed25519
 		return &RemoteError{Code: verifyAck.ErrorCode, Message: verifyAck.Error}
 	}
 	return nil
+}
+
+// RunLocalAdapter switches a dedicated, authenticated local bus connection
+// into its adapter role (for example, a local Miracast receiver).
+func (c *Client) RunLocalAdapter(ctx context.Context, tile TileUpsert, adapter Adapter) error {
+	_, err := RunAdapter(ctx, c.conn, c.reader, tile, adapter)
+	return err
 }
 
 // UpsertTile sends a Contract 3 tile.upsert message.
@@ -107,14 +115,23 @@ func (c *Client) SendInputEvent(ctx context.Context, ev InputEvent) error {
 
 // SendRaw writes a single raw NDJSON line (trailing newline appended if omitted)
 // and reads back the server's Ack.
-func (c *Client) SendRaw(ctx context.Context, line []byte) (Ack, error) {
+func (c *Client) SendRaw(ctx context.Context, line []byte) (ack Ack, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if err := c.applyDeadlineLocked(ctx); err != nil {
 		return Ack{}, err
 	}
-	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+	defer func() {
+		stop()
+		// After I/O fails, a late ack must never be mistaken for the next command's ack.
+		if err != nil {
+			_ = c.conn.Close()
+		} else {
+			_ = c.conn.SetDeadline(time.Time{})
+		}
+	}()
 
 	frame := append([]byte(nil), line...)
 	if len(frame) == 0 || frame[len(frame)-1] != '\n' {
@@ -134,9 +151,11 @@ func (c *Client) SendRaw(ctx context.Context, line []byte) (Ack, error) {
 	if err != nil {
 		return Ack{}, fmt.Errorf("bus: read ack: %w", err)
 	}
-	var ack Ack
-	if err := json.Unmarshal(respLine, &ack); err != nil {
+	if err := decodeStrict(respLine, &ack); err != nil {
 		return Ack{}, fmt.Errorf("bus: decode ack: %w", err)
+	}
+	if ack.Type != TypeAck || ack.V != ProtocolVersion {
+		return Ack{}, errors.New("bus: invalid ack version or type")
 	}
 	return ack, nil
 }
@@ -167,5 +186,5 @@ func (c *Client) applyDeadlineLocked(ctx context.Context) error {
 	if dl, ok := ctx.Deadline(); ok {
 		return c.conn.SetDeadline(dl)
 	}
-	return c.conn.SetDeadline(time.Time{})
+	return c.conn.SetDeadline(time.Now().Add(3 * time.Second))
 }

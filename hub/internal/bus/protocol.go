@@ -31,6 +31,10 @@ const (
 	TypeTileUpsert    = "tile.upsert"
 	TypeTileQoS       = "tile.qos"
 	TypeInputEvent    = "input.event"
+	TypeTileWatch     = "tile.watch"
+	TypeSourceAttach  = "source.attach"
+	TypeSourcePing    = "source.ping"
+	TypeSourceReset   = "source.reset"
 	TypeAck           = "ack"
 )
 
@@ -44,6 +48,7 @@ const (
 	ErrCodeTileNotFound       = "tile_not_found"
 	ErrCodeTileOffline        = "tile_offline"
 	ErrCodeTileNotFocused     = "tile_not_focused"
+	ErrCodeSourceUnavailable  = "source_unavailable"
 )
 
 // TileKind identifies the capture/streaming source class for a tile.
@@ -244,6 +249,13 @@ func (m InputEvent) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (m InputEvent) isButton() bool { return m.Kind == InputKindKey || m.Kind == InputKindMouseBtn }
+
+type button struct {
+	kind InputKind
+	code uint32
 }
 
 // Ack is the deterministic single-line response sent for every bus request.

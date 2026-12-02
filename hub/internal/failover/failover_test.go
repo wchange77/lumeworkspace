@@ -92,6 +92,49 @@ func TestRegistryDeterministicPriority(t *testing.T) {
 	}
 }
 
+func TestSkippedRecoveryCandidateMustEarnFreshHold(t *testing.T) {
+	reg := NewRegistry()
+	const wired, wifi, relay = "wire", "wifi", "relay"
+	for _, ep := range []Endpoint{
+		{ID: wired, Address: "198.51.100.10:9443", Transport: TransportWired},
+		{ID: wifi, Address: "198.51.100.20:9443", Transport: TransportWiFi},
+		{ID: relay, Address: "203.0.113.10:9443", Transport: TransportSelfHostedRelay},
+	} {
+		if err := reg.Upsert(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := newFakeProbe()
+	probe.SetDown(wired, true)
+	clock := newFakeClock(time.Unix(0, 0))
+	m, err := NewManager(reg, probe.Probe, Config{Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayPath, _ := reg.Get(relay)
+	m.Adopt(relayPath)
+	step := func(want string) {
+		t.Helper()
+		tr, err := m.Step(context.Background())
+		active, ok := m.Active()
+		if err != nil || !ok || active.ID != want {
+			t.Fatalf("active = %q, want %q (%v, %v)", active.ID, want, tr, err)
+		}
+		clock.Advance(DefaultProbeInterval)
+	}
+	step(relay) // Wi-Fi starts its hold.
+	step(relay)
+	probe.SetDown(wired, false)
+	step(relay) // Wired supersedes Wi-Fi, without finishing its own hold.
+	step(relay)
+	step(relay)
+	probe.SetDown(wired, true)
+	for range int(DefaultRecoveryHoldDuration / DefaultProbeInterval) {
+		step(relay) // The old Wi-Fi probes must not count.
+	}
+	step(wifi)
+}
+
 func TestFastFailoverWithin3SecondsAndWiredRecoveryWithoutFlapping(t *testing.T) {
 	reg := NewRegistry()
 	_ = reg.Upsert(Endpoint{ID: "relay0", Address: "203.0.113.10:9443", Transport: TransportSelfHostedRelay})

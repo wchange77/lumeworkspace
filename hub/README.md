@@ -1,94 +1,41 @@
-# `hub/` — Unified Control Plane, Pairing & Failover Daemon
+# LumeWorkspace Hub
 
-Zero-dependency Go (`std` library only) control-plane daemon for **LumeWorkspace** (`GPL-3.0-only`), implementing Contract 3 (`TileControlBus` v1) from [../docs/CONTRACTS.md](../docs/CONTRACTS.md).
+`lumehub` is the unified control plane behind [Contract 3](../docs/CONTRACTS.md#contract-3--tilecontrolbus-hub--renderer--desktopmobile-sources). It doesn't capture or encode video, inject OS input, or replace CrossDesk's session consent. Its source adapters call those functions in the native clients.
 
-## Architecture
+## Run and pair
 
-```text
-cmd/lumehub/           CLI daemon entrypoint (SIGINT/SIGTERM graceful shutdown)
-├── internal/pairing/  On-demand 10m 6-digit pairing + Ed25519 TrustStore (0600 atomic save)
-├── internal/failover/ Multi-NIC priority registry (Wired > WiFi > SelfHostedRelay) + anti-flap recovery
-└── internal/bus/      Contract 3 TileControlBus v1 NDJSON server & client over Unix domain socket
-```
+1. Run `go run ./cmd/lumehub -listen 127.0.0.1:9443` for a local trial. Leave out `-listen` to expose only local IPC. Linux/macOS use an owner-only Unix socket; Windows uses an owner-only named pipe. For remote sources, bind to the intended network and use the actual address on the client.
+2. Run `lumehub admin open` on the hub. This opens one 10-minute window and prints a six-digit code and the hub public-key pin. Share the address, pin, and code over a trusted channel, for example a pairing QR payload. **The six digits alone do not authenticate a new hub.** Never accept a pin from a discovery packet.
+3. A source uses [`hub/source`](./source/source.go) or the [wire protocol](./SOURCE_PROTOCOL.md) to prove possession of an Ed25519 key over pinned TLS 1.3 and submit the code. The code is consumed after enrollment; five wrong guesses close the window. Save the hub pin and the local private key in protected app settings. The hub stores only device public keys and keeps its own identity across restarts.
+4. Use `lumehub admin close` to close the window early, or `lumehub admin -id DEVICE_ID revoke` to stop future access and close the device's current Hub sessions.
 
-### Key Invariants
+Keep runtime identity, trust, and signaling data outside the checkout. The CLI creates the identity with owner-only permissions on Unix; on Windows keep it in the owning account's protected profile. If a key is lost or replaced, provision the new identity intentionally rather than bypassing verification.
 
-1. **Zero-Trust Pairing & Identity (`internal/pairing`)**:
-   - Pairing mode is **OFF by default** and must be opened explicitly on demand.
-   - An opened window issues a cryptographically random one-time 6-digit numeric code valid for **10 minutes**, expires automatically, consumes immediately on enrollment, and locks out on repeated wrong guesses (default max 5 failed attempts).
-   - Paired peers are stored as long-term Ed25519 public keys in `TrustStore` with atomic rename persistence and `0600` file permissions.
-   - Unknown, unauthenticated, or revoked peers receive zero access (`ErrUnauthorized`).
+## Local TileControlBus
 
-2. **Multi-NIC Resilience (`internal/failover`)**:
-   - Candidate endpoints sort deterministically: `Wired > WiFi > SelfHostedRelay`, then `Preference`, then `ID`.
-   - Default probe cadence (`500ms` interval, `3` consecutive failures) completes failover in **1.5s** (within the `<= 3s` budget).
-   - Automatic recovery back to higher-priority wired links requires consecutive healthy probes, a continuous hold window, and post-switch cooldown to eliminate link flapping.
+Examples here use NDJSON and `"v":1`; the three frozen messages are unchanged. `lumehub identity -key KEY_FILE` creates an adapter identity and prints only its base64 public key. The owner provisions a local renderer or bridge with `lumehub admin -id DEVICE_ID -label LABEL -public-key PUBLIC_KEY trust-local`. Remote pairing credentials do not grant this permission.
 
-3. **Contract 3 `TileControlBus` v1 (`internal/bus`)**:
-   - NDJSON framing over a `0600` local Unix domain socket with strict schema version (`"v": 1`) and unknown-field rejection.
-   - **Zero-trust gate**: peers complete an Ed25519 challenge-response (`auth.challenge` -> `auth.verify`) before any control action is accepted; every subsequent action re-validates `Authorizer.Authorize`, so revoking a peer cuts off live sessions immediately.
-   - **`tile.upsert`**: validates `desktop | android | ios | miracast | local`; marking the focused tile `online: false` immediately releases input focus.
-   - **`tile.qos`**: validates `focus | peripheral | hidden`; `hidden` dispatches stream pause (`EffectiveFPS = 0`, `EffectiveBitrateKbps = 0`), and leaving `hidden` dispatches resume with `RequestIDR = true`.
-   - **`input.event`**: enforces **single-focus arbitration** — events targeting unfocused or offline tiles are rejected cleanly, and moving `focus` to another tile immediately demotes and releases the previous focused tile.
+- Authenticate on each local IPC connection: send `auth.challenge` with `device_id`. Sign `lume-bus-v1\n<device_id>\n<nonce>` using Ed25519 and send `auth.verify` with the same `device_id` and base64 `signature`. A request receives one `ack`. See [`bus/client.go`](./internal/bus/client.go).
+- On a dedicated authenticated connection, send `{"v":1,"type":"tile.watch"}`. After the ack, the hub emits a snapshot and live `tile.upsert` updates. On disconnect, start a new authenticated watch.
+- Use a separate authenticated connection to send `tile.qos` or `input.event`. Success means the adapter acknowledged applying a command (or the hub suppressed an orphan input release). Only the owning adapter can publish a tile. Supported sources: CrossDesk desktop, Android, iOS, Miracast, and local capture.
+- A new tile is paused until the scene sends a visible QoS directive. Hidden sets width, frame rate, and bitrate to zero, without terminating the session. Resume requests an IDR. Focus can use the scene's higher bitrate cap; the previous focus goes back to its peripheral cap.
+- The old focus releases held keys/buttons before the new focus receives input. A held key stays suppressed across the switch until the corresponding physical release. Input is not replayed on reconnect. If a link loses an ack, the hub reports unconfirmed delivery and the adapter must release held input when the connection goes away.
 
-## Protocol Usage (NDJSON v1)
+## Network paths and self-hosting
 
-Each request is a single newline-terminated JSON object (`"v": 1`); the server replies with a single-line `ack` JSON object.
+Configure discovery with `-listen :9443 -discover LAN_INTERFACE,SECOND_LAN_INTERFACE`, and classify the source's eligible interface names as wired or Wi-Fi. Discovery answers signed queries from paired devices only. It is IPv4 link-local multicast; prioritize explicit paths or configure a public relay when multicast is unavailable. The source binds LAN dials to the matching interface address. Selection is wired, then Wi-Fi, then the configured relay. After a broken link, the same device reattaches the same tile and its last QoS is reapplied. A better path must stay healthy for the recovery hold before returning to it.
 
-### 1. Authenticate (Ed25519 Challenge-Response)
+See [deployment](./deploy/README.md) for LAN box, public Docker, and public relay modes. The WSS gateway accepts paired desktop keys only. It does not expose upstream administration or status endpoints. A stock desktop client without the paired TLS transport hook cannot connect through this gateway. Native CrossDesk/MiniRTC and phone bridges must implement the adapter operations; the Go tests exercise those boundaries with controlled adapters rather than claiming physical video, HID, or ICE failover results.
 
-```json
-{"v":1,"type":"auth.challenge","device_id":"workstation-1"}
-```
-Response:
-```json
-{"v":1,"type":"ack","ok":true,"nonce":"<base64-32-byte-nonce>"}
-```
-Sign the canonical payload `"lume-bus-v1\n" + device_id + "\n" + nonce` with the device's Ed25519 private key and send:
-```json
-{"v":1,"type":"auth.verify","device_id":"workstation-1","signature":"<base64-ed25519-sig>"}
-```
+## Verify
 
-### 2. Tile State Update (`tile.upsert`)
+From `hub/`:
 
-```json
-{"v":1,"type":"tile.upsert","tile_id":1,"kind":"desktop","label":"Workstation","width":1920,"height":1080,"online":true,"audio_active":true,"single_window":false}
-```
-
-### 3. Spatial Visibility & QoS Directive (`tile.qos`)
-
-```json
-{"v":1,"type":"tile.qos","tile_id":1,"visibility":"focus","target_fps":60,"max_width":1920,"max_bitrate_kbps":12000}
-```
-Pause off-FOV stream (`hidden`):
-```json
-{"v":1,"type":"tile.qos","tile_id":1,"visibility":"hidden","target_fps":0,"max_width":0,"max_bitrate_kbps":0}
-```
-
-### 4. Input Event (`input.event`)
-
-```json
-{"v":1,"type":"input.event","tile_id":1,"kind":"pointer_abs","nx":0.5,"ny":0.5,"code":0,"down":true}
-```
-
-## Running `lumehub`
-
-```bash
-go run ./cmd/lumehub \
-  -socket /tmp/lumeworkspace-bus.sock \
-  -trust-store ./trust.json \
-  -wired 198.51.100.10:9443 \
-  -wifi 198.51.100.20:9443 \
-  -relay 203.0.113.10:9443
-```
-
-Pass `-open-pairing` only when intentionally enrolling a new device (opens a bounded 10-minute 6-digit pairing window). Send `SIGINT` or `SIGTERM` for graceful shutdown and socket cleanup.
-
-## Testing & Verification
-
-Run from inside `hub/`:
-
-```bash
-go test -race -count=3 -v ./...
+```sh
 go vet ./...
+go test -race -count=3 ./...
+go test -race -count=5 -v ./...
+bash ../tools/audit-public.sh
 ```
+
+The failover integration test drops all traffic on an existing path and new dials to it, then measures until the same focused tile applies input on the next path. This is a simulated network fault, not a physical cable test.

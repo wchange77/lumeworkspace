@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Share the box's trust without copying any keys or database to the relay.
+services:
+  hub:
+    profiles: [standalone]
+  crossdesk:
+    profiles: [standalone]
+  relay:
+    image: lumehub:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [relay, -listen, ":9443", -to, "${LUME_RELAY_TO:?set the box TLS host:port on the private backhaul}"]
+    ports:
+      - "${LUME_BIND:-0.0.0.0}:${LUME_PORT:-9443}:9443"
+    networks: [edge]

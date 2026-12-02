@@ -63,6 +63,23 @@ else
   record SKIP "C11 suites (rtc, hw/esp-hid, direct, mobile/bridge)" "cmake not installed"
 fi
 
+# 3b. macOS ScreenCaptureKit -> IOSurfaceRef zero-copy Swift bridge (Darwin only)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if command -v swiftc >/dev/null 2>&1 && command -v cmake >/dev/null 2>&1; then
+    run_macos_sck() {
+      local bdir="$ROOT/direct/.build-macos-release-check"
+      rm -rf "$bdir"
+      local rc=0
+      bash "$ROOT/direct/macos/build_and_test.sh" "$bdir" || rc=$?
+      rm -rf "$bdir"
+      return $rc
+    }
+    run_step "Direct-Plug macOS ScreenCaptureKit bridge" run_macos_sck
+  else
+    record SKIP "Direct-Plug macOS ScreenCaptureKit bridge" "swiftc or cmake not installed"
+  fi
+fi
+
 # 4. Go suites (-race, uncached)
 if command -v go >/dev/null 2>&1; then
   run_step "Hub Go race tests" bash -c "cd '$ROOT/hub' && go test -race -count=1 ./..."

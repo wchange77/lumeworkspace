@@ -9,6 +9,7 @@ Form Factor 2 host bridge connecting local physical/virtual displays (`ScreenCap
 - Supports up to 6 concurrent local displays / single-window captures (`LUME_DIRECT_MAX_TILES = 6`), matching `box/crates/scene::MAX_TILES`.
 - Emits Contract 3 `tile.upsert` (`kind: "local"`) NDJSON envelopes for `hub/` and `box/crates/scene`.
 - Includes a native macOS `IOSurfaceRef` backend (`src/lume_direct_iosurface.c`) verified with real `IOSurfaceCreate` + `CFGetRetainCount` 1:1 accounting.
+- Includes a Swift 6 `ScreenCaptureKit` → `IOSurfaceRef` bridge and CLI (`direct/macos/`) supporting full display and single-window capture, dynamic visibility/FPS scaling, automatic resize reconfiguration, and headless `--self-test`.
 
 ## Build & Verify
 
@@ -16,4 +17,7 @@ Form Factor 2 host bridge connecting local physical/virtual displays (`ScreenCap
 cmake -S direct -B direct/build -DCMAKE_C_STANDARD=11
 cmake --build direct/build
 ctest --test-dir direct/build --output-on-failure
+
+# macOS ScreenCaptureKit -> IOSurfaceRef bridge (Darwin only)
+bash ./direct/macos/build_and_test.sh
 ```

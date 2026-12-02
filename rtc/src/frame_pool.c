@@ -134,6 +134,11 @@ static bool validate_descriptor(uint32_t expected_tile_id,
                 return false;
             }
             break;
+        case LUME_HANDLE_AHARDWAREBUFFER:
+            if (desc->native_handle == 0) {
+                return false;
+            }
+            break;
         case LUME_HANDLE_DXGI_SHARED:
         case LUME_HANDLE_IOSURFACE:
         case LUME_HANDLE_CPU_SHM:

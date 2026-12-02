@@ -1,19 +1,29 @@
-# Third-Party Open-Source Notices
+# Third-Party Open-Source & Runtime Notices
 
 LumeWorkspace is released under the **GNU General Public License v3.0 (`GPL-3.0-only`)**.
-It builds upon and integrates the following open-source projects, whose copyrights and licenses are respectfully preserved below.
+It builds upon and integrates the following upstream open-source projects and platform components, whose copyrights and license terms are preserved below.
 
-## Upstream Projects
+## Upstream & Library Components
 
-| Project | Repository | Copyright | License | Usage in LumeWorkspace |
+| Component | Source / Vendor | Copyright | License | Usage in LumeWorkspace |
 | :--- | :--- | :--- | :--- | :--- |
-| **CrossDesk** | https://github.com/kunkundi/crossdesk | Copyright (c) 2026 JUNKUN DI | `GPL-3.0-only` | Base for rebranded desktop host/client (`desktop/`), virtual display integration, and multi-device DeskHub control protocols |
-| **MiniRTC** | https://github.com/kunkundi/minirtc | Copyright (c) 2026 JUNKUN DI | `LGPL-3.0-only` | Low-latency real-time audio/video/data transport engine (`rtc/`), extended with Linux ARM64 hardware decode |
+| **CrossDesk** | https://github.com/kunkundi/crossdesk | Copyright (c) 2026 JUNKUN DI | `GPL-3.0-only` | Base for rebranded desktop host/client (`desktop/`), virtual display integration, and multi-device control protocols |
+| **MiniRTC** | https://github.com/kunkundi/minirtc | Copyright (c) 2026 JUNKUN DI | `LGPL-3.0-only` | Low-latency real-time audio/video/data transport engine (`rtc/`), paired with Linux ARM64 hardware decode |
 | **CrossDesk Server** | https://github.com/kunkundi/crossdesk-server | Copyright (c) 2026 JUNKUN DI | `LGPL-3.0` | Self-hosted signaling and TURN relay backend wrapped by `hub/` |
 | **Slint** | https://github.com/slint-ui/slint | SixtyFPS GmbH | `GPL-3.0-only` | Declarative desktop GUI toolkit used by the upstream desktop client |
+| **go-winio** | https://github.com/Microsoft/go-winio | Copyright (c) 2015 Microsoft | `MIT` | Windows Named Pipe IPC transport in `hub/` (`TileControlBus`) |
+| **golang.org/x/sys** | https://cs.opensource.google/go/x/sys | The Go Authors | `BSD-3-Clause` | Platform syscall helpers used by `hub/` IPC |
+| **Rockchip MPP (`librockchip_mpp`)** | https://github.com/rockchip-linux/mpp | Rockchip Electronics Co., Ltd. | `Apache-2.0` | System-installed runtime shared library dynamically loaded by the isolated ARM64 decode worker (`rtc/`); never statically linked |
 
-## Attribution & Modification Notice
+## Non-GPL Platform Utility Notice (Upstream Bundled)
+
+- **Amyuni USB Mobile Monitor Virtual Display Driver (`usbmmidd_v2`)** — Copyright Amyuni Technologies Inc. (closed-source freeware bundled in upstream CrossDesk `apps/desktop/resources/windows/usbmmidd_v2/`).
+  - Upstream's `License.txt` MUST be preserved verbatim whenever the upstream Windows virtual display package is redistributed, and Amyuni Technologies is hereby acknowledged as the author of `usbmmidd_v2`.
+  - **Commercial Hardware Shipping Gate**: Prior to mass-producing commercial AR hardware bundles that ship a Windows virtual display driver, `usbmmidd_v2` MUST be replaced with a permissively licensed open-source Windows Virtual Display Driver (e.g., MIT-licensed IDD driver) or commercially licensed directly from Amyuni.
+
+## Attribution, Modification & Hardware User-Freedom Notice (GPL-3.0)
 
 - LumeWorkspace is an independent open-source project **based on CrossDesk (`GPL-3.0-only`) and MiniRTC (`LGPL-3.0-only`)**, not affiliated with or endorsed by official CrossDesk services (`crossdesk.cn`).
 - All modifications made to upstream components in LumeWorkspace are published in full source form under `GPL-3.0-only` in accordance with Section 5 of the GNU GPLv3.
+- In accordance with GNU GPLv3 Section 6 (Installation Information / anti-Tivoization), any dedicated Linux ARM64 AR box distributed with LumeWorkspace GPL-3.0 binaries MUST allow end users to rebuild, install, and run modified versions of those GPL-3.0 userland binaries without cryptographic lockdown.
 - Complete license text is located in [LICENSE](./LICENSE).

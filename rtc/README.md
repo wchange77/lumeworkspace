@@ -2,8 +2,18 @@
 
 Tracks upstream [MiniRTC](https://github.com/kunkundi/minirtc) (`LGPL-3.0-only`). Provides the `FrameIngress` boundary (Contract 1, v0.1) and the zero-copy hardware decode path for the ARM64 box in LumeWorkspace (`GPL-3.0-only`).
 
+Android box (primary): in-process decode ingress, hardware codec via the public NDK
+
 ```
-MiniRTC (export shim) ──AU channel──▶ lume-decode-worker (1 per tile, RKMPP)
+MiniRTC (export shim) ─push_au─▶ lume_decode_ingress ─▶ AMediaCodec ─▶ AImageReader ─▶ AHardwareBuffer
+                      ◀─IDR request─   (lume_tile_qos)                                       │
+                                                         renderer ◀─ FrameIngress pool (≤3) ◀┘
+```
+
+Linux RK356x boards (optional): isolated RKMPP worker process per tile
+
+```
+MiniRTC (export shim) ──AU channel──▶ lume-decode-worker (1 per tile, RKMPP, lume_tile_qos)
                       ◀─IDR request─        │ frame channel: 1 DMA-BUF fd per frame
                                             ▼
                          renderer: ingress bridge ─▶ FrameIngress pool (≤3) ─▶ Vulkan
@@ -11,7 +21,7 @@ MiniRTC (export shim) ──AU channel──▶ lume-decode-worker (1 per tile, 
 
 ## Documents
 
-- [ADR-001](ADR-001-rkmpp-zerocopy-pipeline.md): decisions A1 (isolated decode worker), A2 (DMA-BUF → Vulkan, bounded pools), A3 (QoS tiers, IDR and jitter policy, ≤150 ms recovery).
+- [ADR-001](ADR-001-rkmpp-zerocopy-pipeline.md): the Android path (MediaCodec → AHardwareBuffer), A1 (isolated decode worker, Linux), A2 (DMA-BUF → Vulkan, bounded pools, Linux), A3 (QoS tiers, IDR and jitter policy, ≤150 ms recovery, both paths).
 - [BENCHMARKS.md](BENCHMARKS.md): measured numbers, and the on-box procedure.
 - [../docs/CONTRACTS.md](../docs/CONTRACTS.md): frozen contracts.
 
@@ -20,11 +30,13 @@ MiniRTC (export shim) ──AU channel──▶ lume-decode-worker (1 per tile, 
 | Path | What |
 | :--- | :--- |
 | `include/lume_frame_ingress.h`, `src/frame_pool.c` | Contract 1 ABI + bounded per-tile pool (portable) |
+| `include/lume_tile_qos.h`, `src/tile_qos.c` | Per-tile QoS controller: Contract 3 visibility → pool pause/resume, IDR gate and retries, resume latency (portable) |
+| `include/lume_decode_ingress.h`, `src/decode_ingress.c`, `src/backend_mediacodec.c` | Android: AUs in, `AHARDWAREBUFFER` frames into the pool; AMediaCodec + AImageReader backend (NDK, API 28+) |
 | `include/lume_rtc_wire.h`, `src/wire.c` | Local IPC protocol v1 between RTC, worker and renderer (Linux) |
 | `include/lume_ingress_bridge.h`, `src/ingress_bridge.c` | Renderer side: worker frames → pool; `release_cb` → worker |
-| `src/decode_worker.c`, `src/backend_*.c` | `lume-decode-worker`: IDR gate, IDR requests, `rkmpp` backend (`null` is for tests only) |
+| `src/decode_worker.c`, `src/backend_rkmpp.c`, `src/backend_null.c` | Linux `lume-decode-worker`: `rkmpp` backend (`null` is for tests only) |
 | `src/annexb.c` | H.264/H.265 access-unit splitter and IRAP detection |
-| `tests/` | Unit tests (pool, Annex-B, IPC edge cases in `test_ipc.c`) and `lume-rtc-selftest` (offline end-to-end harness and benchmark) |
+| `tests/` | Unit tests (pool, Annex-B, QoS, IPC edge cases), the Android path on a fake NDK (`test_mediacodec_ingress.c`, `fake_ndk/`) and `lume-rtc-selftest` (offline end-to-end harness and benchmark, Linux) |
 | `tools/gen-test-streams.sh`, `tools/box-bench.sh` | Synthetic test bitstreams; on-box acceptance run |
 
 ## Build & test
@@ -35,9 +47,17 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-On macOS this builds and tests the portable parts (pool, Annex-B). On Linux it also builds the worker, the bridge, the IPC unit tests and the self-test. The self-test runs four tiles through real worker processes with the null backend. Its checks are listed in [BENCHMARKS.md](BENCHMARKS.md).
+On macOS this builds and tests the portable parts (pool, Annex-B, QoS) and the Android path against the fake NDK. On Linux it also builds the worker, the bridge, the IPC unit tests and the self-test. The self-test runs four tiles through real worker processes with the null backend. Its checks are listed in [BENCHMARKS.md](BENCHMARKS.md).
 
-On the box, the RKMPP backend is enabled automatically when `rockchip/rk_mpi.h` and `librockchip_mpp.so` are present. Pass `-DLUME_RTC_WITH_RKMPP=ON` to make a missing MPP a configure error. Only the shared library is ever linked.
+For the Android box, cross-compile with the NDK (API 28+). This builds `liblume_decode_ingress.a`, which links only `libmediandk` and `libnativewindow`:
+
+```sh
+cmake -S . -B build-android -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
+      -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-android
+```
+
+On Linux boards, the RKMPP backend is enabled automatically when `rockchip/rk_mpi.h` and `librockchip_mpp.so` are present. Pass `-DLUME_RTC_WITH_RKMPP=ON` to make a missing MPP a configure error. Only the shared library is ever linked.
 
 ## On-box acceptance run (Linux RKMPP boards)
 

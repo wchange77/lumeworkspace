@@ -90,7 +90,7 @@ typedef enum LumeCtrlCmd {
 typedef struct LumeWireCtrl {
     LumeWireHdr h;
     uint32_t cmd; /* LumeCtrlCmd */
-    uint32_t reserved;
+    uint32_t arg; /* RESUME: 2 = focus, 1 or 0 = peripheral (Contract 3 visibility); else 0 */
 } LumeWireCtrl;
 
 typedef enum LumeIdrReason {

@@ -141,6 +141,42 @@ pub trait PoseProvider {
     fn nominal_rate_hz(&self) -> u32;
 }
 
+impl<P: PoseProvider + ?Sized> PoseProvider for &mut P {
+    fn latest_pose(&mut self) -> Result<LumePoseSample, PoseError> {
+        (**self).latest_pose()
+    }
+
+    fn predicted_pose(&mut self, target_ns: u64) -> Result<LumePoseSample, PoseError> {
+        (**self).predicted_pose(target_ns)
+    }
+
+    fn recenter(&mut self) -> Result<(), PoseError> {
+        (**self).recenter()
+    }
+
+    fn nominal_rate_hz(&self) -> u32 {
+        (**self).nominal_rate_hz()
+    }
+}
+
+impl<P: PoseProvider + ?Sized> PoseProvider for Box<P> {
+    fn latest_pose(&mut self) -> Result<LumePoseSample, PoseError> {
+        (**self).latest_pose()
+    }
+
+    fn predicted_pose(&mut self, target_ns: u64) -> Result<LumePoseSample, PoseError> {
+        (**self).predicted_pose(target_ns)
+    }
+
+    fn recenter(&mut self) -> Result<(), PoseError> {
+        (**self).recenter()
+    }
+
+    fn nominal_rate_hz(&self) -> u32 {
+        (**self).nominal_rate_hz()
+    }
+}
+
 /// Minimal 3D vector for spatial pose and angular velocity math.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vec3 {

@@ -120,6 +120,18 @@ func NewManager(store *TrustStore, opts ...ManagerOption) (*Manager, error) {
 // Open starts a fresh bounded pairing window and issues a cryptographically random
 // 6-digit one-time pairing code.
 func (m *Manager) Open() (Window, error) {
+	return m.open(m.windowDuration)
+}
+
+// OpenFor gives the operator a shorter window without changing the default.
+func (m *Manager) OpenFor(ttl time.Duration) (Window, error) {
+	if ttl <= 0 || ttl > DefaultWindowDuration {
+		return Window{}, fmt.Errorf("pairing ttl must be greater than zero and at most %s", DefaultWindowDuration)
+	}
+	return m.open(ttl)
+}
+
+func (m *Manager) open(ttl time.Duration) (Window, error) {
 	code, err := generateSixDigitCode()
 	if err != nil {
 		return Window{}, fmt.Errorf("pairing: generate code: %w", err)
@@ -133,7 +145,7 @@ func (m *Manager) Open() (Window, error) {
 	m.lockedOut = false
 	m.code = code
 	m.openedAt = now
-	m.expiresAt = now.Add(m.windowDuration)
+	m.expiresAt = now.Add(ttl)
 	m.failedAttempts = 0
 
 	return Window{

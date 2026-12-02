@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package bus
+
+import (
+	"net"
+	"sort"
+)
+
+// TileStatus and HIDStatus are owner diagnostics, not TileControlBus messages.
+type TileStatus struct {
+	TileID      uint32       `json:"tile_id"`
+	Kind        TileKind     `json:"kind"`
+	Width       int          `json:"width"`
+	Height      int          `json:"height"`
+	Online      bool         `json:"online"`
+	Focused     bool         `json:"focused"`
+	QoS         Visibility   `json:"qos"`
+	NetworkPath *NetworkPath `json:"network_path,omitempty"`
+}
+
+type NetworkPath struct {
+	LocalAddress string `json:"local_address"`
+	PeerAddress  string `json:"peer_address"`
+	Interface    string `json:"interface,omitempty"`
+}
+
+type HIDStatus struct {
+	TileID    uint32 `json:"tile_id"`
+	DeviceID  string `json:"device_id"`
+	Connected bool   `json:"connected"`
+}
+
+// OperatorStatus describes the registered slots and actual attached links.
+func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	states := s.Tiles()
+	tiles := make([]TileStatus, 0, len(states))
+	for _, ts := range states {
+		u := ts.Tile
+		tile := TileStatus{
+			TileID: u.TileID, Kind: u.Kind, Width: u.Width, Height: u.Height, Online: u.Online,
+			Focused: u.Online && s.focusedTileID == u.TileID, QoS: ts.Visibility,
+		}
+		if link := s.sources[u.TileID]; link != nil {
+			if local, ok := link.conn.LocalAddr().(*net.TCPAddr); ok {
+				tile.NetworkPath = &NetworkPath{LocalAddress: local.String(), PeerAddress: link.conn.RemoteAddr().String()}
+			}
+		}
+		tiles = append(tiles, tile)
+	}
+	hid := make([]HIDStatus, 0, len(s.physical))
+	for tileID, binding := range s.physical {
+		link, ok := binding.sink.(interface{ Connected() bool })
+		hid = append(hid, HIDStatus{TileID: tileID, DeviceID: binding.owner, Connected: ok && link.Connected()})
+	}
+	sort.Slice(hid, func(i, j int) bool { return hid[i].TileID < hid[j].TileID })
+	return tiles, hid
+}

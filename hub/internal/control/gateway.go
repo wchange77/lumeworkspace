@@ -6,6 +6,7 @@ package control
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -179,7 +180,11 @@ func (g *Gateway) Revoke(id string) error {
 	g.mu.Lock()
 	for conn, owner := range g.live {
 		if owner == id {
-			conn.Close()
+			// Revocation must not wait on a peer reading a TLS close-notify.
+			if secured, ok := conn.(*tls.Conn); ok {
+				conn = secured.NetConn()
+			}
+			_ = conn.Close()
 		}
 	}
 	g.mu.Unlock()

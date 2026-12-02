@@ -41,7 +41,7 @@ func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		bridge.Run(ctx, func() { dropped <- struct{}{} })
+		bridge.Run(ctx, nil, func() { dropped <- struct{}{} })
 	}()
 	defer func() { cancel(); <-done }()
 	accept := func() *net.TCPConn {

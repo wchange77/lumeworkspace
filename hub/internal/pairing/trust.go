@@ -5,6 +5,7 @@
 package pairing
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,18 +13,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 )
 
 const (
 	trustStoreVersion = 1
 	maxDeviceIDLen    = 128
 	maxLabelLen       = 128
+	maxRegistryBytes  = 16 << 20
+	maxRegistryRows   = 32768
+	// Even a page of maximally JSON-escaped labels, aliases and IDs stays below
+	// the existing 64 KiB owner reply bound.
+	DevicePageSize = 20
 )
 
 var (
@@ -58,6 +70,8 @@ type Device struct {
 	AddedAt   time.Time         `json:"added_at"`
 	Revoked   bool              `json:"revoked,omitempty"`
 	RevokedAt *time.Time        `json:"revoked_at,omitempty"`
+	Alias     string            `json:"alias,omitempty"`
+	Slot      uint32            `json:"slot,omitempty"`
 }
 
 func (d Device) clone() Device {
@@ -92,10 +106,40 @@ func WithTrustClock(clock Clock) TrustStoreOption {
 // TrustStore persists long-term Ed25519 public keys for paired devices.
 // When backed by a file path, updates are written atomically with 0600 permissions.
 type TrustStore struct {
-	mu      sync.RWMutex
-	path    string
-	now     Clock
-	devices map[string]Device
+	mu   sync.Mutex // durable writes; authorization reads never wait on disk I/O
+	path string
+	now  Clock
+	view atomic.Pointer[trustView]
+}
+
+type trustView struct {
+	generation string
+	devices    map[string]Device
+	ids        []string
+	slots      map[uint32]string
+}
+
+var viewSequence atomic.Uint64
+
+func newTrustView(devices map[string]Device) (*trustView, error) {
+	if len(devices) > maxRegistryRows {
+		return nil, errors.New("pairing: trust registry capacity exceeded")
+	}
+	v := &trustView{
+		generation: strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.FormatUint(viewSequence.Add(1), 36),
+		devices:    devices, ids: make([]string, 0, len(devices)), slots: make(map[uint32]string),
+	}
+	for id, dev := range devices {
+		v.ids = append(v.ids, id)
+		if dev.Slot != 0 && !dev.Revoked {
+			if v.slots[dev.Slot] != "" {
+				return nil, fmt.Errorf("pairing: tile slot %d is already reserved", dev.Slot)
+			}
+			v.slots[dev.Slot] = id
+		}
+	}
+	sort.Strings(v.ids)
+	return v, nil
 }
 
 // GenerateKeypair creates a fresh Ed25519 identity keypair.
@@ -105,10 +149,9 @@ func GenerateKeypair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
 
 // NewMemoryTrustStore creates an in-memory TrustStore without disk persistence.
 func NewMemoryTrustStore(opts ...TrustStoreOption) *TrustStore {
-	s := &TrustStore{
-		now:     time.Now,
-		devices: make(map[string]Device),
-	}
+	s := &TrustStore{now: time.Now}
+	v, _ := newTrustView(make(map[string]Device))
+	s.view.Store(v)
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -123,8 +166,16 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 	}
 	s := NewMemoryTrustStore(opts...)
 	s.path = path
-	if err := s.loadLocked(); err != nil {
-		return nil, err
+	records, err := readRegistry(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return nil, err
+		}
+		view, err := newTrustView(records)
+		if err != nil {
+			return nil, err
+		}
+		s.view.Store(view)
 	}
 	return s, nil
 }
@@ -144,7 +195,8 @@ func (s *TrustStore) Add(dev Device) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, exists := s.devices[dev.ID]; exists {
+	current := s.view.Load().devices
+	if _, exists := current[dev.ID]; exists {
 		return ErrDeviceExists
 	}
 
@@ -157,20 +209,14 @@ func (s *TrustStore) Add(dev Device) error {
 	record.Revoked = false
 	record.RevokedAt = nil
 
-	s.devices[record.ID] = record
-	if err := s.persistLocked(); err != nil {
-		delete(s.devices, record.ID)
-		return err
-	}
-	return nil
+	next := maps.Clone(current)
+	next[record.ID] = record
+	return s.commit(next)
 }
 
 // Get returns a copy of a device record by ID.
 func (s *TrustStore) Get(deviceID string) (Device, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	dev, ok := s.devices[deviceID]
+	dev, ok := s.view.Load().devices[deviceID]
 	if !ok {
 		return Device{}, false
 	}
@@ -179,18 +225,12 @@ func (s *TrustStore) Get(deviceID string) (Device, bool) {
 
 // List returns all registered devices (active and revoked), sorted deterministically by ID.
 func (s *TrustStore) List() []Device {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	return s.snapshotSortedLocked(true)
+	return s.view.Load().list(true)
 }
 
 // ListActive returns only non-revoked trusted devices, sorted deterministically by ID.
 func (s *TrustStore) ListActive() []Device {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	return s.snapshotSortedLocked(false)
+	return s.view.Load().list(false)
 }
 
 // Revoke immediately revokes trust for deviceID and persists the change atomically.
@@ -198,7 +238,8 @@ func (s *TrustStore) Revoke(deviceID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	dev, ok := s.devices[deviceID]
+	current := s.view.Load().devices
+	dev, ok := current[deviceID]
 	if !ok {
 		return ErrDeviceNotFound
 	}
@@ -206,17 +247,12 @@ func (s *TrustStore) Revoke(deviceID string) error {
 		return nil
 	}
 
-	prev := dev.clone()
 	now := s.now().UTC()
 	dev.Revoked = true
 	dev.RevokedAt = &now
-	s.devices[deviceID] = dev
-
-	if err := s.persistLocked(); err != nil {
-		s.devices[deviceID] = prev
-		return err
-	}
-	return nil
+	next := maps.Clone(current)
+	next[deviceID] = dev
+	return s.commit(next)
 }
 
 // IsAuthorized reports whether deviceID is registered and not revoked.
@@ -230,9 +266,7 @@ func (s *TrustStore) Authorize(deviceID string) error {
 		return ErrUnauthorized
 	}
 
-	s.mu.RLock()
-	dev, ok := s.devices[deviceID]
-	s.mu.RUnlock()
+	dev, ok := s.view.Load().devices[deviceID]
 
 	if !ok || dev.Revoked || !isValidPublicKey(dev.PublicKey) {
 		return ErrUnauthorized
@@ -247,85 +281,105 @@ func (s *TrustStore) VerifySignature(deviceID string, message, signature []byte)
 		return ErrUnauthorized
 	}
 
-	s.mu.RLock()
-	dev, ok := s.devices[deviceID]
-	var pub ed25519.PublicKey
-	if ok && !dev.Revoked {
-		pub = append(ed25519.PublicKey(nil), dev.PublicKey...)
-	}
-	s.mu.RUnlock()
-
-	if !ok || dev.Revoked || !isValidPublicKey(pub) {
+	dev, ok := s.view.Load().devices[deviceID]
+	if !ok || dev.Revoked || !isValidPublicKey(dev.PublicKey) {
 		return ErrUnauthorized
 	}
-	if len(signature) != ed25519.SignatureSize || !ed25519.Verify(pub, message, signature) {
+	if len(signature) != ed25519.SignatureSize || !ed25519.Verify(dev.PublicKey, message, signature) {
 		return ErrInvalidSignature
 	}
 	return nil
 }
 
-func (s *TrustStore) snapshotSortedLocked(includeRevoked bool) []Device {
-	out := make([]Device, 0, len(s.devices))
-	for _, dev := range s.devices {
+func (v *trustView) list(includeRevoked bool) []Device {
+	out := make([]Device, 0, len(v.ids))
+	for _, id := range v.ids {
+		dev := v.devices[id]
 		if !includeRevoked && dev.Revoked {
 			continue
 		}
 		out = append(out, dev.clone())
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
-	})
 	return out
 }
 
-func (s *TrustStore) loadLocked() error {
-	data, err := os.ReadFile(s.path)
+func readRegistry(path string) (map[string]Device, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("pairing: read trust store: %w", err)
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxRegistryBytes {
+		return nil, errors.New("pairing: trust registry must be a regular, bounded file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return nil, errors.New("pairing: trust registry changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRegistryBytes+1))
+	if err != nil || len(data) > maxRegistryBytes {
+		return nil, errors.New("pairing: could not read a bounded trust registry")
 	}
 
 	var payload trustStoreFile
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return fmt.Errorf("pairing: decode trust store: %w", err)
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("pairing: invalid trust registry JSON")
 	}
 	if payload.Version != trustStoreVersion {
-		return fmt.Errorf("pairing: unsupported trust store version %d", payload.Version)
+		return nil, fmt.Errorf("pairing: unsupported trust store version %d", payload.Version)
+	}
+	if len(payload.Devices) > maxRegistryRows {
+		return nil, errors.New("pairing: trust registry capacity exceeded")
 	}
 
 	loaded := make(map[string]Device, len(payload.Devices))
 	for _, dev := range payload.Devices {
 		if err := validateDevice(dev); err != nil {
-			return fmt.Errorf("pairing: corrupt trust store entry %q: %w", dev.ID, err)
+			return nil, fmt.Errorf("pairing: corrupt trust registry entry: %w", err)
 		}
 		if _, dup := loaded[dev.ID]; dup {
-			return fmt.Errorf("pairing: duplicate trust store entry %q", dev.ID)
+			return nil, errors.New("pairing: duplicate trust registry entry")
 		}
 		loaded[dev.ID] = dev.clone()
 	}
-	s.devices = loaded
+	return loaded, nil
+}
+
+func (s *TrustStore) commit(devices map[string]Device) error {
+	view, err := newTrustView(devices)
+	if err != nil {
+		return err
+	}
+	if s.path != "" {
+		if err := persistRegistry(s.path, view, false); err != nil {
+			return err
+		}
+	}
+	s.view.Store(view)
 	return nil
 }
 
-func (s *TrustStore) persistLocked() error {
-	if s.path == "" {
-		return nil
+func persistRegistry(path string, v *trustView, backup bool) error {
+	if path == "" {
+		return errors.New("pairing: a trust registry path is required")
+	}
+	dir := filepath.Dir(path)
+	if !backup {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("pairing: create trust store dir: %w", err)
+		}
 	}
 
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("pairing: create trust store dir: %w", err)
-	}
-
-	payload := trustStoreFile{
-		Version: trustStoreVersion,
-		Devices: s.snapshotSortedLocked(true),
-	}
+	payload := trustStoreFile{Version: trustStoreVersion, Devices: v.list(true)}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return fmt.Errorf("pairing: encode trust store: %w", err)
+	if err != nil || len(encoded) >= maxRegistryBytes {
+		return errors.New("pairing: trust registry exceeds its disk size limit")
 	}
 	encoded = append(encoded, '\n')
 
@@ -336,27 +390,31 @@ func (s *TrustStore) persistLocked() error {
 	tmpPath := tmp.Name()
 	cleanup := true
 	defer func() {
+		_ = tmp.Close()
 		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("pairing: chmod temp trust store: %w", err)
+	if err := localperm.RestrictCreated(tmpPath, false); err != nil {
+		return fmt.Errorf("pairing: protect temp trust store: %w", err)
 	}
 	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
 		return fmt.Errorf("pairing: write temp trust store: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return fmt.Errorf("pairing: sync temp trust store: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("pairing: close temp trust store: %w", err)
 	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
+	if backup {
+		// Publish atomically without overwriting an existing file or symlink.
+		if err := os.Link(tmpPath, path); err != nil {
+			return fmt.Errorf("pairing: create trust backup: %w", err)
+		}
+		return nil
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("pairing: atomic rename trust store: %w", err)
 	}
 	cleanup = false
@@ -369,6 +427,9 @@ func validateDevice(dev Device) error {
 	}
 	if strings.TrimSpace(dev.Label) == "" || len(dev.Label) > maxLabelLen {
 		return fmt.Errorf("%w: label must be 1..%d bytes", ErrInvalidDevice, maxLabelLen)
+	}
+	if len(dev.Alias) > maxLabelLen || strings.TrimSpace(dev.Alias) != dev.Alias {
+		return fmt.Errorf("%w: alias must be at most %d bytes with no surrounding whitespace", ErrInvalidDevice, maxLabelLen)
 	}
 	if !isValidPublicKey(dev.PublicKey) {
 		return fmt.Errorf("%w: public key must be a non-zero %d-byte Ed25519 key", ErrInvalidDevice, ed25519.PublicKeySize)
@@ -399,7 +460,7 @@ func (s *TrustStore) LocalAuthorizer() Authorizer { return localTrust{s} }
 type localTrust struct{ store *TrustStore }
 
 func (l localTrust) Authorize(id string) error {
-	if dev, ok := l.store.Get(id); !ok || dev.Kind != "" || dev.Revoked {
+	if dev, ok := l.store.view.Load().devices[id]; !ok || dev.Kind != "" || dev.Revoked {
 		return ErrUnauthorized
 	}
 	return nil

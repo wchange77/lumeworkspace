@@ -91,7 +91,15 @@ func TestRejectedPhysicalInputDoesNotReleaseHeldKeys(t *testing.T) {
 
 func focusedIOS(t *testing.T, hooks Hooks) *Server {
 	t.Helper()
-	s, err := NewServer(pairing.NewMemoryTrustStore(), hooks)
+	store := pairing.NewMemoryTrustStore()
+	pub, _, err := pairing.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(pairing.Device{ID: "scene", Label: "Scene", PublicKey: pub}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(store, hooks)
 	if err != nil {
 		t.Fatal(err)
 	}

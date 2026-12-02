@@ -5,13 +5,37 @@ package esphid
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const tcsetsf = 0x5404 // Linux TCSETSF applies termios and discards queued input.
+
+// CheckSerial verifies the local TTY without opening or changing it.
+func CheckSerial(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("serial requires an absolute TTY device path")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return errors.New("not a character device")
+	}
+	dev := uint64(info.Sys().(*syscall.Stat_t).Rdev)
+	parent := fmt.Sprintf("/sys/dev/char/%d:%d/subsystem", unix.Major(dev), unix.Minor(dev))
+	link, err := os.Readlink(parent)
+	if err != nil || filepath.Base(link) != "tty" {
+		return errors.New("could not verify a kernel TTY device")
+	}
+	return unix.Faccessat(unix.AT_FDCWD, path, unix.R_OK|unix.W_OK, unix.AT_EACCESS)
+}
 
 // Serial opens a raw Linux TTY (115200 baud, 8N1; no flow control).
 func Serial(path string) (Dialer, error) {

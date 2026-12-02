@@ -28,6 +28,7 @@ type Gateway struct {
 	hub      *pairing.Identity
 	bus      *bus.Server
 	signaler http.Handler
+	events   *Events
 
 	mu     sync.Mutex
 	live   map[net.Conn]string
@@ -35,8 +36,8 @@ type Gateway struct {
 	wg     sync.WaitGroup
 }
 
-func NewGateway(store *pairing.TrustStore, pairs *pairing.Manager, hub *pairing.Identity, b *bus.Server, signaler http.Handler) *Gateway {
-	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, live: make(map[net.Conn]string)}
+func NewGateway(store *pairing.TrustStore, pairs *pairing.Manager, hub *pairing.Identity, b *bus.Server, signaler http.Handler, events *Events) *Gateway {
+	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, events: events, live: make(map[net.Conn]string)}
 }
 
 type connKey struct{}
@@ -110,6 +111,7 @@ func (g *Gateway) enroll(w http.ResponseWriter, r *http.Request, pub ed25519.Pub
 		http.Error(w, "pairing denied", http.StatusForbidden)
 		return
 	}
+	g.events.Publish(Event{Type: "trust.enrolled", DeviceID: dev.ID, Source: bus.TileKind(dev.Kind)})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusCreated)
@@ -152,7 +154,12 @@ func (g *Gateway) serveSource(w http.ResponseWriter, dev pairing.Device) {
 	if err := rw.Flush(); err != nil {
 		return
 	}
-	g.bus.ServeSource(conn, rw, dev.ID, dev.Kind, func() bool { return g.store.IsAuthorized(dev.ID) })
+	g.bus.ServeSource(conn, rw, dev.ID, dev.Kind, func() bool {
+		g.mu.Lock()
+		running := !g.closed
+		g.mu.Unlock()
+		return running && g.store.IsAuthorized(dev.ID)
+	})
 }
 
 func (g *Gateway) track(conn net.Conn, id string) bool {
@@ -177,22 +184,34 @@ func (g *Gateway) Revoke(id string) error {
 	if err := g.store.Revoke(id); err != nil {
 		return err
 	}
+	g.disconnectDevice(id)
+	return nil
+}
+
+func (g *Gateway) disconnectDevice(id string) {
 	if dev, ok := g.store.Get(id); ok && dev.Kind == "android" {
 		g.bus.CloseMobileTouch(id)
 	}
+	g.closeLive(id)
+	g.bus.DropDevice(id)
+}
+
+func (g *Gateway) closeLive(id string) {
 	g.mu.Lock()
+	var conns []net.Conn
 	for conn, owner := range g.live {
-		if owner == id {
-			// Revocation must not wait on a peer reading a TLS close-notify.
-			if secured, ok := conn.(*tls.Conn); ok {
-				conn = secured.NetConn()
-			}
-			_ = conn.Close()
+		if id == "" || owner == id {
+			conns = append(conns, conn)
 		}
 	}
 	g.mu.Unlock()
-	g.bus.DropDevice(id)
-	return nil
+	for _, conn := range conns {
+		// Shutdown and revocation must not wait on a peer's TLS close-notify.
+		if secured, ok := conn.(*tls.Conn); ok {
+			conn = secured.NetConn()
+		}
+		_ = conn.Close()
+	}
 }
 
 // Close also closes hijacked connections, which http.Server.Close does not own.
@@ -201,11 +220,7 @@ func (g *Gateway) Close() {
 	g.closed = true
 	g.mu.Unlock()
 	g.bus.CloseMobileTouch("")
-	g.mu.Lock()
-	for conn := range g.live {
-		conn.Close()
-	}
-	g.mu.Unlock()
+	g.closeLive("")
 	g.wg.Wait()
 }
 

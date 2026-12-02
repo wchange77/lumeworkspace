@@ -19,7 +19,7 @@ func encodeTouch(e mobile.Event) (touchMessage, error) {
 	return touchMessage{Envelope{ProtocolVersion, mobile.TypeTouch}, data}, err
 }
 
-// Mobile helpers below run under dispatchMu; no gesture state survives a link.
+// Mobile exchanges run under the owning tile lock; no gesture survives a link.
 func (l *sourceLink) sendTouch(e mobile.Event) error {
 	if e.Action == mobile.TouchNone {
 		return nil
@@ -59,25 +59,30 @@ func (s *Server) dispatchTouch(link *sourceLink, msg InputEvent) Ack {
 	return okAck()
 }
 
-func (s *Server) pingMobile(id uint32, link *sourceLink) bool {
-	// shortcut: serialize opted-in mobile pings with input to apply geometry
-	// atomically; move to per-link ordering if many mobile tiles are deployed.
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	if s.sources[id] != link {
+func (s *Server) pingSource(id uint32, link *sourceLink) bool {
+	unlock := s.lockTile(id)
+	defer unlock()
+	if s.source(id) != link {
 		return false
 	}
 	ack, err := link.exchange(Envelope{ProtocolVersion, TypeSourcePing})
-	if err != nil || (ack.Size != nil && !ack.Size.valid()) || (ack.Viewport != nil && ack.Viewport.Validate() != nil) {
+	if err != nil || (link.viewport != nil &&
+		((ack.Size != nil && !ack.Size.valid()) || (ack.Viewport != nil && ack.Viewport.Validate() != nil))) {
 		s.detach(id, link)
 		return false
+	}
+	state, _ := s.Tile(id)
+	resized := ack.Size != nil && ack.Size.valid() && *ack.Size != (tileSize{state.Tile.Width, state.Tile.Height})
+	if link.viewport == nil {
+		if resized {
+			s.updateGeometry(id, link, nil, ack.Size)
+		}
+		return true
 	}
 	viewport := *link.viewport
 	if ack.Viewport != nil {
 		viewport = *ack.Viewport
 	}
-	tile := s.tiles[id].Tile
-	resized := ack.Size != nil && (*ack.Size != tileSize{tile.Width, tile.Height})
 	if !resized && viewport == *link.viewport {
 		return true
 	}
@@ -88,14 +93,11 @@ func (s *Server) pingMobile(id uint32, link *sourceLink) bool {
 			s.detach(id, link)
 			return false
 		}
-		if s.focusedTileID == id {
-			s.clearHeldInput()
-		}
+		s.clearTileInput(id)
+	} else {
+		s.releaseHeldPhysical(id)
 	}
-	*link.viewport = viewport
-	if resized {
-		s.setTileSize(id, *ack.Size)
-	}
+	s.updateGeometry(id, link, &viewport, ack.Size)
 	return true
 }
 
@@ -106,6 +108,7 @@ func (l *sourceLink) close() {
 			// A down or up may have been applied without a surviving ack.
 			e = mobile.Event{Action: mobile.TouchCancel, X: pending.X, Y: pending.Y}
 		}
+		l.touchPending = mobile.Event{}
 		l.touch.Clear()
 		if e.Action != mobile.TouchNone {
 			// No ack is expected during teardown. The peer also cancels on EOF.
@@ -125,11 +128,13 @@ func (l *sourceLink) close() {
 // CloseMobileTouch stops negotiated touch sessions before their TLS links close.
 // An empty device ID is used for daemon shutdown.
 func (s *Server) CloseMobileTouch(deviceID string) {
-	s.dispatchMu.Lock()
-	defer s.dispatchMu.Unlock()
-	for id, link := range s.sources {
-		if link.touch != nil && (deviceID == "" || s.tiles[id].owner == deviceID) {
-			s.detach(id, link)
+	for _, id := range s.ownedTiles(deviceID, true) {
+		unlock := s.lockTile(id)
+		if tile, ok := s.Tile(id); ok && (deviceID == "" || tile.owner == deviceID) {
+			if link := s.source(id); link != nil && link.touch != nil {
+				s.detach(id, link)
+			}
 		}
+		unlock()
 	}
 }

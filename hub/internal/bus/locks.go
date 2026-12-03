@@ -15,6 +15,7 @@ type tileLock struct {
 // A tile lock owns transport exchanges and gesture/HID transitions. stateMu
 // protects metadata only: never wait for a tile or perform I/O under it.
 // A focus handoff takes focusMu first, and holds at most one tile lock at a time.
+// Include waiters in users so a tile never acquires two locks during detach/reattach.
 func (s *Server) lockTile(id uint32) func() {
 	s.stateMu.Lock()
 	l := s.tileLocks[id]

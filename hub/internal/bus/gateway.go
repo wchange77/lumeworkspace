@@ -351,6 +351,22 @@ type SizeReporter interface {
 	TileSize() (width, height int)
 }
 
+// mobileAdapter opts a remote phone into viewport reporting and, for Android,
+// software touch. Geometry is one snapshot so size and rotation change together.
+type mobileAdapter interface {
+	MobileGeometry() (width, height int, viewport mobile.Viewport)
+	Touch(context.Context, mobile.Event) error
+}
+
+func phoneGeometry(a mobileAdapter) (tileSize, mobile.Viewport, error) {
+	width, height, viewport := a.MobileGeometry()
+	size := tileSize{width, height}
+	if !size.valid() || viewport.Validate() != nil {
+		return tileSize{}, mobile.Viewport{}, errors.New("bus: invalid phone geometry")
+	}
+	return size, viewport, nil
+}
+
 func currentSize(adapter Adapter) tileSize {
 	if reporter, ok := adapter.(SizeReporter); ok {
 		width, height := reporter.TileSize()
@@ -384,8 +400,22 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 		return false, err
 	}
 	tile.Type = TypeSourceAttach
+	attach := sourceAttach{TileUpsert: tile}
+	phone, _ := adapter.(mobileAdapter)
+	var viewport mobile.Viewport
+	if phone != nil {
+		if tile.Kind != TileKindAndroid && tile.Kind != TileKindIOS {
+			return false, errors.New("bus: viewport requires a phone source")
+		}
+		size, view, err := phoneGeometry(phone)
+		if err != nil {
+			return false, err
+		}
+		tile.Width, tile.Height, viewport = size.Width, size.Height, view
+		attach.TileUpsert, attach.Viewport = tile, &view
+	}
 	_ = conn.SetDeadline(time.Now().Add(sourceIdle))
-	if err := writeMessage(wr, tile); err != nil {
+	if err := writeMessage(wr, attach); err != nil {
 		return false, err
 	}
 	var ack Ack
@@ -409,7 +439,7 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 			return active, errors.New("bus: invalid source frame")
 		}
 		cmdCtx, cancel := context.WithTimeout(ctx, commandTimeout)
-		err := applyAdapterCommand(cmdCtx, adapter, tile.TileID, env.Type, msg, &paused)
+		err := applyAdapterCommand(cmdCtx, adapter, tile, env.Type, msg, &paused)
 		cancel()
 		_ = conn.SetWriteDeadline(time.Now().Add(commandTimeout))
 		if err != nil {
@@ -418,7 +448,21 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 		}
 		reply := sourceAck{Ack: okAck()}
 		if env.Type == TypeSourcePing {
-			if size := currentSize(adapter); size.valid() && (size.Width != tile.Width || size.Height != tile.Height) {
+			var size tileSize
+			if phone != nil {
+				nextSize, view, err := phoneGeometry(phone)
+				if err != nil {
+					_ = writeAck(wr, errAck(ErrCodeInvalidPayload, "invalid phone geometry"))
+					return active, err
+				}
+				size = nextSize
+				if view != viewport {
+					reply.Viewport, viewport = &view, view
+				}
+			} else {
+				size = currentSize(adapter)
+			}
+			if size.valid() && (size.Width != tile.Width || size.Height != tile.Height) {
 				reply.Size = &size
 				tile.Width, tile.Height = size.Width, size.Height
 			}
@@ -430,11 +474,11 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 	}
 }
 
-func applyAdapterCommand(ctx context.Context, a Adapter, id uint32, typ string, raw []byte, paused *bool) error {
+func applyAdapterCommand(ctx context.Context, a Adapter, tile TileUpsert, typ string, raw []byte, paused *bool) error {
 	switch typ {
 	case TypeTileQoS:
 		var q TileQoS
-		if decodeStrict(raw, &q) == nil && q.Validate() == nil && q.TileID == id {
+		if decodeStrict(raw, &q) == nil && q.Validate() == nil && q.TileID == tile.TileID {
 			hidden := q.Visibility == VisibilityHidden
 			if hidden {
 				q.TargetFPS, q.MaxWidth, q.MaxBitrateKbps = 0, 0, 0
@@ -445,8 +489,16 @@ func applyAdapterCommand(ctx context.Context, a Adapter, id uint32, typ string, 
 		}
 	case TypeInputEvent:
 		var ev InputEvent
-		if decodeStrict(raw, &ev) == nil && ev.Validate() == nil && ev.TileID == id && !*paused {
+		if decodeStrict(raw, &ev) == nil && ev.Validate() == nil && ev.TileID == tile.TileID && !*paused {
 			return a.Input(ctx, ev)
+		}
+	case mobile.TypeTouch:
+		phone, ok := a.(mobileAdapter)
+		var frame touchMessage
+		if ok && tile.Kind == TileKindAndroid && !*paused && decodeStrict(raw, &frame) == nil {
+			if event, err := mobile.ParseEvent(frame.Data); err == nil && event.Action != mobile.TouchNone {
+				return phone.Touch(ctx, event)
+			}
 		}
 	case TypeSourcePing, TypeSourceReset:
 		if decodeStrict(raw, &Envelope{}) == nil {

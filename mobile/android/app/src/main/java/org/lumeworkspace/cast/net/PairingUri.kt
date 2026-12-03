@@ -6,12 +6,17 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 
 enum class MediaTransportKind(val wireName: String) {
+    HUB_TLS("hub_tls"),
     TCP("tcp"),
     UDP("udp");
 
+    val isProtectedHubTunnel: Boolean
+        get() = this == HUB_TLS
+
     companion object {
         fun parse(raw: String?): MediaTransportKind = when (raw?.lowercase()) {
-            null, "", "tcp" -> TCP
+            null, "", "hub_tls" -> HUB_TLS
+            "tcp" -> TCP
             "udp" -> UDP
             else -> throw IllegalArgumentException("Unsupported media transport: $raw")
         }
@@ -46,8 +51,8 @@ data class PairingTarget(
     val code: String,
     val label: String = DEFAULT_LABEL,
     val tileId: Long = DEFAULT_TILE_ID,
-    val mediaPort: Int = DEFAULT_MEDIA_PORT,
-    val mediaTransport: MediaTransportKind = MediaTransportKind.TCP,
+    val mediaPort: Int? = null,
+    val mediaTransport: MediaTransportKind = if (mediaPort != null) MediaTransportKind.TCP else MediaTransportKind.HUB_TLS,
 ) {
     val endpoints: List<HubEndpoint>
 
@@ -72,7 +77,15 @@ data class PairingTarget(
         require(isValidPairingCode(code)) { "Pairing code must be exactly 6 ASCII digits" }
         validateLabel(label)
         require(tileId in 1L..0xFFFF_FFFFL) { "Tile ID must be a nonzero uint32" }
-        require(mediaPort in 1..65535) { "Media port out of range: $mediaPort" }
+        if (mediaTransport.isProtectedHubTunnel) {
+            require(mediaPort == null) {
+                "Protected Hub TLS media uses the paired Hub port; omit manual mediaPort"
+            }
+        } else {
+            require(mediaPort != null && mediaPort in 1..65535) {
+                "Diagnostic LAU1 loopback port out of range: $mediaPort"
+            }
+        }
     }
 
     /** Encodes a Hub-compatible `lume://pair?addr=...&code=...&pin=...` URI. */
@@ -100,6 +113,7 @@ data class PairingTarget(
         const val DEFAULT_LABEL = "Android Cast"
         const val DEFAULT_TILE_ID = 1L
         const val DEFAULT_MEDIA_PORT = 5004
+        const val LOOPBACK_HOST = "127.0.0.1"
         const val MAX_LABEL_BYTES = 128
 
         fun fromManual(
@@ -109,8 +123,8 @@ data class PairingTarget(
             code: String,
             label: String = DEFAULT_LABEL,
             tileId: Long = DEFAULT_TILE_ID,
-            mediaPort: Int = DEFAULT_MEDIA_PORT,
-            mediaTransport: MediaTransportKind = MediaTransportKind.TCP,
+            mediaPort: Int? = null,
+            mediaTransport: MediaTransportKind = if (mediaPort != null) MediaTransportKind.TCP else MediaTransportKind.HUB_TLS,
         ): PairingTarget {
             val formatted = formatHostPort(host.trim(), port)
             return PairingTarget(
@@ -140,8 +154,8 @@ data class PairingTarget(
             rawUri: String,
             label: String = DEFAULT_LABEL,
             tileId: Long = DEFAULT_TILE_ID,
-            mediaPort: Int = DEFAULT_MEDIA_PORT,
-            mediaTransport: MediaTransportKind = MediaTransportKind.TCP,
+            mediaPort: Int? = null,
+            mediaTransport: MediaTransportKind = if (mediaPort != null) MediaTransportKind.TCP else MediaTransportKind.HUB_TLS,
         ): PairingTarget {
             require(rawUri.isNotEmpty() && rawUri.length <= MAX_URI_LENGTH) {
                 "Pairing URI must be 1..$MAX_URI_LENGTH characters"
@@ -348,6 +362,42 @@ data class PairingTarget(
         internal fun validateHost(host: String) {
             // Reuses parseAndValidateAddress with a dummy valid port for standalone host validation.
             formatHostPort(host, 8443)
+        }
+
+        /**
+         * Returns true strictly for loopback literals (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`,
+         * `localhost`) without performing any DNS lookups.
+         */
+        fun isLoopbackHost(rawHost: String): Boolean {
+            val host = if (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length > 2) {
+                rawHost.substring(1, rawHost.length - 1)
+            } else {
+                rawHost
+            }
+            if (host.equals("localhost", ignoreCase = true) || host.equals("localhost.", ignoreCase = true)) {
+                return true
+            }
+            val ipv4 = tryParseIpv4(host)
+            if (ipv4 != null) {
+                return (ipv4[0].toInt() and 0xFF) == 127
+            }
+            if (host.contains(':') && !host.contains('%')) {
+                val ipv6 = parseIpv6Strict(host) ?: return false
+                var allZero = true
+                for (i in 0 until 15) {
+                    if (ipv6[i] != 0.toByte()) {
+                        allZero = false
+                        break
+                    }
+                }
+                if (allZero && ipv6[15] == 1.toByte()) return true
+                var v4Mapped = true
+                for (i in 0 until 10) if (ipv6[i] != 0.toByte()) v4Mapped = false
+                if (v4Mapped && ipv6[10] == 0xFF.toByte() && ipv6[11] == 0xFF.toByte()) {
+                    return (ipv6[12].toInt() and 0xFF) == 127
+                }
+            }
+            return false
         }
 
         private fun validateDnsHostname(rawHost: String) {

@@ -31,14 +31,13 @@ import org.lumeworkspace.cast.net.AndroidKeyStoreEnvelope
 import org.lumeworkspace.cast.net.ClipboardGuard
 import org.lumeworkspace.cast.net.PairedHubRecord
 import org.lumeworkspace.cast.net.PairedHubStore
+import org.lumeworkspace.cast.net.PinnedTlsFactory
 import org.lumeworkspace.cast.net.TileControlCallbacks
 import org.lumeworkspace.cast.net.TileControlClient
 import org.lumeworkspace.cast.net.TileVisibility
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -74,7 +73,6 @@ class ScreenCastService : Service() {
     private val qosLock = Any()
     private val sessionGen = AtomicLong(0L)
     private val stopping = AtomicBoolean(false)
-    private val consecutiveMediaErrors = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val captureExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "lume-capture-worker").apply { isDaemon = true }
@@ -94,6 +92,9 @@ class ScreenCastService : Service() {
 
     @Volatile
     private var lau1Sender: Lau1TransportSender? = null
+
+    @Volatile
+    private var mediaController: MediaSessionController? = null
 
     @Volatile
     private var controlClient: TileControlClient? = null
@@ -228,7 +229,6 @@ class ScreenCastService : Service() {
             activeFps = HardwareVideoEncoder.DEFAULT_FPS
             activeBitrateKbps = HardwareVideoEncoder.DEFAULT_BITRATE_KBPS
             activeMaxWidth = 0
-            consecutiveMediaErrors.set(0)
         }
 
         val store = PairedHubStore(File(filesDir, "lume_cast"), AndroidKeyStoreEnvelope())
@@ -279,19 +279,27 @@ class ScreenCastService : Service() {
         val encWidth = initialSnap.encodedSize.width
         val encHeight = initialSnap.encodedSize.height
 
+        val mediaTls = if (hub.usesProtectedHubMedia) {
+            PinnedTlsFactory(identity, hub.hubPin)
+        } else {
+            null
+        }
+        val mediaModeTag = if (hub.usesProtectedHubMedia) "Hub TLS" else hub.mediaTransport.wireName
         val sender = Lau1TransportSender(
-            host = hub.mediaHost,
-            port = hub.mediaPort,
+            host = if (hub.usesProtectedHubMedia) hub.hubHost else hub.mediaHost,
+            port = if (hub.usesProtectedHubMedia) hub.hubPort else hub.mediaPort,
             transport = hub.mediaTransport,
             tileId = hub.tileId,
             onKeyRequest = { encoder?.requestImmediateIdr() },
+            tlsFactory = mediaTls,
         )
         lau1Sender = sender
 
+        var mediaCtrlRef: MediaSessionController? = null
         val hwEncoder = HardwareVideoEncoder(
             codec = codec,
             onEncodedAccessUnit = { auBytes, isKey, captureTsUs ->
-                handleEncodedAu(gen, sender, codec, auBytes, isKey, captureTsUs)
+                handleEncodedAu(gen, sender, mediaCtrlRef, codec, auBytes, isKey, captureTsUs)
             },
             onEncoderError = {
                 if (sessionGen.get() == gen) {
@@ -300,6 +308,54 @@ class ScreenCastService : Service() {
             },
         )
         encoder = hwEncoder
+
+        val mediaCtrl = MediaSessionController(
+            sender = sender,
+            onRequireKeyFrame = { hwEncoder.requireKeyFrame() },
+            onRequestImmediateIdr = { hwEncoder.requestImmediateIdr() },
+            onTunnelConnected = {
+                if (sessionGen.get() == gen && !stopping.get()) {
+                    val visibleQoS = synchronized(qosLock) {
+                        if (screenLocked || !capturedContentVisible) null else desiredVisibleQoS
+                    }
+                    if (visibleQoS != null) {
+                        latestStatus.updateAndGet { cur ->
+                            if (!cur.active) cur else cur.copy(
+                                statusText = "Streaming (${visibleQoS.visibility.wireName} · ${visibleQoS.targetFps}fps · ${visibleQoS.maxBitrateKbps}kbps · $mediaModeTag)",
+                                visibility = visibleQoS.visibility,
+                                ausSent = sender.ausSent(),
+                                idrCount = hwEncoder.emittedIdrCount(),
+                            )
+                        }.also { publishStatus(it) }
+                    }
+                }
+            },
+            onRetryScheduled = { attempt, httpStatus, _ ->
+                if (sessionGen.get() == gen && !stopping.get()) {
+                    val waitText = when (httpStatus) {
+                        404 -> "Waiting for Box media bind (HTTP 404 · retry #$attempt)"
+                        503 -> "Waiting for receiver (HTTP 503 · retry #$attempt)"
+                        else -> "Reconnecting $mediaModeTag media (retry #$attempt)"
+                    }
+                    latestStatus.updateAndGet { cur ->
+                        if (!cur.active) cur else cur.copy(statusText = waitText)
+                    }.also { publishStatus(it) }
+                }
+            },
+            onFatalError = { kind, reason ->
+                if (sessionGen.get() == gen && !stopping.get()) {
+                    val msg = when (kind) {
+                        MediaFailureKind.AUTH_DENIED -> "Hub denied media ($reason)"
+                        MediaFailureKind.TLS_UNTRUSTED -> "Untrusted Hub TLS media ($reason)"
+                        MediaFailureKind.PROTOCOL_ERROR -> "Media protocol error ($reason)"
+                        MediaFailureKind.RETRIES_EXHAUSTED -> "Media unavailable ($reason)"
+                    }
+                    requestStop(msg)
+                }
+            },
+        )
+        mediaCtrlRef = mediaCtrl
+        mediaController = mediaCtrl
 
         try {
             val surface = hwEncoder.start(encWidth, encHeight, activeFps, activeBitrateKbps)
@@ -330,6 +386,7 @@ class ScreenCastService : Service() {
             initialViewport = initialViewport,
             callbacks = object : TileControlCallbacks {
                 override fun onAttached(tileId: Long) {
+                    mediaCtrl.onControlAttached()
                     val snap = geometryCoordinator?.snapshot()
                     val policy = snap?.touchPolicy ?: currentTouchPolicy
                     publishStatus(
@@ -352,6 +409,7 @@ class ScreenCastService : Service() {
                         desiredVisibleQoS = null
                         currentVisibility = TileVisibility.HIDDEN
                     }
+                    mediaCtrl.onHiddenOrPaused()
                     hwEncoder.pauseVideoOutput()
                     latestStatus.updateAndGet { cur ->
                         cur.copy(
@@ -389,6 +447,7 @@ class ScreenCastService : Service() {
 
                     if (locked || !contentVisible) {
                         // Strict privacy & visibility gate: refuse to resume video while locked or hidden.
+                        mediaCtrl.onHiddenOrPaused()
                         hwEncoder.pauseVideoOutput()
                         latestStatus.updateAndGet { cur ->
                             cur.copy(
@@ -406,6 +465,9 @@ class ScreenCastService : Service() {
                         return true
                     }
 
+                    // Ensure protected media tunnel is open asynchronously without stalling /v1/source acks.
+                    mediaCtrl.onVisibleResume(requestIdr = requestImmediateIdr)
+
                     if (needsReconfigure) {
                         captureExecutor.execute {
                             if (sessionGen.get() == gen && !stopping.get()) {
@@ -415,6 +477,7 @@ class ScreenCastService : Service() {
                     } else {
                         hwEncoder.resumeAndApplyQoS(maxBitrateKbps, requestImmediateIdr)
                         if (screenLocked || !capturedContentVisible) {
+                            mediaCtrl.onHiddenOrPaused()
                             hwEncoder.pauseVideoOutput()
                         }
                         // Keep CaptureGeometryCoordinator's active QoS caps synced exclusively on captureExecutor.
@@ -425,10 +488,15 @@ class ScreenCastService : Service() {
                         }
                     }
 
+                    val liveText = if (mediaCtrl.isTunnelOpen()) {
+                        "Streaming (${visibility.wireName} · ${safeFps}fps · ${maxBitrateKbps}kbps · $mediaModeTag)"
+                    } else {
+                        "Opening $mediaModeTag media (${visibility.wireName})..."
+                    }
                     latestStatus.updateAndGet { cur ->
                         cur.copy(
                             active = true,
-                            statusText = "Streaming (${visibility.wireName} · ${safeFps}fps · ${maxBitrateKbps}kbps)",
+                            statusText = liveText,
                             visibility = visibility,
                             touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
                             touchPolicy = currentTouchPolicy,
@@ -457,6 +525,7 @@ class ScreenCastService : Service() {
 
                 override fun onDisconnected(reason: String) {
                     LumeAccessibilityService.cancelIfEnabled()
+                    mediaCtrl.onControlDetached()
                     hwEncoder.pauseVideoOutput()
                     if (sessionGen.get() == gen && !stopping.get()) {
                         requestStop("Disconnected: $reason")
@@ -481,11 +550,8 @@ class ScreenCastService : Service() {
 
         controlThread = Thread({
             try {
-                try {
-                    sender.open()
-                } catch (_: Exception) {
-                    // Control session still attaches; handleEncodedAu performs bounded media reconnect when visible.
-                }
+                // Media tunnel is opened strictly by MediaSessionController AFTER source.attach succeeds
+                // and visibility leaves hidden, so Hub tile-ownership & 0 bps hidden invariants hold.
                 client.runSession()
             } catch (e: Exception) {
                 if (sessionGen.get() == gen && !stopping.get()) {
@@ -501,30 +567,16 @@ class ScreenCastService : Service() {
     private fun handleEncodedAu(
         gen: Long,
         sender: Lau1TransportSender,
+        controller: MediaSessionController?,
         codec: VideoCodec,
         auBytes: ByteArray,
         isKey: Boolean,
         captureTsUs: Long,
     ) {
         if (sessionGen.get() != gen || stopping.get() || screenLocked || !capturedContentVisible) return
-        try {
-            sender.sendAccessUnit(codec, isKey, captureTsUs, auBytes)
-            consecutiveMediaErrors.set(0)
+        val ctrl = controller ?: return
+        if (ctrl.submitAccessUnit(codec, isKey, captureTsUs, auBytes)) {
             refreshMetricsOnly(sender)
-        } catch (_: IOException) {
-            val errCount = consecutiveMediaErrors.incrementAndGet()
-            if (errCount > MAX_MEDIA_RECONNECT_ATTEMPTS) {
-                requestStop("Media transport lost after $MAX_MEDIA_RECONNECT_ATTEMPTS errors")
-                return
-            }
-            try {
-                sender.reconnect()
-                encoder?.requestImmediateIdr()
-            } catch (_: IOException) {
-                if (errCount >= MAX_MEDIA_RECONNECT_ATTEMPTS) {
-                    requestStop("Media transport reconnect failed")
-                }
-            }
         }
     }
 
@@ -603,6 +655,7 @@ class ScreenCastService : Service() {
         synchronized(qosLock) {
             screenLocked = true
         }
+        mediaController?.onHiddenOrPaused()
         encoder?.pauseVideoOutput()
         controlClient?.notifyLocalFocusLoss()
         LumeAccessibilityService.cancelIfEnabled()
@@ -624,6 +677,7 @@ class ScreenCastService : Service() {
                 needsEncoderReconfigure(hwEnc, resumeQoS.maxWidth, resumeQoS.targetFps)
         }
         if (resumeQoS != null && contentVisible && !stopping.get()) {
+            mediaController?.onVisibleResume(requestIdr = true)
             if (needsReconfigure) {
                 captureExecutor.execute {
                     if (sessionGen.get() == gen && !stopping.get()) {
@@ -636,6 +690,7 @@ class ScreenCastService : Service() {
                     requestImmediateIdr = true,
                 )
                 if (screenLocked || !capturedContentVisible) {
+                    mediaController?.onHiddenOrPaused()
                     hwEnc?.pauseVideoOutput()
                 }
             }
@@ -769,6 +824,7 @@ class ScreenCastService : Service() {
                 capturedContentVisible = false
                 locked = screenLocked
             }
+            mediaController?.onHiddenOrPaused()
             hwEnc.pauseVideoOutput()
             latestStatus.updateAndGet { cur ->
                 if (!cur.active) cur else cur.copy(
@@ -865,6 +921,7 @@ class ScreenCastService : Service() {
             }
         } else if (!locked && contentVisible && resumeQoS != null) {
             val wantIdr = plan.requestImmediateIdr || hwEnc.isPaused()
+            mediaController?.onVisibleResume(requestIdr = wantIdr)
             if (hwEnc.isPaused() || plan.reconfigureEncoder || plan.resumeFromHiddenContent) {
                 hwEnc.resumeAndApplyQoS(
                     maxBitrateKbps = resumeQoS.maxBitrateKbps,
@@ -874,6 +931,7 @@ class ScreenCastService : Service() {
                 hwEnc.requestImmediateIdr()
             }
             if (screenLocked || !capturedContentVisible) {
+                mediaController?.onHiddenOrPaused()
                 hwEnc.pauseVideoOutput()
             }
         }
@@ -907,11 +965,13 @@ class ScreenCastService : Service() {
             contentVisible = capturedContentVisible
         }
         if (!locked && contentVisible && resumeQoS != null && hwEnc.isPaused()) {
+            mediaController?.onVisibleResume(requestIdr = true)
             hwEnc.resumeAndApplyQoS(
                 maxBitrateKbps = resumeQoS.maxBitrateKbps,
                 requestImmediateIdr = true,
             )
             if (screenLocked || !capturedContentVisible) {
+                mediaController?.onHiddenOrPaused()
                 hwEnc.pauseVideoOutput()
             }
         }
@@ -976,7 +1036,13 @@ class ScreenCastService : Service() {
                 Thread.currentThread().interrupt()
             }
 
-            // 2. Abort LAU1 transport first so any in-flight write in drainLoop unblocks immediately.
+            // 2. Close media controller & LAU1 transport first so any in-flight write or backoff unblocks immediately.
+            val mediaCtrl = mediaController
+            mediaController = null
+            try {
+                mediaCtrl?.close()
+            } catch (_: Exception) {
+            }
             val sender = lau1Sender
             lau1Sender = null
             try {
@@ -1087,7 +1153,6 @@ class ScreenCastService : Service() {
 
         private const val CHANNEL_ID = "lumecast_media_projection"
         private const val NOTIFICATION_ID = 7701
-        private const val MAX_MEDIA_RECONNECT_ATTEMPTS = 3
 
         private val latestStatus = AtomicReference(CastRuntimeStatus())
         private val statusListener = AtomicReference<((CastRuntimeStatus) -> Unit)?>(null)

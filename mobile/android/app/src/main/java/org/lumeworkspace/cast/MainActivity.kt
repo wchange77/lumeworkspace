@@ -189,14 +189,28 @@ class MainActivity : Activity() {
         tileIdInput = styledInput("Tile ID (nonzero, default 1)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
             setText(PairingTarget.DEFAULT_TILE_ID.toString())
         }
-        mediaPortInput = styledInput("LAU1 media port (default 5004)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_DONE).apply {
-            setText(PairingTarget.DEFAULT_MEDIA_PORT.toString())
-        }
+        mediaPortInput = styledInput(
+            "Optional: ADB loopback LAU1 port (blank = Hub TLS)",
+            InputType.TYPE_CLASS_NUMBER,
+            EditorInfo.IME_ACTION_DONE,
+        )
         udpCheckbox = CheckBox(this).apply {
-            text = "Use UDP LAU1 transport (default: TCP)"
+            text = "Diagnostic UDP loopback (only with port above)"
             setTextColor(Color.parseColor("#DCE3EC"))
             minHeight = dp(48)
+            isEnabled = false
         }
+        mediaPortInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val hasOverride = !s.isNullOrBlank()
+                udpCheckbox.isEnabled = hasOverride
+                if (!hasOverride) {
+                    udpCheckbox.isChecked = false
+                }
+            }
+        })
         hevcCheckbox = CheckBox(this).apply {
             text = "Enable H.265 (HEVC) hardware encoder (default: H.264)"
             setTextColor(Color.parseColor("#DCE3EC"))
@@ -266,12 +280,13 @@ class MainActivity : Activity() {
 
     private fun applyPairingUri(raw: String) {
         try {
+            val mediaPort = currentMediaPort()
             val target = PairingTarget.parseUri(
                 rawUri = raw.trim(),
                 label = currentLabel(),
                 tileId = currentTileId(),
-                mediaPort = currentMediaPort(),
-                mediaTransport = currentMediaTransport(),
+                mediaPort = mediaPort,
+                mediaTransport = currentMediaTransport(mediaPort),
             )
             populatingFromUri = true
             try {
@@ -298,7 +313,7 @@ class MainActivity : Activity() {
             val label = currentLabel()
             val tileId = currentTileId()
             val mediaPort = currentMediaPort()
-            val mediaTransport = currentMediaTransport()
+            val mediaTransport = currentMediaTransport(mediaPort)
             val activeUriTarget = parsedUriTarget
             val rawUri = uriInput.text.toString().trim()
             when {
@@ -364,14 +379,19 @@ class MainActivity : Activity() {
         return raw.toLongOrNull() ?: throw IllegalArgumentException("Invalid Tile ID")
     }
 
-    private fun currentMediaPort(): Int {
+    private fun currentMediaPort(): Int? {
         val raw = mediaPortInput.text.toString().trim()
-        if (raw.isEmpty()) return PairingTarget.DEFAULT_MEDIA_PORT
-        return raw.toIntOrNull() ?: throw IllegalArgumentException("Invalid LAU1 media port")
+        if (raw.isEmpty()) return null
+        val port = raw.toIntOrNull() ?: throw IllegalArgumentException("Invalid diagnostic LAU1 port")
+        if (port !in 1..65535) throw IllegalArgumentException("Diagnostic LAU1 port must be 1..65535")
+        return port
     }
 
-    private fun currentMediaTransport(): MediaTransportKind =
-        if (udpCheckbox.isChecked) MediaTransportKind.UDP else MediaTransportKind.TCP
+    private fun currentMediaTransport(mediaPort: Int?): MediaTransportKind = when {
+        mediaPort == null -> MediaTransportKind.HUB_TLS
+        udpCheckbox.isChecked -> MediaTransportKind.UDP
+        else -> MediaTransportKind.TCP
+    }
 
     private fun forgetPairedHub() {
         stopScreenCapture()
@@ -425,8 +445,13 @@ class MainActivity : Activity() {
     }
 
     private fun renderPairedHub(record: PairedHubRecord) {
+        val mediaSummary = if (record.usesProtectedHubMedia) {
+            "Hub TLS media"
+        } else {
+            "diag ${record.mediaTransport.wireName} ${record.mediaHost}:${record.mediaPort}"
+        }
         pairedStatusView.text =
-            "Paired Hub: ${record.hubHost}:${record.hubPort} · pin ${record.hubPin.take(12)}... · tile #${record.tileId}"
+            "Paired Hub: ${record.hubHost}:${record.hubPort} · $mediaSummary · pin ${record.hubPin.take(12)}... · tile #${record.tileId}"
         startCastButton.isEnabled = true
     }
 

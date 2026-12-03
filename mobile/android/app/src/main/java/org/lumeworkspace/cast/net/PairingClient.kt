@@ -83,6 +83,17 @@ class PairingClient(
                 throw PairingDeniedException("Pairing confirmation mismatch: refusing untrusted Hub response")
             }
 
+            val mediaHost = if (target.mediaTransport.isProtectedHubTunnel) {
+                endpoint.host
+            } else {
+                PairingTarget.LOOPBACK_HOST
+            }
+            val mediaPort = if (target.mediaTransport.isProtectedHubTunnel) {
+                endpoint.port
+            } else {
+                requireNotNull(target.mediaPort) { "Diagnostic media override requires a valid loopback port" }
+            }
+
             return PairedHubRecord(
                 hubHost = endpoint.host,
                 hubPort = endpoint.port,
@@ -90,8 +101,8 @@ class PairingClient(
                 deviceId = identity.deviceId,
                 tileId = target.tileId,
                 label = target.label,
-                mediaHost = endpoint.host,
-                mediaPort = target.mediaPort,
+                mediaHost = mediaHost,
+                mediaPort = mediaPort,
                 mediaTransport = target.mediaTransport,
             )
         }

@@ -92,6 +92,10 @@ android {
             if (requireNative == "true") {
                 test.systemProperty("lume.requireNativeJni", "true")
             }
+            val lumehubBin = providers.gradleProperty("lumeLumehubBin").orNull
+            if (!lumehubBin.isNullOrBlank()) {
+                test.systemProperty("lume.lumehubBin", lumehubBin)
+            }
         }
     }
 }

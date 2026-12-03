@@ -5,11 +5,13 @@
 ## Run and pair
 
 1. Run `go run ./cmd/lumehub -listen 127.0.0.1:9443` for a local trial. Leave out `-listen` to expose only local IPC. Linux/macOS use an owner-only Unix socket; Windows uses an owner-only named pipe. For remote sources, bind to the intended network and use the actual address on the client.
-2. Run `lumehub pair` on the hub. This opens one 10-minute window and prints a six-digit code, the Hub public-key fingerprint, and LAN addresses for its network listener. Set `--ttl 2m` for a shorter window. Share the address, pin, and code over a trusted channel, for example a pairing QR payload. **The six digits alone do not authenticate a new hub.** Never accept a pin from a discovery packet.
+2. Run `lumehub pair` on the hub. This opens one 10-minute window and prints a six-digit code, the Hub public-key fingerprint, LAN addresses, and a QR-ready pairing URI. Set `--ttl 2m` for a shorter window. For a QR encoder use the decoded `pairing_uri` string from `lumehub pair --json`, not the surrounding JSON. Share it over a trusted channel and never log it. **The six digits alone do not authenticate a new hub.** Never accept a pin from a discovery packet.
 3. A source uses [`hub/source`](./source/source.go) or the [wire protocol](./SOURCE_PROTOCOL.md) to prove possession of an Ed25519 key over pinned TLS 1.3 and submit the code. The code is consumed after enrollment; five wrong guesses close the window. Save the hub pin and the local private key in protected app settings. The hub stores only device public keys and keeps its own identity across restarts.
 4. Use `lumehub admin close` to close the window early. Use `lumehub devices` to list trusted and revoked IDs, and `lumehub revoke DEVICE_ID` to stop future access and close the current sessions. Revoking a source releases input on its physical HID binding, if active.
 
 Keep runtime identity, trust, and signaling data outside the checkout. The CLI creates the identity with owner-only permissions on Unix; on Windows keep it in the owning account's protected profile. If a key is lost or replaced, provision the new identity intentionally rather than bypassing verification.
+
+The [pairing URI](./SOURCE_PROTOCOL.md#remote-enrollment-and-attachment) contains up to eight listener addresses, a public pin, and the one-time code, never keys or session tokens. `pairing_uri` is empty when there is no usable listener address. An explicitly loopback-bound Hub produces a URI for local testing only.
 
 ## Operator status
 
@@ -84,10 +86,14 @@ See [deployment](./deploy/README.md) for LAN box, public Docker, and public rela
 To build without CGO from the repository root:
 
 ```sh
-bash hub/scripts/build-targets.sh
+bash hub/scripts/build-targets.sh RELEASE_DIR --version 0.3.0
 ```
 
-This writes Linux ARM64 (including RK3566 Linux boxes), macOS Apple Silicon, and Windows x64 binaries to `hub/dist/`. An optional argument overrides the output directory. A box running Android must also grant the launch environment permission to execute the binary and use its private socket and any bound USB serial device.
+```powershell
+.\hub\scripts\build-targets.ps1 RELEASE_DIR --version 0.3.0
+```
+
+Both scripts write Linux AMD64 and ARM64, macOS Intel and Apple Silicon, and Windows AMD64 binaries with a sorted `SHA256SUMS.txt`. Omit the directory to use `hub/dist/`, or the version option to use the source default. Check the manifest in the release directory and start the native binary with `--version`. A box running Android must also grant the launch environment permission to execute the binary and use its private socket and any bound USB serial device.
 
 From `hub/`:
 
@@ -102,8 +108,25 @@ The failover integration test drops all traffic on an existing path and new dial
 
 On Linux the HID tests also use a temporary pseudo-terminal for binary serial I/O and a local TCP dongle fixture. With a C11 compiler (`cc`) available, Go tests compile the repository's `hw/esp-hid` and `mobile/bridge` references and compare emitted bytes. The paired mobile fixture covers rotation, focus-loss cancellation, and disconnect without replay; it does not run native screen capture or the phone OS.
 
-`TestMixedSourcesControlPlaneEndToEnd` runs the real Hub, its local NDJSON bus and paired source sessions, with a self-hosted WSS protocol fixture, four source adapters and a virtual HID endpoint. It measures recovery through the first applied input, not just a TCP handshake. This does not run the native desktop or mobile capture apps.
+`TestMixedSourcesControlPlaneEndToEnd` runs one Hub with desktop, Android, Miracast, and two iOS sources (one view-only, one bound to a loopback HID fixture). It pairs by URI, checks Android rotation and touch and the iOS keyboard/mouse and release reports, and measures desktop failover through the first applied input. It does not run the native capture apps.
 
 The E2E feeds the scene's NDJSON wire fixture directly to the bus. To compare that fixture with the current Rust renderer, point `LUME_TEST_RUSTC` at an installed compiler binary and run `go test ./cmd/lumehub -run TestSceneQoSFixtureMatchesRust`. The Go E2E itself does not require Rust.
+
+### Simulate a phone from another machine
+
+In a test Hub, open a fresh pairing window for each simulator. From `hub/`, run the following command and paste the URI on stdin. Use a distinct key path and tile ID for each source; `--kind ios` simulates an iOS source instead.
+
+```sh
+go run ./cmd/lume-mobile-sim --key PHONE_KEY --tile 2 --rotation 90 --pair
+```
+
+To reconnect with the same identity and exercise failover, give the simulator the same Hub pin and two reachable paths to that Hub:
+
+```sh
+go run ./cmd/lume-mobile-sim --key PHONE_KEY --tile 2 --pin HUB_PIN \
+  --path wired@WIRED_LOCAL_IP=WIRED_HUB_ADDRESS --path wifi@WIFI_LOCAL_IP=WIFI_HUB_ADDRESS
+```
+
+Use `host:port` (bracket IPv6), and omit `@LOCAL_IP` to let the OS choose the source address. Supply these flags on one line in PowerShell. A paired renderer can send focus, QoS, and input through the Hub; the simulator prints the applied path, IDR requests, and touch events without capturing video or injecting OS input. During a path outage, check that the same tile reattaches on the other route. The commands do not change OS network settings.
 
 See [v0.2 resilience design and measurements](./RESILIENCE.md) for the latency regression, fault injection, and fuzz commands.

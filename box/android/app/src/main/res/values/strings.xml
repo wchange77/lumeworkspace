@@ -86,7 +86,19 @@
 
     <string name="section_airplay">AirPlay</string>
     <string name="airplay_switch">Receive AirPlay mirroring</string>
-    <string name="airplay_unavailable">Not available in this version.</string>
+    <string name="airplay_pin_switch">Require 4-digit PIN</string>
+    <string name="airplay_unavailable">Not available in this build.</string>
+    <string name="airplay_off">Off. Turn on to cast from iPhone Control Center.</string>
+    <string name="airplay_starting">Starting AirPlay…</string>
+    <string name="airplay_paused">Paused in background.</string>
+    <string name="airplay_ready">Ready · Select “%1$s” in Screen Mirroring.</string>
+    <string name="airplay_ready_pin">Ready · Select “%1$s” (PIN required).</string>
+    <string name="airplay_pin_code">AirPlay PIN: %1$s</string>
+    <string name="airplay_connecting">Connecting · %1$s</string>
+    <string name="airplay_connected">Mirroring · %1$s</string>
+    <string name="airplay_streaming">Mirroring · %1$s · %2$d×%3$d</string>
+    <string name="airplay_failed_start">AirPlay could not start.</string>
+    <string name="airplay_stopped">AirPlay stopped.</string>
 
     <string name="advanced_show">Show advanced options</string>
     <string name="advanced_hide">Hide advanced options</string>

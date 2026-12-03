@@ -83,7 +83,19 @@
 
     <string name="section_airplay">AirPlay</string>
     <string name="airplay_switch">接收 AirPlay 镜像</string>
-    <string name="airplay_unavailable">此版本暂不支持。</string>
+    <string name="airplay_pin_switch">连接时验证 4 位 PIN 码</string>
+    <string name="airplay_unavailable">当前版本未内置 AirPlay 接收器。</string>
+    <string name="airplay_off">已关闭。开启后可从 iPhone 控制中心「屏幕镜像」直接投屏。</string>
+    <string name="airplay_starting">正在启动 AirPlay…</string>
+    <string name="airplay_paused">后台已暂停。</string>
+    <string name="airplay_ready">已就绪 · 在「屏幕镜像」中选择“%1$s”。</string>
+    <string name="airplay_ready_pin">已就绪 · 选择“%1$s”（需输入 PIN 码）。</string>
+    <string name="airplay_pin_code">AirPlay PIN 码：%1$s</string>
+    <string name="airplay_connecting">正在连接 · %1$s</string>
+    <string name="airplay_connected">镜像中 · %1$s</string>
+    <string name="airplay_streaming">镜像中 · %1$s · %2$d×%3$d</string>
+    <string name="airplay_failed_start">AirPlay 没能启动。</string>
+    <string name="airplay_stopped">AirPlay 已停止。</string>
 
     <string name="advanced_show">显示高级选项</string>
     <string name="advanced_hide">收起高级选项</string>

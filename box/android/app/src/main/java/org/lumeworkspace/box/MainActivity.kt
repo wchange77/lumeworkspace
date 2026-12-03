@@ -45,6 +45,7 @@ import java.util.concurrent.RejectedExecutionException
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var renderer: RenderHost
     private lateinit var hub: HubSession
+    private lateinit var airplay: AirPlaySession
     private lateinit var surfaceView: SurfaceView
     private lateinit var stereoOverlay: StereoOverlayFrame
     private lateinit var overlayColumn: LinearLayout
@@ -73,6 +74,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var resetProfileButton: Button
     private lateinit var pairingLinkText: TextView
     private lateinit var copyPairingButton: Button
+    private lateinit var airplaySwitch: Switch
+    private lateinit var airplayPinSwitch: Switch
+    private lateinit var airplayText: TextView
     private lateinit var licenseButton: Button
 
     private val documents = Executors.newSingleThreadExecutor()
@@ -86,6 +90,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var panelOpen = true
     private var advancedOpen = false
     private var lastInteractionMs = 0L
+    private var airplayEnabled = true
+    private var airplayPinRequired = false
+    private var updatingAirPlaySwitches = false
+    private var airplayPinActive = false
     private var displayMode = BoxDisplayMode.STEREO_SBS
     private var surfaceWidth = 0
     private var surfaceHeight = 0
@@ -144,9 +152,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        displayMode = BoxDisplayMode.fromPref(
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_DISPLAY_MODE, null),
-        )
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        displayMode = BoxDisplayMode.fromPref(prefs.getString(PREF_DISPLAY_MODE, null))
+        airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
+        airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
         surfaceView = SurfaceView(this)
         val root = FrameLayout(this).apply {
             setBackgroundColor(Palette.CANVAS_BG)
@@ -158,16 +167,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (visible && !isDestroyed) updateHub(update)
             }
         }
+        airplay = AirPlaySession(this, hub) { update ->
+            runOnUiThread {
+                if (visible && !isDestroyed) updateAirPlay(update)
+            }
+        }
         renderer = RenderHost(getSystemService(SensorManager::class.java), hub) { report ->
             runOnUiThread {
                 if (visible && !isDestroyed) {
                     render = report
                     renderReported = true
+                    airplay.setMediaPort(report.ports[AIRPLAY_TILE_ID] ?: 0)
                     showRenderStatus()
                     showSources()
                 }
             }
         }
+        updateAirPlayControls(
+            AirPlayStatus(
+                available = airplay.isAvailable,
+                enabled = airplayEnabled && airplay.isAvailable,
+                pinRequired = airplayPinRequired,
+                phase = if (!airplay.isAvailable) AirPlayPhase.UNAVAILABLE else if (airplayEnabled) AirPlayPhase.STARTING else AirPlayPhase.OFF,
+            ),
+        )
         val initialProfile = buildCurrentDisplayProfile()
         stereoOverlay.stereoMode = initialProfile.overlayMode
         setProfileStatus(profileSummary(initialProfile), isError = false)
@@ -188,6 +211,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         lastInteractionMs = SystemClock.uptimeMillis()
         updateHub(HubStatus(HubPhase.STARTING))
         renderer.resume()
+        airplay.configure(airplayEnabled, airplayPinRequired)
     }
 
     override fun onResume() {
@@ -219,6 +243,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         resetProfileButton.isEnabled = true
         pairingInFlight = false
         hubRetryInFlight = false
+        render = RenderReport(RenderState.PREVIEW, emptyMap())
+        airplay.setMediaPort(0)
+        airplay.stop()
         renderer.pause()
         super.onStop()
     }
@@ -230,6 +257,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         licenseDialog = null
         documents.shutdownNow()
         surfaceView.holder.removeCallback(this)
+        airplay.close()
         renderer.close()
         hub.close()
         super.onDestroy()
@@ -457,13 +485,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { renderer.recenter() }))
 
-        // Wave 2 will back this switch with an AirPlay receiver; until then it says so plainly.
         content.addView(sectionHeader(getString(R.string.section_airplay)))
-        content.addView(
-            switch(getString(R.string.airplay_switch)) {}.apply { isEnabled = false },
-            fullWidth(),
-        )
-        content.addView(label(getString(R.string.airplay_unavailable), size = 13, color = Palette.TEXT_SECONDARY))
+        airplaySwitch = switch(getString(R.string.airplay_switch)) { checked ->
+            if (!updatingAirPlaySwitches) setAirPlayEnabled(checked)
+        }
+        content.addView(airplaySwitch, fullWidth())
+        airplayPinSwitch = switch(getString(R.string.airplay_pin_switch)) { checked ->
+            if (!updatingAirPlaySwitches) setAirPlayPinRequired(checked)
+        }
+        content.addView(airplayPinSwitch, fullWidth())
+        airplayText = label(getString(R.string.airplay_starting), size = 13, color = Palette.TEXT_SECONDARY).apply {
+            fontFeatureSettings = "tnum"
+        }
+        content.addView(airplayText)
 
         content.addView(sectionHeader(""))
         advancedButton = button(getString(R.string.advanced_show)) { setAdvancedOpen(!advancedOpen) }
@@ -569,6 +603,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateHub(state: HubStatus) {
+        val wasReady = hubStatus.ready
         val pairingEnded = hubStatus.pairing != null && state.pairing == null
         val newlyFailed = state.failed && !hubStatus.failed
         hubStatus = state
@@ -598,6 +633,78 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         updateHudToggle()
         scheduleAutoCollapse()
         renderer.setTiles(if (state.ready) state.tiles else emptyList())
+        if (state.ready && !wasReady) {
+            airplay.onHubReady()
+        } else if (!state.ready && wasReady) {
+            airplay.onHubLost()
+        }
+    }
+
+    private fun setAirPlayEnabled(enabled: Boolean) {
+        if (!airplay.isAvailable) return
+        airplayEnabled = enabled
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean(PREF_AIRPLAY_ENABLED, airplayEnabled)
+            .apply()
+        airplay.configure(airplayEnabled, airplayPinRequired)
+    }
+
+    private fun setAirPlayPinRequired(required: Boolean) {
+        if (!airplay.isAvailable) return
+        airplayPinRequired = required
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean(PREF_AIRPLAY_PIN, airplayPinRequired)
+            .apply()
+        airplay.configure(airplayEnabled, airplayPinRequired)
+    }
+
+    private fun updateAirPlay(status: AirPlayStatus) {
+        val hadPin = airplayPinActive
+        airplayPinActive = !status.pinCode.isNullOrBlank()
+        if (airplayPinActive && !panelOpen) {
+            setPanelOpen(true)
+        } else if (hadPin && !airplayPinActive) {
+            lastInteractionMs = SystemClock.uptimeMillis()
+        }
+        updateAirPlayControls(status)
+        scheduleAutoCollapse()
+    }
+
+    private fun updateAirPlayControls(status: AirPlayStatus) {
+        updatingAirPlaySwitches = true
+        try {
+            airplaySwitch.isEnabled = status.available
+            airplaySwitch.isChecked = status.available && airplayEnabled
+            airplayPinSwitch.isEnabled = status.available
+            airplayPinSwitch.isChecked = status.available && airplayPinRequired
+        } finally {
+            updatingAirPlaySwitches = false
+        }
+        val client = status.clientName?.ifBlank { null } ?: getString(R.string.source_kind_ios)
+        airplayText.text = when (status.phase) {
+            AirPlayPhase.UNAVAILABLE -> getString(R.string.airplay_unavailable)
+            AirPlayPhase.OFF -> getString(R.string.airplay_off)
+            AirPlayPhase.STARTING -> getString(R.string.airplay_starting)
+            AirPlayPhase.PAUSED -> getString(R.string.airplay_paused)
+            AirPlayPhase.READY -> getString(
+                if (status.pinRequired) R.string.airplay_ready_pin else R.string.airplay_ready,
+                status.displayName,
+            )
+            AirPlayPhase.PIN_PROMPT -> getString(R.string.airplay_pin_code, status.pinCode.orEmpty())
+            AirPlayPhase.CONNECTING -> getString(R.string.airplay_connecting, client)
+            AirPlayPhase.CONNECTED -> getString(R.string.airplay_connected, client)
+            AirPlayPhase.STREAMING -> getString(R.string.airplay_streaming, client, status.width, status.height)
+            AirPlayPhase.START_FAILED -> getString(R.string.airplay_failed_start)
+            AirPlayPhase.STOPPED -> getString(R.string.airplay_stopped)
+        }
+        val color = when {
+            status.failed -> Palette.TEXT_ERROR
+            !status.pinCode.isNullOrBlank() || status.connected -> Palette.TEXT_SUCCESS
+            status.running -> Palette.TEXT_PRIMARY
+            else -> Palette.TEXT_SECONDARY
+        }
+        airplayText.setTextColor(color)
+        airplayText.setTypeface(null, if (!status.pinCode.isNullOrBlank()) Typeface.BOLD else Typeface.NORMAL)
     }
 
     private fun updateRetryControls() {
@@ -821,7 +928,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun scheduleAutoCollapse() {
         mainHandler.removeCallbacks(autoCollapse)
-        if (!visible || !panelOpen || streamingCount() == 0 || hubStatus.pairing != null) return
+        if (!visible || !panelOpen || streamingCount() == 0 || hubStatus.pairing != null || airplayPinActive) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
         mainHandler.postDelayed(autoCollapse, (HUD_AUTO_COLLAPSE_MS - idle).coerceAtLeast(MIN_COLLAPSE_CHECK_MS))
     }
@@ -829,7 +936,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun maybeAutoCollapse() {
         if (!visible || isDestroyed) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
-        if (shouldAutoCollapse(panelOpen, streamingCount() > 0, hubStatus.pairing != null, idle) &&
+        if (shouldAutoCollapse(panelOpen, streamingCount() > 0, hubStatus.pairing != null || airplayPinActive, idle) &&
             licenseDialog?.isShowing != true
         ) {
             setPanelOpen(false)
@@ -1397,5 +1504,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_stereo_mode"
+        private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
+        private const val PREF_AIRPLAY_PIN = "airplay_pin"
     }
 }

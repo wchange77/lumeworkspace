@@ -7,7 +7,8 @@ Open-source iOS 16+ ReplayKit screen-broadcast companion for **LumeWorkspace** (
 
 - **`Core/`** — Pure Swift protocol & cryptography core (zero UIKit/ReplayKit dependency, directly unit-tested with `swiftc -warnings-as-errors`):
   - `LumePairURI.swift`: strict `lume://pair` URI parser & canonical encoder (`code`, 64-hex Ed25519 `pin`, 1–8 `addr` entries).
-  - `LumeAUFraming.swift`: byte-exact 44-byte big-endian `LAU1` access-unit wire protocol (TCP single-frame, MTU-safe UDP fragmentation, 52-byte incoming key-frame requests) aligned with `rtc/include/lume_au_receiver.h` and `rtc/src/au_wire.c`.
+  - `LumeAUFraming.swift`: byte-exact 44-byte big-endian `LAU1` access-unit wire protocol (TCP single-frame, MTU-safe UDP fragmentation, 52-byte incoming key-frame requests, zero-allocation wire footprint sizing) aligned with `rtc/include/lume_au_receiver.h` and `rtc/src/au_wire.c`.
+  - `LumeMediaSendPipeline.swift`: bounded synchronous frame/byte admission before async video enqueue (protecting ReplayKit's ~50 MB extension budget), whole-frame overflow dropping with fresh IDR recovery gating, non-blocking `hidden`/`stop`, and separated queued / local send-completed (all UDP fragments) / failed / dropped counters.
   - `LumeAnnexB.swift`: VideoToolbox AVCC/HVCC length-prefixed NALU + VPS/SPS/PPS → Annex-B (`00 00 00 01`) converter.
   - `LumeControlProtocol.swift`: Contract 3 (`TileControlBus` NDJSON v1) + `hub/SOURCE_PROTOCOL.md` state machine (`kind: "ios"`, `hidden` → 0 bps pause, wake/rotation IDR request, in-place rotation geometry updates, strict `source_unavailable` rejection of software input, 64 KiB clipboard cap).
   - `LumeCryptoIdentity.swift`: RFC 8410 Ed25519 SPKI X.509 DER parser, constant-time SHA-256 pin verification, and self-signed Ed25519 X.509 v3 DER certificate builder.

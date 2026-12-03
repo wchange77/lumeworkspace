@@ -2,6 +2,12 @@
 
 import Foundation
 
+/// Media transport mode for `LAU1` access-unit delivery.
+public enum LumeAUTransport: String, Codable, CaseIterable, Equatable, Sendable {
+    case tcp
+    case udp
+}
+
 /// Byte-exact Swift implementation of LumeWorkspace's `LAU1` wire protocol
 /// (`rtc/include/lume_au_receiver.h` & `rtc/src/au_wire.c`).
 ///
@@ -266,6 +272,33 @@ public enum LumeAUFraming {
             datagrams.append(pkt)
         }
         return datagrams
+    }
+
+    /// Computes the exact wire packet count and total serialized wire bytes (44-byte header(s)
+    /// plus Annex-B payload) for a single access unit without allocating packet buffers.
+    public static func wireFootprint(
+        transport: LumeAUTransport,
+        codec: Codec,
+        annexBCount: Int,
+        maxFragmentPayload: UInt16 = defaultUDPFragmentSize
+    ) throws -> (packetCount: Int, wireBytes: Int) {
+        guard codec == .h264 || codec == .h265 else { throw FramingError.invalidCodec }
+        guard annexBCount > 0 else { throw FramingError.emptyAU }
+        guard annexBCount <= Int(limitMaxAUBytes) else { throw FramingError.auTooLarge }
+
+        switch transport {
+        case .tcp:
+            return (1, headerBytes + annexBCount)
+        case .udp:
+            guard maxFragmentPayload > 0,
+                  Int(maxFragmentPayload) + headerBytes <= maxUDPDatagramBytes else {
+                throw FramingError.invalidFragmentSize
+            }
+            let fragPayload = Int(maxFragmentPayload)
+            let fragCountInt = (annexBCount + fragPayload - 1) / fragPayload
+            guard fragCountInt <= Int(UInt16.max) else { throw FramingError.auTooLarge }
+            return (fragCountInt, annexBCount + fragCountInt * headerBytes)
+        }
     }
 
     /// Encodes a 52-byte key-frame request matching `lume_au_key_request_encode` in `rtc/src/au_wire.c`.

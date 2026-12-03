@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +16,7 @@ from pathlib import Path
 
 from apply_branding import DEFAULT_CONFIG_PATH, apply_branding, load_config, verify_branding
 from desktop_extensions import apply_extensions
+from desktop_release import HUBBRIDGE_NAME, normalize_version, write_checksums
 
 
 DESKTOP = DEFAULT_CONFIG_PATH.parent
@@ -92,8 +92,20 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
     return source / "build" / os_tag / arch / "release"
 
 
+def build_hubbridge(directory: Path, arch: str) -> Path:
+    go = shutil.which("go")
+    if not go:
+        raise ValueError("--bundle-hubbridge requires Go on PATH")
+    goos = {"win32": "windows", "darwin": "darwin", "linux": "linux"}[sys.platform]
+    binary = directory / (HUBBRIDGE_NAME + (".exe" if goos == "windows" else ""))
+    run(go, "build", "-trimpath", "-buildvcs=false", "-o", binary, ".",
+        cwd=DESKTOP / "hubbridge",
+        env={**os.environ, "GOOS": goos, "GOARCH": arch, "CGO_ENABLED": "0"})
+    return binary
+
+
 def package_mac(source: Path, binaries: Path, output: Path, version: str, arch: str,
-                config: dict, adhoc: bool) -> Path:
+                config: dict, adhoc: bool, hubbridge: Path | None = None) -> Path:
     product, slug = config["product_name"], config["cli_prefix"]
     with tempfile.TemporaryDirectory(prefix="dmg-stage-", dir=output) as temp:
         stage = Path(temp)
@@ -105,6 +117,8 @@ def package_mac(source: Path, binaries: Path, output: Path, version: str, arch: 
         resources.mkdir()
         shutil.copy2(binaries / slug, executable / product)
         shutil.copy2(binaries / f"{slug}_updater", executable / f"{slug}_updater")
+        if hubbridge is not None:
+            shutil.copy2(hubbridge, executable / HUBBRIDGE_NAME)
         shutil.copy2(source / "apps/desktop/resources/macos/crossdesk.icns", resources / f"{slug}.icns")
         shutil.copy2(source / "LICENSE", resources / "LICENSE")
         shutil.copy2(source / MINIRTC / "LICENSE", resources / "MINIRTC-LICENSE")
@@ -125,48 +139,56 @@ def package_mac(source: Path, binaries: Path, output: Path, version: str, arch: 
         sign_args = ["--adhoc"] if adhoc else []
         run("bash", DESKTOP / "scripts/mac-local-sign.sh", app, *sign_args, cwd=source)
         os.symlink("/Applications", stage / "Applications")
-        flavor = "-adhoc-test" if adhoc else ""
+        flavor = ("-hubbridge" if hubbridge is not None else "") + ("-adhoc-test" if adhoc else "")
         artifact = output / f"{slug}-macos-{arch}-{version}{flavor}.dmg"
         run("hdiutil", "create", "-ov", "-volname", product, "-format", "UDZO",
             "-srcfolder", stage, artifact, cwd=source)
     return artifact
 
 
-def package_windows(source: Path, output: Path, version: str, config: dict) -> Path:
+def package_windows(source: Path, output: Path, version: str, config: dict,
+                    hubbridge: Path | None = None) -> Path:
     directory = source / "apps/desktop/scripts/windows"
-    run("makensis", f"/DVERSION={version}", f"/DVERSION_NUMERIC={version}.0",
+    flags = [f"/DLUME_HUBBRIDGE={hubbridge}"] if hubbridge is not None else []
+    run("makensis", f"/DVERSION={version}", f"/DVERSION_NUMERIC={version}.0", *flags,
         "nsis_script.nsi", cwd=directory)
-    name = f"{config['cli_prefix']}-win-x64-{version}.exe"
-    return Path(shutil.copy2(directory / name, output / name))
+    name = f"{config['cli_prefix']}-win-x64-{version}"
+    flavor = "-hubbridge" if hubbridge is not None else ""
+    return Path(shutil.copy2(directory / f"{name}.exe", output / f"{name}{flavor}.exe"))
 
 
 def package_linux(source: Path, output: Path, version: str, arch: str, deb_arch: str,
-                  config: dict) -> Path:
+                  config: dict, hubbridge: Path | None = None) -> list[Path]:
     with tempfile.TemporaryDirectory(prefix="deb-stage-", dir=output) as temp:
         run("bash", source / "apps/desktop/scripts/linux/package_deb.sh",
-            deb_arch, arch, version, cwd=source, env={**os.environ, "TMPDIR": temp})
+            deb_arch, arch, version, cwd=source,
+            env={**os.environ, "TMPDIR": temp, "LUME_HUBBRIDGE": str(hubbridge or "")})
     slug = config["cli_prefix"]
+    flavor = "-hubbridge" if hubbridge is not None else ""
+    installers = []
     for name in (slug, f"{slug}-virtual-desktop-xfce"):
-        filename = f"{name}-linux-{deb_arch}-{version}.deb"
-        shutil.copy2(source / filename, output / filename)
-    return output / f"{slug}-linux-{deb_arch}-{version}.deb"
+        filename = f"{name}-linux-{deb_arch}-{version}"
+        installers.append(Path(shutil.copy2(source / f"{filename}.deb",
+                                            output / f"{filename}{flavor}.deb")))
+    return installers
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True, help="Build workspace on a data volume")
     parser.add_argument("--output", type=Path, help="Installer destination (default: WORK_DIR/dist)")
-    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--version", type=normalize_version, default="0.1.0")
     parser.add_argument("--jobs", default=4, type=int)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--wayland", action="store_true", help="Build PipeWire portal support on Linux")
     parser.add_argument("--adhoc-mac-test", action="store_true", help="Create a CI-only ad-hoc DMG")
     parser.add_argument("--mit-vdd", action="store_true",
                         help="Compile the opt-in MIT virtual display provider (Windows only)")
+    parser.add_argument("--bundle-hubbridge", action="store_true",
+                        help="Include the manual-start local lume-hubbridge CLI")
     args = parser.parse_args()
-    if (not re.fullmatch(r"(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}", args.version)
-            or any(int(part) > 65535 for part in args.version.split(".")) or args.jobs < 1):
-        parser.error("Use a numeric major.minor.patch version and at least one job")
+    if args.jobs < 1:
+        parser.error("Use at least one job")
     if args.mit_vdd and sys.platform != "win32":
         parser.error("--mit-vdd requires a Windows build host")
     work = args.work_dir.resolve()
@@ -188,17 +210,27 @@ def main() -> int:
             os.environ[variable] = str(scratch)
         binaries = build(source, args.version, arch, args.jobs, args.wayland, mit_vdd=args.mit_vdd)
         output.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            artifact = package_windows(source, output, args.version, config)
-        elif sys.platform == "darwin":
-            artifact = package_mac(source, binaries, output, args.version, arch, config, args.adhoc_mac_test)
-        else:
-            artifact = package_linux(source, output, args.version, arch, deb_arch, config)
         from smoke_desktop import smoke
-        smoke(artifact, config)
-        print(f"Verified package: {artifact}")
+        with tempfile.TemporaryDirectory(prefix="release-stage-", dir=output) as temp:
+            stage = Path(temp)
+            bridge = build_hubbridge(stage, deb_arch) if args.bundle_hubbridge else None
+            if sys.platform == "win32":
+                installers = [package_windows(source, stage, args.version, config, bridge)]
+            elif sys.platform == "darwin":
+                installers = [package_mac(source, binaries, stage, args.version, arch, config,
+                                          args.adhoc_mac_test, bridge)]
+            else:
+                installers = package_linux(source, stage, args.version, arch, deb_arch, config, bridge)
+            manifest = write_checksums(stage, installers)
+            for installer in installers:
+                smoke(installer, config, version=args.version, bundle_hubbridge=args.bundle_hubbridge,
+                      checksums=manifest)
+            for installer in installers:
+                installer.replace(output / installer.name)
+                print(f"Verified package: {output / installer.name}")
+            manifest.replace(output / manifest.name)
         return 0
-    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Desktop build failed: {exc}", file=sys.stderr)
         return 1
 

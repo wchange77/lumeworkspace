@@ -7,13 +7,13 @@ The bridge attaches one desktop capture to a Hub running under the same OS accou
 Build from this directory with Go 1.22 or later.
 
 ```sh
-go build -o lume-desktop-bridge .
+go build -o lume-hubbridge .
 go test -race -count=3 ./...
 ```
 
 The test suite runs the Hub bus server in-process with temporary Ed25519 identities. It restarts Hub six times with a key held at each disconnect, checks that each new backend starts paused and requests an IDR on focus, and verifies that every child exits after releasing input.
 
-Use an `.exe` suffix for the output on Windows. Run Hub and prepare its owner-only local socket or named pipe. Choose a private directory for the persistent desktop identity. Run these commands with `KEY_FILE` and `HUB_SOCKET` pointing to that setup.
+Use an `.exe` suffix for the output on Windows. Desktop installers built with `--bundle-hubbridge` place the tool next to the desktop executable. Run Hub and prepare its owner-only local socket or named pipe. Choose a private directory for the persistent desktop identity. Run these commands with `KEY_FILE` and `HUB_SOCKET` pointing to that setup.
 
 ```sh
 PUBLIC_KEY=$(lumehub identity --key "$KEY_FILE")

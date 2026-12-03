@@ -629,12 +629,26 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
 
+      - name: Cache AirPlay ARM64 static sysroot
+        uses: actions/cache@v4
+        with:
+          path: box/android/build/native/airplay/sysroot
+          key: ${{ runner.os }}-android-box-airplay-sysroot-ndk26.3.11579264-${{ hashFiles('box/airplay/build_android_arm64.sh') }}
+
       - name: Run host Box JNI ASan/UBSan tests
         run: bash box/android/jni/tests/run.sh
+
+      - name: Run Android Box AirPlay framing C11 ASan/UBSan tests
+        run: |
+          set -euo pipefail
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
+          "$RUNNER_TEMP/test_lau1_frame"
 
       - name: Stage native ARM64 libraries and build LumeBox APK
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          LUME_BUILD_AIRPLAY: "1"
         run: |
           set -euo pipefail
           bash box/android/scripts/stage_native.sh --apk --ndk "$ANDROID_HOME/ndk/26.3.11579264"
@@ -651,6 +665,7 @@ jobs:
               "lib/arm64-v8a/liblume_box_jni.so",
               "lib/arm64-v8a/liblume_rtc.so",
               "lib/arm64-v8a/liblumehub.so",
+              "lib/arm64-v8a/liblumeairplay.so",
               "assets/LICENSE",
               "assets/THIRD_PARTY_NOTICES.md",
           }

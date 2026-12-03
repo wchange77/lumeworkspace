@@ -14,6 +14,9 @@ It builds upon and integrates the following upstream open-source projects and pl
 | **go-winio** | https://github.com/Microsoft/go-winio | Copyright (c) 2015 Microsoft | `MIT` | Windows Named Pipe IPC transport in `hub/` (`TileControlBus`) |
 | **golang.org/x/sys** | https://cs.opensource.google/go/x/sys | The Go Authors | `BSD-3-Clause` | Platform syscall helpers used by `hub/` IPC |
 | **Rockchip MPP (`librockchip_mpp`)** | https://github.com/rockchip-linux/mpp | Rockchip Electronics Co., Ltd. | `Apache-2.0` | System-installed runtime shared library dynamically loaded by the isolated ARM64 decode worker (`rtc/`); never statically linked |
+| **UxPlay** | https://github.com/FDH2/UxPlay | F. Duncanh, RPiPlay & AirPlay Server Contributors | `GPL-3.0-or-later` | Built-in AirPlay Mirroring receiver core (`box/airplay/`) statically compiled into the Android ARM64 `liblumeairplay.so` helper |
+| **libplist** | https://github.com/libimobiledevice/libplist | Nikias Bassen, Jonathan Beck & libimobiledevice Contributors | `LGPL-2.1-or-later` | Apple binary/XML property list parser used by `box/airplay/` |
+| **OpenSSL (`libcrypto`)** | https://github.com/openssl/openssl | The OpenSSL Project Authors | `Apache-2.0` | Cryptographic primitives (AES, SRP, Curve25519, Ed25519) statically linked into `box/airplay/` |
 
 ## Non-GPL Platform Utility Notice (Upstream Bundled)
 
@@ -24,6 +27,7 @@ It builds upon and integrates the following upstream open-source projects and pl
 ## Attribution, Modification & Hardware User-Freedom Notice (GPL-3.0)
 
 - LumeWorkspace is an independent open-source project **based on CrossDesk (`GPL-3.0-only`) and MiniRTC (`LGPL-3.0-only`)**, not affiliated with or endorsed by official CrossDesk services (`crossdesk.cn`).
+- The built-in Android AR Box AirPlay receiver (`box/airplay/`) statically links pinned **UxPlay** (`GPL-3.0-or-later`), **libplist** (`LGPL-2.1-or-later`), and **OpenSSL 3.5 LTS** (`Apache-2.0`, https://www.apache.org/licenses/LICENSE-2.0), all compatible with `GPL-3.0-only`; full upstream license texts and commit SHAs are preserved in `box/airplay/build_android_arm64.sh`.
 - All modifications made to upstream components in LumeWorkspace are published in full source form under `GPL-3.0-only` in accordance with Section 5 of the GNU GPLv3.
 - In accordance with GNU GPLv3 Section 6 (Installation Information / anti-Tivoization), any dedicated Linux ARM64 AR box distributed with LumeWorkspace GPL-3.0 binaries MUST allow end users to rebuild, install, and run modified versions of those GPL-3.0 userland binaries without cryptographic lockdown.
 - Complete license text is located in [LICENSE](./LICENSE).

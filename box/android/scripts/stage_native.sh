@@ -7,22 +7,23 @@ android=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 repo=$(cd -- "$android/../.." && pwd)
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-box_so= rtc_so= hub_bin= apk=
+box_so= rtc_so= hub_bin= airplay_bin= apk=
 
 usage() {
-    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--apk]'
+    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--airplay-bin FILE] [--apk]'
 }
 die() { echo "stage_native: $*" >&2; exit 1; }
 
 while (( $# )); do
     case $1 in
-        --ndk|--box-so|--rtc-so|--lumehub-bin)
+        --ndk|--box-so|--rtc-so|--lumehub-bin|--airplay-bin)
             [[ ${2:-} != -* && -n ${2:-} ]] || die "missing value for $1"
             case $1 in
                 --ndk) ndk=$2 ;;
                 --box-so) box_so=$2 ;;
                 --rtc-so) rtc_so=$2 ;;
                 --lumehub-bin) hub_bin=$2 ;;
+                --airplay-bin) airplay_bin=$2 ;;
             esac
             shift 2 ;;
         --apk) apk=1; shift ;;
@@ -91,14 +92,23 @@ if [[ -z $hub_bin ]]; then
         -ldflags="$hub_ldflags" -o "$work/lumehub" ./cmd/lumehub)
     hub_bin="$work/lumehub"
 fi
-for input in "$box_so" "$rtc_so" "$hub_bin"; do
+if [[ -z $airplay_bin && ${LUME_BUILD_AIRPLAY:-0} == 1 ]]; then
+    bash "$repo/box/airplay/build_android_arm64.sh" \
+        --ndk "$ndk" \
+        --work "${LUME_AIRPLAY_WORK:-$work/airplay}" \
+        --out "$work/liblumeairplay.so"
+    airplay_bin="$work/liblumeairplay.so"
+fi
+for input in "$box_so" "$rtc_so" "$hub_bin" ${airplay_bin:+"$airplay_bin"}; do
     [[ -f $input ]] || die "missing native input"
     header=$("$llvm/llvm-readelf" -h "$input")
     [[ $header == *ELF64* && $header == *AArch64* && $header == *DYN* ]] || die "expected an Android ARM64 ELF"
 done
-segments=$("$llvm/llvm-readelf" -l "$hub_bin")
-[[ $segments == *'[Requesting program interpreter: /system/bin/linker64]'* ]] ||
-    die "lumehub must be an Android PIE executable"
+for pie_bin in "$hub_bin" ${airplay_bin:+"$airplay_bin"}; do
+    segments=$("$llvm/llvm-readelf" -l "$pie_bin")
+    [[ $segments == *'[Requesting program interpreter: /system/bin/linker64]'* ]] ||
+        die "$(basename -- "$pie_bin") must be an Android PIE executable"
+done
 
 exports() {
     "$llvm/llvm-readelf" --dyn-syms --wide "$1" |
@@ -161,6 +171,13 @@ diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ 
 install -m 0644 -- "$work/liblume_box.so" "$work/liblume_box_jni.so" "$out/"
 if [[ ! $hub_bin -ef "$out/liblumehub.so" ]]; then
     install -m 0755 -- "$hub_bin" "$out/liblumehub.so"
+fi
+if [[ -n $airplay_bin ]]; then
+    if [[ ! $airplay_bin -ef "$out/liblumeairplay.so" ]]; then
+        install -m 0755 -- "$airplay_bin" "$out/liblumeairplay.so"
+    fi
+else
+    rm -f -- "$out/liblumeairplay.so"
 fi
 echo 'Staged Android arm64-v8a native files.'
 

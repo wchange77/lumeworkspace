@@ -162,12 +162,16 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         try {
             val status = request("status").getJSONObject("status")
             port = status.optString("listen_address").substringAfterLast(':').toIntOrNull() ?: 0
-            val entries = status.getJSONArray("tiles")
-            tiles = (0 until entries.length().coerceAtMost(64)).mapNotNull { index ->
-                val tile = entries.getJSONObject(index)
-                val id = tile.getLong("tile_id")
-                if (id !in 1L..Int.MAX_VALUE.toLong()) null
-                else HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), tile.getBoolean("online"))
+            val entries = status.optJSONArray("tiles")
+            tiles = if (entries == null) {
+                emptyList()
+            } else {
+                (0 until entries.length().coerceAtMost(64)).mapNotNull { index ->
+                    val tile = entries.getJSONObject(index)
+                    val id = tile.getLong("tile_id")
+                    if (id !in 1L..Int.MAX_VALUE.toLong()) null
+                    else HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), tile.getBoolean("online"))
+                }
             }
             ready = true
             statusChanged(HubStatus("Hub running", tiles, pairing, true))
@@ -197,8 +201,9 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     }
 
     private fun request(action: String): JSONObject = LocalSocket().use { client ->
-        client.soTimeout = 1000
+        // Android LocalSocket creates its native fd during connect(); setting soTimeout earlier throws IOException.
         client.connect(LocalSocketAddress(File(state, "bus.sock.admin").path, LocalSocketAddress.Namespace.FILESYSTEM))
+        client.soTimeout = 1000
         client.outputStream.write((JSONObject().put("action", action).toString() + "\n").toByteArray(Charsets.UTF_8))
         val line = ByteArrayOutputStream()
         val input = client.inputStream.buffered()

@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Exported symbols of liblume_mobile_jni.so; everything else stays local. */
+{
+  global:
+    Java_org_lumeworkspace_cast_MobileTouchBridge_*;
+  local:
+    *;
+};

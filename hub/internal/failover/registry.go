@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Package failover implements deterministic multi-NIC endpoint priority
-// (Wired > WiFi > SelfHostedRelay), fast failover, and flap-resistant wired recovery.
+// (Wired > WiFi > USB > SelfHostedRelay), fast failover, and flap-resistant recovery.
 package failover
 
 import (
@@ -15,7 +15,6 @@ import (
 )
 
 // Transport identifies the physical or overlay path class of an endpoint.
-// Lower numeric values represent strictly higher selection priority.
 type Transport int
 
 const (
@@ -25,6 +24,9 @@ const (
 	TransportWiFi Transport = 2
 	// TransportSelfHostedRelay is a user-hosted relay fallback (lowest priority).
 	TransportSelfHostedRelay Transport = 3
+	// TransportUSB is a tethered or loopback-proxied authenticated route.
+	// Its number is appended for compatibility; priority is independent.
+	TransportUSB Transport = 4
 )
 
 var (
@@ -34,7 +36,7 @@ var (
 
 // Valid reports whether t is a supported transport class.
 func (t Transport) Valid() bool {
-	return t == TransportWired || t == TransportWiFi || t == TransportSelfHostedRelay
+	return t == TransportWired || t == TransportWiFi || t == TransportUSB || t == TransportSelfHostedRelay
 }
 
 // String returns the canonical wire name for t.
@@ -44,6 +46,8 @@ func (t Transport) String() string {
 		return "wired"
 	case TransportWiFi:
 		return "wifi"
+	case TransportUSB:
+		return "usb"
 	case TransportSelfHostedRelay:
 		return "self_hosted_relay"
 	default:
@@ -70,6 +74,8 @@ func (t *Transport) UnmarshalJSON(data []byte) error {
 		*t = TransportWired
 	case "wifi":
 		*t = TransportWiFi
+	case "usb":
+		*t = TransportUSB
 	case "self_hosted_relay":
 		*t = TransportSelfHostedRelay
 	default:
@@ -105,7 +111,7 @@ func (e Endpoint) Validate() error {
 }
 
 // Registry maintains a thread-safe set of candidate endpoints ordered strictly by
-// Wired > WiFi > SelfHostedRelay, then Preference ascending, then ID ascending.
+// Wired > WiFi > USB > SelfHostedRelay, then Preference ascending, then ID ascending.
 type Registry struct {
 	mu        sync.RWMutex
 	endpoints map[string]Endpoint
@@ -147,7 +153,7 @@ func (r *Registry) Get(id string) (Endpoint, bool) {
 }
 
 // Ordered returns all endpoints in deterministic priority order:
-// Wired > WiFi > SelfHostedRelay, then Preference ascending, then ID ascending.
+// Wired > WiFi > USB > SelfHostedRelay, then Preference ascending, then ID ascending.
 func (r *Registry) Ordered() []Endpoint {
 	r.mu.RLock()
 	out := make([]Endpoint, 0, len(r.endpoints))
@@ -158,6 +164,9 @@ func (r *Registry) Ordered() []Endpoint {
 
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Transport != out[j].Transport {
+			if out[i].Transport == TransportSelfHostedRelay || out[j].Transport == TransportSelfHostedRelay {
+				return out[j].Transport == TransportSelfHostedRelay
+			}
 			return out[i].Transport < out[j].Transport
 		}
 		if out[i].Preference != out[j].Preference {

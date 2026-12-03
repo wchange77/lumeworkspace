@@ -18,8 +18,8 @@ android {
         applicationId = "org.lumeworkspace.box"
         minSdk = 28
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4.1"
+        versionCode = 7
+        versionName = "0.4.2"
         ndk.abiFilters.add("arm64-v8a")
     }
     compileOptions {

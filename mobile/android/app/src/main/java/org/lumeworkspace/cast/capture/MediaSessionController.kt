@@ -306,12 +306,12 @@ class MediaSessionController(
                         sender.abortActiveSockets()
                         return
                     }
-                    onTunnelConnected()
                     if (requestIdrNow) {
                         onRequestImmediateIdr()
                     } else {
                         onRequireKeyFrame()
                     }
+                    onTunnelConnected()
                     return
                 }
 

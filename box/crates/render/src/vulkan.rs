@@ -254,11 +254,13 @@ impl<B: VulkanBackend> VulkanCompositor<B> {
         display_vsync_ns: u64,
         provider: &mut (impl PoseProvider + ?Sized),
     ) -> Result<Option<WarpFrame<'_>>, RenderError<B::Error>> {
-        self.retire_completed()
-            .map_err(|source| RenderError::Backend {
+        self.retire_completed().map_err(|source| {
+            self.quiesce();
+            RenderError::Backend {
                 source,
                 qos_changes: Vec::new(),
-            })?;
+            }
+        })?;
         let (Some(stage), Some((source_vsync_ns, render_pose)), Some(plan)) = (
             &self.warp,
             self.completed,

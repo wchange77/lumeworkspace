@@ -52,7 +52,7 @@ impl DistortionMesh {
             for col in 0..stride {
                 let uv = [col as f32 / cells as f32, row as f32 / cells as f32];
                 let optical_uv = lens.source_uv(uv);
-                if !optical_uv.iter().all(|v| v.is_finite()) {
+                if !optical_uv.iter().all(|v| (-16.0..=16.0).contains(v)) {
                     return None;
                 }
                 vertices.push(WarpVertex {
@@ -66,6 +66,16 @@ impl DistortionMesh {
             for col in 0..cells {
                 let a = (row * stride + col) as u16;
                 let (b, c) = (a + 1, a + stride as u16);
+                let [top_left, top_right, bottom_left, bottom_right] =
+                    [a, b, c, c + 1].map(|i| vertices[i as usize].optical_uv);
+                // Positive winding also accepts a 180-degree flip.
+                if top_right[0] <= top_left[0]
+                    || bottom_right[0] <= bottom_left[0]
+                    || bottom_left[1] <= top_left[1]
+                    || bottom_right[1] <= top_right[1]
+                {
+                    return None;
+                }
                 for triangle in [[a, b, c], [c, b, c + 1]] {
                     let [p, q, r] = triangle.map(|i| vertices[i as usize].optical_uv);
                     let area = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
@@ -128,8 +138,11 @@ impl WarpPush {
             &self.render_clip_from_final_ndc,
             [2.0 * uv[0] - 1.0, 2.0 * uv[1] - 1.0, 0.0, 1.0],
         );
-        let source = [0.5 * (x / w + 1.0), 0.5 * (y / w + 1.0)];
-        (w > 0.0 && source.iter().all(|v| (0.0..=1.0).contains(v))).then_some(source)
+        let source = (w > 1e-6).then(|| [0.5 * (x / w + 1.0), 0.5 * (y / w + 1.0)])?;
+        source
+            .iter()
+            .all(|v| (0.0..=1.0).contains(v))
+            .then_some(source)
     }
 }
 

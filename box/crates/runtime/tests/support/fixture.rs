@@ -123,6 +123,7 @@ struct Ledger {
     pending_fence_polls: u64,
     fail_import: bool,
     fail_submit: bool,
+    fail_fence: bool,
     fail_release: bool,
     release_failures: u64,
     invalid_releases: u64,
@@ -296,6 +297,9 @@ unsafe extern "C" fn submit(ctx: *mut c_void, draw: *const LumeBoxDraw, out: *mu
 
 unsafe extern "C" fn fence_status(ctx: *mut c_void, fence: u64) -> i32 {
     let mut ledger = unsafe { ledger(ctx) }.borrow_mut();
+    if ledger.fail_fence {
+        return -1;
+    }
     if ledger.ready {
         ledger.reads.remove(&fence);
         1

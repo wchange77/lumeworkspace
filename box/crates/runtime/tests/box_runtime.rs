@@ -391,6 +391,53 @@ fn c_abi_presents_latest_fenced_layers_with_the_later_pose() {
 }
 
 #[test]
+fn warp_fence_error_releases_tokens_and_invalidates_completed_layers() {
+    unsafe extern "C" fn accept_warp(_: *mut c_void, _: *const LumeBoxWarpDraw) -> i32 {
+        0
+    }
+
+    let fixture = Fixture::new();
+    let ledger = Rc::new(RefCell::new(Ledger::default()));
+    let pool = Pool::new(1, &ledger);
+    let runtime = create(&fixture.0.join("profile.json"), None, &gpu_table(&ledger));
+    let handle = runtime.0;
+    assert_eq!(
+        lume_box_set_local_tile(handle, 1, 1600, 900, 1),
+        LUME_BOX_OK
+    );
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(handle, 1, &pool.source()) },
+        LUME_BOX_OK
+    );
+    let mut replay = Replay {
+        handle,
+        ts: 0,
+        yaw: 0.0,
+    };
+    let present =
+        |vsync| unsafe { lume_box_present_warp(handle, vsync, Some(accept_warp), ptr::null_mut()) };
+    replay.sample(0.0);
+    replay.frame();
+    ledger.borrow_mut().ready = true;
+    assert_eq!(present(replay.ts + 4_000_000), LUME_BOX_OK);
+    ledger.borrow_mut().ready = false;
+    replay.sample(0.0);
+    replay.frame();
+    let vsync = replay.ts + 4_000_000;
+    assert_eq!(ledger.borrow().retained.len(), 1);
+    ledger.borrow_mut().fail_fence = true;
+    assert_eq!(present(vsync), LUME_BOX_RENDER_ERROR);
+    assert_eq!(stats(handle).released_tokens, 2);
+    {
+        let ledger = ledger.borrow();
+        assert_eq!(ledger.idle_count, 1);
+        assert!(ledger.retained.is_empty() && ledger.images.is_empty() && ledger.reads.is_empty());
+    }
+    ledger.borrow_mut().fail_fence = false;
+    assert_eq!(present(vsync), LUME_BOX_SKIPPED);
+}
+
+#[test]
 fn import_and_submit_failures_each_return_the_checked_out_token() {
     let fixture = Fixture::new();
     let ledger = Rc::new(RefCell::new(Ledger::default()));

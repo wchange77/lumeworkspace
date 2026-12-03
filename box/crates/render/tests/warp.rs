@@ -65,6 +65,32 @@ fn profile_defaults_to_identity_and_rejects_folded_optics() {
 }
 
 #[test]
+fn rejects_inverted_and_unbounded_optics() {
+    let rejected = [-2000.0, 1e18].map(|k1| {
+        DistortionMesh::new(LensDistortion {
+            radial: [k1, 0.0, 0.0],
+            ..LensDistortion::default()
+        })
+        .is_none()
+    });
+    assert_eq!(rejected, [true; 2]);
+}
+
+#[test]
+fn excludes_world_samples_at_the_warp_horizon() {
+    let mut warp = WarpPush {
+        render_clip_from_final_ndc: [[0.0; 4]; 4],
+        source_rect: [0.0, 0.0, 1.0, 1.0],
+    };
+    for w in [f32::MIN_POSITIVE / 2.0, 1e-6] {
+        warp.render_clip_from_final_ndc[3][3] = w;
+        assert_eq!(warp.source_uv([0.5; 2]), None);
+    }
+    warp.render_clip_from_final_ndc[3][3] = 2e-6;
+    assert_eq!(warp.source_uv([0.5; 2]), Some([0.5; 2]));
+}
+
+#[test]
 fn rapid_rotation_keeps_projected_text_strokes_subpixel() {
     let display = DisplayProfile {
         panel_width: 3840,

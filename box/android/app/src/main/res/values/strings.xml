@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <string name="app_name" translatable="false">LumeBox</string>
+
+    <string name="hud_hide">Hide</string>
+    <string name="hud_hide_description">Hide controls</string>
+    <string name="hud_show">Show controls</string>
+    <plurals name="hud_capsule">
+        <item quantity="one">%1$d screen · Show controls</item>
+        <item quantity="other">%1$d screens · Show controls</item>
+    </plurals>
+
+    <string name="hub_starting">Starting…</string>
+    <string name="hub_restarting">Restarting…</string>
+    <string name="hub_waiting">Waiting for the Hub…</string>
+    <string name="hub_running">Ready</string>
+    <string name="hub_start_failed">The Hub could not start.</string>
+    <string name="hub_stopped">The Hub stopped.</string>
+    <string name="hub_pairing_unavailable">Pairing could not start. Try again.</string>
+    <string name="hub_pairing_close_failed">Pairing could not be stopped. Try again.</string>
+    <string name="hub_retry">Try again</string>
+    <string name="hub_retrying">Trying again…</string>
+
+    <string name="section_pair">Pair a phone or computer</string>
+    <string name="pairing_open">Show pairing code</string>
+    <string name="pairing_opening">Opening…</string>
+    <string name="pairing_close">Stop pairing</string>
+    <string name="pairing_closing">Stopping…</string>
+    <string name="pairing_off_hint">Show a code here, then scan it with your phone.</string>
+    <string name="pairing_scan_hint">Scan with your phone camera or LumeCast, then check that the phone shows these 6 digits.</string>
+    <string name="pairing_no_lan">Connect this box to Wi-Fi or Ethernet to show a QR code.</string>
+    <string name="pairing_qr_too_long">The pairing link is too long for a QR code. Copy it under Advanced options.</string>
+    <string name="pairing_expires_in">Expires in %1$s</string>
+    <string name="pairing_expired">This code has expired. Show a new one.</string>
+    <string name="pairing_code_description">Pairing code %1$s</string>
+    <string name="pairing_qr_description">QR code for pairing with this box</string>
+    <string name="pairing_link_title">Pairing link</string>
+    <string name="pairing_link_none">No pairing link while pairing is off.</string>
+    <string name="pairing_copy">Copy pairing link</string>
+    <string name="pairing_copied">Pairing link copied</string>
+    <string name="pairing_copy_failed">Could not copy the pairing link</string>
+    <string name="clipboard_unavailable">The clipboard is unavailable</string>
+
+    <string name="section_screens">Screens</string>
+    <string name="screens_empty">No screens yet. Pair a phone or computer to cast here.</string>
+    <string name="source_row">%1$s · %2$s</string>
+    <string name="source_port">%1$s · local port %2$d</string>
+    <string name="source_state_connecting">Connecting</string>
+    <string name="source_state_focus">In focus</string>
+    <string name="source_state_in_view">In view</string>
+    <string name="source_state_paused">Paused, out of view</string>
+    <string name="source_state_offline">Offline</string>
+    <string name="source_kind_desktop">Computer</string>
+    <string name="source_kind_android">Android phone</string>
+    <string name="source_kind_ios">iPhone</string>
+    <string name="source_kind_miracast">Miracast</string>
+    <string name="source_kind_other">Screen</string>
+
+    <string name="section_display">Display</string>
+    <string name="display_mode_sbs">Display mode: 3D side-by-side</string>
+    <string name="display_mode_mono">Display mode: 2D mirror</string>
+    <string name="display_mode_sbs_help">Each eye gets its own image, so screens have depth. Use this when the glasses are in 3D mode.</string>
+    <string name="display_mode_mono_help">Both eyes see the same image. Use this when the glasses are in 2D mode.</string>
+    <string name="layout_arc">Layout: theater arc</string>
+    <string name="layout_rows">Layout: two rows</string>
+    <string name="recenter">Recenter</string>
+
+    <string name="render_preparing">Preparing the display…</string>
+    <string name="render_preview">Showing the preview workspace</string>
+    <string name="render_workspace">Showing connected screens</string>
+    <string name="render_authenticating">Securing the link to the Hub…</string>
+    <string name="render_releasing_media">Waiting for the Hub to release video…</string>
+    <string name="render_video_unavailable">This device cannot show video in the workspace. Vulkan video import is unavailable.</string>
+    <string name="render_receiver_failed">A video receiver could not start.</string>
+    <string name="render_forwarding_unavailable">This Hub cannot forward video. Use local video via ADB under Advanced options.</string>
+    <string name="render_imu_stopped">Head tracking stopped.</string>
+    <string name="render_invalid_profile">The display profile is not valid.</string>
+    <string name="render_vulkan_unavailable">This device has no Vulkan 1.1 display.</string>
+    <string name="render_stopped">The renderer stopped.</string>
+    <string name="render_receiver_close_failed">A video receiver could not close.</string>
+    <string name="render_detach_failed">The display could not detach.</string>
+    <string name="render_release_failed">The renderer could not release all resources.</string>
+    <string name="render_counts">Scenes %1$d · present requests %2$d · skipped %3$d</string>
+
+    <string name="section_airplay">AirPlay</string>
+    <string name="airplay_switch">Receive AirPlay mirroring</string>
+    <string name="airplay_unavailable">Not available in this version.</string>
+
+    <string name="advanced_show">Show advanced options</string>
+    <string name="advanced_hide">Hide advanced options</string>
+    <string name="profile_layout_sbs_full">3D side-by-side, full width</string>
+    <string name="profile_layout_sbs_half">3D side-by-side, half width</string>
+    <string name="profile_layout_mono">2D mirror</string>
+    <string name="profile_summary">%1$s · %2$d×%3$d</string>
+    <string name="profile_applying">Applying %1$s…</string>
+    <string name="profile_apply_failed">Could not apply the display mode.</string>
+    <string name="profile_external">External display profile loaded.</string>
+    <string name="profile_invalid">This file is not a valid GlassesProfile.</string>
+    <string name="profile_too_large">Choose a UTF-8 JSON profile of 4 KiB or less.</string>
+    <string name="profile_no_picker">No file picker is available.</string>
+    <string name="profile_open">Open profile</string>
+    <string name="profile_reset">Reset profile</string>
+    <string name="local_video">Local video via ADB</string>
+
+    <string name="about_button">About and license</string>
+    <string name="about_loading">Loading…</string>
+    <string name="about_title">About LumeBox</string>
+    <string name="about_header">LumeBox %1$s · GPL-3.0-only</string>
+    <string name="about_read_failed">Could not read the license files.</string>
+    <string name="about_close">Close</string>
+</resources>

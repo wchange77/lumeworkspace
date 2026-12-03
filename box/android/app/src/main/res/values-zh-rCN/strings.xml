@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <string name="hud_hide">收起</string>
+    <string name="hud_hide_description">收起控制面板</string>
+    <string name="hud_show">显示控制面板</string>
+    <plurals name="hud_capsule">
+        <item quantity="other">%1$d 个画面 · 显示控制面板</item>
+    </plurals>
+
+    <string name="hub_starting">正在启动…</string>
+    <string name="hub_restarting">正在重启…</string>
+    <string name="hub_waiting">正在等待 Hub…</string>
+    <string name="hub_running">已就绪</string>
+    <string name="hub_start_failed">Hub 没能启动。</string>
+    <string name="hub_stopped">Hub 已停止。</string>
+    <string name="hub_pairing_unavailable">没能开启配对，请重试。</string>
+    <string name="hub_pairing_close_failed">没能停止配对，请重试。</string>
+    <string name="hub_retry">重试</string>
+    <string name="hub_retrying">正在重试…</string>
+
+    <string name="section_pair">配对手机或电脑</string>
+    <string name="pairing_open">显示配对码</string>
+    <string name="pairing_opening">正在开启…</string>
+    <string name="pairing_close">停止配对</string>
+    <string name="pairing_closing">正在停止…</string>
+    <string name="pairing_off_hint">在这里显示配对码，再用手机扫码。</string>
+    <string name="pairing_scan_hint">用手机相机或 LumeCast 扫码，再核对手机上显示的是这 6 位数字。</string>
+    <string name="pairing_no_lan">盒子连上 Wi-Fi 或有线网络后才能显示二维码。</string>
+    <string name="pairing_qr_too_long">配对链接太长，放不进二维码。请在「高级选项」里复制链接。</string>
+    <string name="pairing_expires_in">%1$s 后失效</string>
+    <string name="pairing_expired">配对码已失效，请重新显示。</string>
+    <string name="pairing_code_description">配对码 %1$s</string>
+    <string name="pairing_qr_description">与这台盒子配对的二维码</string>
+    <string name="pairing_link_title">配对链接</string>
+    <string name="pairing_link_none">配对关闭时没有配对链接。</string>
+    <string name="pairing_copy">复制配对链接</string>
+    <string name="pairing_copied">已复制配对链接</string>
+    <string name="pairing_copy_failed">没能复制配对链接</string>
+    <string name="clipboard_unavailable">剪贴板不可用</string>
+
+    <string name="section_screens">画面</string>
+    <string name="screens_empty">还没有画面。配对手机或电脑后即可投到这里。</string>
+    <string name="source_row">%1$s · %2$s</string>
+    <string name="source_port">%1$s · 本地端口 %2$d</string>
+    <string name="source_state_connecting">连接中</string>
+    <string name="source_state_focus">焦点</string>
+    <string name="source_state_in_view">在视野内</string>
+    <string name="source_state_paused">已暂停（不在视野内）</string>
+    <string name="source_state_offline">离线</string>
+    <string name="source_kind_desktop">电脑</string>
+    <string name="source_kind_android">安卓手机</string>
+    <string name="source_kind_ios">iPhone</string>
+    <string name="source_kind_miracast">Miracast</string>
+    <string name="source_kind_other">画面</string>
+
+    <string name="section_display">显示</string>
+    <string name="display_mode_sbs">显示模式：3D 左右分屏</string>
+    <string name="display_mode_mono">显示模式：2D 左右同显</string>
+    <string name="display_mode_sbs_help">左右眼各看一幅画面，屏幕有景深。眼镜处于 3D 模式时选这个。</string>
+    <string name="display_mode_mono_help">左右眼看到同一幅画面。眼镜处于 2D 模式时选这个。</string>
+    <string name="layout_arc">布局：弧形影院</string>
+    <string name="layout_rows">布局：上下两排</string>
+    <string name="recenter">回正视角</string>
+
+    <string name="render_preparing">正在准备显示…</string>
+    <string name="render_preview">正在显示预览工作区</string>
+    <string name="render_workspace">正在显示已连接的画面</string>
+    <string name="render_authenticating">正在与 Hub 建立安全连接…</string>
+    <string name="render_releasing_media">正在等待 Hub 释放视频…</string>
+    <string name="render_video_unavailable">这台设备无法在工作区显示视频：不支持 Vulkan 视频导入。</string>
+    <string name="render_receiver_failed">有一路视频接收没能启动。</string>
+    <string name="render_forwarding_unavailable">当前 Hub 不能转发视频。可在「高级选项」里改用 ADB 本地视频。</string>
+    <string name="render_imu_stopped">头部追踪已停止。</string>
+    <string name="render_invalid_profile">显示配置无效。</string>
+    <string name="render_vulkan_unavailable">这台设备没有可用的 Vulkan 1.1 显示。</string>
+    <string name="render_stopped">渲染已停止。</string>
+    <string name="render_receiver_close_failed">有一路视频接收没能关闭。</string>
+    <string name="render_detach_failed">显示没能断开。</string>
+    <string name="render_release_failed">渲染器没能释放全部资源。</string>
+    <string name="render_counts">场景 %1$d · 呈现请求 %2$d · 跳过 %3$d</string>
+
+    <string name="section_airplay">AirPlay</string>
+    <string name="airplay_switch">接收 AirPlay 镜像</string>
+    <string name="airplay_unavailable">此版本暂不支持。</string>
+
+    <string name="advanced_show">显示高级选项</string>
+    <string name="advanced_hide">收起高级选项</string>
+    <string name="profile_layout_sbs_full">3D 左右分屏（全宽）</string>
+    <string name="profile_layout_sbs_half">3D 左右分屏（半宽）</string>
+    <string name="profile_layout_mono">2D 左右同显</string>
+    <string name="profile_summary">%1$s · %2$d×%3$d</string>
+    <string name="profile_applying">正在应用 %1$s…</string>
+    <string name="profile_apply_failed">没能应用显示模式。</string>
+    <string name="profile_external">已加载外部显示配置。</string>
+    <string name="profile_invalid">这个文件不是有效的 GlassesProfile。</string>
+    <string name="profile_too_large">请选择不超过 4 KiB 的 UTF-8 JSON 配置文件。</string>
+    <string name="profile_no_picker">没有可用的文件选择器。</string>
+    <string name="profile_open">打开配置</string>
+    <string name="profile_reset">恢复默认配置</string>
+    <string name="local_video">ADB 本地视频</string>
+
+    <string name="about_button">关于与许可证</string>
+    <string name="about_loading">正在加载…</string>
+    <string name="about_title">关于 LumeBox</string>
+    <string name="about_header">LumeBox %1$s · GPL-3.0-only</string>
+    <string name="about_read_failed">没能读取许可证文件。</string>
+    <string name="about_close">关闭</string>
+</resources>

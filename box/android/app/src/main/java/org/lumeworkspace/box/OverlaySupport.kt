@@ -60,18 +60,30 @@ internal fun pairingRemainingSeconds(expires: Instant, now: Instant): Long {
     return (millis + 999L) / 1000L
 }
 
-internal fun formatPairingCountdown(expires: Instant, now: Instant): String {
-    val remainingSeconds = pairingRemainingSeconds(expires, now)
-    if (remainingSeconds <= 0L) return "Expired"
-    val hours = remainingSeconds / 3600L
-    val minutes = (remainingSeconds % 3600L) / 60L
-    val seconds = remainingSeconds % 60L
+/** Formats a positive remaining time as `m:ss` or `h:mm:ss`; the caller supplies the words. */
+internal fun formatCountdownClock(remainingSeconds: Long): String {
+    val clamped = remainingSeconds.coerceAtLeast(0L)
+    val hours = clamped / 3600L
+    val minutes = (clamped % 3600L) / 60L
+    val seconds = clamped % 60L
     return if (hours > 0L) {
-        String.format(Locale.US, "Expires in %d:%02d:%02d", hours, minutes, seconds)
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
-        String.format(Locale.US, "Expires in %d:%02d", minutes, seconds)
+        String.format(Locale.US, "%d:%02d", minutes, seconds)
     }
 }
+
+/** Remaining share of the pairing window in thousandths, for the countdown bar. */
+internal fun pairingProgressPermille(opened: Instant, expires: Instant, now: Instant): Int {
+    val total = Duration.between(opened, expires).toMillis()
+    if (total <= 0L) return 0
+    val left = Duration.between(now, expires).toMillis().coerceIn(0L, total)
+    return ((left * 1000L) / total).toInt()
+}
+
+/** Splits a 6-digit pairing code into two groups of three so it reads at a glance. */
+internal fun groupPairingCode(code: String): String =
+    if (code.length == 6 && code.all { it in '0'..'9' }) code.substring(0, 3) + " " + code.substring(3) else code
 
 internal fun computeOverlayPanelWidthPx(
     availableWidthPx: Int,
@@ -90,4 +102,20 @@ internal fun computeOverlayPanelWidthPx(
 internal fun shouldStackButtonRow(fontScale: Float, panelWidthDp: Float): Boolean {
     if (!fontScale.isFinite() || !panelWidthDp.isFinite()) return true
     return fontScale >= STACK_BUTTON_ROW_FONT_SCALE || panelWidthDp < STACK_BUTTON_ROW_MIN_PANEL_DP
+}
+
+/**
+ * Returns the `lume://pair` link with only its first [limit] `addr` values, keeping
+ * `code` and `pin` byte for byte, or null when [uri] is not such a link. A shorter
+ * link gives a QR code with larger modules; the Hub tries addresses in order anyway.
+ */
+internal fun pairingUriWithAddressLimit(uri: String, limit: Int): String? {
+    val prefix = "lume://pair?"
+    if (!uri.startsWith(prefix) || limit < 1) return null
+    val params = uri.substring(prefix.length).split('&')
+    val addrs = params.filter { it.startsWith("addr=") }
+    val code = params.filter { it.startsWith("code=") }
+    val pin = params.filter { it.startsWith("pin=") }
+    if (addrs.isEmpty() || code.size != 1 || pin.size != 1 || addrs.size + 2 != params.size) return null
+    return prefix + (addrs.take(limit) + code + pin).joinToString("&")
 }

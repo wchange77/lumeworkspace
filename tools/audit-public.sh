@@ -36,6 +36,7 @@ FILES=$(find . -type f \
   -not -path '*/build/*' \
   -not -path './.gradle/*' \
   -not -path '*/.gradle/*' \
+  -not -path '*/LumeCast.xcodeproj/*' \
   -not -path './node_modules/*' \
   -not -path '*/__pycache__/*' \
   -not -name '*.pyc' \

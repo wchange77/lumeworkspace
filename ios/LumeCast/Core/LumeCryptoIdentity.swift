@@ -18,6 +18,25 @@ public enum LumeCryptoIdentity {
         0x03, 0x21, 0x00,
     ])
 
+    /// RFC 5480 NIST P-256 uncompressed SubjectPublicKeyInfo ASN.1 DER prefix (26 bytes)
+    /// before the 65-byte ANSI X9.63 public key (0x04 || X || Y):
+    /// SEQUENCE (89) { SEQUENCE (19) { OID ecPublicKey, OID prime256v1 }, BIT STRING (66, 0 unused) }
+    public static let p256SPKIPrefix = Data([
+        0x30, 0x59,
+        0x30, 0x13,
+        0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
+        0x03, 0x42, 0x00,
+    ])
+
+    /// X.509 v3 extension OID `1.3.6.1.4.1.59999.1.1` carrying the Hub's Ed25519 binding on
+    /// its ECDSA P-256 compatibility certificate (`hub/internal/pairing/identity.go`).
+    public static let hubP256BindingOIDBytes = Data([
+        0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xD4, 0x5F, 0x01, 0x01,
+    ])
+    public static let hubP256BindingDomain = Data("lume-hub-p256-binding-v1\0".utf8)
+    public static let hubP256BindingValueLength = 32 + 64
+
     public enum CryptoError: Error, Equatable {
         case invalidDERCertificate
         case unsupportedPublicKeyAlgorithm
@@ -25,9 +44,18 @@ public enum LumeCryptoIdentity {
         case pinMismatch
     }
 
-    /// Computes the LumeWorkspace key ID / Hub pin: lowercase hex SHA-256 of the raw 32-byte key.
+    /// Computes the LumeWorkspace key ID / Hub pin: lowercase hex SHA-256 of the raw key bytes.
     public static func keyPin(rawEd25519PublicKey: Data) -> String {
         let digest = SHA256.hash(data: rawEd25519PublicKey)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Computes the LumeWorkspace client device ID for a NIST P-256 public key:
+    /// lowercase hex SHA-256 of its 65-byte ANSI X9.63 uncompressed point (`0x04 || X || Y`),
+    /// matching `hub/internal/pairing/identity.go` (`ecdhPub.Bytes()`).
+    public static func p256KeyPin(publicKey: P256.Signing.PublicKey) -> String {
+        let raw65 = publicKey.x963Representation
+        let digest = SHA256.hash(data: raw65)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -83,6 +111,164 @@ public enum LumeCryptoIdentity {
         guard constantTimeEqual(Data(actualPin.utf8), Data(normalizedExpected.utf8)) else {
             throw CryptoError.pinMismatch
         }
+    }
+
+    /// Constant-time verification of a LumeWorkspace Hub leaf certificate against `expectedPinHex`
+    /// (`SHA-256(hub_ed25519_pubkey)`). Accepts either:
+    /// 1. A direct RFC 8410 Ed25519 Hub certificate, or
+    /// 2. A NIST P-256 compatibility certificate carrying extension `1.3.6.1.4.1.59999.1.1`
+    ///    with `ed25519_pub (32B) || ed25519_sig("lume-hub-p256-binding-v1\0" || SHA-256(p256_spki)) (64B)`.
+    public static func verifyPinnedHubCertificate(certDER: Data, expectedPinHex: String) throws {
+        let normalizedExpected: String
+        do {
+            normalizedExpected = try LumePairURI.normalizePin(expectedPinHex)
+        } catch {
+            throw CryptoError.invalidPinFormat
+        }
+
+        var top = DERReader(certDER)
+        let certSeq = try top.readTLV(expectedTag: 0x30)
+        guard top.isAtEnd else { throw CryptoError.invalidDERCertificate }
+
+        var certReader = DERReader(certSeq)
+        let tbsBytes = try certReader.readTLV(expectedTag: 0x30)
+        _ = try certReader.readTLV(expectedTag: 0x30) // signatureAlgorithm
+        _ = try certReader.readTLV(expectedTag: 0x03) // signatureValue
+        guard certReader.isAtEnd else { throw CryptoError.invalidDERCertificate }
+
+        var tbs = DERReader(tbsBytes)
+        if tbs.peekTag() == 0xA0 {
+            _ = try tbs.readTLV(expectedTag: 0xA0)
+        }
+        _ = try tbs.readTLV(expectedTag: 0x02) // serialNumber
+        _ = try tbs.readTLV(expectedTag: 0x30) // signature algorithm
+        _ = try tbs.readTLV(expectedTag: 0x30) // issuer
+        _ = try tbs.readTLV(expectedTag: 0x30) // validity
+        _ = try tbs.readTLV(expectedTag: 0x30) // subject
+
+        let spkiRaw = try tbs.readRawTLV(expectedTag: 0x30)
+
+        // Path 1: Direct Ed25519 certificate
+        if spkiRaw.count == ed25519SPKIPrefix.count + 32,
+           spkiRaw.prefix(ed25519SPKIPrefix.count) == ed25519SPKIPrefix {
+            let rawKey = Data(spkiRaw.suffix(32))
+            guard rawKey.contains(where: { $0 != 0 }),
+                  (try? Curve25519.Signing.PublicKey(rawRepresentation: rawKey)) != nil else {
+                throw CryptoError.invalidDERCertificate
+            }
+            let actualPin = keyPin(rawEd25519PublicKey: rawKey)
+            guard constantTimeEqual(Data(actualPin.utf8), Data(normalizedExpected.utf8)) else {
+                throw CryptoError.pinMismatch
+            }
+            return
+        }
+
+        // Path 2: Bound NIST P-256 compatibility certificate (for Apple Network.framework TLS 1.3)
+        guard spkiRaw.count == p256SPKIPrefix.count + 65,
+              spkiRaw.prefix(p256SPKIPrefix.count) == p256SPKIPrefix else {
+            throw CryptoError.unsupportedPublicKeyAlgorithm
+        }
+        let rawP256 = Data(spkiRaw.suffix(65))
+        guard (try? P256.Signing.PublicKey(x963Representation: rawP256)) != nil else {
+            throw CryptoError.invalidDERCertificate
+        }
+
+        // Skip optional issuerUniqueID [1] and subjectUniqueID [2] if present.
+        while let tag = tbs.peekTag(), tag == 0x81 || tag == 0x82 {
+            _ = try tbs.readTLV(expectedTag: tag)
+        }
+        guard tbs.peekTag() == 0xA3 else {
+            throw CryptoError.pinMismatch
+        }
+        let extWrapper = try tbs.readTLV(expectedTag: 0xA3)
+        guard tbs.isAtEnd else { throw CryptoError.invalidDERCertificate }
+        var extSeqReader = DERReader(extWrapper)
+        let extSeqBytes = try extSeqReader.readTLV(expectedTag: 0x30)
+        guard extSeqReader.isAtEnd else { throw CryptoError.invalidDERCertificate }
+
+        var exts = DERReader(extSeqBytes)
+        var foundBinding: Data?
+        while !exts.isAtEnd {
+            let extBytes = try exts.readTLV(expectedTag: 0x30)
+            var ext = DERReader(extBytes)
+            let oidBytes = try ext.readTLV(expectedTag: 0x06)
+            if ext.peekTag() == 0x01 {
+                _ = try ext.readTLV(expectedTag: 0x01) // optional critical BOOLEAN
+            }
+            let valBytes = try ext.readTLV(expectedTag: 0x04) // extnValue OCTET STRING
+            guard ext.isAtEnd else { throw CryptoError.invalidDERCertificate }
+            if oidBytes == hubP256BindingOIDBytes {
+                guard foundBinding == nil else {
+                    throw CryptoError.invalidDERCertificate
+                }
+                foundBinding = valBytes
+            }
+        }
+
+        guard let binding = foundBinding, binding.count == hubP256BindingValueLength else {
+            throw CryptoError.pinMismatch
+        }
+        let edPubBytes = Data(binding.prefix(32))
+        let edSigBytes = Data(binding.suffix(64))
+        guard edPubBytes.contains(where: { $0 != 0 }),
+              let edPub = try? Curve25519.Signing.PublicKey(rawRepresentation: edPubBytes) else {
+            throw CryptoError.invalidDERCertificate
+        }
+        let actualPin = keyPin(rawEd25519PublicKey: edPubBytes)
+        guard constantTimeEqual(Data(actualPin.utf8), Data(normalizedExpected.utf8)) else {
+            throw CryptoError.pinMismatch
+        }
+        let spkiHash = Data(SHA256.hash(data: spkiRaw))
+        let bindingMessage = hubP256BindingDomain + spkiHash
+        guard edPub.isValidSignature(edSigBytes, for: bindingMessage) else {
+            throw CryptoError.pinMismatch
+        }
+    }
+
+    /// Builds a valid RFC 5280 self-signed NIST P-256 X.509 v3 DER certificate for
+    /// native Apple `SecIdentity` TLS 1.3 client authentication against `lumehub`.
+    public static func buildSelfSignedP256CertificateDER(
+        privateKey: P256.Signing.PrivateKey,
+        commonName: String = "lumecast-ios",
+        notBefore: Date = Date().addingTimeInterval(-3600),
+        notAfter: Date = Date().addingTimeInterval(5 * 365 * 24 * 3600)
+    ) throws -> Data {
+        var serialBytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<serialBytes.count {
+            serialBytes[i] = UInt8.random(in: 0...255)
+        }
+        serialBytes[0] &= 0x7F
+        serialBytes[0] |= 0x01
+
+        // ecdsa-with-SHA256 (OID 1.2.840.10045.4.3.2)
+        let ecdsaSHA256AlgID = Data([
+            0x30, 0x0A,
+            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02,
+        ])
+        let versionV3 = derTLV(tag: 0xA0, content: derTLV(tag: 0x02, content: Data([0x02])))
+        let serial = derTLV(tag: 0x02, content: Data(serialBytes))
+        let cnAttr = derTLV(tag: 0x30, content:
+            derTLV(tag: 0x06, content: Data([0x55, 0x04, 0x03])) + // OID 2.5.4.3 (commonName)
+            derTLV(tag: 0x0C, content: Data(commonName.utf8))      // UTF8String
+        )
+        let nameDN = derTLV(tag: 0x30, content: derTLV(tag: 0x31, content: cnAttr))
+        let validity = derTLV(tag: 0x30, content: derUTCTime(notBefore) + derUTCTime(notAfter))
+        let spki = p256SPKIPrefix + privateKey.publicKey.x963Representation
+
+        // KeyUsage = digitalSignature, ExtKeyUsage = clientAuth
+        let kuExt = derExtension(oid: [0x55, 0x1D, 0x0F], critical: true, value: Data([0x03, 0x02, 0x07, 0x80]))
+        let ekuSeq = derTLV(tag: 0x30, content:
+            derTLV(tag: 0x06, content: Data([0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]))
+        )
+        let ekuExt = derExtension(oid: [0x55, 0x1D, 0x25], critical: false, value: ekuSeq)
+        let extensions = derTLV(tag: 0xA3, content: derTLV(tag: 0x30, content: kuExt + ekuExt))
+
+        let tbs = derTLV(tag: 0x30, content:
+            versionV3 + serial + ecdsaSHA256AlgID + nameDN + validity + nameDN + spki + extensions
+        )
+        let sigDER = try privateKey.signature(for: tbs).derRepresentation
+        let sigBitString = derTLV(tag: 0x03, content: Data([0x00]) + sigDER)
+        return derTLV(tag: 0x30, content: tbs + ecdsaSHA256AlgID + sigBitString)
     }
 
     /// Builds a valid RFC 8410 self-signed Ed25519 X.509 v3 DER certificate

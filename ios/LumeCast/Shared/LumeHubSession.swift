@@ -95,9 +95,11 @@ public final class LumeHubSession: @unchecked Sendable {
     private var isStopped = false
 
     private var onQoSUpdate: (@Sendable (QoSUpdate) -> Void)?
-    private var onAttached: (@Sendable (String) -> Void)?
+    private var onAttached: (@Sendable (String, UInt16) -> Void)?
     private var onDisconnect: (@Sendable (Error?) -> Void)?
     private var connectedHost: String = ""
+    private var connectedPort: UInt16 = 0
+    private var didNotifyAttached: Bool = false
 
     public init() {}
 
@@ -113,29 +115,29 @@ public final class LumeHubSession: @unchecked Sendable {
         connection = nil
     }
 
-    // MARK: - TLS 1.3 Pinned Parameters
+    // MARK: - TLS 1.3 Pinned mTLS Parameters
 
-    /// Builds `NWParameters` enforcing TLS 1.3 and strict Ed25519 SPKI pin verification.
+    /// Builds `NWParameters` enforcing TLS 1.3 mutual authentication:
+    /// - Presents the device's native NIST P-256 `SecIdentity` via `sec_protocol_options_set_local_identity`.
+    /// - Verifies the Hub's leaf certificate in `sec_protocol_options_set_verify_block` via
+    ///   `LumeCryptoIdentity.verifyPinnedHubCertificate` (direct Ed25519 SPKI or Ed25519-bound P-256).
     /// Zero plaintext fallback is ever constructed.
     public static func makePinnedTLSParameters(
         expectedHubPin: String,
-        clientPrivateKey: Curve25519.Signing.PrivateKey,
+        clientIdentity: SecIdentity,
         verifyQueue: DispatchQueue
     ) throws -> NWParameters {
         let normalizedPin = try LumePairURI.normalizePin(expectedHubPin)
-        // Build the RFC 8410 self-signed Ed25519 client X.509 DER certificate up front so
-        // identity material is validated before any network I/O begins.
-        let clientCertDER = try LumeCryptoIdentity.buildSelfSignedEd25519CertificateDER(
-            privateKey: clientPrivateKey
-        )
+        guard let secIdentity = sec_identity_create(clientIdentity) else {
+            throw LumeHubSessionError.tlsVerificationFailed
+        }
 
         let tlsOptions = NWProtocolTLS.Options()
         let secOptions = tlsOptions.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv13)
         sec_protocol_options_set_max_tls_protocol_version(secOptions, .TLSv13)
         sec_protocol_options_add_tls_application_protocol(secOptions, "http/1.1")
-
-        configureClientIdentity(secOptions: secOptions, clientCertDER: clientCertDER)
+        sec_protocol_options_set_local_identity(secOptions, secIdentity)
 
         sec_protocol_options_set_verify_block(
             secOptions,
@@ -148,7 +150,7 @@ public final class LumeHubSession: @unchecked Sendable {
                 }
                 let leafDER = SecCertificateCopyData(leaf) as Data
                 do {
-                    try LumeCryptoIdentity.verifyPinnedEd25519Certificate(
+                    try LumeCryptoIdentity.verifyPinnedHubCertificate(
                         certDER: leafDER,
                         expectedPinHex: normalizedPin
                     )
@@ -166,27 +168,15 @@ public final class LumeHubSession: @unchecked Sendable {
         return NWParameters(tls: tlsOptions, tcp: tcpOptions)
     }
 
-    private static func configureClientIdentity(secOptions: sec_protocol_options_t, clientCertDER: Data) {
-        // shortcut: Apple's Security.framework `SecIdentity` cannot bind a CryptoKit Ed25519
-        // private key natively (Keychain/SecKey supports RSA and NIST ECDSA, not RFC 8410
-        // Ed25519). `LumeCryptoIdentity.buildSelfSignedEd25519CertificateDER` generates the
-        // wire-exact self-signed Ed25519 X.509 DER cert and server Ed25519 SPKI pin
-        // verification runs live in `sec_protocol_options_set_verify_block`; upgrade to full
-        // Ed25519 client-cert mTLS when linking an embedded BoringSSL/rustls TLS shim or when
-        // iOS adds native Ed25519 `SecIdentity` support.
-        _ = secOptions
-        _ = clientCertDER
-    }
-
     // MARK: - One-Time Pairing (`POST /v1/pair`)
 
     public static func pair(
         uri: LumePairURI,
         deviceLabel: String,
-        privateKey: Curve25519.Signing.PrivateKey,
+        clientIdentity: LumeSharedStore.ClientTLSIdentity,
         timeout: TimeInterval = handshakeTimeoutSeconds
     ) async throws -> PairResult {
-        let localDeviceID = LumeCryptoIdentity.keyPin(rawEd25519PublicKey: privateKey.publicKey.rawRepresentation)
+        let localDeviceID = clientIdentity.deviceID
         let sanitizedLabel = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
         let bodyData = try JSONEncoder().encode(
             EnrollmentRequest(code: uri.code, label: sanitizedLabel, kind: "ios")
@@ -198,7 +188,7 @@ public final class LumeHubSession: @unchecked Sendable {
                 let ack = try await performSinglePairRequest(
                     address: address,
                     expectedPin: uri.pin,
-                    privateKey: privateKey,
+                    clientIdentity: clientIdentity.secIdentity,
                     body: bodyData,
                     timeout: timeout
                 )
@@ -230,7 +220,7 @@ public final class LumeHubSession: @unchecked Sendable {
     private static func performSinglePairRequest(
         address: String,
         expectedPin: String,
-        privateKey: Curve25519.Signing.PrivateKey,
+        clientIdentity: SecIdentity,
         body: Data,
         timeout: TimeInterval
     ) async throws -> EnrollmentResponse {
@@ -241,7 +231,7 @@ public final class LumeHubSession: @unchecked Sendable {
         let opQueue = DispatchQueue(label: "org.lumeworkspace.cast.pair")
         let params = try makePinnedTLSParameters(
             expectedHubPin: expectedPin,
-            clientPrivateKey: privateKey,
+            clientIdentity: clientIdentity,
             verifyQueue: opQueue
         )
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
@@ -350,11 +340,11 @@ public final class LumeHubSession: @unchecked Sendable {
 
     public func start(
         config: LumePairedHubConfig,
-        privateKey: Curve25519.Signing.PrivateKey,
+        clientIdentity: LumeSharedStore.ClientTLSIdentity,
         initialWidth: Int,
         initialHeight: Int,
         initialRotation: Int = 0,
-        onAttached: (@Sendable (String) -> Void)? = nil,
+        onAttached: (@Sendable (String, UInt16) -> Void)? = nil,
         onQoSUpdate: @escaping @Sendable (QoSUpdate) -> Void,
         onDisconnect: @escaping @Sendable (Error?) -> Void
     ) {
@@ -362,6 +352,7 @@ public final class LumeHubSession: @unchecked Sendable {
             guard let self else { return }
             self.stopLocked(notifyError: nil)
             self.isStopped = false
+            self.didNotifyAttached = false
             self.sessionState = LumeControlProtocol.SessionState()
             self.receiveBuffer.removeAll(keepingCapacity: true)
             self.onAttached = onAttached
@@ -384,7 +375,7 @@ public final class LumeHubSession: @unchecked Sendable {
                 addresses: config.hubAddresses,
                 index: 0,
                 hubPin: config.hubPin,
-                privateKey: privateKey,
+                clientIdentity: clientIdentity.secIdentity,
                 attach: attach
             )
         }
@@ -394,7 +385,7 @@ public final class LumeHubSession: @unchecked Sendable {
         addresses: [String],
         index: Int,
         hubPin: String,
-        privateKey: Curve25519.Signing.PrivateKey,
+        clientIdentity: SecIdentity,
         attach: LumeControlProtocol.AttachMessage
     ) {
         guard !isStopped else { return }
@@ -409,7 +400,7 @@ public final class LumeHubSession: @unchecked Sendable {
                 addresses: addresses,
                 index: index + 1,
                 hubPin: hubPin,
-                privateKey: privateKey,
+                clientIdentity: clientIdentity,
                 attach: attach
             )
             return
@@ -419,7 +410,7 @@ public final class LumeHubSession: @unchecked Sendable {
         do {
             params = try Self.makePinnedTLSParameters(
                 expectedHubPin: hubPin,
-                clientPrivateKey: privateKey,
+                clientIdentity: clientIdentity,
                 verifyQueue: self.queue
             )
         } catch {
@@ -448,7 +439,7 @@ public final class LumeHubSession: @unchecked Sendable {
                     addresses: addresses,
                     index: index + 1,
                     hubPin: hubPin,
-                    privateKey: privateKey,
+                    clientIdentity: clientIdentity,
                     attach: attach
                 )
             } else {
@@ -465,6 +456,7 @@ public final class LumeHubSession: @unchecked Sendable {
             switch state {
             case .ready:
                 self.connectedHost = host
+                self.connectedPort = portValue
                 self.sendUpgradeRequestLocked(
                     conn: conn,
                     host: host,
@@ -480,7 +472,7 @@ public final class LumeHubSession: @unchecked Sendable {
                         addresses: addresses,
                         index: index + 1,
                         hubPin: hubPin,
-                        privateKey: privateKey,
+                        clientIdentity: clientIdentity,
                         attach: attach
                     )
                 } else {
@@ -495,7 +487,7 @@ public final class LumeHubSession: @unchecked Sendable {
                         addresses: addresses,
                         index: index + 1,
                         hubPin: hubPin,
-                        privateKey: privateKey,
+                        clientIdentity: clientIdentity,
                         attach: attach
                     )
                 } else {
@@ -680,7 +672,9 @@ public final class LumeHubSession: @unchecked Sendable {
                 guard ack.v == LumeControlProtocol.protocolVersion, ack.type == "ack", ack.ok else {
                     throw LumeHubSessionError.attachRejected(ack.error ?? ack.errorCode ?? "rejected")
                 }
-                onAttached?(connectedHost)
+                // Defer `onAttached` until the initial `tile.qos` directive has been acknowledged:
+                // the Hub registers `sources[tile_id]` (and authorizes `/v1/media`) only after
+                // receiving that ack (`hub/internal/bus/gateway.go`).
                 readNextNDJSONLineLocked(conn: conn, awaitingAttachAck: false)
             } catch {
                 failAndStopLocked(error)
@@ -707,6 +701,10 @@ public final class LumeHubSession: @unchecked Sendable {
                 if let sendErr {
                     self.failAndStopLocked(LumeHubSessionError.connectionFailed(sendErr.localizedDescription))
                     return
+                }
+                if !self.didNotifyAttached {
+                    self.didNotifyAttached = true
+                    self.onAttached?(self.connectedHost, self.connectedPort)
                 }
                 self.readNextNDJSONLineLocked(conn: conn, awaitingAttachAck: false)
             })
@@ -749,14 +747,14 @@ public final class LumeHubSession: @unchecked Sendable {
         }
     }
 
-    private static func formatHTTPHostHeader(host: String, port: UInt16) -> String {
+    fileprivate static func formatHTTPHostHeader(host: String, port: UInt16) -> String {
         if host.contains(":") {
             return "[\(host)]:\(port)"
         }
         return "\(host):\(port)"
     }
 
-    private static func parseHTTPResponseHeaders(_ data: Data) throws -> (Int, [String: String]) {
+    fileprivate static func parseHTTPResponseHeaders(_ data: Data) throws -> (Int, [String: String]) {
         guard let text = String(data: data, encoding: .utf8) else {
             throw LumeHubSessionError.httpProtocolError("Non-UTF8 HTTP header")
         }
@@ -782,9 +780,12 @@ public final class LumeHubSession: @unchecked Sendable {
     }
 }
 
-/// Sends `LAU1` Annex-B access units over TCP or MTU-fragmented UDP with bounded in-flight
-/// frame and byte admission, and listens on the same socket for 52-byte `LAU1` key-frame
-/// requests sent by `lume_au_receiver`.
+/// Sends `LAU1` Annex-B access units over:
+/// - Default `.hubTLS`: zero-ADB protected TLS 1.3 mTLS `GET /v1/media?tile_id=<N>`
+///   (`Upgrade: lume-media-v1`) on the paired Hub listener, with 0 bps while hidden,
+///   bounded backoff on transient `404`/`503` bind-media races, and immediate fail-closed
+///   teardown on `401`/`403`.
+/// - Diagnostic `.directTCP` / `.directUDP`: loopback-only bring-up override.
 ///
 /// Concurrency invariants:
 /// - All bounded admission, pause/stop transitions, and stats snapshots run under `LumeMediaSendPipeline`'s
@@ -799,13 +800,20 @@ public final class LumeAUMediaSender: @unchecked Sendable {
 
     private final class NWConnectionTransportSink: LumeMediaTransportSink, @unchecked Sendable {
         private let connection: NWConnection
+        private let onSendFailure: (@Sendable (NWConnection, Error) -> Void)?
 
-        init(connection: NWConnection) {
+        init(connection: NWConnection, onSendFailure: (@Sendable (NWConnection, Error) -> Void)? = nil) {
             self.connection = connection
+            self.onSendFailure = onSendFailure
         }
 
         func sendPacket(_ data: Data, completion: @escaping @Sendable (Error?) -> Void) {
-            connection.send(content: data, completion: .contentProcessed { err in
+            let conn = self.connection
+            let failureHandler = self.onSendFailure
+            conn.send(content: data, completion: .contentProcessed { err in
+                if let err, let failureHandler {
+                    failureHandler(conn, err)
+                }
                 completion(err)
             })
         }
@@ -815,23 +823,40 @@ public final class LumeAUMediaSender: @unchecked Sendable {
         }
     }
 
+    private static let initialRetryDelayMs = 250
+    private static let maxRetryDelayMs = 2000
+
     private let queue = DispatchQueue(label: "org.lumeworkspace.cast.ausender", qos: .userInteractive)
     private let callbackQueue = DispatchQueue(label: "org.lumeworkspace.cast.ausender.cb", qos: .userInitiated)
     private let host: String
     private let port: UInt16
+    private let mode: LumeMediaTransportMode
     private let transport: LumeAUTransport
+    private let hubPin: String?
+    private let clientIdentity: SecIdentity?
     private let tileID: UInt32
     private let streamID: UInt32
     private let onKeyFrameRequest: @Sendable (LumeAUFraming.KeyFrameRequest) -> Void
+    private let onNeedKeyFrame: (@Sendable () -> Void)?
     private let onError: (@Sendable (Error) -> Void)?
-    private let pipeline: LumeMediaSendPipeline
+    private var pipeline: LumeMediaSendPipeline!
 
+    // Accessed strictly on `queue`.
+    private var started = false
+    private var isMediaPaused = true
+    private var activeMediaConn: NWConnection?
+    private var upgradeTimer: DispatchSourceTimer?
+    private var retryTimer: DispatchSourceTimer?
+    private var retryDelayMs = initialRetryDelayMs
+    private var upgradeBuffer = Data()
     private var tcpKeyReqBuffer = Data()
 
     public init(
         host: String,
         port: UInt16,
-        transport: LumeAUTransport,
+        mode: LumeMediaTransportMode = .hubTLS,
+        hubPin: String? = nil,
+        clientIdentity: SecIdentity? = nil,
         tileID: UInt32,
         limits: Limits = .default,
         onKeyFrameRequest: @escaping @Sendable (LumeAUFraming.KeyFrameRequest) -> Void,
@@ -840,33 +865,42 @@ public final class LumeAUMediaSender: @unchecked Sendable {
     ) {
         self.host = host
         self.port = port
-        self.transport = transport
+        self.mode = mode
+        let framingTransport: LumeAUTransport = (mode == .directUDP) ? .udp : .tcp
+        self.transport = framingTransport
+        self.hubPin = hubPin
+        self.clientIdentity = clientIdentity
         let normalizedTileID = max(1, tileID)
         self.tileID = normalizedTileID
         let randID = UInt32.random(in: 1...UInt32.max)
         self.streamID = randID
         self.onKeyFrameRequest = onKeyFrameRequest
+        self.onNeedKeyFrame = onNeedKeyFrame
         self.onError = onError
 
-        // On TCP a transport send failure breaks framing continuity, so escalate to `onError`.
-        // On UDP transient datagram send errors are non-fatal: the pipeline records the failed
-        // frame without counting completion and triggers `onNeedKeyFrame` for clean IDR recovery,
-        // while fatal socket `.failed` state updates still escalate via `stateUpdateHandler`.
-        let tcpSendErrorHandler: (@Sendable (Error) -> Void)? = (transport == .tcp) ? onError : nil
+        let sendErrorHandler: (@Sendable (Error) -> Void)? = (mode == .directTCP) ? onError : nil
+
         self.pipeline = LumeMediaSendPipeline(
-            transport: transport,
+            transport: framingTransport,
             tileID: normalizedTileID,
             streamID: randID,
             limits: limits,
             sendQueue: queue,
             callbackQueue: callbackQueue,
             onNeedKeyFrame: onNeedKeyFrame,
-            onSendError: tcpSendErrorHandler,
+            onSendError: sendErrorHandler,
             onFramingError: onError
         )
     }
 
     deinit {
+        upgradeTimer?.cancel()
+        upgradeTimer = nil
+        retryTimer?.cancel()
+        retryTimer = nil
+        activeMediaConn?.stateUpdateHandler = nil
+        activeMediaConn?.cancel()
+        activeMediaConn = nil
         pipeline.stop()
     }
 
@@ -877,10 +911,30 @@ public final class LumeAUMediaSender: @unchecked Sendable {
 
     public func start() {
         guard !pipeline.stopped else { return }
-        guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
+        guard NWEndpoint.Port(rawValue: self.port) != nil else {
             emitErrorAsync(LumeHubSessionError.invalidAddress("\(self.host):\(self.port)"))
             return
         }
+        if mode != .hubTLS && !Self.isLoopbackHost(host) {
+            emitErrorAsync(LumeHubSessionError.protocolViolation(
+                "Plaintext LAU1 media is restricted to loopback hosts; use Hub TLS 1.3 (/v1/media)"
+            ))
+            return
+        }
+
+        if mode == .hubTLS {
+            queue.async { [weak self] in
+                guard let self, !self.pipeline.stopped else { return }
+                self.started = true
+                if !self.isMediaPaused {
+                    self.connectHubMediaLocked()
+                }
+            }
+            return
+        }
+
+        // Loopback-only diagnostic LAU1 TCP/UDP path.
+        guard let nwPort = NWEndpoint.Port(rawValue: self.port) else { return }
         let params: NWParameters
         switch self.transport {
         case .tcp:
@@ -912,6 +966,19 @@ public final class LumeAUMediaSender: @unchecked Sendable {
 
     public func setPaused(_ paused: Bool) {
         pipeline.setPaused(paused)
+        guard mode == .hubTLS else { return }
+        queue.async { [weak self] in
+            guard let self, !self.pipeline.stopped else { return }
+            self.isMediaPaused = paused
+            if paused {
+                // Hidden tile MUST hold 0 active media tunnels and emit strictly 0 bps.
+                self.cancelHubMediaTimersLocked()
+                self.closeActiveHubMediaLocked()
+                self.retryDelayMs = Self.initialRetryDelayMs
+            } else if self.started && self.activeMediaConn == nil {
+                self.connectHubMediaLocked()
+            }
+        }
     }
 
     public func recordPreEncodeDrop() {
@@ -944,6 +1011,13 @@ public final class LumeAUMediaSender: @unchecked Sendable {
         }
     }
 
+    private func emitNeedKeyFrameAsync() {
+        guard let cb = onNeedKeyFrame else { return }
+        callbackQueue.async {
+            cb()
+        }
+    }
+
     public func snapshotStats() -> Stats {
         pipeline.snapshotStats()
     }
@@ -951,7 +1025,231 @@ public final class LumeAUMediaSender: @unchecked Sendable {
     public func stop() {
         pipeline.stop()
         queue.async { [weak self] in
-            self?.tcpKeyReqBuffer.removeAll(keepingCapacity: false)
+            guard let self else { return }
+            self.started = false
+            self.isMediaPaused = true
+            self.cancelHubMediaTimersLocked()
+            self.activeMediaConn?.stateUpdateHandler = nil
+            self.activeMediaConn?.cancel()
+            self.activeMediaConn = nil
+            self.upgradeBuffer.removeAll(keepingCapacity: false)
+            self.tcpKeyReqBuffer.removeAll(keepingCapacity: false)
+        }
+    }
+
+    // MARK: - Protected Hub TLS 1.3 `/v1/media` Tunnel
+
+    private func connectHubMediaLocked() {
+        guard !pipeline.stopped, started, !isMediaPaused, activeMediaConn == nil else { return }
+        guard let hubPin, let clientIdentity,
+              let nwPort = NWEndpoint.Port(rawValue: port) else {
+            pipeline.stop()
+            emitErrorAsync(LumeHubSessionError.tlsVerificationFailed)
+            return
+        }
+        cancelHubMediaTimersLocked()
+        let params: NWParameters
+        do {
+            params = try LumeHubSession.makePinnedTLSParameters(
+                expectedHubPin: hubPin,
+                clientIdentity: clientIdentity,
+                verifyQueue: queue
+            )
+        } catch {
+            pipeline.stop()
+            emitErrorAsync(error)
+            return
+        }
+
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        activeMediaConn = conn
+        upgradeBuffer.removeAll(keepingCapacity: true)
+        tcpKeyReqBuffer.removeAll(keepingCapacity: true)
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + LumeHubSession.handshakeTimeoutSeconds)
+        timer.setEventHandler { [weak self, weak conn] in
+            guard let self, let conn, self.activeMediaConn === conn else { return }
+            self.handleHubMediaTransientDropLocked(conn: conn)
+        }
+        upgradeTimer = timer
+        timer.resume()
+
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, !self.pipeline.stopped, self.activeMediaConn === conn else { return }
+            switch state {
+            case .ready:
+                let hostHeader = LumeHubSession.formatHTTPHostHeader(host: self.host, port: self.port)
+                let req =
+                    "GET /v1/media?tile_id=\(self.tileID) HTTP/1.1\r\n" +
+                    "Host: \(hostHeader)\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Upgrade: lume-media-v1\r\n\r\n"
+                conn.send(content: Data(req.utf8), completion: .contentProcessed { [weak self, weak conn] err in
+                    guard let self, let conn, !self.pipeline.stopped, self.activeMediaConn === conn else { return }
+                    if err != nil {
+                        self.handleHubMediaTransientDropLocked(conn: conn)
+                        return
+                    }
+                    self.readHubMediaUpgradeLocked(conn: conn)
+                })
+            case .failed(let err), .waiting(let err):
+                if case .tls = err {
+                    self.failClosedHubMediaLocked(LumeHubSessionError.tlsVerificationFailed)
+                } else {
+                    self.handleHubMediaTransientDropLocked(conn: conn)
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func readHubMediaUpgradeLocked(conn: NWConnection) {
+        let delimiter = Data("\r\n\r\n".utf8)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak conn] data, _, isComplete, err in
+            guard let self, let conn, !self.pipeline.stopped, self.activeMediaConn === conn else { return }
+            if let err {
+                if case .tls = err {
+                    self.failClosedHubMediaLocked(LumeHubSessionError.tlsVerificationFailed)
+                } else {
+                    self.handleHubMediaTransientDropLocked(conn: conn)
+                }
+                return
+            }
+            if let data, !data.isEmpty {
+                if self.upgradeBuffer.count + data.count > LumeHubSession.maxHTTPResponseBytes {
+                    self.failClosedHubMediaLocked(LumeHubSessionError.httpProtocolError("Media upgrade header overflow"))
+                    return
+                }
+                self.upgradeBuffer.append(data)
+            }
+            if let splitRange = self.upgradeBuffer.range(of: delimiter) {
+                let headerData = Data(self.upgradeBuffer[self.upgradeBuffer.startIndex..<splitRange.lowerBound])
+                let remainder = Data(self.upgradeBuffer[splitRange.upperBound..<self.upgradeBuffer.endIndex])
+                self.upgradeBuffer.removeAll(keepingCapacity: false)
+                self.upgradeTimer?.cancel()
+                self.upgradeTimer = nil
+
+                do {
+                    let (statusCode, headers) = try LumeHubSession.parseHTTPResponseHeaders(headerData)
+                    if statusCode == 404 || statusCode == 503 {
+                        // Transient bind-media / receiver startup race: retry with bounded backoff.
+                        self.handleHubMediaTransientDropLocked(conn: conn)
+                        return
+                    }
+                    if statusCode != 101 {
+                        // Fail-closed immediately on 401/403 (revoked/unauthorized) and permanent 4xx/5xx.
+                        self.failClosedHubMediaLocked(LumeHubSessionError.upgradeRejected(statusCode))
+                        return
+                    }
+                    guard headers["upgrade"]?.lowercased() == "lume-media-v1" else {
+                        self.failClosedHubMediaLocked(LumeHubSessionError.httpProtocolError("Missing Upgrade: lume-media-v1 header"))
+                        return
+                    }
+                    self.retryDelayMs = Self.initialRetryDelayMs
+                    let sink = NWConnectionTransportSink(connection: conn, onSendFailure: { [weak self] failedConn, _ in
+                        self?.queue.async { [weak self] in
+                            self?.handleHubMediaTransientDropLocked(conn: failedConn)
+                        }
+                    })
+                    guard self.pipeline.attachTransport(sink) else {
+                        self.closeActiveHubMediaLocked()
+                        return
+                    }
+                    if !remainder.isEmpty {
+                        self.consumeReverseKeyRequestBytesLocked(remainder, conn: conn)
+                    }
+                    if self.activeMediaConn === conn && !self.pipeline.stopped {
+                        self.receiveKeyRequestsLocked(conn: conn)
+                        self.emitNeedKeyFrameAsync()
+                    }
+                } catch {
+                    self.failClosedHubMediaLocked(error)
+                }
+                return
+            }
+            if isComplete {
+                self.handleHubMediaTransientDropLocked(conn: conn)
+                return
+            }
+            self.readHubMediaUpgradeLocked(conn: conn)
+        }
+    }
+
+    private func failClosedHubMediaLocked(_ error: Error) {
+        cancelHubMediaTimersLocked()
+        closeActiveHubMediaLocked()
+        pipeline.stop()
+        emitErrorAsync(error)
+    }
+
+    private func handleHubMediaTransientDropLocked(conn: NWConnection) {
+        guard activeMediaConn === conn else { return }
+        closeActiveHubMediaLocked()
+        guard !pipeline.stopped, started, !isMediaPaused else { return }
+        scheduleHubMediaRetryLocked()
+    }
+
+    private func closeActiveHubMediaLocked() {
+        upgradeTimer?.cancel()
+        upgradeTimer = nil
+        if let conn = activeMediaConn {
+            conn.stateUpdateHandler = nil
+            activeMediaConn = nil
+            pipeline.detachTransport()
+            conn.cancel()
+        }
+        upgradeBuffer.removeAll(keepingCapacity: false)
+        tcpKeyReqBuffer.removeAll(keepingCapacity: false)
+    }
+
+    private func cancelHubMediaTimersLocked() {
+        upgradeTimer?.cancel()
+        upgradeTimer = nil
+        retryTimer?.cancel()
+        retryTimer = nil
+    }
+
+    private func scheduleHubMediaRetryLocked() {
+        retryTimer?.cancel()
+        let delayMs = retryDelayMs
+        retryDelayMs = min(Self.maxRetryDelayMs, retryDelayMs * 2)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(delayMs))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.retryTimer = nil
+            self.connectHubMediaLocked()
+        }
+        retryTimer = timer
+        timer.resume()
+    }
+
+    private static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return host == "127.0.0.1" || host == "::1" || host == "[::1]" || host == "localhost"
+    }
+
+    private func consumeReverseKeyRequestBytesLocked(_ data: Data, conn: NWConnection) {
+        tcpKeyReqBuffer.append(data)
+        while tcpKeyReqBuffer.count >= LumeAUFraming.keyRequestPacketBytes {
+            let pkt = Data(tcpKeyReqBuffer.prefix(LumeAUFraming.keyRequestPacketBytes))
+            tcpKeyReqBuffer.removeFirst(LumeAUFraming.keyRequestPacketBytes)
+            guard let req = try? LumeAUFraming.decodeKeyFrameRequest(pkt) else {
+                // TCP stream cannot resynchronize after malformed framing.
+                tcpKeyReqBuffer.removeAll(keepingCapacity: false)
+                if mode == .hubTLS {
+                    handleHubMediaTransientDropLocked(conn: conn)
+                } else {
+                    pipeline.stop()
+                }
+                return
+            }
+            if req.tileID == self.tileID && (req.streamID == 0 || req.streamID == self.streamID) {
+                self.emitKeyFrameRequestAsync(req)
+            }
         }
     }
 
@@ -972,25 +1270,21 @@ public final class LumeAUMediaSender: @unchecked Sendable {
             }
 
         case .tcp:
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 512) { [weak self] data, _, isComplete, err in
-                guard let self, !self.pipeline.stopped else { return }
-                if let data, !data.isEmpty {
-                    self.tcpKeyReqBuffer.append(data)
-                    while self.tcpKeyReqBuffer.count >= LumeAUFraming.keyRequestPacketBytes {
-                        let pkt = Data(self.tcpKeyReqBuffer.prefix(LumeAUFraming.keyRequestPacketBytes))
-                        self.tcpKeyReqBuffer.removeFirst(LumeAUFraming.keyRequestPacketBytes)
-                        guard let req = try? LumeAUFraming.decodeKeyFrameRequest(pkt) else {
-                            // TCP stream cannot resynchronize after malformed framing.
-                            self.tcpKeyReqBuffer.removeAll(keepingCapacity: false)
-                            self.pipeline.stop()
-                            return
-                        }
-                        if req.tileID == self.tileID && (req.streamID == 0 || req.streamID == self.streamID) {
-                            self.emitKeyFrameRequestAsync(req)
-                        }
-                    }
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 512) { [weak self, weak conn] data, _, isComplete, err in
+                guard let self, let conn, !self.pipeline.stopped else { return }
+                if self.mode == .hubTLS && self.activeMediaConn !== conn {
+                    return
                 }
-                if err == nil && !isComplete {
+                if let data, !data.isEmpty {
+                    self.consumeReverseKeyRequestBytesLocked(data, conn: conn)
+                }
+                if err != nil || isComplete {
+                    if self.mode == .hubTLS {
+                        self.handleHubMediaTransientDropLocked(conn: conn)
+                    }
+                    return
+                }
+                if self.mode != .hubTLS || self.activeMediaConn === conn {
                     self.receiveKeyRequestsLocked(conn: conn)
                 }
             }

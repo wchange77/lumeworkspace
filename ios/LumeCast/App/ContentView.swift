@@ -23,7 +23,7 @@ final class LumeCastViewModel: ObservableObject {
     @Published var manualPin: String = ""
     @Published var deviceLabel: String = UIDevice.current.name
     @Published var auPortText: String = String(LumeSharedConfig.defaultAUPort)
-    @Published var auTransport: LumeAUTransport = .tcp
+    @Published var mediaTransportMode: LumeMediaTransportMode = .hubTLS
     @Published var codec: LumePreferredCodec = .h264
 
     enum ErrorContext {
@@ -62,7 +62,7 @@ final class LumeCastViewModel: ObservableObject {
     }
 
     var canPairWithHub: Bool {
-        !isPairing && hasRequiredPairingInputs && validatedAUPort != nil
+        !isPairing && hasRequiredPairingInputs && (mediaTransportMode == .hubTLS || validatedAUPort != nil)
     }
 
     var pairingGuidance: String? {
@@ -76,7 +76,7 @@ final class LumeCastViewModel: ObservableObject {
     }
 
     var canSaveStreamPreferences: Bool {
-        pairedConfig != nil && validatedAUPort != nil
+        pairedConfig != nil && (mediaTransportMode == .hubTLS || validatedAUPort != nil)
     }
 
     init(store: LumeSharedStore = LumeSharedStore()) {
@@ -90,7 +90,7 @@ final class LumeCastViewModel: ObservableObject {
         if let cfg = pairedConfig {
             deviceLabel = cfg.deviceLabel
             auPortText = String(cfg.auPort)
-            auTransport = cfg.auTransport
+            mediaTransportMode = cfg.mediaTransportMode
             codec = cfg.codec
         }
     }
@@ -144,18 +144,25 @@ final class LumeCastViewModel: ObservableObject {
             return
         }
 
-        guard let validPort = validatedAUPort else {
-            errorMessage = "Enter a media port between 1 and 65535 before pairing."
-            return
+        let chosenMode = mediaTransportMode
+        let validPort: UInt16
+        if chosenMode == .hubTLS {
+            validPort = validatedAUPort ?? LumeSharedConfig.defaultAUPort
+        } else {
+            guard let parsedPort = validatedAUPort else {
+                errorMessage = "Enter a media port between 1 and 65535 before pairing."
+                return
+            }
+            validPort = parsedPort
         }
 
         let label = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
-        let chosenTransport = auTransport
+        let chosenTransport: LumeAUTransport = (chosenMode == .directUDP) ? .udp : .tcp
         let chosenCodec = codec
 
-        let privateKey: Curve25519.Signing.PrivateKey
+        let clientIdentity: LumeSharedStore.ClientTLSIdentity
         do {
-            privateKey = try store.loadOrCreateEd25519PrivateKey()
+            clientIdentity = try store.loadOrCreateClientTLSIdentity()
         } catch {
             errorMessage = Self.userFacingErrorMessage(for: error, context: .keychain)
             return
@@ -174,7 +181,7 @@ final class LumeCastViewModel: ObservableObject {
                 let result = try await LumeHubSession.pair(
                     uri: parsedURI,
                     deviceLabel: label,
-                    privateKey: privateKey
+                    clientIdentity: clientIdentity
                 )
                 let tileID = LumePairedHubConfig.deriveStableTileID(deviceIDHex: result.deviceID)
                 let config = try LumePairedHubConfig(
@@ -185,14 +192,16 @@ final class LumeCastViewModel: ObservableObject {
                     tileID: tileID,
                     auPort: validPort,
                     auTransport: chosenTransport,
+                    mediaTransportMode: chosenMode,
                     codec: chosenCodec
                 )
                 try self.store.savePairedConfig(config)
                 self.pairedConfig = config
                 self.deviceLabel = config.deviceLabel
                 self.auPortText = String(config.auPort)
+                self.mediaTransportMode = config.mediaTransportMode
                 self.manualPin = ""
-                self.statusBanner = "Paired with Hub (TLS 1.3 Ed25519 pin verified)."
+                self.statusBanner = "Paired with Hub (TLS 1.3 mTLS verified · zero-ADB /v1/media ready)."
                 self.successHapticCount += 1
             } catch {
                 self.errorMessage = Self.userFacingErrorMessage(for: error, context: .pairing)
@@ -202,13 +211,20 @@ final class LumeCastViewModel: ObservableObject {
 
     func saveStreamPreferences() {
         guard var cfg = pairedConfig else { return }
-        guard let validPort = validatedAUPort else {
-            statusBanner = nil
-            errorMessage = "Enter a media port between 1 and 65535 before saving."
-            return
+        let validPort: UInt16
+        if mediaTransportMode == .hubTLS {
+            validPort = validatedAUPort ?? cfg.auPort
+        } else {
+            guard let parsedPort = validatedAUPort else {
+                statusBanner = nil
+                errorMessage = "Enter a media port between 1 and 65535 before saving."
+                return
+            }
+            validPort = parsedPort
         }
         cfg.auPort = validPort
-        cfg.auTransport = auTransport
+        cfg.mediaTransportMode = mediaTransportMode
+        cfg.auTransport = (mediaTransportMode == .directUDP) ? .udp : .tcp
         cfg.codec = codec
         cfg.deviceLabel = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
         do {
@@ -229,6 +245,7 @@ final class LumeCastViewModel: ObservableObject {
         store.unpair()
         pairedConfig = nil
         telemetry = .idle
+        mediaTransportMode = .hubTLS
         uriInput = ""
         manualCode = ""
         manualPin = ""
@@ -370,7 +387,7 @@ struct ContentView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This clears the saved Hub pin and deletes this device's Ed25519 private key from Keychain.")
+                Text("This clears the saved Hub pin and deletes this device's Keychain TLS identity key.")
             }
             .modifier(
                 SensoryFeedbackModifier(
@@ -551,15 +568,15 @@ struct ContentView: View {
         Section("Media & Encoder Options") {
             TextField("Device Label", text: $viewModel.deviceLabel)
                 .textInputAutocapitalization(.words)
-                .submitLabel(.next)
+                .submitLabel(.done)
                 .focused($focusedField, equals: .deviceLabel)
-                .onSubmit {
-                    focusedField = .auPort
+            Picker("Media Path", selection: $viewModel.mediaTransportMode) {
+                ForEach(LumeMediaTransportMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
                 }
-            portInputRow
-            Picker("Transport", selection: $viewModel.auTransport) {
-                Text("TCP (Reliable)").tag(LumeAUTransport.tcp)
-                Text("UDP (Low Latency)").tag(LumeAUTransport.udp)
+            }
+            if viewModel.mediaTransportMode != .hubTLS {
+                portInputRow
             }
             Picker("Video Codec", selection: $viewModel.codec) {
                 ForEach(LumePreferredCodec.allCases, id: \.self) { item in
@@ -622,12 +639,8 @@ struct ContentView: View {
 
             TextField("Device Label", text: $viewModel.deviceLabel)
                 .textInputAutocapitalization(.words)
-                .submitLabel(.next)
+                .submitLabel(.done)
                 .focused($focusedField, equals: .deviceLabel)
-                .onSubmit {
-                    focusedField = .auPort
-                }
-            portInputRow
             Picker("Video Codec", selection: $viewModel.codec) {
                 ForEach(LumePreferredCodec.allCases, id: \.self) { item in
                     Text(item.displayName).tag(item)

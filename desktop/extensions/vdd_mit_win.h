@@ -12,6 +12,7 @@
 #include <utility>
 
 #ifdef _WIN32
+#include "windows_driver_acl.h"
 #include "platform/windows/service/named_pipe_deadline.h"
 
 #include <cfgmgr32.h>
@@ -27,6 +28,7 @@ inline constexpr std::wstring_view kPipe = LR"(\\.\pipe\MTTVirtualDisplayPipe)";
 inline constexpr std::wstring_view kPing = L"PING";
 inline constexpr std::wstring_view kSetCount = L"SETDISPLAYCOUNT ";
 inline constexpr size_t kDeviceInstanceIdLimit = 200;  // MAX_DEVICE_ID_LEN, including NUL.
+inline constexpr std::string_view kRequirePipeDacl = "require-pipe-dacl";
 
 inline std::wstring ParseDeviceInstanceId(std::string_view text) {
   if (!text.empty() && text.back() == '\n') {
@@ -42,6 +44,26 @@ inline std::wstring ParseDeviceInstanceId(std::string_view text) {
   if (second == std::string_view::npos || second == first + 1 ||
       second + 1 == text.size() || second != text.rfind('\\')) return {};
   return std::wstring(text.begin(), text.end());
+}
+
+struct DeviceBinding {
+  std::wstring instance_id;
+  bool require_pipe_dacl = false;
+};
+
+inline std::optional<DeviceBinding> ParseDeviceBinding(std::string_view text) {
+  const auto line_end = text.find('\n');
+  const auto first_size = line_end == std::string_view::npos ? text.size() : line_end + 1;
+  auto instance_id = ParseDeviceInstanceId(text.substr(0, first_size));
+  if (instance_id.empty()) return std::nullopt;
+  auto option = text.substr(first_size);
+  if (option.empty()) return DeviceBinding{std::move(instance_id), false};
+  if (option.back() == '\n') {
+    option.remove_suffix(1);
+    if (!option.empty() && option.back() == '\r') option.remove_suffix(1);
+  }
+  if (option != kRequirePipeDacl) return std::nullopt;
+  return DeviceBinding{std::move(instance_id), true};
 }
 
 inline bool IsDriverRequest(std::wstring_view pipe, std::wstring_view command) {
@@ -99,7 +121,11 @@ class Backend {
       *error = "mit_vdd_disable_unconfirmed";
       return false;
     }
-    if (before->enabled && before->attached == target) return true;
+    if (before->enabled && before->attached == target) {
+      if (device_.ConfirmPipe(deadline)) return true;
+      *error = "mit_vdd_pipe_unconfirmed";
+      return false;
+    }
 
     if (!before->enabled && !device_.SetEnabled(true)) {
       *error = "mit_vdd_enable_failed";
@@ -109,16 +135,19 @@ class Backend {
     if (WaitForStatus(deadline, [](Status status) { return status.enabled; })) {
       auto current = GetStatus();
       if (current && current->enabled && current->attached == target) {
-        owned = target;
-        return true;
-      }
-      count_sent = RequestCount(target, deadline);
-      if (count_sent &&
-          WaitForStatus(deadline, [target](Status status) {
-            return status.enabled && status.attached == target;
-          })) {
-        owned = target;
-        return true;
+        if (device_.ConfirmPipe(deadline)) {
+          owned = target;
+          return true;
+        }
+      } else {
+        count_sent = RequestCount(target, deadline);
+        if (count_sent &&
+            WaitForStatus(deadline, [target](Status status) {
+              return status.enabled && status.attached == target;
+            })) {
+          owned = target;
+          return true;
+        }
       }
     }
     *error = "mit_vdd_count_unconfirmed";
@@ -233,6 +262,28 @@ inline bool IsDriverHost(HANDLE pipe) {
   return EqualId(std::wstring_view(image, image_size), std::wstring(system) + L"\\WUDFHost.exe");
 }
 
+inline bool IsPipePrincipal(PSID sid) {
+  return sid && IsValidSid(sid) &&
+         (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinLocalServiceSid) ||
+          IsWellKnownSid(sid, WinBuiltinAdministratorsSid));
+}
+
+struct PipeSecurity {
+  bool restricted_dacl = false;
+  bool trusted_owner = false;
+};
+
+inline PipeSecurity InspectPipeSecurity(HANDLE pipe) {
+  PSECURITY_DESCRIPTOR raw = nullptr;
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  const DWORD result = GetSecurityInfo(pipe, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &raw);
+  const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+  if (result != ERROR_SUCCESS) return {};
+  return {driver_acl::AllowsOnly(dacl, MAXDWORD, IsPipePrincipal), IsPipePrincipal(owner)};
+}
+
 inline bool ReadPong(HANDLE pipe, HANDLE event, ULONGLONG until) {
   // The driver can send log messages ahead of the PONG reply.
   // shortcut: 16 messages of up to 1 KiB, revisit if a pinned driver expands its log preamble.
@@ -253,7 +304,8 @@ class WindowsDevice {
   static_assert(kDeviceInstanceIdLimit == MAX_DEVICE_ID_LEN);
 
   // The service supplies an exact instance ID from its protected install state.
-  explicit WindowsDevice(std::wstring instance_id) : instance_id_(std::move(instance_id)) {}
+  explicit WindowsDevice(std::wstring instance_id, bool require_pipe_dacl = false)
+      : instance_id_(std::move(instance_id)), require_pipe_dacl_(require_pipe_dacl) {}
 
   std::optional<Status> ReadStatus() const {
     const auto device = FindOwnedDevice();
@@ -275,6 +327,10 @@ class WindowsDevice {
     return result == CR_SUCCESS;
   }
 
+  bool ConfirmPipe(Clock::time_point deadline) const {
+    return !require_pipe_dacl_ || Request(kPipe, kPing, deadline);
+  }
+
   bool Request(std::wstring_view name, std::wstring_view command, Clock::time_point deadline) const {
     using namespace crossdesk::pipe_deadline_detail;
     if (!IsDriverRequest(name, command) || !FindOwnedDevice()) return false;
@@ -292,6 +348,10 @@ class WindowsDevice {
         continue;
       }
       if (!detail::IsDriverHost(pipe.value)) return false;
+      if (require_pipe_dacl_) {
+        const auto security = detail::InspectPipeSecurity(pipe.value);
+        if (!security.restricted_dacl || !security.trusted_owner) return false;
+      }
       DWORD mode = PIPE_READMODE_MESSAGE;
       if (!SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr)) return false;
       const Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
@@ -335,6 +395,7 @@ class WindowsDevice {
   }
 
   std::wstring instance_id_;
+  bool require_pipe_dacl_;
 };
 
 #endif  // _WIN32

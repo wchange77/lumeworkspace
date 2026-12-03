@@ -20,7 +20,7 @@ Every host-installed suite MUST report `PASS` with `FAIL=0` (and GitHub Actions 
 
 ### 1.1 Pre-Bringup Checklist
 - [ ] **Media Decode (`rtc/`)**: Build `liblume_rtc.so` (`rtc/CMakeLists.txt` + `rtc/android/README.md`) against Android NDK (API 28+, linking public `mediandk` + `nativewindow` only), verify `lume_rtc_tile_*` + `LumeRtc.java` JNI exports (`rtc/android/liblume_rtc.map`), and test loopback/ADB delivery with `lume-au-send` (`LAU1` over TCP `adb forward`).
-- [ ] **Spatial Runtime & Renderer (`box/`)**: Build `liblume_box.so` (`box/crates/runtime`, `box/include/lume_box_android.h`) for `aarch64-linux-android` with `--features native-vulkan`, wire `LumeBoxFrameSource` to `lume_rtc_tile_consume_latest_ahb` / `lume_rtc_tile_release_frame`, and verify the Android shell enables both `VK_ANDROID_external_memory_android_hardware_buffer` and `VK_EXT_queue_family_foreign` on `VkDevice`.
+- [ ] **Spatial Runtime & Renderer (`box/`)**: Build `liblume_box.so` (`box/crates/runtime`, `box/include/lume_box_android.h`) for `aarch64-linux-android` with `--features native-vulkan`, wire `LumeBoxFrameSource` via `tools/interop/lume_android_glue.h` (`lume_rtc_box_source_make()`, which translates `lume_rtc_tile_consume_latest_ahb`'s `1/0` return into `LumePoolStatus` `0/1`), and verify the Android shell enables both `VK_ANDROID_external_memory_android_hardware_buffer` and `VK_EXT_queue_family_foreign` on `VkDevice`.
 - [ ] **Hardware Confidentiality Boundary**: Provide glasses USB HID driver & optical calibration strictly via external runtime JSON profile (`GlassesProfile`) and `lume_box_push_imu()` samples — zero proprietary VID/PIDs or NDA distortion tables compiled into open-source crates.
 - [ ] **Hub Control Plane (`hub/`)**: Build the zero-CGO ARM64 binary via `bash ./hub/scripts/build-targets.sh`, start `lumehub` with pairing OFF by default, and verify owner-only IPC commands (`lumehub pair`, `lumehub status --json`, `lumehub devices --json`, `lumehub revoke <id>`), Ed25519 TLS 1.3 mTLS trust persistence, mobile touch/rotation (`hub/internal/mobile`), and offline-clock tolerance.
 
@@ -29,7 +29,7 @@ Every host-installed suite MUST report `PASS` with `FAIL=0` (and GitHub Actions 
 2. **Multi-Source Concurrency**: 1 Focus 1080p60 desktop + 2–3 Peripheral 720p15 tiles (desktop/Android/iPhone) run stably for **>= 30 minutes** with 100% hardware decode (`MediaCodec`), zero software fallback, and zero memory/buffer leaks.
 3. **Off-FOV Pause & Resume**: Turning away (`hidden`) drops stream video bandwidth to **0 bps**; looking back (`focus`) resumes clean IDR output in **<= 150 ms** with zero corrupt/green frames.
 4. **Network Resilience**: Unplugging Ethernet or switching Wi-Fi recovers active sessions in **<= 3 seconds** without losing unrelated tiles.
-5. **Physical HID Control (`hw/esp-hid`)**: Moving gaze/pointer onto a bound iOS tile drives cursor & keyboard cleanly; shifting focus away or unplugging immediately emits `RELEASE_ALL` (`0x11`).
+5. **Physical HID Control (`hw/esp-hid`)**: Moving gaze/pointer onto a bound iOS tile drives cursor & keyboard cleanly; shifting focus away or unplugging immediately emits `RELEASE_ALL` (`0x11`). Before connecting physical ESP32-S3 hardware, run `lume-ehid-sim --pty` (`hw/esp-hid/tools/lume_ehid_sim.c`) to verify live `lumehub` serial framing end-to-end.
 6. **GPL-3.0 §6 Hardware Freedom**: Confirm users of any shipped AR box retain full documented instructions and technical means to rebuild and replace GPL-3.0 userland binaries without cryptographic lockdown.
 
 ---

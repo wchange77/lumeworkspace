@@ -21,6 +21,23 @@ void Require(bool condition, const char* message) {
 }
 
 #ifdef _WIN32
+void TestPipeDacl(const wchar_t* sddl, bool expected) {
+  using crossdesk::pipe_deadline_detail::Handle;
+  PSECURITY_DESCRIPTOR raw = nullptr;
+  Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              sddl, SDDL_REVISION_1, &raw, nullptr) != FALSE, "invalid pipe test SDDL");
+  const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
+  const auto name = LR"(\\.\pipe\LumeVddAclTest-)" + std::to_wstring(GetCurrentProcessId());
+  const Handle server{CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 1, 512, 512, 0, &attributes)};
+  Require(server.value != INVALID_HANDLE_VALUE, "could not create the test pipe with explicit SDDL");
+  // A standard user can inspect a pipe they created via its existing server handle.
+  // Opening this pipe as a client would be denied by the allowlist under test.
+  const auto security = detail::InspectPipeSecurity(server.value);
+  Require(security.restricted_dacl == expected, "incorrect decision for the Win32 pipe DACL");
+}
+
 void TestPipeReply(int log_count, bool send_pong, DWORD timeout_ms, bool expected) {
   using crossdesk::pipe_deadline_detail::Handle;
   const auto name = LR"(\\.\pipe\LumeVddTest-)" + std::to_wstring(GetCurrentProcessId());
@@ -59,6 +76,9 @@ struct TestDevice {
     status = {enabled, enabled ? preset : 0};
     return true;
   }
+  bool ConfirmPipe(Clock::time_point deadline) {
+    return !require_pipe_dacl || Request(kPipe, kPing, deadline);
+  }
   bool Request(std::wstring_view path, std::wstring_view command, Clock::time_point) {
     Require(IsDriverRequest(path, command), "unsafe driver request");
     commands.emplace_back(command);
@@ -76,20 +96,83 @@ struct TestDevice {
   bool disable_allowed = true;
   int rejected_count = -1;
   bool pipe_available = true;
+  bool require_pipe_dacl = false;
   bool applies = true;
   std::vector<bool> set_enabled;
   std::vector<std::wstring> commands;
 };
 
+void TestStrictDevicePolicy() {
+  TestDevice device;
+  device.require_pipe_dacl = true;
+  device.pipe_available = false;
+  Backend backend(device, std::chrono::milliseconds(0));
+  std::string error;
+  int owned = 0;
+  Require(!backend.SetOwnedDisplayCount(1, owned, &error) && owned == 0 &&
+          !device.status.enabled && device.status.attached == 0,
+          "matching preset bypassed strict pipe policy or failed to disable on rejection");
+  device.pipe_available = true;
+  Require(backend.SetOwnedDisplayCount(1, owned, &error) && owned == 1 &&
+          device.commands.back() == kPing, "matching preset skipped pipe policy");
+  device.pipe_available = false;
+  Require(!backend.SetOwnedDisplayCount(1, owned, &error) && owned == 1 &&
+          error == "mit_vdd_pipe_unconfirmed", "idempotent count bypassed strict pipe policy");
+  Require(backend.SetOwnedDisplayCount(0, owned, &error) && !device.status.enabled,
+          "a rejected pipe prevented disabling the device");
+  std::cout << "Strict MIT VDD checks matching counts and preserves offline cleanup\n";
+}
+
+void TestDisplayCycles() {
+  constexpr int cycles = 128;
+  int owned = 0;
+  TestDevice device;
+  std::string error;
+  for (int i = 0; i < cycles; ++i) {
+    Backend backend(device, std::chrono::milliseconds(0));
+    for (int target : {0, 4, 2, 0}) {
+      Require(backend.SetOwnedDisplayCount(target, owned, &error) && owned == target &&
+              device.status.attached == target && device.status.enabled == (target != 0),
+              "fast display count switch failed");
+    }
+    Require(backend.SetOwnedDisplayCount(4, owned, &error), "could not prepare orphaned displays");
+    // The helper restarted. The device stayed enabled and ownership in memory was lost.
+    owned = 0;
+    Backend restarted(device, std::chrono::milliseconds(0));
+    Require(!restarted.SetOwnedDisplayCount(2, owned, &error) &&
+            device.status.attached == 4, "restart took over orphaned displays without clear");
+    Require(restarted.SetOwnedDisplayCount(0, owned, &error, true) &&
+            !device.status.enabled && device.status.attached == 0, "restart did not clear orphaned displays");
+    device.commands.clear();
+    device.set_enabled.clear();
+  }
+  std::cout << cycles << " virtual display switch and orphan cleanup cycles passed\n";
+}
+
 }  // namespace
 
 int main() {
 #ifdef _WIN32
+  TestPipeDacl(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)", true);
+  TestPipeDacl(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(D;;GA;;;WD)", true);
+  TestPipeDacl(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GR;;;WD)", false);
+  TestPipeDacl(L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GW;;;AU)", false);
+  TestPipeDacl(L"D:NO_ACCESS_CONTROL", false);
+  std::cout << "Win32 pipe DACL allowlist passed on real pipe objects\n";
   TestPipeReply(1, true, 1000, true);
   TestPipeReply(17, true, 1000, false);
   TestPipeReply(0, false, 50, false);
   TestPipeReply(0, true, 0, false);
 #endif
+  TestDisplayCycles();
+  TestStrictDevicePolicy();
+  const auto strict = ParseDeviceBinding("ROOT\\DISPLAY\\0000\r\nrequire-pipe-dacl\r\n");
+  const auto legacy = ParseDeviceBinding("ROOT\\DISPLAY\\0000\n");
+  Require(strict && strict->require_pipe_dacl && strict->instance_id == L"ROOT\\DISPLAY\\0000" &&
+          legacy && !legacy->require_pipe_dacl &&
+          !ParseDeviceBinding("ROOT\\DISPLAY\\0000\nunknown\n") &&
+          !ParseDeviceBinding("ROOT\\DISPLAY\\0000\nrequire-pipe-dacl\nextra"),
+          "pipe DACL selection did not require an explicit valid binding");
   Require(lume::ParseDisplayCount("4") == 4 && lume::ParseDisplayCount("0") == 0 &&
           lume::ParseDisplayCount("00") == -1 && lume::ParseDisplayCount("-1") == -1 &&
           lume::ParseDisplayCount("5") == -1, "display CLI range changed");

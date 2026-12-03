@@ -28,7 +28,7 @@ namespace vdisplay_detail {
 struct ProviderConfig {
   enum class Kind { kLegacy, kMit, kInvalid };
   Kind kind;
-  std::wstring instance_id;
+  mit_vdd::DeviceBinding binding;
 };
 
 inline ProviderConfig ReadProviderConfig() {
@@ -48,15 +48,15 @@ inline ProviderConfig ReadProviderConfig() {
     return {Kind::kInvalid, {}};
   }
 
-  // One device ID and an optional CRLF. The protected tree also excludes reparse points.
+  // Device ID and an optional pipe policy. The protected tree excludes reparse points.
   std::ifstream input(path, std::ios::binary);
-  std::array<char, mit_vdd::kDeviceInstanceIdLimit + 2> bytes{};
+  std::array<char, mit_vdd::kDeviceInstanceIdLimit + mit_vdd::kRequirePipeDacl.size() + 4> bytes{};
   input.read(bytes.data(), bytes.size());
   if (!input.eof() || input.bad()) return {Kind::kInvalid, {}};
-  auto instance_id = mit_vdd::ParseDeviceInstanceId(
+  auto binding = mit_vdd::ParseDeviceBinding(
       std::string_view(bytes.data(), static_cast<size_t>(input.gcount())));
-  if (instance_id.empty()) return {Kind::kInvalid, {}};
-  return {Kind::kMit, std::move(instance_id)};
+  if (!binding) return {Kind::kInvalid, {}};
+  return {Kind::kMit, std::move(*binding)};
 }
 
 inline const ProviderConfig& ConfiguredProvider() {
@@ -115,6 +115,14 @@ inline bool SetUsbmmiddOwnedDisplayCount(int target, int& owned, std::string* er
 
 }  // namespace vdisplay_detail
 
+inline const char* VirtualDisplayBindingError() {
+#ifdef LUME_ENABLE_MIT_VDD
+  if (vdisplay_detail::ConfiguredProvider().kind == vdisplay_detail::ProviderConfig::Kind::kInvalid)
+    return "mit_vdd_config_invalid_or_untrusted";
+#endif
+  return nullptr;
+}
+
 inline bool UsesLegacyVirtualDisplays() {
 #ifdef LUME_ENABLE_MIT_VDD
   return vdisplay_detail::ConfiguredProvider().kind == vdisplay_detail::ProviderConfig::Kind::kLegacy;
@@ -128,12 +136,12 @@ inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
 #ifdef LUME_ENABLE_MIT_VDD
   const auto& provider = vdisplay_detail::ConfiguredProvider();
   using Kind = vdisplay_detail::ProviderConfig::Kind;
-  if (provider.kind == Kind::kInvalid) {
-    *error = "mit_vdd_config_invalid_or_untrusted";
+  if (const char* invalid = VirtualDisplayBindingError()) {
+    *error = invalid;
     return false;
   }
   if (provider.kind == Kind::kMit) {
-    mit_vdd::WindowsDevice device(provider.instance_id);
+    mit_vdd::WindowsDevice device(provider.binding.instance_id, provider.binding.require_pipe_dacl);
     return mit_vdd::Backend(device).SetOwnedDisplayCount(target, owned, error, clear_orphans);
   }
 #endif
@@ -144,13 +152,14 @@ inline nlohmann::json VirtualDisplayProviderStatus() {
 #ifdef LUME_ENABLE_MIT_VDD
   const auto& provider = vdisplay_detail::ConfiguredProvider();
   using Kind = vdisplay_detail::ProviderConfig::Kind;
-  if (provider.kind == Kind::kInvalid) {
-    return {{"ok", false}, {"provider", "mit_vdd"}, {"error", "mit_vdd_config_invalid_or_untrusted"}};
+  if (const char* invalid = VirtualDisplayBindingError()) {
+    return {{"ok", false}, {"provider", "mit_vdd"}, {"error", invalid}};
   }
   if (provider.kind == Kind::kMit) {
-    mit_vdd::WindowsDevice device(provider.instance_id);
+    mit_vdd::WindowsDevice device(provider.binding.instance_id, provider.binding.require_pipe_dacl);
     const auto status = mit_vdd::Backend(device).GetStatus();
-    return {{"ok", true}, {"provider", "mit_vdd"}, {"package_available", false},
+    return {{"ok", true}, {"provider", "mit_vdd"},
+            {"require_pipe_dacl", provider.binding.require_pipe_dacl}, {"package_available", false},
             {"package_directory", ""}, {"driver_installed", status.has_value()},
             {"plugged_monitors", status ? status->attached : -1}};
   }

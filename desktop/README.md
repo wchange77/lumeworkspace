@@ -28,7 +28,7 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 
 桌面端使用 LumeBox 深色配色，与盒子和手机端一致。颜色集中在 [branding.json](branding.json) 的 `desktop_theme`：`tokens` 是配色，`globals` 指定上游共用样式（`WorkbenchStyle`、`ControlStyle`、`ButtonStyle`、`UiSurface`、`DeviceCardStyle`）各属性用哪个颜色。
 
-准备源码时，[desktop_theme.py](scripts/desktop_theme.py) 按每个颜色所在的属性判断它是底色、文字还是线条，再按色系和明暗换成对应配色。上游文件不手改，跟进上游时照常重新生成。半透明遮罩与阴影、视频区的纯黑、头像色和远端光标保持原样。Slint 标准控件改用 `fluent-dark`。准备时会打印换色数量；上游新增的颜色会自动归类，归类不对时在 `globals` 里补一项。
+准备源码时，[desktop_theme.py](scripts/desktop_theme.py) 按每个颜色所在的属性判断它是底色、文字还是线条，再按色系和明暗换成对应配色。上游文件不手改，跟进上游时照常重新生成。深蓝色半透明遮罩换成同样透明度的黑色，深色界面上才会变暗；其余半透明阴影、视频区的纯黑、头像色和远端光标保持原样。Slint 标准控件改用 `fluent-dark`。准备时会打印换色数量；上游新增的颜色会自动归类，归类不对时在 `globals` 里补一项。
 
 ## 连接与输入
 

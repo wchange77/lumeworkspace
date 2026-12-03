@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: LumeCast
+
+options:
+  bundleIdPrefix: org.lumeworkspace
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    LUME_BUNDLE_PREFIX: org.lumeworkspace.cast
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    ARCHS: "arm64"
+    ONLY_ACTIVE_ARCH: NO
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    GENERATE_INFOPLIST_FILE: NO
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+
+targets:
+  LumeCastBroadcast:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Core
+      - path: Shared
+      - path: BroadcastExtension
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(LUME_BUNDLE_PREFIX).broadcast"
+        PRODUCT_NAME: LumeCastBroadcast
+        INFOPLIST_FILE: BroadcastExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: BroadcastExtension/BroadcastExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: ImageIO.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: CryptoKit.framework
+
+  LumeCast:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Core
+      - path: Shared
+      - path: App
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(LUME_BUNDLE_PREFIX)"
+        PRODUCT_NAME: LumeCast
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/LumeCast.entitlements
+    dependencies:
+      - target: LumeCastBroadcast
+        embed: true
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: CryptoKit.framework
+
+schemes:
+  LumeCast:
+    build:
+      targets:
+        LumeCast: all
+        LumeCastBroadcast: all
+    run:
+      config: Debug
+    archive:
+      config: Release

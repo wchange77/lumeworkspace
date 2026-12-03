@@ -16,6 +16,8 @@
 #include "lume_frame_ingress.h"
 #include "lume_mobile_touch.h"
 #include "lume_rtc_android.h"
+#include "lume_tile_scheduler.h"
+#include "lume_video_transport.h"
 #include "fake_ndk.h"
 
 #include <assert.h>

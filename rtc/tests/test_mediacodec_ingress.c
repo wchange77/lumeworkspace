@@ -952,6 +952,210 @@ static void test_warmup_no_lock_inversion(void) {
     check_no_leaks("warmup hide responsive");
 }
 
+/* Issue #42: short-grace warm decoder retention for recently active HEVC tiles. */
+extern _Atomic uint64_t lume_decode_ingress_test_warm_grace_us;
+
+static const uint8_t k_hevc_idr[] = {0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x5A, 0x5A};
+static const uint8_t k_hevc_p[] = {0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x5A, 0x5A};
+
+static void on_idr_any(void* ctx, uint32_t tile, uint32_t reason, uint32_t attempt) {
+    Sender* s = ctx;
+    (void)tile;
+    (void)attempt;
+    pthread_mutex_lock(&s->mu);
+    if (reason < 5) {
+        s->requests[reason]++;
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+
+static bool rig_open_codec(Rig* r, uint32_t tile_id, uint32_t codec, uint32_t w, uint32_t h, LumeTileVisibility vis) {
+    memset(r, 0, sizeof *r);
+    pthread_mutex_init(&r->s.mu, NULL);
+    r->s.seq = 1;
+    if (lume_frame_pool_create(tile_id, LUME_FRAME_POOL_MAX_IN_FLIGHT, &r->pool) != LUME_POOL_OK) {
+        return false;
+    }
+    LumeDecodeIngressConfig cfg = config(&r->s, codec, w, h, vis);
+    cfg.tile_id = tile_id;
+    cfg.request_idr = on_idr_any;
+    if (lume_decode_ingress_create(&cfg, r->pool, &r->s.in) != 0) {
+        lume_frame_pool_destroy(r->pool);
+        return false;
+    }
+    return true;
+}
+
+static int rig_push_hevc(Rig* r, bool key) {
+    return lume_decode_ingress_push_au(r->s.in, r->s.seq++, now_us(), key ? k_hevc_idr : k_hevc_p,
+                                       key ? sizeof k_hevc_idr : sizeof k_hevc_p);
+}
+
+static void test_hevc_warm_resume(void) {
+    fake_ndk_reset();
+    atomic_store(&lume_decode_ingress_test_warm_grace_us, 0u);
+    Rig r;
+    CHECK(rig_open_codec(&r, TILE, LUME_CODEC_H265, W, H, LUME_TILE_FOCUS));
+    CHECK(rig_push_hevc(&r, true) == 0);
+    CHECK(rig_push_hevc(&r, false) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    /* Hide: decoder stays warm (flushed), zero images/AHBs pinned, zero decode work. */
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    FakeNdkStats f0 = fake_stats();
+    CHECK(f0.codecs_live == 1 && f0.codec_creates == 1 && f0.codec_flushes == 1);
+    CHECK(f0.ahb_live == 0 && f0.images_live == 0);
+    CHECK(rig_push_hevc(&r, true) == LUME_QOS_AU_HIDDEN);
+    CHECK(rig_push_hevc(&r, false) == LUME_QOS_AU_HIDDEN);
+    sleep_us(25000);
+    FakeNdkStats f1 = fake_stats();
+    CHECK(f1.inputs_decoded == f0.inputs_decoded);
+    CHECK(f1.dequeue_output_calls == f0.dequeue_output_calls);
+    CHECK(lume_frame_pool_consume_latest(r.pool, &d, &tok) != LUME_POOL_OK);
+
+    /* Resume within grace: reuses warm decoder, asks for IDR, gates non-IRAP, 0 stale/corrupt. */
+    uint32_t idr_before = requests(&r.s, LUME_QOS_IDR_RESUME);
+    uint64_t resume_min_seq = r.s.seq;
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    CHECK(requests(&r.s, LUME_QOS_IDR_RESUME) == idr_before + 1);
+    CHECK(fake_stats().codec_creates == 1 && fake_stats().codecs_live == 1);
+    CHECK(rig_push_hevc(&r, false) == LUME_QOS_AU_GATED); /* pre-IDR delta refused */
+    CHECK(rig_push_hevc(&r, true) == 0);
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    FakeAhbInfo info;
+    CHECK(d.frame_seq >= resume_min_seq);
+    CHECK(fake_ndk_ahb_info((void*)(uintptr_t)d.native_handle, &info) && !info.corrupt);
+    lume_frame_pool_release(r.pool, tok);
+    LumeDecodeIngressStats st = rig_stats(&r);
+    CHECK(st.qos.resumes == 1 && st.qos.decode_errors == 0 && fake_stats().corrupt_rendered == 0);
+
+    /* Flush error during HEVC hide falls back cleanly to suspend + cold reopen on resume. */
+    fake_ndk_inject(FAKE_FAULT_FLUSH, 1);
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    CHECK(fake_stats().codecs_live == 0);
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    CHECK(fake_stats().codecs_live == 1 && fake_stats().codec_creates == 2);
+    CHECK(rig_push_hevc(&r, true) == 0);
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+    rig_close(&r, "hevc warm resume");
+}
+
+static void test_hevc_warm_grace_expiry(void) {
+    fake_ndk_reset();
+    atomic_store(&lume_decode_ingress_test_warm_grace_us, 80000u);
+    Rig r;
+    CHECK(rig_open_codec(&r, TILE, LUME_CODEC_H265, W, H, LUME_TILE_FOCUS));
+    CHECK(rig_push_hevc(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    CHECK(fake_stats().codecs_live == 1);
+    WAIT_FOR(fake_stats().codecs_live == 0);
+    CHECK(fake_stats().codecs_live == 0 && fake_stats().ahb_live == 0 && fake_stats().images_live == 0);
+
+    /* Resume after grace expiry reopens cleanly and delivers a fresh IRAP frame. */
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    CHECK(fake_stats().codecs_live == 1 && fake_stats().codec_creates == 2);
+    CHECK(rig_push_hevc(&r, true) == 0);
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+    atomic_store(&lume_decode_ingress_test_warm_grace_us, 0u);
+    rig_close(&r, "hevc warm grace expiry");
+}
+
+typedef struct ToggleWorker {
+    LumeDecodeIngress* in;
+    unsigned rounds;
+} ToggleWorker;
+
+static void* toggle_worker_main(void* arg) {
+    ToggleWorker* w = arg;
+    for (unsigned i = 0; i < w->rounds; ++i) {
+        CHECK(lume_decode_ingress_change_visibility(w->in, LUME_TILE_HIDDEN) == 0);
+        sleep_us((i % 3u) * 500u);
+        CHECK(lume_decode_ingress_change_visibility(w->in, LUME_TILE_FOCUS) == 0);
+    }
+    return NULL;
+}
+
+static void test_hevc_warm_pressure_reclaim(void) {
+    fake_ndk_reset();
+    atomic_store(&lume_decode_ingress_test_warm_grace_us, 0u);
+    Rig a, b, c;
+    CHECK(rig_open_codec(&a, 1, LUME_CODEC_H265, W, H, LUME_TILE_FOCUS));
+    CHECK(rig_open_codec(&b, 2, LUME_CODEC_H265, 1280, 720, LUME_TILE_HIDDEN));
+    CHECK(fake_stats().codecs_live == 1 && fake_stats().codec_creates == 1);
+
+    /* Tile A hides -> warm. Tile B wakes cold -> must reclaim A's warm decoder first. */
+    lume_decode_ingress_set_visibility(a.s.in, LUME_TILE_HIDDEN);
+    CHECK(fake_stats().codecs_live == 1);
+    lume_decode_ingress_set_visibility(b.s.in, LUME_TILE_PERIPHERAL);
+    CHECK(fake_stats().codecs_live == 1 && fake_stats().codec_creates == 2);
+
+    /* Both A and B active, then both hide -> warm cap stays at 1 (never pins both). */
+    lume_decode_ingress_set_visibility(a.s.in, LUME_TILE_FOCUS);
+    CHECK(fake_stats().codecs_live == 2 && fake_stats().codec_creates == 3);
+    lume_decode_ingress_set_visibility(a.s.in, LUME_TILE_HIDDEN);
+    CHECK(fake_stats().codecs_live == 2);
+    lume_decode_ingress_set_visibility(b.s.in, LUME_TILE_HIDDEN);
+    CHECK(fake_stats().codecs_live == 1);
+
+    /* Starting a new visible H.264 tile also reclaims the parked warm HEVC decoder. */
+    CHECK(rig_open_codec(&c, 3, LUME_CODEC_H264, 1280, 720, LUME_TILE_PERIPHERAL));
+    CHECK(fake_stats().codecs_live == 1 && fake_stats().codec_creates == 4);
+
+    /* Concurrent cross-tile hide/wake stress under sanitizers. */
+    ToggleWorker wa = {a.s.in, 24}, wb = {b.s.in, 24};
+    pthread_t ta, tb;
+    CHECK(pthread_create(&ta, NULL, toggle_worker_main, &wa) == 0);
+    CHECK(pthread_create(&tb, NULL, toggle_worker_main, &wb) == 0);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+
+    /* Hide while warm and stop/destroy cleanly: zero leaks. */
+    lume_decode_ingress_set_visibility(a.s.in, LUME_TILE_HIDDEN);
+    lume_decode_ingress_stop(c.s.in);
+    lume_frame_pool_destroy(c.pool);
+    CHECK(lume_decode_ingress_destroy(c.s.in) == 0);
+    pthread_mutex_destroy(&c.s.mu);
+    lume_decode_ingress_stop(b.s.in);
+    lume_frame_pool_destroy(b.pool);
+    CHECK(lume_decode_ingress_destroy(b.s.in) == 0);
+    pthread_mutex_destroy(&b.s.mu);
+    lume_decode_ingress_stop(a.s.in);
+    lume_frame_pool_destroy(a.pool);
+    CHECK(lume_decode_ingress_destroy(a.s.in) == 0);
+    pthread_mutex_destroy(&a.s.mu);
+    check_no_leaks("hevc warm pressure reclaim");
+}
+
+static void test_h264_hide_unchanged(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open_codec(&r, TILE, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    /* H.264 still destroys the decoder immediately on hide (not kept warm). */
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    FakeNdkStats f = fake_stats();
+    CHECK(f.codecs_live == 0 && f.codec_flushes == 0 && f.codec_creates == 1);
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    f = fake_stats();
+    CHECK(f.codecs_live == 1 && f.codec_creates == 2);
+    rig_close(&r, "h264 hide unchanged");
+}
+
 int main(void) {
     build_aus();
     lume_decode_ingress_test_hook = toggle_hook;
@@ -960,6 +1164,10 @@ int main(void) {
     test_low_latency_retry_rejects_software_codec();
     test_warmup_no_lock_inversion();
     test_start_hidden();
+    test_hevc_warm_resume();
+    test_hevc_warm_grace_expiry();
+    test_hevc_warm_pressure_reclaim();
+    test_h264_hide_unchanged();
     test_destroy_waits_for_release();
     test_rapid_toggle_no_stale_frame();
     test_concurrent_hide_wake();

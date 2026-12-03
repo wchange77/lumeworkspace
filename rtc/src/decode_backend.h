@@ -53,6 +53,9 @@ extern const LumeDecBackend lume_backend_rkmpp;
 extern const LumeDecBackend lume_backend_mediacodec; /* Android: AMediaCodec -> AHardwareBuffer */
 /* Called with input and output quiesced. Renderer releases remain legal. */
 int lume_mediacodec_activate(void* dec);
+/* Flush a running codec and drop queued reader images so it stays configured
+ * without holding pre-hidden frames. Falls back to suspend() on error. */
+int lume_mediacodec_park(void* dec);
 void lume_mediacodec_suspend(void* dec);
 int lume_mediacodec_recover(void* dec, bool flush);
 #endif

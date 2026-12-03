@@ -28,11 +28,17 @@
  * io_mu so output_main keeps draining and hide/stop stay responsive. */
 #define WARMUP_INPUTS 32u
 #define WARMUP_TIMEOUT_US 50000u
+/* Short warm-standby grace for a single recently active HEVC tile: avoids the
+ * ~70-95 ms OMX.rk.video_decoder.hevc reopen cost across brief hides, while
+ * reclaiming on long hide or immediately when another tile needs a decoder. */
+#define HEVC_WARM_GRACE_US 3000000u
 
 #ifdef LUME_DECODE_INGRESS_TEST_HOOK
 /* Test-only seam (never defined in product builds): runs in deliver() between
  * the visibility check and the pool submit. */
 void (*lume_decode_ingress_test_hook)(uint64_t seq);
+/* Test-only override for HEVC_WARM_GRACE_US (0 = default). */
+_Atomic uint64_t lume_decode_ingress_test_warm_grace_us;
 #define TEST_HOOK(seq)                              \
     do {                                            \
         if (lume_decode_ingress_test_hook != NULL) { \
@@ -69,17 +75,20 @@ struct LumeDecodeIngress {
     pthread_t thread;
     bool thread_running;
     atomic_bool quit;
-    /* Lock order io_mu -> ctl_mu -> mu. Input and output each mark themselves
-     * busy under io_mu, then release it so they run concurrently without
-     * starving each other or stalling hide/stop. Only reset, hide, or stop
-     * needs both sides quiescent. Release callbacks only take mu. */
+    /* Lock order g_warm_mu -> io_mu -> ctl_mu -> mu. Never hold two io_mu
+     * locks at once. Input and output each mark themselves busy under io_mu,
+     * then release it so they run concurrently without starving each other or
+     * stalling hide/stop. Only reset, hide, or stop needs both sides
+     * quiescent. Release callbacks only take mu. */
     pthread_mutex_t io_mu;
-    pthread_cond_t io_cv;
+    pthread_cond_t io_cv; /* CLOCK_MONOTONIC where supported */
     bool output_busy;
     bool input_busy;
     unsigned input_waiters;
     uint64_t io_epoch;
     unsigned warmup_inputs;
+    bool warm;
+    uint64_t warm_until_us;
     CodecState codec_state;
     unsigned recovery_attempts;
     uint64_t recover_at_us;
@@ -95,10 +104,83 @@ struct LumeDecodeIngress {
     LumeHist ready;
 };
 
+static pthread_mutex_t g_warm_mu = PTHREAD_MUTEX_INITIALIZER;
+static LumeDecodeIngress* g_warm_owner; /* at most one hidden HEVC decoder held warm */
+
 static uint64_t mono_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static uint64_t hevc_warm_grace_us(void) {
+#ifdef LUME_DECODE_INGRESS_TEST_HOOK
+    uint64_t override = atomic_load(&lume_decode_ingress_test_warm_grace_us);
+    if (override != 0) {
+        return override;
+    }
+#endif
+    return HEVC_WARM_GRACE_US;
+}
+
+static struct timespec cv_deadline(uint64_t deadline_us) {
+    struct timespec ts;
+#if defined(__APPLE__)
+    uint64_t now = mono_us();
+    uint64_t wait = deadline_us > now ? deadline_us - now : 0;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(wait / 1000000u);
+    ts.tv_nsec += (long)(wait % 1000000u) * 1000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+#else
+    ts.tv_sec = (time_t)(deadline_us / 1000000u);
+    ts.tv_nsec = (long)(deadline_us % 1000000u) * 1000L;
+#endif
+    return ts;
+}
+
+/* Caller holds g_warm_mu and no in->io_mu. Suspends any warm hidden decoder
+ * other than `exclude` so a waking or newly started tile gets its slot. */
+static void reclaim_warm_locked(const LumeDecodeIngress* exclude) {
+    LumeDecodeIngress* victim = g_warm_owner;
+    if (victim == NULL || victim == exclude) {
+        return;
+    }
+    pthread_mutex_lock(&victim->io_mu);
+    if (victim->warm && victim->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&victim->quit)) {
+        lume_mediacodec_suspend(victim->dec);
+        victim->warm = false;
+        victim->warm_until_us = 0;
+        pthread_cond_broadcast(&victim->io_cv);
+    }
+    if (g_warm_owner == victim) {
+        g_warm_owner = NULL;
+    }
+    pthread_mutex_unlock(&victim->io_mu);
+}
+
+static void reclaim_warm(const LumeDecodeIngress* exclude) {
+    pthread_mutex_lock(&g_warm_mu);
+    reclaim_warm_locked(exclude);
+    pthread_mutex_unlock(&g_warm_mu);
+}
+
+static void register_warm(LumeDecodeIngress* in, uint64_t hide_epoch, uint64_t grace_us) {
+    pthread_mutex_lock(&g_warm_mu);
+    reclaim_warm_locked(in);
+    pthread_mutex_lock(&in->io_mu);
+    if (!atomic_load(&in->quit) && in->qos.vis == LUME_TILE_HIDDEN && !in->output_busy && !in->input_busy &&
+        in->io_epoch == hide_epoch && in->codec_state == CODEC_RUNNING) {
+        in->warm = true;
+        in->warm_until_us = mono_us() + grace_us;
+        g_warm_owner = in;
+        pthread_cond_broadcast(&in->io_cv);
+    }
+    pthread_mutex_unlock(&in->io_mu);
+    pthread_mutex_unlock(&g_warm_mu);
 }
 
 static const LumeDecBackend* find_backend(const char* name) {
@@ -279,6 +361,17 @@ static void recover_codec(LumeDecodeIngress* in) {
         pthread_mutex_lock(&in->io_mu);
         return;
     }
+    if (in->recovery_attempts != 0) {
+        pthread_mutex_unlock(&in->io_mu);
+        reclaim_warm(in);
+        pthread_mutex_lock(&in->io_mu);
+        while (in->input_busy) {
+            pthread_cond_wait(&in->io_cv, &in->io_mu);
+        }
+        if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING) {
+            return;
+        }
+    }
     in->io_epoch++;
     bool flush = in->recovery_attempts++ == 0;
     if (lume_mediacodec_recover(in->dec, flush) == 0) {
@@ -294,6 +387,27 @@ static void* output_main(void* arg) {
     pthread_mutex_lock(&in->io_mu);
     while (!atomic_load(&in->quit)) {
         if (in->qos.vis == LUME_TILE_HIDDEN || in->codec_state == CODEC_FAILED) {
+            if (in->qos.vis == LUME_TILE_HIDDEN && in->warm) {
+                if (mono_us() >= in->warm_until_us) {
+                    pthread_mutex_unlock(&in->io_mu);
+                    pthread_mutex_lock(&g_warm_mu);
+                    pthread_mutex_lock(&in->io_mu);
+                    if (!atomic_load(&in->quit) && in->qos.vis == LUME_TILE_HIDDEN && in->warm &&
+                        mono_us() >= in->warm_until_us) {
+                        lume_mediacodec_suspend(in->dec);
+                        in->warm = false;
+                        in->warm_until_us = 0;
+                        if (g_warm_owner == in) {
+                            g_warm_owner = NULL;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_warm_mu);
+                    continue;
+                }
+                struct timespec ts = cv_deadline(in->warm_until_us);
+                pthread_cond_timedwait(&in->io_cv, &in->io_mu, &ts);
+                continue;
+            }
             pthread_cond_wait(&in->io_cv, &in->io_mu);
             continue;
         }
@@ -378,6 +492,7 @@ static int create_ingress(const LumeDecodeIngressConfig* cfg, LumeFramePool* poo
         return rc;
     }
     if (cfg->initial != LUME_TILE_HIDDEN) {
+        reclaim_warm(NULL);
         if ((rc = lume_mediacodec_activate(in->dec)) != 0) {
             be->close(in->dec);
             free(in);
@@ -388,7 +503,18 @@ static int create_ingress(const LumeDecodeIngressConfig* cfg, LumeFramePool* poo
     if ((rc = pthread_mutex_init(&in->io_mu, NULL)) != 0) {
         goto fail_backend;
     }
-    if ((rc = pthread_cond_init(&in->io_cv, NULL)) != 0) {
+    pthread_condattr_t ca;
+    rc = pthread_condattr_init(&ca);
+    if (rc == 0) {
+#if !defined(__APPLE__) /* macOS host tests have no pthread_condattr_setclock */
+        rc = pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+#endif
+        if (rc == 0) {
+            rc = pthread_cond_init(&in->io_cv, &ca);
+        }
+        pthread_condattr_destroy(&ca);
+    }
+    if (rc != 0) {
         goto fail_io;
     }
     if ((rc = pthread_mutex_init(&in->ctl_mu, NULL)) != 0) {
@@ -531,18 +657,60 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
         return -EINVAL;
     }
     uint64_t now = mono_us();
-    pthread_mutex_lock(&in->io_mu);
-    if (atomic_load(&in->quit)) {
-        pthread_mutex_unlock(&in->io_mu);
-        return -EINVAL;
-    }
-    if (in->qos.vis == LUME_TILE_HIDDEN && v != LUME_TILE_HIDDEN) {
-        int rc = lume_mediacodec_activate(in->dec);
-        if (rc != 0) {
+    if (v != LUME_TILE_HIDDEN) {
+        for (;;) {
+            pthread_mutex_lock(&g_warm_mu);
+            pthread_mutex_lock(&in->io_mu);
+            if (atomic_load(&in->quit)) {
+                pthread_mutex_unlock(&in->io_mu);
+                pthread_mutex_unlock(&g_warm_mu);
+                return -EINVAL;
+            }
+            if (in->qos.vis != LUME_TILE_HIDDEN) {
+                pthread_mutex_unlock(&g_warm_mu);
+                break;
+            }
+            if (in->warm) {
+                /* Reuse the flushed HEVC decoder without reopening it. */
+                in->warm = false;
+                in->warm_until_us = 0;
+                if (g_warm_owner == in) {
+                    g_warm_owner = NULL;
+                }
+                pthread_mutex_unlock(&g_warm_mu);
+                in->warmup_inputs = WARMUP_INPUTS;
+                break;
+            }
+            /* Cold wake: free any other tile's warm slot before activating. */
             pthread_mutex_unlock(&in->io_mu);
-            return rc;
+            reclaim_warm_locked(in);
+            pthread_mutex_unlock(&g_warm_mu);
+            pthread_mutex_lock(&in->io_mu);
+            if (atomic_load(&in->quit)) {
+                pthread_mutex_unlock(&in->io_mu);
+                return -EINVAL;
+            }
+            if (in->qos.vis != LUME_TILE_HIDDEN) {
+                break;
+            }
+            if (in->warm) {
+                pthread_mutex_unlock(&in->io_mu);
+                continue;
+            }
+            int rc = lume_mediacodec_activate(in->dec);
+            if (rc != 0) {
+                pthread_mutex_unlock(&in->io_mu);
+                return rc;
+            }
+            in->warmup_inputs = WARMUP_INPUTS;
+            break;
         }
-        in->warmup_inputs = WARMUP_INPUTS;
+    } else {
+        pthread_mutex_lock(&in->io_mu);
+        if (atomic_load(&in->quit)) {
+            pthread_mutex_unlock(&in->io_mu);
+            return -EINVAL;
+        }
     }
     pthread_mutex_lock(&in->ctl_mu);
     pthread_mutex_lock(&in->mu);
@@ -553,12 +721,25 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
     if (act.pause_pool) {
         in->io_epoch++;
         /* The wait drops io_mu: a concurrent wake may reopen the tile (or stop
-         * may quit it) meanwhile. Only suspend a codec that is still hidden;
-         * a woken tile keeps decoding on it. */
+         * may quit it) meanwhile. Only park/suspend a codec that is still
+         * hidden; a woken tile keeps decoding on it. */
         while ((in->output_busy || in->input_busy) && in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
         if (in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
+            uint64_t grace_us = hevc_warm_grace_us();
+            bool try_warm = in->codec == LUME_CODEC_H265 && in->codec_state == CODEC_RUNNING && grace_us > 0;
+            if (try_warm && lume_mediacodec_park(in->dec) == 0) {
+                uint64_t hide_epoch = in->io_epoch;
+                in->recovery_attempts = 0;
+                in->recovery_feedback = (LumeQosActions){0};
+                in->warmup_inputs = 0;
+                pthread_cond_broadcast(&in->io_cv);
+                pthread_mutex_unlock(&in->io_mu);
+                register_warm(in, hide_epoch, grace_us);
+                apply_idr(in, act);
+                return 0;
+            }
             lume_mediacodec_suspend(in->dec);
             in->codec_state = CODEC_RUNNING;
             in->recovery_attempts = 0;
@@ -593,9 +774,16 @@ void lume_decode_ingress_stop(LumeDecodeIngress* in) {
     if (in == NULL || !in->thread_running) {
         return;
     }
+    pthread_mutex_lock(&g_warm_mu);
     pthread_mutex_lock(&in->io_mu);
     atomic_store(&in->quit, true);
+    in->warm = false;
+    in->warm_until_us = 0;
+    if (g_warm_owner == in) {
+        g_warm_owner = NULL;
+    }
     pthread_cond_broadcast(&in->io_cv);
+    pthread_mutex_unlock(&g_warm_mu);
     while (in->input_busy) {
         pthread_cond_wait(&in->io_cv, &in->io_mu);
     }

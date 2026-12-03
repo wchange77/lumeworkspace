@@ -117,6 +117,19 @@ static void on_image(void* ctx, AImageReader* reader) {
     pthread_mutex_unlock(&d->mu);
 }
 
+static void drain_reader(McDec* d) {
+    for (int i = 0; d->reader != NULL && i < MC_MAX_IMAGES; ++i) {
+        AImage* image = NULL;
+        if (AImageReader_acquireNextImage(d->reader, &image) != AMEDIA_OK || image == NULL) {
+            break;
+        }
+        AImage_delete(image);
+    }
+    pthread_mutex_lock(&d->mu);
+    d->image_notified = false;
+    pthread_mutex_unlock(&d->mu);
+}
+
 /* Only called with both codec input and output quiesced. The image reader
  * stays alive for AImages that the renderer still owns. */
 void lume_mediacodec_suspend(void* p) {
@@ -129,13 +142,21 @@ void lume_mediacodec_suspend(void* p) {
         d->codec = NULL;
         d->started = false;
     }
-    for (int i = 0; d->reader != NULL && i < MC_MAX_IMAGES; ++i) {
-        AImage* image = NULL;
-        if (AImageReader_acquireNextImage(d->reader, &image) != AMEDIA_OK || image == NULL) {
-            break;
-        }
-        AImage_delete(image);
+    drain_reader(d);
+}
+
+int lume_mediacodec_park(void* p) {
+    McDec* d = p;
+    if (d->codec == NULL || !d->started) {
+        drain_reader(d);
+        return -EINVAL;
     }
+    if (AMediaCodec_flush(d->codec) != AMEDIA_OK) {
+        lume_mediacodec_suspend(d);
+        return -EIO;
+    }
+    drain_reader(d);
+    return 0;
 }
 
 static void mc_close(void* p) {

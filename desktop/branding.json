@@ -74,12 +74,11 @@
       "line_dark": "#5a6678",
       "text": "#f2f5f9",
       "text_secondary": "#a4b0c0",
-      "text_disabled": "#74808f",
+      "text_disabled": "#818d9d",
       "on_accent": "#ffffff",
       "accent": "#1d5d9b",
       "accent_hover": "#2a6db0",
       "accent_pressed": "#174d82",
-      "accent_dual": "#4a8bcf",
       "accent_mid": "#2d5f92",
       "accent_tint": "#16324f",
       "accent_tint_strong": "#1e4468",
@@ -101,7 +100,8 @@
       "error": "#f08a8a",
       "error_fill": "#a83232",
       "error_fill_pressed": "#8a2626",
-      "error_tint": "#3a1c1f"
+      "error_tint": "#3a1c1f",
+      "scrim": "#000000"
     },
     "globals": {
       "ControlStyle.surface": "control",
@@ -139,13 +139,19 @@
       "WorkbenchStyle.separator": "border",
       "WorkbenchStyle.text": "text",
       "WorkbenchStyle.muted": "text_secondary",
-      "WorkbenchStyle.accent": "accent_dual",
+      "WorkbenchStyle.accent": "accent",
       "WorkbenchStyle.success": "success",
       "DeviceCardStyle.offline-preview": "strong",
       "DeviceCardStyle.offline-background": "sunken",
       "DeviceCardStyle.offline-border": "border",
       "DeviceCardStyle.offline-text": "text_disabled",
       "DeviceCardStyle.offline-placeholder": "control"
+    },
+    "references": {
+      "WorkbenchStyle.accent": {
+        "ink": "accent_text",
+        "line": "focus"
+      }
     }
   },
   "license": "GPL-3.0-only"

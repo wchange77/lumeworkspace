@@ -34,6 +34,8 @@ class DesktopThemeTest(unittest.TestCase):
         self.assertEqual(token_for("white", "fill"), "panel")
         self.assertEqual(token_for("#f8fafc", "fill"), "sunken")
         self.assertEqual(token_for("#24272d", "ink"), "text")
+        self.assertEqual(token_for("#22324a", "ink"), "text")
+        self.assertEqual(token_for("#275188", "ink"), "accent_text")
         self.assertEqual(token_for("#667085", "ink"), "text_secondary")
         self.assertEqual(token_for("white", "ink"), "on_accent")
         self.assertEqual(token_for("#d7dfe9", "line"), "border")
@@ -44,7 +46,8 @@ class DesktopThemeTest(unittest.TestCase):
 
     def test_scrims_video_black_and_other_hues_are_kept(self):
         self.assertIsNone(token_for("#00000042", "fill"))
-        self.assertIsNone(token_for("#15223850", "fill"))
+        self.assertIsNone(token_for("#76aeea26", "fill"))
+        self.assertEqual(token_for("#15223850", "fill"), "scrim")
         self.assertIsNone(token_for("black", "fill"))
         self.assertIsNone(token_for("#7d57b9", "fill"))
 
@@ -65,6 +68,20 @@ class DesktopThemeTest(unittest.TestCase):
         self.assertIn("shadow-color: #00000042;", new)
         self.assertEqual([c.owner for c in changes], ["WorkbenchStyle.canvas", "background", "color", "color"])
         self.assertEqual(kept, 1)
+
+    def test_shared_accent_keeps_its_fill_and_gets_legible_text_and_lines(self):
+        text = ('export component C {\n'
+                '    Rectangle { background: WorkbenchStyle.accent; }\n'
+                '    Text { color: WorkbenchStyle.accent; }\n'
+                '    Rectangle { border-color: WorkbenchStyle.accent; }\n'
+                '    TextEdit { link-color: WorkbenchStyle.accent-hover; }\n'
+                '}\n')
+        new, changes, _ = recolour(text, "c.slint", self.theme)
+        self.assertIn("background: WorkbenchStyle.accent;", new)
+        self.assertIn("color: #7fb2e5;", new)
+        self.assertIn("border-color: #4c8dd0;", new)
+        self.assertIn("WorkbenchStyle.accent-hover", new)
+        self.assertEqual([c.role for c in changes], ["ink", "line"])
 
     def test_apply_switches_widget_style_and_runs_once(self):
         with TemporaryDirectory() as temp:

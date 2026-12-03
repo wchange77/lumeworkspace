@@ -7,14 +7,19 @@ conflict on every upstream merge, so this pass rewrites them in the isolated
 build checkout instead:
 
 * properties of the shared style globals get the token named for them in
-  branding.json ("desktop_theme.globals");
+  branding.json ("desktop_theme.globals"); a global that upstream uses both as
+  a fill and as text or a line ("desktop_theme.references") keeps the fill
+  colour, and its text and line uses get their own token, since no single blue
+  is legible both under white text and as text on a dark panel;
 * every other literal gets a token from its role, read from the property it is
   assigned to (fill, text or line), and from its colour family and lightness,
   so a white card becomes a dark panel and dark text becomes light text;
-* translucent scrims and shadows, pure black fills (video letterboxing), colours
-  outside the neutral, blue, red, green and amber families, and the files listed
-  in "skip_files" (the remote cursor drawn over video) are left as they are;
-  translucent or black text becomes opaque secondary text, which stays legible.
+* translucent navy scrims become black at the same opacity, so they still dim a
+  dark page, and translucent dark text becomes opaque secondary text;
+* other translucent tints and shadows, pure black fills (video letterboxing),
+  colours outside the neutral, blue, red, green and amber families, and the
+  files listed in "skip_files" (the remote cursor drawn over video) are left as
+  they are.
 
 The Slint standard widgets switch from fluent-light to the configured style with
 one seam in the Slint build rule.
@@ -43,7 +48,7 @@ _NAMED = {"white": "#ffffff", "black": "#000000"}
 
 _INK_NAMES = {"color", "text", "label", "muted", "icon", "colorize", "stroke", "tone"}
 _INK_SUFFIXES = ("text", "foreground", "foreground-color", "text-color", "icon", "icon-color",
-                 "placeholder", "label")
+                 "placeholder", "label", "link-color")
 _LINE_SUFFIXES = ("border", "border-color", "outline-color", "separator", "edge", "focus")
 
 
@@ -112,9 +117,11 @@ def token_for(colour: str, role: str) -> str | None:
     """Token name for a literal colour in a role, or None to keep the colour."""
     r, g, b, alpha = _parse(colour)
     translucent = _translucent(alpha)
-    if translucent and role != "ink":
-        return None  # scrims, shadows and tints over whatever lies beneath
     family, light, sat = _family(r, g, b)
+    if translucent and role == "fill" and family in ("neutral", "blue") and 0.02 <= light < 0.3:
+        return "scrim"  # navy scrims would lighten a dark page; black at the same opacity dims it
+    if translucent and role != "ink":
+        return None  # black scrims, shadows and tints over whatever lies beneath
     if family == "other" or (light < 0.02 and role == "fill"):
         return None  # avatar hues and pure black video backgrounds
     if role == "ink":
@@ -125,6 +132,8 @@ def token_for(colour: str, role: str) -> str | None:
                 return "on_accent"
             return "text" if light < 0.35 else "text_secondary" if light < 0.6 else "text_disabled"
         if family == "blue":
+            if light < 0.25:
+                return "text"  # navy headings are dark text with a blue cast
             return "accent_text" if light < 0.6 else "accent_text_light"
         return {"red": "error", "green": "success", "amber": "warning"}[family]
     if role == "line":
@@ -183,15 +192,28 @@ def _owner(code: str, index: int) -> str:
 def recolour(text: str, file: str, theme: dict) -> tuple[str, list[Change], int]:
     tokens = theme["tokens"]
     global_map = theme.get("globals", {})
+    references = theme.get("references", {})
+    pattern = _COLOUR
+    if references:
+        names = "|".join(re.escape(name) for name in sorted(references, key=len, reverse=True))
+        pattern = re.compile(f"{_COLOUR.pattern}|(?<![\\w.-])(?:{names})(?![\\w-])")
     # Blank out strings and comments with same-length filler so offsets line up.
     code = _TOKENS.sub(lambda m: " " * len(m.group(0)), text)
     spans = _globals(code)
     pieces, changes, kept, last = [], [], 0, 0
-    for match in _COLOUR.finditer(code):
+    for match in pattern.finditer(code):
         prop = _owner(code, match.start())
         scope = next((name for start, end, name in spans if start <= match.start() < end), None)
         owner = f"{scope}.{prop}" if scope else prop
         old = match.group(0)
+        if old in references:
+            role = role_for(prop)
+            token = None if scope else references[old].get(role)
+            if token is not None:
+                pieces += [text[last:match.start()], tokens[token]]
+                last = match.end()
+                changes.append(Change(file, owner, old, tokens[token], role))
+            continue
         if scope and owner in global_map:
             token, role = global_map[owner], "global"
         else:

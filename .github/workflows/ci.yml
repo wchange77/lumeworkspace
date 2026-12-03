@@ -189,3 +189,310 @@ jobs:
           cmake -S . -B build -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake --build build
           ctest --test-dir build --output-on-failure -V
+
+  changes:
+    name: Detect Platform Test Triggers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      box_android: ${{ steps.filter.outputs.box_android }}
+      mobile_android: ${{ steps.filter.outputs.mobile_android }}
+      ios_cast: ${{ steps.filter.outputs.ios_cast }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          event = os.environ["EVENT_NAME"]
+          pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+          pr_head = os.environ.get("PR_HEAD_SHA", "").strip()
+          push_before = os.environ.get("PUSH_BEFORE_SHA", "").strip()
+          head_sha = os.environ.get("HEAD_SHA", "").strip() or "HEAD"
+          zero_sha = "0" * 40
+
+          def rev_exists(rev: str) -> bool:
+              if not rev or rev == zero_sha:
+                  return False
+              res = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"{rev}^{{commit}}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              return res.returncode == 0
+
+          def git_diff_names(*args: str) -> list[str]:
+              out = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--no-renames", "-z", *args]
+              )
+              return [p for p in out.decode("utf-8", errors="surrogateescape").split("\0") if p]
+
+          run_all = False
+          changed: list[str] = []
+
+          if event == "workflow_dispatch":
+              run_all = True
+          elif event == "pull_request":
+              if rev_exists(pr_base) and rev_exists(pr_head):
+                  changed = git_diff_names(f"{pr_base}...{pr_head}")
+              elif rev_exists("HEAD^1") and rev_exists("HEAD^2"):
+                  changed = git_diff_names("HEAD^1", "HEAD")
+              else:
+                  run_all = True
+          elif event == "push":
+              if rev_exists(push_before) and rev_exists(head_sha):
+                  changed = git_diff_names(push_before, head_sha)
+              else:
+                  run_all = True
+          else:
+              run_all = True
+
+          def any_match(paths: list[str], prefixes: tuple[str, ...], exact: tuple[str, ...]) -> bool:
+              return any(p in exact or any(p.startswith(pre) for pre in prefixes) for p in paths)
+
+          if run_all:
+              box_android = True
+              mobile_android = True
+              ios_cast = True
+          else:
+              box_android = any_match(
+                  changed,
+                  prefixes=("box/", "rtc/android/", "tools/interop/"),
+                  exact=("docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              mobile_android = any_match(
+                  changed,
+                  prefixes=("mobile/",),
+                  exact=("hub/SOURCE_PROTOCOL.md", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              ios_cast = any_match(
+                  changed,
+                  prefixes=("ios/LumeCast/",),
+                  exact=("hub/SOURCE_PROTOCOL.md", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+
+          results = {
+              "box_android": "true" if box_android else "false",
+              "mobile_android": "true" if mobile_android else "false",
+              "ios_cast": "true" if ios_cast else "false",
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
+              for key, val in results.items():
+                  out.write(f"{key}={val}\n")
+
+          print(f"event={event} run_all={run_all} changed_count={len(changed)}")
+          for p in changed[:50]:
+              print(f"  changed: {p}")
+          if len(changed) > 50:
+              print(f"  ... and {len(changed) - 50} more")
+          print(f"triggers={results}")
+          PY
+
+  box-android-host-tests:
+    name: Android Box App Host Tests (JVM + JNI — not real device)
+    needs: changes
+    if: needs.changes.outputs.box_android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and host JNI build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            box/android/build/host-tests/cargo-target/
+          key: ${{ runner.os }}-box-android-host-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-box-android-host-cargo-
+
+      - name: Ensure Android SDK platform 34 (host JVM tests only — no APK build)
+        run: |
+          set -euo pipefail
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || { echo "ERROR: sdkmanager not found under $ANDROID_ROOT" >&2; exit 1; }
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          PKGS=()
+          [[ -d "$ANDROID_ROOT/platforms/android-34" ]] || PKGS+=('platforms;android-34')
+          [[ -d "$ANDROID_ROOT/build-tools/34.0.0" ]] || PKGS+=('build-tools;34.0.0')
+          if [[ ${#PKGS[@]} -gt 0 ]]; then
+            "$SDKMANAGER" "${PKGS[@]}"
+          fi
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Run Android Box host JNI C11 ASan/UBSan tests
+        run: bash box/android/jni/tests/run.sh
+
+      - name: Run Android Box host JVM unit tests
+        run: gradle -p box/android --no-daemon :app:testDebugUnitTest
+
+  mobile-android-host-tests:
+    name: Android Mobile Cast Host Tests (JVM + C11 JNI — not real device)
+    needs: changes
+    if: needs.changes.outputs.mobile_android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Ensure Android SDK platform 35 (host JVM tests only — no NDK APK build)
+        run: |
+          set -euo pipefail
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || { echo "ERROR: sdkmanager not found under $ANDROID_ROOT" >&2; exit 1; }
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          PKGS=()
+          [[ -d "$ANDROID_ROOT/platforms/android-35" ]] || PKGS+=('platforms;android-35')
+          [[ -d "$ANDROID_ROOT/build-tools/35.0.0" ]] || PKGS+=('build-tools;35.0.0')
+          if [[ ${#PKGS[@]} -gt 0 ]]; then
+            "$SDKMANAGER" "${PKGS[@]}"
+          fi
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Build and run host Mobile JNI C11 ASan/UBSan tests
+        run: |
+          set -euo pipefail
+          cmake -S mobile/android/app/src/main/cpp -B "$RUNNER_TEMP/mobile-host-jni-asan" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build "$RUNNER_TEMP/mobile-host-jni-asan"
+          ctest --test-dir "$RUNNER_TEMP/mobile-host-jni-asan" --output-on-failure -V
+
+      - name: Build host JNI shared library and run Android Mobile JVM unit tests
+        run: |
+          set -euo pipefail
+          cmake -S mobile/android/app/src/main/cpp -B "$RUNNER_TEMP/mobile-host-jni-jvm"
+          cmake --build "$RUNNER_TEMP/mobile-host-jni-jvm" --target lume_mobile_jni_host
+          test -f "$RUNNER_TEMP/mobile-host-jni-jvm/liblume_mobile_jni.so"
+
+          GRADLE_EXTRA_ARGS=(
+            "-PlumeHostJniDir=$RUNNER_TEMP/mobile-host-jni-jvm"
+            "-PlumeRequireNativeJni=true"
+          )
+          if [[ -d "$ANDROID_HOME/ndk" ]]; then
+            BEST_NDK="$(ls -1 "$ANDROID_HOME/ndk" | sort -V | tail -n1 || true)"
+            if [[ -n "$BEST_NDK" ]]; then
+              GRADLE_EXTRA_ARGS+=("-PlumeNdkVersion=$BEST_NDK")
+            fi
+          fi
+          if [[ -d "$ANDROID_HOME/cmake" ]]; then
+            BEST_CMAKE="$(ls -1 "$ANDROID_HOME/cmake" | sort -V | tail -n1 || true)"
+            if [[ -n "$BEST_CMAKE" ]]; then
+              GRADLE_EXTRA_ARGS+=("-PlumeCmakeVersion=$BEST_CMAKE")
+            fi
+          fi
+
+          gradle -p mobile/android --no-daemon "${GRADLE_EXTRA_ARGS[@]}" :app:testDebugUnitTest
+
+  ios-cast-core-host-tests:
+    name: iOS Mobile Cast Core Host Tests (Swift — not real device)
+    needs: changes
+    if: needs.changes.outputs.ios_cast == 'true'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select stable Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+          swiftc --version
+
+      - name: Set up Go for X.509 cross-check
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Run LumeCast iOS Core Swift unit tests
+        shell: bash
+        run: bash ios/LumeCast/scripts/build_ios.sh --test

@@ -183,6 +183,7 @@ macOS TCC binds **Screen Recording** and **Accessibility** permissions to an app
 | B. KM Sharing Coexistence | `input_coexist.{h,cpp}` | `config_center` mode field + hook/sink guard wrapper |
 | C.1 `usbmmidd_v2` Toggle | `vdisplay_win.{h,cpp}` | `LumeWorkspaceService` IPC handler + display settings panel |
 | C.2 macOS Stable Signing | `xmake` post-build hook / CI release step | `Info.plist` bundle ID (handled by `apply_branding.py`) |
+| D. LumeBox Dark Theme | none: `desktop_theme.py` recolours the generated `.slint` copies from `branding.json` → `desktop_theme` | `--style fluent-light` → `fluent-dark` in `apps/desktop/xmake/rules/slint.lua` |
 
 ## 5. Hub desktop source bridge
 

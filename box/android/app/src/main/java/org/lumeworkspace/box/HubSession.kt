@@ -202,7 +202,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
                 parsedTiles.add(HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), online, kind in SOURCE_KINDS))
                 if (kind in SOURCE_KINDS) {
                     parsedSources.add(
-                        SourceStatus(id.toInt(), tile.optString("label").trim().take(MAX_LABEL_CHARS), kind, online,
+                        SourceStatus(id.toInt(), truncateLabel(tile.optString("label").trim(), MAX_LABEL_CHARS), kind, online,
                             tile.optBoolean("focused"), tile.optString("qos")),
                     )
                 }

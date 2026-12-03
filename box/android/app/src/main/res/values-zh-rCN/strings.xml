@@ -44,6 +44,7 @@
     <string name="source_row">%1$s · %2$s</string>
     <string name="source_port">%1$s · 本地端口 %2$d</string>
     <string name="source_state_connecting">连接中</string>
+    <string name="source_state_not_shown">未显示：盒子没有空闲的画面位置</string>
     <string name="source_state_focus">焦点</string>
     <string name="source_state_in_view">在视野内</string>
     <string name="source_state_paused">已暂停（不在视野内）</string>

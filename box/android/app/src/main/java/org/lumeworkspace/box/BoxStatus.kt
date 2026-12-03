@@ -53,15 +53,29 @@ internal data class SourceStatus(
     val qos: String,
 )
 
-internal enum class SourceState { CONNECTING, FOCUS, IN_VIEW, PAUSED, OFFLINE }
+internal enum class SourceState { CONNECTING, NOT_SHOWN, FOCUS, IN_VIEW, PAUSED, OFFLINE }
 
-/** [receiving] is true once the box has a video receiver bound for the source. */
-internal fun sourceState(source: SourceStatus, receiving: Boolean): SourceState = when {
+/** The renderer binds video receivers for at most this many online sources. */
+internal const val MAX_VIDEO_SOURCES = 6
+
+/**
+ * [receiving] is true once the box has a video receiver bound for the source; [canReceive]
+ * is false when no receiver can be bound for it (renderer error or every receiver in use).
+ */
+internal fun sourceState(source: SourceStatus, receiving: Boolean, canReceive: Boolean = true): SourceState = when {
     !source.online -> SourceState.OFFLINE
-    !receiving -> SourceState.CONNECTING
+    !receiving && canReceive -> SourceState.CONNECTING
+    !receiving -> SourceState.NOT_SHOWN
     source.focused || source.qos == "focus" -> SourceState.FOCUS
     source.qos == "hidden" -> SourceState.PAUSED
     else -> SourceState.IN_VIEW
+}
+
+/** Cuts [label] to at most [max] UTF-16 units without splitting a surrogate pair. */
+internal fun truncateLabel(label: String, max: Int): String {
+    if (label.length <= max) return label
+    val end = if (Character.isHighSurrogate(label[max - 1])) max - 1 else max
+    return label.substring(0, end)
 }
 
 internal const val HUD_AUTO_COLLAPSE_MS = 8_000L

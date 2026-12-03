@@ -570,7 +570,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun updateHub(state: HubStatus) {
         val pairingEnded = hubStatus.pairing != null && state.pairing == null
+        val newlyFailed = state.failed && !hubStatus.failed
         hubStatus = state
+        // Give the new screen a full idle period on show before the panel folds.
+        if (pairingEnded) lastInteractionMs = SystemClock.uptimeMillis()
+        // A folded panel hides the Hub error and its retry button.
+        if (newlyFailed && !panelOpen) setPanelOpen(true)
         // A failed pairing request is feedback on that tap; the status line keeps the Hub's state.
         val pairingFailure = state.phase == HubPhase.PAIRING_UNAVAILABLE || state.phase == HubPhase.PAIRING_CLOSE_FAILED
         val shownPhase = when {
@@ -676,6 +681,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 .mapNotNull { pairingUriWithAddressLimit(uri, it) }
                 .mapNotNull { QrCode.encode(it, QrCode.Ecl.M, maxVersion = MAX_QR_VERSION) }
                 .firstOrNull()
+                // A link with other parameters is encoded as is.
+                ?: QrCode.encode(uri, QrCode.Ecl.M, maxVersion = MAX_QR_VERSION)
         }
         return qrCode
     }
@@ -764,7 +771,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         for (source in sources) {
             val port = render.ports[source.id]
-            val state = sourceState(source, receiving = port != null)
+            val canReceive = !render.state.isError && render.ports.size < MAX_VIDEO_SOURCES
+            val state = sourceState(source, receiving = port != null, canReceive = canReceive)
             val name = source.label.ifEmpty { getString(sourceKindText(source.kind)) }
             var stateText = getString(sourceStateText(state))
             if (localVideo && port != null) stateText = getString(R.string.source_port, stateText, port)
@@ -832,12 +840,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun setPanelOpen(open: Boolean) {
         val focusInside = panel.hasFocus()
+        // Hiding a focused view clears its focus, so read it before the capsule goes away.
+        val capsuleFocused = hudCapsule.hasFocus()
         panelOpen = open
         updateHudToggle()
         panel.visibility = if (open) View.VISIBLE else View.GONE
         // Keep a remote or keyboard user on a control they can press to bring the panel back.
         if (!open && focusInside) hudCapsule.requestFocus()
-        if (open && hudCapsule.hasFocus()) hideButton.requestFocus()
+        if (open && capsuleFocused) hideButton.requestFocus()
         if (open) noteUserActivity()
     }
 
@@ -855,6 +865,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         advancedOpen = open
         advancedContent.visibility = if (open) View.VISIBLE else View.GONE
         advancedButton.text = getString(if (open) R.string.advanced_hide else R.string.advanced_show)
+    }
+
+    private fun showDisplayModeHelp(error: String?) {
+        displayModeHelp.text = error ?: displayModeHelpText(displayMode)
+        displayModeHelp.setTextColor(if (error != null) Palette.TEXT_ERROR else Palette.TEXT_SECONDARY)
     }
 
     private fun setProfileStatus(message: String, isError: Boolean, muted: Boolean = false) {
@@ -910,14 +925,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                             .putString(PREF_DISPLAY_MODE, targetMode.prefValue)
                             .apply()
                         displayModeButton.text = displayModeLabel(targetMode)
-                        displayModeHelp.text = displayModeHelpText(targetMode)
                     }
                     externalProfileActive = false
                     externalProfileJson = null
                     stereoOverlay.stereoMode = builtIn.overlayMode
                     setProfileStatus(profileSummary(builtIn), isError = false)
+                    showDisplayModeHelp(error = null)
                 } else {
                     setProfileStatus(getString(R.string.profile_apply_failed), isError = true)
+                    // The profile status sits in the collapsed Advanced section; say it next to the button too.
+                    showDisplayModeHelp(error = getString(R.string.profile_apply_failed))
                 }
             }
         }
@@ -1097,6 +1114,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun sourceStateText(state: SourceState): Int = when (state) {
         SourceState.CONNECTING -> R.string.source_state_connecting
+        SourceState.NOT_SHOWN -> R.string.source_state_not_shown
         SourceState.FOCUS -> R.string.source_state_focus
         SourceState.IN_VIEW -> R.string.source_state_in_view
         SourceState.PAUSED -> R.string.source_state_paused

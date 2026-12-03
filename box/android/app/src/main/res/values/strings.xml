@@ -47,6 +47,7 @@
     <string name="source_row">%1$s · %2$s</string>
     <string name="source_port">%1$s · local port %2$d</string>
     <string name="source_state_connecting">Connecting</string>
+    <string name="source_state_not_shown">Not shown: the box has no free video slot</string>
     <string name="source_state_focus">In focus</string>
     <string name="source_state_in_view">In view</string>
     <string name="source_state_paused">Paused, out of view</string>

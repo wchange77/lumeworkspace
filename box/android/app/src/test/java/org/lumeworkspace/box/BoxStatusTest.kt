@@ -13,6 +13,8 @@ class BoxStatusTest {
     @Test fun sourceStateFollowsHubStatusAndReceiver() {
         assertEquals(SourceState.OFFLINE, sourceState(source(online = false), receiving = true))
         assertEquals(SourceState.CONNECTING, sourceState(source(), receiving = false))
+        assertEquals(SourceState.NOT_SHOWN, sourceState(source(), receiving = false, canReceive = false))
+        assertEquals(SourceState.OFFLINE, sourceState(source(online = false), receiving = false, canReceive = false))
         assertEquals(SourceState.FOCUS, sourceState(source(focused = true), receiving = true))
         assertEquals(SourceState.FOCUS, sourceState(source(qos = "focus"), receiving = true))
         assertEquals(SourceState.PAUSED, sourceState(source(qos = "hidden"), receiving = true))
@@ -37,5 +39,13 @@ class BoxStatusTest {
         assertFalse(RenderState.WORKSPACE.showInPanel)
         assertTrue(HubPhase.START_FAILED.isError)
         assertFalse(HubPhase.RUNNING.isError)
+    }
+
+    @Test fun labelCutKeepsSurrogatePairsWhole() {
+        assertEquals("Phone", truncateLabel("Phone", 64))
+        assertEquals("abc", truncateLabel("abcd", 3))
+        // U+1F4F1 is two UTF-16 units; cutting through it drops the whole character.
+        assertEquals("ab", truncateLabel("ab\uD83D\uDCF1", 3))
+        assertEquals("ab\uD83D\uDCF1", truncateLabel("ab\uD83D\uDCF1c", 4))
     }
 }

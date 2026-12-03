@@ -151,7 +151,7 @@ internal class RenderHost(
     }
 
     fun setTiles(tiles: List<HubTile>) = handler.post {
-        connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(6)
+        connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(MAX_VIDEO_SOURCES)
         safely { box?.let { syncTiles(it) } }
     }
 

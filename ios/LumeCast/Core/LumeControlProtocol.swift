@@ -317,16 +317,28 @@ public enum LumeControlProtocol {
             return wasPending
         }
 
+        private struct TypeEnvelope: Decodable {
+            let type: String
+        }
+
+        private struct VersionEnvelope: Decodable {
+            let v: Int
+        }
+
         public mutating func handleIncomingLine(_ lineData: Data) throws -> CommandOutcome {
-            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let type = obj["type"] as? String else {
+            let decoder = JSONDecoder()
+            let typeEnv: TypeEnvelope
+            do {
+                typeEnv = try decoder.decode(TypeEnvelope.self, from: lineData)
+            } catch {
                 throw ProtocolError.invalidJSON
             }
-            guard let v = obj["v"] as? Int, v == LumeControlProtocol.protocolVersion else {
+            guard let versionEnv = try? decoder.decode(VersionEnvelope.self, from: lineData),
+                  versionEnv.v == LumeControlProtocol.protocolVersion else {
                 throw ProtocolError.unsupportedVersion
             }
 
-            switch type {
+            switch typeEnv.type {
             case "tile.qos":
                 let qos = try JSONDecoder().decode(QoSCommand.self, from: lineData)
                 let previous = visibility

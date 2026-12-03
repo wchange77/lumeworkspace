@@ -512,9 +512,12 @@ enum LumeCastCoreTestRunner {
         try expectEqual(unknownOutcome.ack.ok, false)
         try expectEqual(unknownOutcome.ack.errorCode, "unknown_type")
 
-        // Bad / missing version rejected
+        // Bad / missing / boolean version rejected
         try expectThrows(LumeControlProtocol.ProtocolError.unsupportedVersion) {
             _ = try state.handleIncomingLine(Data(#"{"v":2,"type":"source.ping"}"#.utf8))
+        }
+        try expectThrows(LumeControlProtocol.ProtocolError.unsupportedVersion) {
+            _ = try state.handleIncomingLine(Data(#"{"v":true,"type":"source.ping"}"#.utf8))
         }
         try expectThrows(LumeControlProtocol.ProtocolError.unsupportedVersion) {
             _ = try state.handleIncomingLine(Data(#"{"type":"source.ping"}"#.utf8))

@@ -62,6 +62,7 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
     private static let maxFPSLimit = 120
 
     private let queue = DispatchQueue(label: "org.lumeworkspace.cast.vtencoder", qos: .userInteractive)
+    private let callbackQueue = DispatchQueue(label: "org.lumeworkspace.cast.vtencoder.cb", qos: .userInitiated)
     private let stateLock = NSLock()
     private var inFlightCount = 0
     private var atomicStoppedOrPaused = true
@@ -200,7 +201,7 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
                     try createSessionLocked(width: encW, height: encH, codec: self.codec)
                 } catch {
                     releaseInFlightSlot()
-                    onError?(error)
+                    emitErrorAsync(error)
                     return
                 }
             }
@@ -222,7 +223,6 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
             let activeHeight = Int(self.height)
             let captureTSUS = Self.monotonicTimestampUS()
             let auCallback = self.onAccessUnit
-            let errCallback = self.onError
 
             lastEncodedPTSSeconds = ptsSeconds
 
@@ -238,7 +238,7 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
                 defer { self?.releaseInFlightSlot() }
                 guard let self else { return }
                 guard encodeStatus == noErr else {
-                    errCallback?(EncoderError.encodeFailed(encodeStatus))
+                    self.emitErrorAsync(EncoderError.encodeFailed(encodeStatus))
                     return
                 }
                 guard !flags.contains(.frameDropped), let sample = encodedSampleBuffer else {
@@ -258,14 +258,21 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
                         auCallback(au)
                     }
                 } catch {
-                    errCallback?(error)
+                    self.emitErrorAsync(error)
                 }
             }
 
             if status != noErr {
                 releaseInFlightSlot()
-                onError?(EncoderError.encodeFailed(status))
+                emitErrorAsync(EncoderError.encodeFailed(status))
             }
+        }
+    }
+
+    private func emitErrorAsync(_ error: Error) {
+        guard let cb = onError else { return }
+        callbackQueue.async {
+            cb(error)
         }
     }
 

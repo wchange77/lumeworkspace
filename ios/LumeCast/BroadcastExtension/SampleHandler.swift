@@ -22,6 +22,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private static let telemetryIntervalNanos: UInt64 = 1_000_000_000
 
     private let stateLock = NSLock()
+    private let teardownQueue = DispatchQueue(label: "org.lumeworkspace.cast.teardown", qos: .userInitiated)
     private let store = LumeSharedStore()
 
     private var config: LumePairedHubConfig?
@@ -63,7 +64,26 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
 
         let privateKey: Curve25519.Signing.PrivateKey
         do {
-            privateKey = try store.loadOrCreateEd25519PrivateKey()
+            guard let existingKey = try store.loadEd25519PrivateKey() else {
+                let err = makeUserError(
+                    code: 1002,
+                    message: "Device Ed25519 identity key not found in Keychain. Open LumeCast and re-pair with your Hub."
+                )
+                store.saveTelemetry(LumeBroadcastTelemetry(state: .error, lastError: err.localizedDescription))
+                finishOnce(with: err)
+                return
+            }
+            let actualDeviceID = LumeCryptoIdentity.keyPin(rawEd25519PublicKey: existingKey.publicKey.rawRepresentation)
+            guard LumeCryptoIdentity.constantTimeEqual(Data(actualDeviceID.utf8), Data(paired.deviceID.utf8)) else {
+                let err = makeUserError(
+                    code: 1004,
+                    message: "Device Keychain identity does not match paired Hub record. Open LumeCast and re-pair."
+                )
+                store.saveTelemetry(LumeBroadcastTelemetry(state: .error, lastError: err.localizedDescription))
+                finishOnce(with: err)
+                return
+            }
+            privateKey = existingKey
         } catch {
             let err = makeUserError(
                 code: 1002,
@@ -159,7 +179,9 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     }
 
     override func broadcastFinished() {
-        teardown(finalState: .idle, errorMessage: nil)
+        teardownQueue.sync {
+            teardown(finalState: .idle, errorMessage: nil)
+        }
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
@@ -315,8 +337,12 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
 
     private func handleFatalError(_ error: Error) {
         let message = "\(error)"
-        teardown(finalState: .error, errorMessage: message)
-        finishOnce(with: makeUserError(code: 1003, message: message))
+        // Always hop onto dedicated `teardownQueue` so callers from component queues can never deadlock.
+        teardownQueue.async { [weak self] in
+            guard let self else { return }
+            self.teardown(finalState: .error, errorMessage: message)
+            self.finishOnce(with: self.makeUserError(code: 1003, message: message))
+        }
     }
 
     private func teardown(finalState: LumeBroadcastTelemetry.State, errorMessage: String?) {
@@ -325,6 +351,12 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         let session: LumeHubSession?
 
         stateLock.lock()
+        // Idempotent teardown: preserve the first terminal telemetry snapshot (e.g. `.error` + real counters)
+        // when subsequent callbacks or `broadcastFinished()` arrive after an error.
+        if isTornDown {
+            stateLock.unlock()
+            return
+        }
         isTornDown = true
         visibility = .hidden
         enc = encoder

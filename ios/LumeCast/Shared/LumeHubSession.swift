@@ -85,7 +85,9 @@ public final class LumeHubSession: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "org.lumeworkspace.cast.hubsession", qos: .userInitiated)
+    private let callbackQueue = DispatchQueue(label: "org.lumeworkspace.cast.hubsession.cb", qos: .userInitiated)
     private var connection: NWConnection?
+    private var handshakeTimer: DispatchSourceTimer?
     private var watchdogTimer: DispatchSourceTimer?
     private var sessionState = LumeControlProtocol.SessionState()
     private var receiveBuffer = Data()
@@ -102,6 +104,8 @@ public final class LumeHubSession: @unchecked Sendable {
     deinit {
         // Exclusive access during deinit: tear down directly without `queue.sync`
         // to avoid deadlocking if the final reference drops inside a `queue` callback.
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
         watchdogTimer?.cancel()
         watchdogTimer = nil
         connection?.stateUpdateHandler = nil
@@ -244,6 +248,7 @@ public final class LumeHubSession: @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { continuation in
             let state = PairRequestState()
+            let timer = DispatchSource.makeTimerSource(queue: opQueue)
 
             let finish: @Sendable (Result<EnrollmentResponse, Error>) -> Void = { result in
                 state.lock.lock()
@@ -253,42 +258,37 @@ public final class LumeHubSession: @unchecked Sendable {
                 }
                 state.finished = true
                 state.lock.unlock()
+                timer.cancel()
                 conn.stateUpdateHandler = nil
                 conn.cancel()
                 continuation.resume(with: result)
             }
 
-            let timer = DispatchSource.makeTimerSource(queue: opQueue)
             timer.schedule(deadline: .now() + timeout)
             timer.setEventHandler {
                 finish(.failure(LumeHubSessionError.timeout))
             }
             timer.resume()
 
-            let finishAndCancelTimer: @Sendable (Result<EnrollmentResponse, Error>) -> Void = { result in
-                timer.cancel()
-                finish(result)
-            }
-
             func readNextChunk() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, error in
                     if let data, !data.isEmpty {
                         if state.responseBuffer.count + data.count > maxHTTPResponseBytes {
-                            finishAndCancelTimer(.failure(LumeHubSessionError.httpProtocolError("Response too large")))
+                            finish(.failure(LumeHubSessionError.httpProtocolError("Response too large")))
                             return
                         }
                         state.responseBuffer.append(data)
                     }
                     if let error {
-                        finishAndCancelTimer(.failure(LumeHubSessionError.connectionFailed(error.localizedDescription)))
+                        finish(.failure(LumeHubSessionError.connectionFailed(error.localizedDescription)))
                         return
                     }
                     if isComplete {
                         do {
                             let parsed = try parsePairHTTPResponse(state.responseBuffer)
-                            finishAndCancelTimer(.success(parsed))
+                            finish(.success(parsed))
                         } catch {
-                            finishAndCancelTimer(.failure(error))
+                            finish(.failure(error))
                         }
                         return
                     }
@@ -311,15 +311,15 @@ public final class LumeHubSession: @unchecked Sendable {
                     request.append(body)
                     conn.send(content: request, completion: .contentProcessed { sendErr in
                         if let sendErr {
-                            finishAndCancelTimer(.failure(LumeHubSessionError.connectionFailed(sendErr.localizedDescription)))
+                            finish(.failure(LumeHubSessionError.connectionFailed(sendErr.localizedDescription)))
                             return
                         }
                         readNextChunk()
                     })
                 case .failed(let err):
-                    finishAndCancelTimer(.failure(LumeHubSessionError.connectionFailed(err.localizedDescription)))
+                    finish(.failure(LumeHubSessionError.connectionFailed(err.localizedDescription)))
                 case .waiting(let err):
-                    finishAndCancelTimer(.failure(LumeHubSessionError.connectionFailed(err.localizedDescription)))
+                    finish(.failure(LumeHubSessionError.connectionFailed(err.localizedDescription)))
                 default:
                     break
                 }
@@ -429,12 +429,18 @@ public final class LumeHubSession: @unchecked Sendable {
 
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         self.connection = conn
+        self.receiveBuffer.removeAll(keepingCapacity: true)
         self.lastActivityNanos = DispatchTime.now().uptimeNanoseconds
 
-        let handshakeTimer = DispatchSource.makeTimerSource(queue: queue)
-        handshakeTimer.schedule(deadline: .now() + Self.handshakeTimeoutSeconds)
-        handshakeTimer.setEventHandler { [weak self] in
-            guard let self, !self.isStopped, self.connection === conn else { return }
+        // Keep handshakeTimer stored on `self` and active through TCP/TLS connect, HTTP 101 upgrade,
+        // and `source.attach` send until `startWatchdogLocked()` takes over.
+        cancelHandshakeTimerLocked()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.handshakeTimeoutSeconds)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.cancelHandshakeTimerLocked()
+            guard !self.isStopped, self.connection === conn else { return }
             conn.stateUpdateHandler = nil
             conn.cancel()
             if index + 1 < addresses.count {
@@ -449,16 +455,15 @@ public final class LumeHubSession: @unchecked Sendable {
                 self.failAndStopLocked(LumeHubSessionError.timeout)
             }
         }
-        handshakeTimer.resume()
+        self.handshakeTimer = timer
+        timer.resume()
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, !self.isStopped, self.connection === conn else {
-                handshakeTimer.cancel()
                 return
             }
             switch state {
             case .ready:
-                handshakeTimer.cancel()
                 self.connectedHost = host
                 self.sendUpgradeRequestLocked(
                     conn: conn,
@@ -467,7 +472,7 @@ public final class LumeHubSession: @unchecked Sendable {
                     attach: attach
                 )
             case .failed(let err):
-                handshakeTimer.cancel()
+                self.cancelHandshakeTimerLocked()
                 conn.stateUpdateHandler = nil
                 conn.cancel()
                 if index + 1 < addresses.count {
@@ -482,7 +487,7 @@ public final class LumeHubSession: @unchecked Sendable {
                     self.failAndStopLocked(LumeHubSessionError.connectionFailed(err.localizedDescription))
                 }
             case .waiting(let err):
-                handshakeTimer.cancel()
+                self.cancelHandshakeTimerLocked()
                 conn.stateUpdateHandler = nil
                 conn.cancel()
                 if index + 1 < addresses.count {
@@ -501,6 +506,11 @@ public final class LumeHubSession: @unchecked Sendable {
             }
         }
         conn.start(queue: self.queue)
+    }
+
+    private func cancelHandshakeTimerLocked() {
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
     }
 
     public func noteGeometryChange(width: Int, height: Int, rotation: Int) {
@@ -529,7 +539,7 @@ public final class LumeHubSession: @unchecked Sendable {
             "Connection: Upgrade\r\n" +
             "Upgrade: lume-source-v1\r\n\r\n"
         conn.send(content: Data(req.utf8), completion: .contentProcessed { [weak self] err in
-            guard let self, !self.isStopped else { return }
+            guard let self, !self.isStopped, self.connection === conn else { return }
             if let err {
                 self.failAndStopLocked(LumeHubSessionError.connectionFailed(err.localizedDescription))
                 return
@@ -541,7 +551,7 @@ public final class LumeHubSession: @unchecked Sendable {
     private func readUpgradeResponseLocked(conn: NWConnection, attach: LumeControlProtocol.AttachMessage) {
         let delimiter = Data("\r\n\r\n".utf8)
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, err in
-            guard let self, !self.isStopped else { return }
+            guard let self, !self.isStopped, self.connection === conn else { return }
             if let err {
                 self.failAndStopLocked(LumeHubSessionError.connectionFailed(err.localizedDescription))
                 return
@@ -583,11 +593,12 @@ public final class LumeHubSession: @unchecked Sendable {
         do {
             let line = try LumeControlProtocol.encodeNDJSON(attach)
             conn.send(content: line, completion: .contentProcessed { [weak self] err in
-                guard let self, !self.isStopped else { return }
+                guard let self, !self.isStopped, self.connection === conn else { return }
                 if let err {
                     self.failAndStopLocked(LumeHubSessionError.connectionFailed(err.localizedDescription))
                     return
                 }
+                self.cancelHandshakeTimerLocked()
                 self.lastActivityNanos = DispatchTime.now().uptimeNanoseconds
                 self.startWatchdogLocked()
                 self.readNextNDJSONLineLocked(conn: conn, awaitingAttachAck: true)
@@ -623,7 +634,7 @@ public final class LumeHubSession: @unchecked Sendable {
             return
         }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, err in
-            guard let self, !self.isStopped else { return }
+            guard let self, !self.isStopped, self.connection === conn else { return }
             if let err {
                 self.failAndStopLocked(LumeHubSessionError.connectionFailed(err.localizedDescription))
                 return
@@ -692,7 +703,7 @@ public final class LumeHubSession: @unchecked Sendable {
             }
             let ackBytes = try LumeControlProtocol.encodeNDJSON(outcome.ack)
             conn.send(content: ackBytes, completion: .contentProcessed { [weak self] sendErr in
-                guard let self, !self.isStopped else { return }
+                guard let self, !self.isStopped, self.connection === conn else { return }
                 if let sendErr {
                     self.failAndStopLocked(LumeHubSessionError.connectionFailed(sendErr.localizedDescription))
                     return
@@ -717,8 +728,9 @@ public final class LumeHubSession: @unchecked Sendable {
     }
 
     private func stopLocked(notifyError: Error?) {
-        guard !isStopped || connection != nil || watchdogTimer != nil else { return }
+        guard !isStopped || connection != nil || handshakeTimer != nil || watchdogTimer != nil else { return }
         isStopped = true
+        cancelHandshakeTimerLocked()
         watchdogTimer?.cancel()
         watchdogTimer = nil
         connection?.stateUpdateHandler = nil
@@ -729,8 +741,11 @@ public final class LumeHubSession: @unchecked Sendable {
         onQoSUpdate = nil
         onAttached = nil
         onDisconnect = nil
-        if let notifyError {
-            cb?(notifyError)
+        if let notifyError, let cb {
+            // Dispatch asynchronously off `self.queue` so teardown calling `stop()` cannot self-deadlock.
+            callbackQueue.async {
+                cb(notifyError)
+            }
         }
     }
 
@@ -777,6 +792,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "org.lumeworkspace.cast.ausender", qos: .userInteractive)
+    private let callbackQueue = DispatchQueue(label: "org.lumeworkspace.cast.ausender.cb", qos: .userInitiated)
     private let host: String
     private let port: UInt16
     private let transport: LumeAUTransport
@@ -822,7 +838,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.connection == nil, !self.isStopped else { return }
             guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
-                self.onError?(LumeHubSessionError.invalidAddress("\(self.host):\(self.port)"))
+                self.emitErrorAsync(LumeHubSessionError.invalidAddress("\(self.host):\(self.port)"))
                 return
             }
             let params: NWParameters
@@ -842,7 +858,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
                 case .ready:
                     self.receiveKeyRequestsLocked(conn: conn)
                 case .failed(let err):
-                    self.onError?(LumeHubSessionError.connectionFailed(err.localizedDescription))
+                    self.emitErrorAsync(LumeHubSessionError.connectionFailed(err.localizedDescription))
                 default:
                     break
                 }
@@ -880,7 +896,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
                     self.bytesSent &+= UInt64(msg.count)
                     if au.isKeyFrame { self.keyFramesSent &+= 1 }
                     conn.send(content: msg, completion: .contentProcessed { [weak self] err in
-                        if let err { self?.onError?(err) }
+                        if let err { self?.emitErrorAsync(err) }
                     })
 
                 case .udp:
@@ -898,13 +914,27 @@ public final class LumeAUMediaSender: @unchecked Sendable {
                     for dgram in datagrams {
                         self.bytesSent &+= UInt64(dgram.count)
                         conn.send(content: dgram, completion: .contentProcessed { [weak self] err in
-                            if let err { self?.onError?(err) }
+                            if let err { self?.emitErrorAsync(err) }
                         })
                     }
                 }
             } catch {
-                self.onError?(error)
+                self.emitErrorAsync(error)
             }
+        }
+    }
+
+    private func emitErrorAsync(_ error: Error) {
+        guard let cb = onError else { return }
+        callbackQueue.async {
+            cb(error)
+        }
+    }
+
+    private func emitKeyFrameRequestAsync(_ req: LumeAUFraming.KeyFrameRequest) {
+        let cb = onKeyFrameRequest
+        callbackQueue.async {
+            cb(req)
         }
     }
 
@@ -938,7 +968,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
                    let req = try? LumeAUFraming.decodeKeyFrameRequest(data),
                    req.tileID == self.tileID,
                    (req.streamID == 0 || req.streamID == self.streamID) {
-                    self.onKeyFrameRequest(req)
+                    self.emitKeyFrameRequestAsync(req)
                 }
                 if err == nil {
                     self.receiveKeyRequestsLocked(conn: conn)
@@ -959,7 +989,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
                             return
                         }
                         if req.tileID == self.tileID && (req.streamID == 0 || req.streamID == self.streamID) {
-                            self.onKeyFrameRequest(req)
+                            self.emitKeyFrameRequestAsync(req)
                         }
                     }
                 }

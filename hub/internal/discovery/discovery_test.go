@@ -4,6 +4,10 @@ package discovery
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net"
@@ -176,5 +180,54 @@ func TestLANRepliesRequirePairingAndPinnedHub(t *testing.T) {
 	}
 	if got := discoverOn(ctx, peer, hub.Pin(), ip, subnet, target); len(got) != 0 {
 		t.Fatal("revoked peer still sees LAN endpoints")
+	}
+}
+
+func TestLANDiscoveryHandlesEnrolledP256PeerWithoutPanic(t *testing.T) {
+	hub, err := pairing.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdhPub, err := p256Key.PublicKey.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPub := ecdhPub.Bytes()
+	iosID := pairing.KeyID(rawPub)
+
+	trust := pairing.NewMemoryTrustStore()
+	if err := trust.Add(pairing.Device{ID: iosID, Label: "iPhone", Kind: "ios", PublicKey: rawPub}); err != nil {
+		t.Fatal(err)
+	}
+	s := Server{Identity: hub, Trust: trust, TLSPort: 9443}
+	sender := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 41234}
+	local := net.ParseIP("127.0.0.1")
+	pending := make(map[queryKey]challenge)
+
+	// Unauthenticated / malformed proof for an enrolled P-256 iOS device must return nil, never panic.
+	badQuery, _ := json.Marshal(hello{
+		Peer:  iosID,
+		Nonce: "0123456789abcdef0123456789abcdef",
+		Proof: nil,
+	})
+	if reply := s.respond(badQuery, sender, local, time.Now(), pending); reply != nil {
+		t.Fatalf("expected nil reply for empty P-256 proof, got %q", reply)
+	}
+
+	// Valid ECDSA P-256 proof over the query transcript must succeed cleanly.
+	q := hello{Peer: iosID, Nonce: "fedcba9876543210fedcba9876543210"}
+	digest := sha256.Sum256(q.transcript(sender.String()))
+	sig, err := ecdsa.SignASN1(rand.Reader, p256Key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Proof = sig
+	goodQuery, _ := json.Marshal(q)
+	if reply := s.respond(goodQuery, sender, local, time.Now(), pending); len(reply) == 0 {
+		t.Fatal("expected valid discovery challenge reply for enrolled P-256 peer")
 	}
 }

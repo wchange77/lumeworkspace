@@ -36,8 +36,10 @@ enum LumeCastCoreTestRunner {
         run("LumeMediaSendPipeline failed sends and UDP all-fragment completion accounting", testMediaPipelineFailuresAndUDPFragments)
         run("LumeMediaSendPipeline overflow recovery requests fresh IDR before accepting frames", testMediaPipelineOverflowRecoveryIDR)
         run("LumeMediaSendPipeline hidden and stop return promptly under stalled and blocked sends", testMediaPipelineHiddenAndStopUnderStall)
+        run("LumeMediaSendPipeline detachTransport and reattach gates on fresh IDR", testMediaPipelineDetachAndReattachIDR)
         run("LumeCryptoIdentity Ed25519 DER round-trip and strict pinning", testCryptoIdentityPinning)
         run("LumeCryptoIdentity Go crypto/x509 bidirectional cross-check", testCryptoIdentityGoInterop)
+        run("LumeCryptoIdentity P-256 client cert and bound Hub cert Go cross-check", testP256ClientAndBoundHubCertInterop)
 
         print("\nLumeCastCoreTests summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
@@ -1390,6 +1392,214 @@ func main() {
             sendQ.sync {}
             cbQ.sync {}
             try expectEqual(sink.packetCount, 1, "Frame 2 cancelled on hidden/stop must never touch transport")
+        }
+    }
+
+    private static func testMediaPipelineDetachAndReattachIDR() throws {
+        let sendQ = DispatchQueue(label: "test.media.detach.send")
+        let cbQ = DispatchQueue(label: "test.media.detach.cb")
+        let sink1 = MockMediaTransportSink()
+        let sink2 = MockMediaTransportSink()
+        let idrRequests = AtomicCounter()
+        let pipeline = LumeMediaSendPipeline(
+            transport: .tcp,
+            tileID: 19,
+            streamID: 505,
+            limits: LumeMediaSendPipeline.Limits(maxInFlightFrames: 2, maxInFlightBytes: 64 * 1024),
+            transportSink: sink1,
+            sendQueue: sendQ,
+            callbackQueue: cbQ,
+            onNeedKeyFrame: { idrRequests.increment() }
+        )
+        pipeline.setPaused(false)
+        _ = pipeline.enqueue(makeSampleAU(payloadBytes: 256, isKeyFrame: true, tsUS: 1))
+        sendQ.sync {}
+        try expectEqual(sink1.packetCount, 1)
+
+        // Detach while frame 1 is still in flight: cancels sink1, resets in-flight, bumps generation.
+        pipeline.detachTransport()
+        try expectEqual(sink1.cancelCount, 1)
+        try expectEqual(pipeline.snapshotStats().inFlightFrames, 0)
+        try expectEqual(pipeline.hasAdmissionHeadroom, false)
+
+        // Late completion from old sink1 must be ignored.
+        sink1.complete(at: 0, error: nil)
+        cbQ.sync {}
+        try expectEqual(pipeline.snapshotStats().framesCompleted, 0)
+
+        // Re-attach fresh sink2: P-frames must drop until fresh IDR arrives.
+        try expectEqual(pipeline.attachTransport(sink2), true)
+        let pOutcome = pipeline.enqueue(makeSampleAU(payloadBytes: 256, isKeyFrame: false, tsUS: 2))
+        guard case .droppedAwaitingKeyFrame = pOutcome else {
+            throw AssertionFailure(message: "Expected .droppedAwaitingKeyFrame after detach/reattach, got \(pOutcome)")
+        }
+        let idrOutcome = pipeline.enqueue(makeSampleAU(payloadBytes: 256, isKeyFrame: true, tsUS: 3))
+        guard case .queued = idrOutcome else {
+            throw AssertionFailure(message: "Expected fresh IDR to queue on sink2, got \(idrOutcome)")
+        }
+        sendQ.sync {}
+        try expectEqual(sink2.packetCount, 1)
+        sink2.complete(at: 0, error: nil)
+        cbQ.sync {}
+        try expectEqual(pipeline.snapshotStats().framesCompleted, 1)
+        try expect(idrRequests.value >= 1, "Expected IDR request after detach/reattach")
+        pipeline.stop()
+    }
+
+    private static func testP256ClientAndBoundHubCertInterop() throws {
+        let keyA = P256.Signing.PrivateKey()
+        let keyB = P256.Signing.PrivateKey()
+        let idA = LumeCryptoIdentity.p256KeyPin(publicKey: keyA.publicKey)
+        let idB = LumeCryptoIdentity.p256KeyPin(publicKey: keyB.publicKey)
+        try expectEqual(idA.count, 64)
+        try expect(idA != idB, "Distinct P-256 keys must produce distinct IDs")
+
+        let clientDER = try LumeCryptoIdentity.buildSelfSignedP256CertificateDER(privateKey: keyA)
+
+        // Check if `go` is available for full Go crypto/x509 + Hub bound P-256 cert cross-check.
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        check.arguments = ["go", "version"]
+        check.standardOutput = Pipe()
+        check.standardError = Pipe()
+        do {
+            try check.run()
+            check.waitUntilExit()
+        } catch {
+            print("[SKIP] Go toolchain not available; skipping P-256 Go interop check")
+            return
+        }
+        guard check.terminationStatus == 0 else { return }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumecast-p256-interop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let clientURL = tmpDir.appendingPathComponent("client_p256.der")
+        let hubP256URL = tmpDir.appendingPathComponent("hub_p256.der")
+        let hubUnboundURL = tmpDir.appendingPathComponent("hub_unbound_p256.der")
+        let hubTamperedURL = tmpDir.appendingPathComponent("hub_tampered_p256.der")
+        let hubPinURL = tmpDir.appendingPathComponent("hub.pin")
+        let goSrcURL = tmpDir.appendingPathComponent("main.go")
+        try clientDER.write(to: clientURL)
+
+        let goProgram = #"""
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/hex"
+	"fmt"
+	"math/big"
+	"os"
+	"time"
+)
+
+func main() {
+	// 1. Validate Swift P-256 self-signed client cert and device ID parity.
+	der, err := os.ReadFile(os.Args[1])
+	if err != nil { panic(err) }
+	cert, err := x509.ParseCertificate(der)
+	if err != nil { panic(err) }
+	if err := cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature); err != nil {
+		panic(err)
+	}
+	if cert.Subject.CommonName != "lumecast-ios" {
+		panic(fmt.Errorf("unexpected CN %q", cert.Subject.CommonName))
+	}
+	ecPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || ecPub.Curve != elliptic.P256() {
+		panic("client cert not NIST P-256")
+	}
+	ecdhPub, err := ecPub.ECDH()
+	if err != nil { panic(err) }
+	sum := sha256.Sum256(ecdhPub.Bytes())
+	gotID := hex.EncodeToString(sum[:])
+	if gotID != os.Args[2] {
+		panic(fmt.Errorf("P-256 device_id mismatch: got %s want %s", gotID, os.Args[2]))
+	}
+
+	// 2. Generate Go Hub Ed25519 root + bound P-256 cert (exact match to hub/internal/pairing/identity.go).
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil { panic(err) }
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil { panic(err) }
+	spki, err := x509.MarshalPKIXPublicKey(&p256Key.PublicKey)
+	if err != nil { panic(err) }
+	spkiHash := sha256.Sum256(spki)
+	msg := append([]byte("lume-hub-p256-binding-v1\x00"), spkiHash[:]...)
+	sig := ed25519.Sign(edPriv, msg)
+	extVal := append(append([]byte(nil), edPub...), sig...)
+
+	oid := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 59999, 1, 1}
+	now := time.Now()
+	makeCert := func(exts []pkix.Extension) []byte {
+		tmpl := x509.Certificate{
+			SerialNumber:    big.NewInt(11),
+			Subject:         pkix.Name{CommonName: "lumehub"},
+			NotBefore:       now.Add(-time.Hour),
+			NotAfter:        now.Add(24 * time.Hour),
+			KeyUsage:        x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			ExtraExtensions: exts,
+		}
+		out, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &p256Key.PublicKey, p256Key)
+		if err != nil { panic(err) }
+		return out
+	}
+
+	validDER := makeCert([]pkix.Extension{{Id: oid, Value: extVal}})
+	unboundDER := makeCert(nil)
+	badVal := append([]byte(nil), extVal...)
+	badVal[len(badVal)-1] ^= 0x55
+	tamperedDER := makeCert([]pkix.Extension{{Id: oid, Value: badVal}})
+
+	hubPin := sha256.Sum256(edPub)
+	_ = os.WriteFile(os.Args[3], validDER, 0o600)
+	_ = os.WriteFile(os.Args[4], unboundDER, 0o600)
+	_ = os.WriteFile(os.Args[5], tamperedDER, 0o600)
+	_ = os.WriteFile(os.Args[6], []byte(hex.EncodeToString(hubPin[:])), 0o600)
+}
+"""#
+        try goProgram.write(to: goSrcURL, atomically: true, encoding: .utf8)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = ["go", "run", goSrcURL.path, clientURL.path, idA, hubP256URL.path, hubUnboundURL.path, hubTamperedURL.path, hubPinURL.path]
+        proc.currentDirectoryURL = tmpDir
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let stderrText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        try expectEqual(proc.terminationStatus, 0, "Go P-256 interop failed: \(stderrText)")
+
+        let hubPin = try String(contentsOf: hubPinURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let validDER = try Data(contentsOf: hubP256URL)
+        let unboundDER = try Data(contentsOf: hubUnboundURL)
+        let tamperedDER = try Data(contentsOf: hubTamperedURL)
+
+        // Valid bound P-256 Hub cert verifies against Ed25519 Hub pin!
+        try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: validDER, expectedPinHex: hubPin)
+        try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: validDER, expectedPinHex: hubPin.uppercased())
+
+        // Wrong pin, unbound P-256 cert, and tampered Ed25519 binding signature MUST fail closed!
+        try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
+            try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: validDER, expectedPinHex: idA)
+        }
+        try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
+            try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: unboundDER, expectedPinHex: hubPin)
+        }
+        try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
+            try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: tamperedDER, expectedPinHex: hubPin)
         }
     }
 }

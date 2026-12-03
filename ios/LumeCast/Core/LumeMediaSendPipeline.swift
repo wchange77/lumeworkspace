@@ -297,6 +297,30 @@ public final class LumeMediaSendPipeline: @unchecked Sendable {
         return true
     }
 
+    /// Detaches and cancels the current transport sink without permanently stopping the
+    /// pipeline, bumping `generation` so late callbacks from the old socket are ignored
+    /// and gating resumption on a fresh IDR keyframe.
+    public func detachTransport() {
+        let sinkToCancel: LumeMediaTransportSink?
+        stateLock.lock()
+        guard !isStopped else {
+            stateLock.unlock()
+            return
+        }
+        sinkToCancel = transportSink
+        transportSink = nil
+        generation &+= 1
+        dispatchQueue.removeAll(keepingCapacity: true)
+        pendingFrames.removeAll(keepingCapacity: true)
+        inFlightFrames = 0
+        inFlightBytes = 0
+        awaitingKeyFrame = true
+        idrRequested = false
+        stateLock.unlock()
+
+        sinkToCancel?.cancelTransport()
+    }
+
     /// Pauses (`hidden`, strictly 0 bps) or resumes admission immediately under `stateLock`
     /// without waiting on `sendQueue` or stalled transport completion callbacks.
     public func setPaused(_ paused: Bool) {

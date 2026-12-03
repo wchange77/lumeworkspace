@@ -6,7 +6,10 @@ package pairing
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,6 +37,7 @@ const (
 	maxLabelLen       = 128
 	maxRegistryBytes  = 16 << 20
 	maxRegistryRows   = 32768
+	p256PublicKeySize = 65
 	// Even a page of maximally JSON-escaped labels, aliases and IDs stays below
 	// the existing 64 KiB owner reply bound.
 	DevicePageSize = 20
@@ -285,10 +290,25 @@ func (s *TrustStore) VerifySignature(deviceID string, message, signature []byte)
 	if !ok || dev.Revoked || !isValidPublicKey(dev.PublicKey) {
 		return ErrUnauthorized
 	}
-	if len(signature) != ed25519.SignatureSize || !ed25519.Verify(dev.PublicKey, message, signature) {
-		return ErrInvalidSignature
+	if len(dev.PublicKey) == ed25519.PublicKeySize {
+		if len(signature) != ed25519.SignatureSize || !ed25519.Verify(dev.PublicKey, message, signature) {
+			return ErrInvalidSignature
+		}
+		return nil
 	}
-	return nil
+	if len(dev.PublicKey) == p256PublicKeySize {
+		ecPub := &ecdsa.PublicKey{
+			Curve: elliptic.P256(),
+			X:     new(big.Int).SetBytes(dev.PublicKey[1:33]),
+			Y:     new(big.Int).SetBytes(dev.PublicKey[33:65]),
+		}
+		digest := sha256.Sum256(message)
+		if !ecdsa.VerifyASN1(ecPub, digest[:], signature) {
+			return ErrInvalidSignature
+		}
+		return nil
+	}
+	return ErrUnauthorized
 }
 
 func (v *trustView) list(includeRevoked bool) []Device {
@@ -432,7 +452,7 @@ func validateDevice(dev Device) error {
 		return fmt.Errorf("%w: alias must be at most %d bytes with no surrounding whitespace", ErrInvalidDevice, maxLabelLen)
 	}
 	if !isValidPublicKey(dev.PublicKey) {
-		return fmt.Errorf("%w: public key must be a non-zero %d-byte Ed25519 key", ErrInvalidDevice, ed25519.PublicKeySize)
+		return fmt.Errorf("%w: public key must be a valid Ed25519 (%d-byte) or P-256 (%d-byte) key", ErrInvalidDevice, ed25519.PublicKeySize, p256PublicKeySize)
 	}
 	if dev.Kind != "" && (!RemoteKind(dev.Kind) || dev.ID != KeyID(dev.PublicKey)) {
 		return fmt.Errorf("%w: invalid remote identity or source kind", ErrInvalidDevice)
@@ -486,6 +506,10 @@ func validateDeviceID(id string) error {
 }
 
 func isValidPublicKey(pub ed25519.PublicKey) bool {
+	return isValidEd25519PublicKey(pub) || isValidP256PublicKey(pub)
+}
+
+func isValidEd25519PublicKey(pub []byte) bool {
 	if len(pub) != ed25519.PublicKeySize {
 		return false
 	}
@@ -494,4 +518,12 @@ func isValidPublicKey(pub ed25519.PublicKey) bool {
 		nonZero |= b
 	}
 	return nonZero != 0
+}
+
+func isValidP256PublicKey(pub []byte) bool {
+	if len(pub) != p256PublicKeySize || pub[0] != 0x04 {
+		return false
+	}
+	_, err := ecdh.P256().NewPublicKey(pub)
+	return err == nil
 }

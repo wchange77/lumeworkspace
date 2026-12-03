@@ -80,7 +80,7 @@ func (s Server) respond(packet []byte, sender *net.UDPAddr, local net.IP, now ti
 	dev, ok := s.Trust.Get(q.Peer)
 	source := sender.String()
 	if !ok || !pairing.RemoteKind(dev.Kind) || dev.Revoked ||
-		!ed25519.Verify(dev.PublicKey, q.transcript(source), q.Proof) {
+		s.Trust.VerifySignature(q.Peer, q.transcript(source), q.Proof) != nil {
 		return nil
 	}
 	addr, ok := netip.AddrFromSlice(local.To4())

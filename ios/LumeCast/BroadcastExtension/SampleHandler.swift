@@ -62,19 +62,18 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
             return
         }
 
-        let privateKey: Curve25519.Signing.PrivateKey
+        let clientIdentity: LumeSharedStore.ClientTLSIdentity
         do {
-            guard let existingKey = try store.loadEd25519PrivateKey() else {
+            guard let existingIdentity = try store.loadExistingClientTLSIdentity() else {
                 let err = makeUserError(
                     code: 1002,
-                    message: "Device Ed25519 identity key not found in Keychain. Open LumeCast and re-pair with your Hub."
+                    message: "Device TLS identity key not found in Keychain. Open LumeCast and re-pair with your Hub."
                 )
                 store.saveTelemetry(LumeBroadcastTelemetry(state: .error, lastError: err.localizedDescription))
                 finishOnce(with: err)
                 return
             }
-            let actualDeviceID = LumeCryptoIdentity.keyPin(rawEd25519PublicKey: existingKey.publicKey.rawRepresentation)
-            guard LumeCryptoIdentity.constantTimeEqual(Data(actualDeviceID.utf8), Data(paired.deviceID.utf8)) else {
+            guard LumeCryptoIdentity.constantTimeEqual(Data(existingIdentity.deviceID.utf8), Data(paired.deviceID.utf8)) else {
                 let err = makeUserError(
                     code: 1004,
                     message: "Device Keychain identity does not match paired Hub record. Open LumeCast and re-pair."
@@ -83,7 +82,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
                 finishOnce(with: err)
                 return
             }
-            privateKey = existingKey
+            clientIdentity = existingIdentity
         } catch {
             let err = makeUserError(
                 code: 1002,
@@ -132,12 +131,17 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
 
         session.start(
             config: paired,
-            privateKey: privateKey,
+            clientIdentity: clientIdentity,
             initialWidth: initW,
             initialHeight: initH,
             initialRotation: initRot,
-            onAttached: { [weak self] connectedHost in
-                self?.handleHubAttached(host: connectedHost, config: paired)
+            onAttached: { [weak self] connectedHost, connectedPort in
+                self?.handleHubAttached(
+                    host: connectedHost,
+                    hubPort: connectedPort,
+                    config: paired,
+                    clientIdentity: clientIdentity
+                )
             },
             onQoSUpdate: { [weak self] qos in
                 self?.handleQoSUpdate(qos)
@@ -254,11 +258,20 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
 
     // MARK: - Session & Media Callbacks
 
-    private func handleHubAttached(host: String, config: LumePairedHubConfig) {
+    private func handleHubAttached(
+        host: String,
+        hubPort: UInt16,
+        config: LumePairedHubConfig,
+        clientIdentity: LumeSharedStore.ClientTLSIdentity
+    ) {
+        let mode = config.mediaTransportMode
+        let targetPort: UInt16 = (mode == .hubTLS) ? hubPort : config.auPort
         let sender = LumeAUMediaSender(
             host: host,
-            port: config.auPort,
-            transport: config.auTransport,
+            port: targetPort,
+            mode: mode,
+            hubPin: (mode == .hubTLS) ? config.hubPin : nil,
+            clientIdentity: (mode == .hubTLS) ? clientIdentity.secIdentity : nil,
             tileID: config.tileID,
             onKeyFrameRequest: { [weak self] _ in
                 self?.requestIDRFromReceiver()

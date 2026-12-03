@@ -1,0 +1,1159 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * lume_airplay: Standalone AirPlay Mirroring receiver bridge for LumeBox.
+ * Wraps FDH2/UxPlay (GPL-3.0) RAOP/AirPlay server callbacks, exports TXT
+ * attributes for Android NsdManager (or uses built-in mdnsd on Linux),
+ * registers a local source tile on LumeHub's TileControlBus Unix socket
+ * using OpenSSL Ed25519 authentication, and forwards decrypted Annex-B
+ * H.264/H.265 frames over loopback LAU1 TCP into LumeRtc/MediaCodec.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+#include "dnssd.h"
+#include "lau1_frame.h"
+#include "logger.h"
+#include "raop.h"
+
+#define DEFAULT_TILE_ID 9001u
+#define DEFAULT_WIDTH 1920
+#define DEFAULT_HEIGHT 1080
+#define DEFAULT_FPS 60
+#define STREAM_ID_BASE 0x41505900u
+#define LUME_AIRPLAY_MAX_IRAP_BYTES LUME_LAU1_MAX_PAYLOAD
+#define LUME_AIRPLAY_MAX_PARAMS_BYTES 16384u
+
+typedef struct {
+    char name[96];
+    char mac_str[24];
+    unsigned char mac_bytes[6];
+    char keyfile[512];
+    char hub_keyfile[512];
+    char hub_socket[512];
+    uint32_t tile_id;
+    int width;
+    int height;
+    int fps;
+    unsigned char pin_mode; /* 0 = open LAN, 1 = 4-digit PIN remembered, 3 = fresh 4-digit PIN */
+    bool no_mdns;
+    bool h265_enabled;
+} airplay_config_t;
+
+typedef struct {
+    airplay_config_t cfg;
+    EVP_PKEY *hub_key;
+    char hub_pub_b64[64];
+
+    pthread_mutex_t stdout_mu;
+    pthread_mutex_t media_mu;
+    int media_fd;
+    uint16_t media_port;
+    uint16_t connected_media_port;
+    uint32_t stream_id;
+    uint64_t frame_seq;
+    bool need_irap;
+    uint8_t *cached_irap;
+    size_t cached_irap_len;
+    size_t cached_irap_cap;
+    uint8_t cached_irap_codec;
+    uint64_t cached_irap_ts_us;
+    bool cached_irap_stale;
+    uint8_t cached_params[LUME_AIRPLAY_MAX_PARAMS_BYTES];
+    size_t cached_params_len;
+    uint8_t cached_params_codec;
+
+    pthread_mutex_t state_mu;
+    pthread_cond_t state_cv;
+    bool mirror_active;
+    int mirror_width;
+    int mirror_height;
+    int bus_wake_pipe[2];
+    int stdin_wake_pipe[2];
+
+    atomic_bool stop;
+    atomic_bool tile_hidden;
+} airplay_app_t;
+
+static airplay_app_t g_app;
+static atomic_int g_bus_wake_fd = -1;
+static atomic_int g_stdin_wake_fd = -1;
+
+static void sleep_ms(unsigned int ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000ul);
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+        if (atomic_load(&g_app.stop)) break;
+    }
+}
+
+static uint64_t monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
+}
+
+static void on_signal(int sig) {
+    (void)sig;
+    int saved_errno = errno;
+    atomic_store(&g_app.stop, true);
+    char b = 1;
+    int bfd = atomic_load(&g_bus_wake_fd);
+    if (bfd >= 0) {
+        ssize_t ignored = write(bfd, &b, 1);
+        (void)ignored;
+    }
+    int sfd = atomic_load(&g_stdin_wake_fd);
+    if (sfd >= 0) {
+        ssize_t ignored = write(sfd, &b, 1);
+        (void)ignored;
+    }
+    errno = saved_errno;
+}
+
+static void wake_bus(airplay_app_t *app) {
+    pthread_cond_broadcast(&app->state_cv);
+    int bfd = atomic_load(&g_bus_wake_fd);
+    if (bfd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(bfd, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void wake_stdin(void) {
+    int sfd = atomic_load(&g_stdin_wake_fd);
+    if (sfd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(sfd, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void emit_json_line(airplay_app_t *app, const char *json) {
+    pthread_mutex_lock(&app->stdout_mu);
+    fputs(json, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    pthread_mutex_unlock(&app->stdout_mu);
+}
+
+static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static void close_media_locked(airplay_app_t *app) {
+    if (app->media_fd >= 0) {
+        close(app->media_fd);
+        app->media_fd = -1;
+    }
+    app->connected_media_port = 0;
+}
+
+static bool ensure_media_connected_locked(airplay_app_t *app) {
+    if (app->media_port == 0) {
+        close_media_locked(app);
+        return false;
+    }
+    if (app->media_fd >= 0 && app->connected_media_port == app->media_port) {
+        return true;
+    }
+    close_media_locked(app);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 250000;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(app->media_port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+    app->media_fd = fd;
+    app->connected_media_port = app->media_port;
+    app->need_irap = true;
+    return true;
+}
+
+static bool drain_media_rx_locked(airplay_app_t *app) {
+    if (app->media_fd < 0) return false;
+    uint8_t sink[256];
+    for (;;) {
+        ssize_t n = recv(app->media_fd, sink, sizeof(sink), MSG_DONTWAIT);
+        if (n > 0) continue;
+        if (n == 0) {
+            close_media_locked(app);
+            app->need_irap = true;
+            return false;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+        close_media_locked(app);
+        app->need_irap = true;
+        return false;
+    }
+}
+
+static bool send_lau1_frame_locked(airplay_app_t *app, uint8_t codec, bool irap,
+                                   uint64_t ts_us, const uint8_t *payload, size_t len) {
+    if (len == 0 || len > LUME_LAU1_MAX_PAYLOAD) {
+        return false;
+    }
+    if (!drain_media_rx_locked(app) && !ensure_media_connected_locked(app)) {
+        return false;
+    }
+    uint8_t hdr[LUME_LAU1_HEADER_SIZE];
+    uint64_t seq = ++app->frame_seq;
+    if (!lume_lau1_build_header(hdr, app->cfg.tile_id, app->stream_id, seq, ts_us,
+                                codec, irap ? LUME_LAU1_FLAG_IRAP : 0u, (uint32_t)len)) {
+        return false;
+    }
+    if (!write_all_fd(app->media_fd, hdr, sizeof(hdr)) ||
+        !write_all_fd(app->media_fd, payload, len)) {
+        close_media_locked(app);
+        app->need_irap = true;
+        return false;
+    }
+    return true;
+}
+
+/* Replays the last received SPS/PPS+IDR immediately when the loopback port or tile visibility opens. */
+static void try_replay_cached_irap_locked(airplay_app_t *app) {
+    if (atomic_load(&app->stop) || atomic_load(&app->tile_hidden)) return;
+    if (!app->cached_irap || app->cached_irap_len == 0 || app->media_port == 0) return;
+    if (!ensure_media_connected_locked(app)) return;
+    if (send_lau1_frame_locked(app, app->cached_irap_codec, true,
+                               app->cached_irap_ts_us ? app->cached_irap_ts_us : monotonic_us(),
+                               app->cached_irap, app->cached_irap_len)) {
+        app->need_irap = app->cached_irap_stale;
+    }
+}
+
+/* --- Persistent Ed25519 identity for local TileControlBus authentication --- */
+
+static bool load_or_create_hub_key(airplay_app_t *app) {
+    unsigned char seed[32];
+    bool loaded = false;
+
+    if (app->cfg.hub_keyfile[0] != '\0') {
+        int fd = open(app->cfg.hub_keyfile, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, seed, sizeof(seed));
+            close(fd);
+            if (n == (ssize_t)sizeof(seed)) {
+                loaded = true;
+            }
+        }
+    }
+    if (!loaded) {
+        if (RAND_bytes(seed, (int)sizeof(seed)) != 1) {
+            return false;
+        }
+        if (app->cfg.hub_keyfile[0] != '\0') {
+            char tmp_path[560];
+            int tlen = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", app->cfg.hub_keyfile);
+            if (tlen > 0 && (size_t)tlen < sizeof(tmp_path)) {
+                int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (fd >= 0) {
+                    ssize_t w = write(fd, seed, sizeof(seed));
+                    int synced = (w == (ssize_t)sizeof(seed)) ? fsync(fd) : -1;
+                    close(fd);
+                    if (synced == 0) {
+                        if (rename(tmp_path, app->cfg.hub_keyfile) != 0) {
+                            unlink(tmp_path);
+                        }
+                    } else {
+                        unlink(tmp_path);
+                    }
+                }
+            }
+        }
+    }
+
+    app->hub_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, sizeof(seed));
+    memset(seed, 0, sizeof(seed));
+    if (!app->hub_key) {
+        return false;
+    }
+    unsigned char pub[32];
+    size_t pub_len = sizeof(pub);
+    if (EVP_PKEY_get_raw_public_key(app->hub_key, pub, &pub_len) != 1 || pub_len != 32) {
+        EVP_PKEY_free(app->hub_key);
+        app->hub_key = NULL;
+        return false;
+    }
+    EVP_EncodeBlock((unsigned char *)app->hub_pub_b64, pub, 32);
+    return true;
+}
+
+static bool extract_json_string(const char *json, const char *key, char *out, size_t out_cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < out_cap) {
+        if (*p == '\\' && p[1] != '\0') {
+            p++;
+        }
+        out[n++] = *p++;
+    }
+    if (*p != '"') return false;
+    out[n] = '\0';
+    return true;
+}
+
+static bool read_line_unix(int fd, int wake_fd, char *buf, size_t cap, int timeout_ms) {
+    size_t pos = 0;
+    uint64_t deadline = monotonic_us() + (uint64_t)timeout_ms * 1000ull;
+    while (pos + 1 < cap) {
+        uint64_t now = monotonic_us();
+        if (now >= deadline) return false;
+        int wait_ms = (int)((deadline - now) / 1000ull);
+        if (wait_ms < 1) wait_ms = 1;
+
+        struct pollfd pfds[2];
+        pfds[0].fd = fd;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = wake_fd;
+        pfds[1].events = POLLIN;
+        int r = poll(pfds, wake_fd >= 0 ? 2 : 1, wait_ms);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        if (wake_fd >= 0 && (pfds[1].revents & POLLIN)) {
+            char drain[64];
+            while (read(wake_fd, drain, sizeof(drain)) > 0) {}
+            if (atomic_load(&g_app.stop)) return false;
+            pthread_mutex_lock(&g_app.state_mu);
+            bool active = g_app.mirror_active;
+            pthread_mutex_unlock(&g_app.state_mu);
+            if (!active) return false;
+        }
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            return false;
+        }
+        if (pfds[0].revents & POLLIN) {
+            char c = 0;
+            ssize_t n = recv(fd, &c, 1, 0);
+            if (n <= 0) return false;
+            if (c == '\n') {
+                buf[pos] = '\0';
+                return true;
+            }
+            if (c != '\r') {
+                buf[pos++] = c;
+            }
+        }
+    }
+    buf[pos] = '\0';
+    return true;
+}
+
+static bool bus_send_line(int fd, const char *line) {
+    size_t len = strlen(line);
+    return write_all_fd(fd, (const uint8_t *)line, len);
+}
+
+static void run_bus_session(airplay_app_t *app) {
+    if (app->cfg.hub_socket[0] == '\0' || !app->hub_key) {
+        return;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return;
+
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    if (strlen(app->cfg.hub_socket) >= sizeof(un.sun_path)) {
+        close(fd);
+        return;
+    }
+    strncpy(un.sun_path, app->cfg.hub_socket, sizeof(un.sun_path) - 1);
+
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(fd, (struct sockaddr *)&un, sizeof(un)) != 0) {
+        close(fd);
+        return;
+    }
+
+    char line[2048];
+    char nonce[256];
+    if (!bus_send_line(fd, "{\"v\":1,\"type\":\"auth.challenge\",\"device_id\":\"airplay\"}\n") ||
+        !read_line_unix(fd, app->bus_wake_pipe[0], line, sizeof(line), 2000) ||
+        !strstr(line, "\"ok\":true") ||
+        !extract_json_string(line, "nonce", nonce, sizeof(nonce))) {
+        close(fd);
+        return;
+    }
+
+    char payload[320];
+    int plen = snprintf(payload, sizeof(payload), "lume-bus-v1\nairplay\n%s", nonce);
+    if (plen <= 0 || (size_t)plen >= sizeof(payload)) {
+        close(fd);
+        return;
+    }
+
+    unsigned char sig[64];
+    size_t sig_len = sizeof(sig);
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    bool signed_ok = mctx &&
+        EVP_DigestSignInit(mctx, NULL, NULL, NULL, app->hub_key) == 1 &&
+        EVP_DigestSign(mctx, sig, &sig_len, (const unsigned char *)payload, (size_t)plen) == 1 &&
+        sig_len == 64;
+    if (mctx) EVP_MD_CTX_free(mctx);
+    if (!signed_ok) {
+        close(fd);
+        return;
+    }
+
+    char sig_b64[128];
+    EVP_EncodeBlock((unsigned char *)sig_b64, sig, 64);
+
+    char verify_msg[320];
+    snprintf(verify_msg, sizeof(verify_msg),
+             "{\"v\":1,\"type\":\"auth.verify\",\"device_id\":\"airplay\",\"signature\":\"%s\"}\n",
+             sig_b64);
+    if (!bus_send_line(fd, verify_msg) ||
+        !read_line_unix(fd, app->bus_wake_pipe[0], line, sizeof(line), 2000) ||
+        !strstr(line, "\"ok\":true")) {
+        close(fd);
+        return;
+    }
+
+    pthread_mutex_lock(&app->state_mu);
+    int w = app->mirror_width > 0 ? app->mirror_width : app->cfg.width;
+    int h = app->mirror_height > 0 ? app->mirror_height : app->cfg.height;
+    pthread_mutex_unlock(&app->state_mu);
+    int sent_w = w;
+    int sent_h = h;
+
+    char attach_msg[384];
+    snprintf(attach_msg, sizeof(attach_msg),
+             "{\"v\":1,\"type\":\"source.attach\",\"tile_id\":%u,\"kind\":\"ios\","
+             "\"label\":\"AirPlay\",\"width\":%d,\"height\":%d,\"online\":true}\n",
+             app->cfg.tile_id, w, h);
+    if (!bus_send_line(fd, attach_msg) ||
+        !read_line_unix(fd, app->bus_wake_pipe[0], line, sizeof(line), 2000) ||
+        !strstr(line, "\"ok\":true")) {
+        close(fd);
+        return;
+    }
+
+    while (!atomic_load(&app->stop)) {
+        pthread_mutex_lock(&app->state_mu);
+        bool active = app->mirror_active;
+        int cur_w = app->mirror_width;
+        int cur_h = app->mirror_height;
+        pthread_mutex_unlock(&app->state_mu);
+        if (!active) break;
+
+        if (!read_line_unix(fd, app->bus_wake_pipe[0], line, sizeof(line), 2500)) {
+            break;
+        }
+        if (strstr(line, "\"type\":\"source.ping\"")) {
+            char reply[160];
+            if (cur_w > 0 && cur_h > 0 && (cur_w != sent_w || cur_h != sent_h)) {
+                snprintf(reply, sizeof(reply),
+                         "{\"v\":1,\"type\":\"ack\",\"ok\":true,\"size\":{\"width\":%d,\"height\":%d}}\n",
+                         cur_w, cur_h);
+                sent_w = cur_w;
+                sent_h = cur_h;
+            } else {
+                snprintf(reply, sizeof(reply), "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n");
+            }
+            if (!bus_send_line(fd, reply)) break;
+        } else if (strstr(line, "\"type\":\"tile.qos\"")) {
+            bool hidden = strstr(line, "\"visibility\":\"hidden\"") != NULL;
+            bool was_hidden = atomic_exchange(&app->tile_hidden, hidden);
+            if (was_hidden && !hidden) {
+                pthread_mutex_lock(&app->media_mu);
+                app->need_irap = true;
+                try_replay_cached_irap_locked(app);
+                pthread_mutex_unlock(&app->media_mu);
+            }
+            if (!bus_send_line(fd, "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")) break;
+        } else {
+            /* lumehub already enforces view-only rejection for TileKindIOS without physical HID. */
+            if (!bus_send_line(fd, "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")) break;
+        }
+    }
+
+    close(fd);
+}
+
+static void *bus_thread_main(void *arg) {
+    airplay_app_t *app = (airplay_app_t *)arg;
+    while (!atomic_load(&app->stop)) {
+        pthread_mutex_lock(&app->state_mu);
+        while (!atomic_load(&app->stop) && !app->mirror_active) {
+            pthread_cond_wait(&app->state_cv, &app->state_mu);
+        }
+        bool active = app->mirror_active;
+        pthread_mutex_unlock(&app->state_mu);
+        if (atomic_load(&app->stop)) break;
+        if (!active) continue;
+
+        run_bus_session(app);
+        if (!atomic_load(&app->stop)) {
+            pthread_mutex_lock(&app->state_mu);
+            bool still_active = app->mirror_active;
+            pthread_mutex_unlock(&app->state_mu);
+            if (still_active) {
+                sleep_ms(250);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should_quit) {
+    uint16_t port = 0;
+    if (lume_airplay_parse_port_cmd(line, &port)) {
+        pthread_mutex_lock(&app->state_mu);
+        bool active = app->mirror_active;
+        pthread_mutex_unlock(&app->state_mu);
+
+        pthread_mutex_lock(&app->media_mu);
+        if (app->media_port != port) {
+            app->media_port = port;
+            close_media_locked(app);
+            app->need_irap = true;
+        }
+        if (port != 0 && active) {
+            try_replay_cached_irap_locked(app);
+        }
+        pthread_mutex_unlock(&app->media_mu);
+    } else if (strncmp(line, "QUIT", 4) == 0) {
+        *should_quit = true;
+    }
+}
+
+static void *stdin_thread_main(void *arg) {
+    airplay_app_t *app = (airplay_app_t *)arg;
+    char line[256];
+    size_t pos = 0;
+    bool should_quit = false;
+
+    while (!atomic_load(&app->stop) && !should_quit) {
+        struct pollfd pfds[2];
+        pfds[0].fd = STDIN_FILENO;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = app->stdin_wake_pipe[0];
+        pfds[1].events = POLLIN;
+        int nfds = (app->stdin_wake_pipe[0] >= 0) ? 2 : 1;
+        int r = poll(pfds, (nfds_t)nfds, 250);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) continue;
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char drain[64];
+            while (read(app->stdin_wake_pipe[0], drain, sizeof(drain)) > 0) {}
+            if (atomic_load(&app->stop)) break;
+        }
+        if (pfds[0].revents & POLLNVAL) {
+            break;
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char buf[128];
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break; /* EOF shuts down cleanly so no orphan process outlives LumeBox. */
+            }
+            for (ssize_t i = 0; i < n; i++) {
+                if (buf[i] == '\n') {
+                    line[pos] = '\0';
+                    handle_stdin_line(app, line, &should_quit);
+                    pos = 0;
+                    if (should_quit) break;
+                } else if (buf[i] != '\r' && pos + 1 < sizeof(line)) {
+                    line[pos++] = buf[i];
+                }
+            }
+        }
+    }
+    atomic_store(&app->stop, true);
+    wake_bus(app);
+    return NULL;
+}
+
+/* --- UxPlay RAOP callbacks (every slot non-NULL) --- */
+
+static void cb_log(void *cls, int level, const char *msg) {
+    (void)cls;
+    if (level <= LOGGER_WARNING && msg) {
+        fprintf(stderr, "[airplay:%d] %s\n", level, msg);
+        fflush(stderr);
+    }
+}
+
+static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
+    (void)cls; (void)ntp; (void)data;
+}
+
+static void set_mirror_state(airplay_app_t *app, bool active, int w, int h);
+
+static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data) {
+    (void)ntp;
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || !data || !data->data || data->data_len <= 0) return;
+    if (atomic_load(&app->stop)) return;
+
+    pthread_mutex_lock(&app->state_mu);
+    bool active = app->mirror_active;
+    pthread_mutex_unlock(&app->state_mu);
+    if (!active) {
+        set_mirror_state(app, true, app->cfg.width, app->cfg.height);
+    }
+
+    uint8_t codec = data->is_h265 ? LUME_LAU1_CODEC_H265 : LUME_LAU1_CODEC_H264;
+    size_t len = (size_t)data->data_len;
+    bool has_params = lume_lau1_has_param_sets(codec, data->data, len);
+    bool irap = lume_lau1_detect_irap(codec, data->data, len);
+    uint64_t ts_us = data->ntp_time_local ? (data->ntp_time_local / 1000ull) : monotonic_us();
+
+    pthread_mutex_lock(&app->media_mu);
+    if (has_params) {
+        uint8_t tmp_params[LUME_AIRPLAY_MAX_PARAMS_BYTES];
+        size_t plen = 0;
+        if (lume_lau1_extract_param_sets(codec, data->data, len, tmp_params,
+                                         sizeof(tmp_params), &plen)) {
+            memcpy(app->cached_params, tmp_params, plen);
+            app->cached_params_len = plen;
+            app->cached_params_codec = codec;
+        }
+    }
+    /* Parameter-set-only packets are cached above and prepended onto the next IRAP slice. */
+    if (!irap && has_params) {
+        pthread_mutex_unlock(&app->media_mu);
+        return;
+    }
+
+    const uint8_t *send_buf = data->data;
+    size_t send_len = len;
+    if (irap) {
+        bool prepend_params = (!has_params && app->cached_params_len > 0 && app->cached_params_codec == codec);
+        size_t total_len = prepend_params ? (app->cached_params_len + len) : len;
+        if (total_len <= LUME_AIRPLAY_MAX_IRAP_BYTES) {
+            if (total_len > app->cached_irap_cap) {
+                uint8_t *grown = (uint8_t *)realloc(app->cached_irap, total_len);
+                if (grown) {
+                    app->cached_irap = grown;
+                    app->cached_irap_cap = total_len;
+                }
+            }
+            if (app->cached_irap && total_len <= app->cached_irap_cap) {
+                if (prepend_params) {
+                    memcpy(app->cached_irap, app->cached_params, app->cached_params_len);
+                    memcpy(app->cached_irap + app->cached_params_len, data->data, len);
+                } else {
+                    memcpy(app->cached_irap, data->data, len);
+                }
+                app->cached_irap_len = total_len;
+                app->cached_irap_codec = codec;
+                app->cached_irap_ts_us = ts_us;
+                app->cached_irap_stale = false;
+                send_buf = app->cached_irap;
+                send_len = total_len;
+            }
+        }
+    }
+
+    if (atomic_load(&app->tile_hidden) || !ensure_media_connected_locked(app)) {
+        if (!irap && app->cached_irap_len > 0) {
+            app->cached_irap_stale = true;
+        }
+        pthread_mutex_unlock(&app->media_mu);
+        return;
+    }
+    if (app->need_irap && !irap) {
+        pthread_mutex_unlock(&app->media_mu);
+        return;
+    }
+
+    if (send_lau1_frame_locked(app, codec, irap, ts_us, send_buf, send_len)) {
+        if (irap) {
+            app->need_irap = false;
+        }
+    } else if (irap) {
+        app->need_irap = true;
+    }
+    pthread_mutex_unlock(&app->media_mu);
+}
+
+static void set_mirror_state(airplay_app_t *app, bool active, int w, int h) {
+    pthread_mutex_lock(&app->state_mu);
+    bool was_active = app->mirror_active;
+    app->mirror_active = active;
+    if (w > 0 && h > 0) {
+        app->mirror_width = w;
+        app->mirror_height = h;
+    }
+    if (active && !was_active) {
+        pthread_mutex_lock(&app->media_mu);
+        app->stream_id++;
+        app->frame_seq = 0;
+        app->need_irap = true;
+        app->cached_irap_len = 0;
+        app->cached_irap_stale = false;
+        app->cached_params_len = 0;
+        pthread_mutex_unlock(&app->media_mu);
+    } else if (!active && was_active) {
+        pthread_mutex_lock(&app->media_mu);
+        close_media_locked(app);
+        app->cached_irap_len = 0;
+        app->cached_irap_stale = false;
+        app->cached_params_len = 0;
+        pthread_mutex_unlock(&app->media_mu);
+    }
+    pthread_mutex_unlock(&app->state_mu);
+    wake_bus(app);
+}
+
+static void cb_conn_init(void *cls) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    emit_json_line(app, "{\"event\":\"connected\"}");
+}
+
+static void cb_conn_destroy(void *cls) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    set_mirror_state(app, false, 0, 0);
+    emit_json_line(app, "{\"event\":\"disconnected\"}");
+}
+
+static void cb_video_reset(void *cls, reset_type_t rt) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (rt == RESET_TYPE_RTP_SHUTDOWN || rt == RESET_TYPE_NOHOLD) {
+        set_mirror_state(app, false, 0, 0);
+        emit_json_line(app, "{\"event\":\"disconnected\"}");
+    }
+}
+
+static int cb_video_size(void *cls, video_codec_t codec, unsigned short ws, unsigned short hs,
+                         unsigned short xo, unsigned short yo, unsigned short w, unsigned short h) {
+    (void)xo; (void)yo;
+    airplay_app_t *app = (airplay_app_t *)cls;
+    int eff_w = (w > 0) ? (int)w : (int)ws;
+    int eff_h = (h > 0) ? (int)h : (int)hs;
+    if (eff_w <= 0) eff_w = app->cfg.width;
+    if (eff_h <= 0) eff_h = app->cfg.height;
+    set_mirror_state(app, true, eff_w, eff_h);
+
+    char msg[192];
+    const char *cname = (codec == VIDEO_CODEC_H265) ? "h265" : "h264";
+    snprintf(msg, sizeof(msg),
+             "{\"event\":\"resized\",\"width\":%d,\"height\":%d,\"codec\":\"%s\"}",
+             eff_w, eff_h, cname);
+    emit_json_line(app, msg);
+    return 0;
+}
+
+static void cb_mirror_running(void *cls, bool running) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (!running) {
+        set_mirror_state(app, false, 0, 0);
+    }
+}
+
+static void cb_report_client(void *cls, char *did, char *model, char *name, bool *admit) {
+    (void)did;
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (admit) *admit = true;
+    char esc_name[128] = {0};
+    char esc_model[128] = {0};
+    if (name) lume_airplay_json_escape(esc_name, sizeof(esc_name), name, strlen(name));
+    if (model) lume_airplay_json_escape(esc_model, sizeof(esc_model), model, strlen(model));
+    char msg[320];
+    snprintf(msg, sizeof(msg),
+             "{\"event\":\"client\",\"name\":\"%s\",\"model\":\"%s\"}",
+             esc_name, esc_model);
+    emit_json_line(app, msg);
+}
+
+static void cb_display_pin(void *cls, char *pin) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    char esc[32] = {0};
+    if (pin) lume_airplay_json_escape(esc, sizeof(esc), pin, strlen(pin));
+    char msg[96];
+    snprintf(msg, sizeof(msg), "{\"event\":\"pin\",\"code\":\"%s\"}", esc);
+    emit_json_line(app, msg);
+}
+
+static void cb_video_pause(void *cls) { (void)cls; }
+static void cb_video_resume(void *cls) { (void)cls; }
+static void cb_conn_feedback(void *cls) { (void)cls; }
+static void cb_conn_reset(void *cls, int reason) { (void)cls; (void)reason; }
+static void cb_audio_flush(void *cls) { (void)cls; }
+static void cb_video_flush(void *cls) { (void)cls; }
+static double cb_audio_set_client_volume(void *cls) { (void)cls; return 0.0; }
+static void cb_audio_set_volume(void *cls, float vol) { (void)cls; (void)vol; }
+static void cb_audio_set_metadata(void *cls, const void *b, int l) { (void)cls; (void)b; (void)l; }
+static void cb_audio_set_coverart(void *cls, const void *b, int l) { (void)cls; (void)b; (void)l; }
+static void cb_audio_stop_coverart(void *cls) { (void)cls; }
+static void cb_audio_remote_id(void *cls, const char *a, const char *b) { (void)cls; (void)a; (void)b; }
+static void cb_audio_progress(void *cls, uint32_t *a, uint32_t *b, uint32_t *c) { (void)cls; (void)a; (void)b; (void)c; }
+static void cb_audio_format(void *cls, unsigned char *ct, unsigned short *spf, bool *u, bool *m, uint64_t *af) {
+    (void)cls; (void)ct; (void)spf; (void)u; (void)m; (void)af;
+}
+static void cb_register_client(void *cls, const char *d, const char *pk, const char *n) { (void)cls; (void)d; (void)pk; (void)n; }
+static bool cb_check_register(void *cls, const char *pk) { (void)cls; (void)pk; return false; }
+static const char *cb_passwd(void *cls, int *len) { (void)cls; if (len) *len = 0; return ""; }
+static void cb_export_dacp(void *cls, const char *a, const char *b) { (void)cls; (void)a; (void)b; }
+static void cb_on_play(void *cls, const char *loc, const float pos) { (void)cls; (void)loc; (void)pos; }
+static void cb_on_scrub(void *cls, const float pos) { (void)cls; (void)pos; }
+static void cb_on_rate(void *cls, const float rate) { (void)cls; (void)rate; }
+static void cb_on_stop(void *cls) { (void)cls; }
+static void cb_on_info(void *cls, playback_info_t *info) { (void)cls; if (info) memset(info, 0, sizeof(*info)); }
+static float cb_on_remove(void *cls) { (void)cls; return 0.0f; }
+static void cb_custom_profile(void *cls, const char **p) { (void)cls; if (p) *p = NULL; }
+
+static bool parse_mac(const char *s, unsigned char out[6]) {
+    if (!s || strlen(s) != 17) return false;
+    unsigned int b[6];
+    for (int i = 0; i < 6; i++) {
+        char hi = s[i * 3];
+        char lo = s[i * 3 + 1];
+        if (!((hi >= '0' && hi <= '9') || (hi >= 'a' && hi <= 'f') || (hi >= 'A' && hi <= 'F')) ||
+            !((lo >= '0' && lo <= '9') || (lo >= 'a' && lo <= 'f') || (lo >= 'A' && lo <= 'F'))) {
+            return false;
+        }
+        if (i < 5 && s[i * 3 + 2] != ':') return false;
+    }
+    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) out[i] = (unsigned char)b[i];
+    return true;
+}
+
+static bool parse_ulong_range(const char *s, unsigned long lo, unsigned long hi, unsigned long *out) {
+    if (!s || s[0] == '\0' || s[0] == '-') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) return false;
+    *out = v;
+    return true;
+}
+
+static size_t append_txt_json(char *dst, size_t cap, const char *txt, int len) {
+    size_t pos = 0;
+    if (cap < 3) return 0;
+    dst[pos++] = '{';
+    int i = 0;
+    bool first = true;
+    while (i < len) {
+        unsigned char n = (unsigned char)txt[i++];
+        if (i + n > len) break;
+        const char *entry = txt + i;
+        i += n;
+        const char *eq = memchr(entry, '=', n);
+        if (!eq) continue;
+        size_t klen = (size_t)(eq - entry);
+        size_t vlen = (size_t)n - klen - 1u;
+        char kbuf[128], vbuf[256];
+        lume_airplay_json_escape(kbuf, sizeof(kbuf), entry, klen);
+        lume_airplay_json_escape(vbuf, sizeof(vbuf), eq + 1, vlen);
+        int wrote = snprintf(dst + pos, cap - pos, "%s\"%s\":\"%s\"", first ? "" : ",", kbuf, vbuf);
+        if (wrote < 0 || (size_t)wrote >= cap - pos - 2) break;
+        pos += (size_t)wrote;
+        first = false;
+    }
+    dst[pos++] = '}';
+    dst[pos] = '\0';
+    return pos;
+}
+
+int main(int argc, char **argv) {
+    memset(&g_app, 0, sizeof(g_app));
+    g_app.media_fd = -1;
+    g_app.stream_id = STREAM_ID_BASE;
+    g_app.need_irap = true;
+    g_app.bus_wake_pipe[0] = -1;
+    g_app.bus_wake_pipe[1] = -1;
+    g_app.stdin_wake_pipe[0] = -1;
+    g_app.stdin_wake_pipe[1] = -1;
+    pthread_mutex_init(&g_app.stdout_mu, NULL);
+    pthread_mutex_init(&g_app.media_mu, NULL);
+    pthread_mutex_init(&g_app.state_mu, NULL);
+    pthread_cond_init(&g_app.state_cv, NULL);
+
+    snprintf(g_app.cfg.name, sizeof(g_app.cfg.name), "LumeBox");
+    snprintf(g_app.cfg.mac_str, sizeof(g_app.cfg.mac_str), "02:4C:55:4D:45:01");
+    parse_mac(g_app.cfg.mac_str, g_app.cfg.mac_bytes);
+    g_app.cfg.tile_id = DEFAULT_TILE_ID;
+    g_app.cfg.width = DEFAULT_WIDTH;
+    g_app.cfg.height = DEFAULT_HEIGHT;
+    g_app.cfg.fps = DEFAULT_FPS;
+    g_app.cfg.pin_mode = 0;
+
+    for (int i = 1; i < argc; i++) {
+        unsigned long parsed = 0;
+        if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+            snprintf(g_app.cfg.name, sizeof(g_app.cfg.name), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--mac") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (parse_mac(m, g_app.cfg.mac_bytes)) {
+                snprintf(g_app.cfg.mac_str, sizeof(g_app.cfg.mac_str), "%s", m);
+            }
+        } else if (strcmp(argv[i], "--keyfile") == 0 && i + 1 < argc) {
+            snprintf(g_app.cfg.keyfile, sizeof(g_app.cfg.keyfile), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--hub-keyfile") == 0 && i + 1 < argc) {
+            snprintf(g_app.cfg.hub_keyfile, sizeof(g_app.cfg.hub_keyfile), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--hub-socket") == 0 && i + 1 < argc) {
+            snprintf(g_app.cfg.hub_socket, sizeof(g_app.cfg.hub_socket), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--tile-id") == 0 && i + 1 < argc) {
+            if (parse_ulong_range(argv[++i], 1ul, 0xfffffffful, &parsed)) {
+                g_app.cfg.tile_id = (uint32_t)parsed;
+            }
+        } else if (strcmp(argv[i], "--pin-mode") == 0 && i + 1 < argc) {
+            if (parse_ulong_range(argv[++i], 0ul, 3ul, &parsed) &&
+                (parsed == 0ul || parsed == 1ul || parsed == 3ul)) {
+                g_app.cfg.pin_mode = (unsigned char)parsed;
+            }
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            if (parse_ulong_range(argv[++i], 320ul, 4096ul, &parsed)) g_app.cfg.width = (int)parsed;
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            if (parse_ulong_range(argv[++i], 240ul, 4096ul, &parsed)) g_app.cfg.height = (int)parsed;
+        } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
+            if (parse_ulong_range(argv[++i], 15ul, 120ul, &parsed)) g_app.cfg.fps = (int)parsed;
+        } else if (strcmp(argv[i], "--no-mdns") == 0) {
+            g_app.cfg.no_mdns = true;
+        } else if (strcmp(argv[i], "--h265") == 0) {
+            g_app.cfg.h265_enabled = true;
+        }
+    }
+
+    if (pipe(g_app.bus_wake_pipe) == 0) {
+        fcntl(g_app.bus_wake_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(g_app.bus_wake_pipe[1], F_SETFL, O_NONBLOCK);
+        atomic_store(&g_bus_wake_fd, g_app.bus_wake_pipe[1]);
+    }
+    if (pipe(g_app.stdin_wake_pipe) == 0) {
+        fcntl(g_app.stdin_wake_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(g_app.stdin_wake_pipe[1], F_SETFL, O_NONBLOCK);
+        atomic_store(&g_stdin_wake_fd, g_app.stdin_wake_pipe[1]);
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (!load_or_create_hub_key(&g_app)) {
+        fprintf(stderr, "lume_airplay: failed to initialize Ed25519 key\n");
+        return 1;
+    }
+
+    int err = 0;
+    dnssd_t *dnssd = dnssd_init(g_app.cfg.name, (int)strlen(g_app.cfg.name),
+                                (const char *)g_app.cfg.mac_bytes, 6,
+                                g_app.cfg.pin_mode, &err);
+    if (!dnssd || err) {
+        fprintf(stderr, "lume_airplay: dnssd_init failed (%d)\n", err);
+        return 2;
+    }
+    dnssd_set_airplay_features(dnssd, 0, 0);
+    dnssd_set_airplay_features(dnssd, 4, 0);
+    dnssd_set_airplay_features(dnssd, 42, g_app.cfg.h265_enabled ? 1 : 0);
+    dnssd_set_airplay_features(dnssd, 27, 1);
+
+    raop_callbacks_t cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.cls = &g_app;
+    cbs.audio_process = cb_audio_process;
+    cbs.video_process = cb_video_process;
+    cbs.video_pause = cb_video_pause;
+    cbs.video_resume = cb_video_resume;
+    cbs.conn_feedback = cb_conn_feedback;
+    cbs.conn_reset = cb_conn_reset;
+    cbs.video_reset = cb_video_reset;
+    cbs.video_set_codec_and_size = cb_video_size;
+    cbs.conn_init = cb_conn_init;
+    cbs.conn_destroy = cb_conn_destroy;
+    cbs.audio_flush = cb_audio_flush;
+    cbs.video_flush = cb_video_flush;
+    cbs.audio_set_client_volume = cb_audio_set_client_volume;
+    cbs.audio_set_volume = cb_audio_set_volume;
+    cbs.audio_set_metadata = cb_audio_set_metadata;
+    cbs.audio_set_coverart = cb_audio_set_coverart;
+    cbs.audio_stop_coverart_rendering = cb_audio_stop_coverart;
+    cbs.audio_remote_control_id = cb_audio_remote_id;
+    cbs.audio_set_progress = cb_audio_progress;
+    cbs.audio_get_format = cb_audio_format;
+    cbs.mirror_video_running = cb_mirror_running;
+    cbs.report_client_request = cb_report_client;
+    cbs.display_pin = cb_display_pin;
+    cbs.register_client = cb_register_client;
+    cbs.check_register = cb_check_register;
+    cbs.passwd = cb_passwd;
+    cbs.export_dacp = cb_export_dacp;
+    cbs.on_video_play = cb_on_play;
+    cbs.on_video_scrub = cb_on_scrub;
+    cbs.on_video_rate = cb_on_rate;
+    cbs.on_video_stop = cb_on_stop;
+    cbs.on_video_acquire_playback_info = cb_on_info;
+    cbs.on_video_playlist_remove = cb_on_remove;
+    cbs.get_custom_profile = cb_custom_profile;
+
+    raop_t *raop = raop_init(&cbs);
+    if (!raop) return 3;
+    raop_set_log_callback(raop, cb_log, &g_app);
+    raop_set_log_level(raop, LOGGER_WARNING);
+    if (raop_init2(raop, 1, g_app.cfg.mac_str, g_app.cfg.keyfile[0] ? g_app.cfg.keyfile : "")) {
+        raop_destroy(raop);
+        return 4;
+    }
+
+    raop_set_plist(raop, "width", g_app.cfg.width);
+    raop_set_plist(raop, "height", g_app.cfg.height);
+    raop_set_plist(raop, "refreshRate", g_app.cfg.fps);
+    raop_set_plist(raop, "maxFPS", g_app.cfg.fps);
+    raop_set_plist(raop, "overscanned", 0);
+    if (g_app.cfg.pin_mode != 0) {
+        /* 0 (<10000) selects UxPlay random 4-digit PIN mode for both pin_mode 1 and 3. */
+        raop_set_plist(raop, "pin", 0);
+    }
+
+    unsigned short tcp[2] = {0, 0};
+    unsigned short udp[3] = {0, 0, 0};
+    raop_set_tcp_ports(raop, tcp);
+    raop_set_udp_ports(raop, udp);
+
+    unsigned short port = raop_get_port(raop);
+    if (raop_start_httpd(raop, &port) < 0) {
+        raop_destroy(raop);
+        return 5;
+    }
+    raop_set_port(raop, port);
+    raop_set_dnssd(raop, dnssd);
+
+    if (dnssd_register_raop(dnssd, port) || dnssd_register_airplay(dnssd, port)) {
+        raop_stop_httpd(raop);
+        raop_destroy(raop);
+        dnssd_destroy(dnssd);
+        return 6;
+    }
+
+    int ap_len = 0, raop_len = 0;
+    const char *ap_txt = dnssd_get_airplay_txt(dnssd, &ap_len);
+    const char *raop_txt = dnssd_get_raop_txt(dnssd, &raop_len);
+
+    char ap_json[2048], raop_json[2048], esc_name[192], raop_prefix[16];
+    append_txt_json(ap_json, sizeof(ap_json), ap_txt ? ap_txt : "", ap_len);
+    append_txt_json(raop_json, sizeof(raop_json), raop_txt ? raop_txt : "", raop_len);
+    lume_airplay_json_escape(esc_name, sizeof(esc_name), g_app.cfg.name, strlen(g_app.cfg.name));
+    snprintf(raop_prefix, sizeof(raop_prefix), "%02X%02X%02X%02X%02X%02X",
+             g_app.cfg.mac_bytes[0], g_app.cfg.mac_bytes[1], g_app.cfg.mac_bytes[2],
+             g_app.cfg.mac_bytes[3], g_app.cfg.mac_bytes[4], g_app.cfg.mac_bytes[5]);
+
+    if (g_app.cfg.no_mdns) {
+        /* Android NsdManager owns port 5353; keep TXT buffers populated for GET /info. */
+        dnssd_unregister_airplay(dnssd);
+        dnssd_unregister_raop(dnssd);
+    }
+
+    pthread_t bus_thr, stdin_thr;
+    bool bus_started = (pthread_create(&bus_thr, NULL, bus_thread_main, &g_app) == 0);
+    bool stdin_started = (pthread_create(&stdin_thr, NULL, stdin_thread_main, &g_app) == 0);
+
+    char ready[8192];
+    int rlen = snprintf(ready, sizeof(ready),
+                        "{\"event\":\"ready\",\"name\":\"%s\",\"raop_name\":\"%s@%s\",\"port\":%u,"
+                        "\"tile_id\":%u,\"hub_public_key\":\"%s\",\"airplay_txt\":%s,\"raop_txt\":%s}",
+                        esc_name, raop_prefix, esc_name, (unsigned int)port, g_app.cfg.tile_id,
+                        g_app.hub_pub_b64, ap_json, raop_json);
+    if (rlen > 0 && (size_t)rlen < sizeof(ready)) {
+        emit_json_line(&g_app, ready);
+    }
+
+    while (!atomic_load(&g_app.stop) && raop_is_running(raop)) {
+        sleep_ms(100);
+    }
+
+    atomic_store(&g_app.stop, true);
+    set_mirror_state(&g_app, false, 0, 0);
+    wake_bus(&g_app);
+    wake_stdin();
+    if (!g_app.cfg.no_mdns) {
+        dnssd_unregister_airplay(dnssd);
+        dnssd_unregister_raop(dnssd);
+    }
+    raop_stop_httpd(raop);
+    if (bus_started) pthread_join(bus_thr, NULL);
+    if (stdin_started) pthread_join(stdin_thr, NULL);
+
+    pthread_mutex_lock(&g_app.media_mu);
+    close_media_locked(&g_app);
+    free(g_app.cached_irap);
+    g_app.cached_irap = NULL;
+    g_app.cached_irap_len = 0;
+    g_app.cached_irap_cap = 0;
+    pthread_mutex_unlock(&g_app.media_mu);
+
+    raop_destroy(raop);
+    dnssd_destroy(dnssd);
+    if (g_app.hub_key) EVP_PKEY_free(g_app.hub_key);
+    atomic_exchange(&g_bus_wake_fd, -1);
+    atomic_exchange(&g_stdin_wake_fd, -1);
+    if (g_app.bus_wake_pipe[0] >= 0) close(g_app.bus_wake_pipe[0]);
+    if (g_app.bus_wake_pipe[1] >= 0) close(g_app.bus_wake_pipe[1]);
+    if (g_app.stdin_wake_pipe[0] >= 0) close(g_app.stdin_wake_pipe[0]);
+    if (g_app.stdin_wake_pipe[1] >= 0) close(g_app.stdin_wake_pipe[1]);
+    return 0;
+}

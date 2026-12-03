@@ -11,6 +11,18 @@ Installable GPL-3.0-only Android mobile client APK for LumeWorkspace (`kind: "an
 | **Hardware Capture & LAU1** | `org.lumeworkspace.cast.capture` | Foreground `MediaProjection` service (`FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`) + public `MediaCodec` hardware H.264 (opt-in H.265) encoder streaming Annex-B AUs and reverse IDR keyframe requests over the paired Hub's pinned TLS 1.3 mTLS `/v1/media` (`Upgrade: lume-media-v1`) tunnel by default (zero plaintext fallback on LAN; optional loopback-only diagnostic override), with `hidden` -> 0 bps pause, pre-IDR frame gating on resume/reconnect, pre-encode `target_fps` capping (`KEY_MAX_FPS_TO_ENCODER`), lock-screen privacy gate (`ACTION_SCREEN_OFF` / `ACTION_USER_PRESENT`), and bounded backoff / immediate 401/403 teardown. |
 | **Opt-in Accessibility Input** | `org.lumeworkspace.cast.input` | Strictly opt-in `AccessibilityService` consuming decoded `MobileTouchBridge` actions (`DOWN/MOVE/UP/CANCEL`, `BACK`, `HOME`, `RECENTS`, `NOTIFICATIONS`, bounded scroll/fling). Clean view-only fallback when disabled; no root or external hardware required. |
 
+## Pair and cast
+
+The app follows the phone's language (English or Simplified Chinese).
+
+1. On the box, open the panel and tap **Show pairing code**.
+2. Scan the QR code with the phone's camera. Android opens the `lume://pair` link in LumeCast.
+3. Check that the 6 digits LumeCast shows match the box, then tap **Pair**.
+
+Once paired, LumeCast opens on **Cast to the box**: tap **Start casting**. The **Touch control** card says whether the optional Accessibility service is on; casting works without it (view only), and turning it on lets the AR cursor control the phone without root. The card updates when you come back from Settings.
+
+Got the pairing link as text instead? Copy it on the phone and tap **Paste pairing link**; the same check-the-code dialog appears. **Manual entry and advanced options** holds the address, port, 64-character fingerprint, code and the loopback diagnostics.
+
 ## Build Requirements (CI & Local)
 
 - **JDK**: 17 or 21 (`JavaVersion.VERSION_17` bytecode; Gradle 8.7 + AGP 8.5.2).

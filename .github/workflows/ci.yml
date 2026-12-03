@@ -373,6 +373,13 @@ jobs:
       - name: Run Android Box host JNI C11 ASan/UBSan tests
         run: bash box/android/jni/tests/run.sh
 
+      - name: Run Android Box AirPlay framing C11 ASan/UBSan tests
+        run: |
+          set -euo pipefail
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
+          "$RUNNER_TEMP/test_lau1_frame"
+
       - name: Run Android Box host JVM unit tests
         run: gradle -p box/android --no-daemon :app:testDebugUnitTest
 

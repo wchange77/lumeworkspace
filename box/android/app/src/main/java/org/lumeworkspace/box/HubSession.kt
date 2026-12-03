@@ -242,6 +242,40 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }
     }
 
+    val busSocketPath: String
+        get() = socket.path
+
+    fun refreshNow() = post {
+        if (poll != null && !executor.isShutdown) refresh()
+    }
+
+    fun enrollLocalSource(
+        deviceId: String,
+        label: String,
+        publicKeyBase64: String,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        if (!ready || deviceId.isBlank() || publicKeyBase64.isBlank()) {
+            onResult(false)
+            return@post
+        }
+        val ok = try {
+            request(
+                "trust-local",
+                JSONObject()
+                    .put("device_id", deviceId)
+                    .put("label", label)
+                    .put("public_key", publicKeyBase64),
+            )
+            true
+        } catch (rejected: OwnerRejection) {
+            rejected.reason == "pairing: device already exists"
+        } catch (_: Exception) {
+            false
+        }
+        onResult(ok)
+    }
+
     fun attachScene(runtime: LumeBox): Boolean = sceneEnrolled && runtime.attachHub(socket.path, sceneSeed)
 
     fun bindMedia(id: Int, port: Int): Boolean {

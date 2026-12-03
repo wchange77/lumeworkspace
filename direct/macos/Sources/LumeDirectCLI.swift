@@ -13,47 +13,58 @@ import ScreenCaptureKit
 @main
 struct LumeDirectMacOSCLI {
     static func main() async {
-        let args = Array(CommandLine.arguments.dropFirst())
+        let code = await runCLI(args: Array(CommandLine.arguments.dropFirst()))
+        if code != 0 {
+            exit(code)
+        }
+    }
+
+    private static func runCLI(
+        args: [String],
+        stdout: (String) -> Void = { print($0) },
+        stderr: (String) -> Void = { fputs("\($0)\n", Darwin.stderr) },
+        liveCapture: (Int, CGWindowID?, Int32, Int) async throws -> Void = runLiveCapture
+    ) async -> Int32 {
         if args.isEmpty || args.contains("--help") || args.contains("-h") {
-            printUsage()
-            return
+            printUsage(stdout: stdout)
+            return 0
         }
 
         do {
             if args.contains("--self-test") {
-                try runSelfTest()
-                print("[direct/macos] SELF-TEST PASSED — CMSampleBuffer -> IOSurfaceRef -> LumeFramePool 1:1 verified.")
-                return
+                try await runSelfTest()
+                stdout("[direct/macos] SELF-TEST PASSED — CMSampleBuffer -> IOSurfaceRef -> LumeFramePool & capture exit paths verified.")
+                return 0
             }
             if args.contains("--list-displays") {
                 try await listDisplays()
-                return
+                return 0
             }
             if let idx = args.firstIndex(of: "--capture-display") {
                 let displayIdx = (idx + 1 < args.count) ? (Int(args[idx + 1]) ?? 0) : 0
                 let fps = parseIntArg(args, flag: "--fps", defaultVal: 60)
                 let seconds = parseIntArg(args, flag: "--seconds", defaultVal: 3)
-                try await runLiveCapture(displayIndex: displayIdx, windowId: nil, fps: Int32(fps), seconds: seconds)
-                return
+                try await liveCapture(displayIdx, nil, Int32(fps), seconds)
+                return 0
             }
             if let idx = args.firstIndex(of: "--capture-window"), idx + 1 < args.count,
                let winId = CGWindowID(args[idx + 1]) {
                 let fps = parseIntArg(args, flag: "--fps", defaultVal: 60)
                 let seconds = parseIntArg(args, flag: "--seconds", defaultVal: 3)
-                try await runLiveCapture(displayIndex: 0, windowId: winId, fps: Int32(fps), seconds: seconds)
-                return
+                try await liveCapture(0, winId, Int32(fps), seconds)
+                return 0
             }
-            fputs("Unknown arguments: \(args.joined(separator: " "))\n", stderr)
-            printUsage()
-            exit(2)
+            stderr("Unknown arguments: \(args.joined(separator: " "))")
+            printUsage(stdout: stdout)
+            return 2
         } catch {
-            fputs("ERROR: \(error)\n", stderr)
-            exit(1)
+            stderr("ERROR: \(error)")
+            return 1
         }
     }
 
-    private static func printUsage() {
-        print("""
+    private static func printUsage(stdout: (String) -> Void = { print($0) }) {
+        stdout("""
         Usage: lume-direct-macos <mode>
           --self-test                           Headless CMSampleBuffer -> IOSurfaceRef -> LumeFramePool test (no screen permission required)
           --list-displays                       List ScreenCaptureKit shareable displays & windows
@@ -125,9 +136,15 @@ struct LumeDirectMacOSCLI {
         if let frameStatus {
             if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
                 let rawDict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
-                let key = Unmanaged.passUnretained(SCStreamFrameInfo.status.rawValue as CFString).toOpaque()
-                let val = Unmanaged.passUnretained(NSNumber(value: frameStatus.rawValue)).toOpaque()
-                CFDictionarySetValue(rawDict, key, val)
+                let keyObj = SCStreamFrameInfo.status.rawValue as CFString
+                let valObj = NSNumber(value: frameStatus.rawValue)
+                withExtendedLifetime(keyObj) {
+                    withExtendedLifetime(valObj) {
+                        let key = Unmanaged.passUnretained(keyObj).toOpaque()
+                        let val = Unmanaged.passUnretained(valObj).toOpaque()
+                        CFDictionarySetValue(rawDict, key, val)
+                    }
+                }
             }
         }
 
@@ -141,7 +158,7 @@ struct LumeDirectMacOSCLI {
         }
     }
 
-    private static func runSelfTest() throws {
+    private static func runSelfTest() async throws {
         let bridge = try LumeDirectTileBridge(
             tileId: 1,
             width: 1920,
@@ -258,6 +275,347 @@ struct LumeDirectMacOSCLI {
             rejectedClosed = true
         }
         try expect(rejectedClosed, "operations after close() must fail with .closed")
+
+        // 9-12. Synthetic controllable capture session exit-path tests (no TCC required).
+        try await runSyntheticCaptureSelfTests()
+    }
+
+    private enum SyntheticStreamError: Error, CustomStringConvertible, Sendable {
+        case disconnected(String)
+
+        var description: String {
+            switch self {
+            case .disconnected(let reason): return "synthetic stream stopped: \(reason)"
+            }
+        }
+    }
+
+    private static func expectBridgeClosed(_ bridge: LumeDirectTileBridge, _ context: String) throws {
+        var closed = false
+        do {
+            _ = try bridge.consumeLatest()
+        } catch LumeDirectMacError.closed {
+            closed = true
+        }
+        try expect(closed, "\(context): bridge must be closed after capture session")
+    }
+
+    private static func runSyntheticScenario(
+        label: String,
+        duration: TimeInterval = 0.02,
+        pollIntervalNs: UInt64 = 2_000_000,
+        start: (LumeDirectTileBridge, LumeScreenCaptureStream) async throws -> Void,
+        stop: (LumeScreenCaptureStream) async -> Void = { await $0.stop() }
+    ) async throws -> (exitCode: Int32, transcript: [(stream: String, line: String)], bridge: LumeDirectTileBridge) {
+        let bridge = try LumeDirectTileBridge(
+            tileId: 1,
+            width: 640,
+            height: 360,
+            label: label,
+            singleWindow: true
+        )
+        let capture = LumeScreenCaptureStream(bridge: bridge)
+        var transcript: [(stream: String, line: String)] = []
+        let stdout: (String) -> Void = { line in transcript.append(("stdout", line)) }
+        let stderr: (String) -> Void = { line in transcript.append(("stderr", line)) }
+
+        let code = await runCLI(
+            args: ["--capture-display", "0", "--fps", "60", "--seconds", "1"],
+            stdout: stdout,
+            stderr: stderr,
+            liveCapture: { _, _, _, _ in
+                _ = try await runCaptureSession(
+                    bridge: bridge,
+                    capture: capture,
+                    label: label,
+                    duration: duration,
+                    pollIntervalNs: pollIntervalNs,
+                    start: { try await start(bridge, capture) },
+                    stop: { await stop(capture) },
+                    stdout: stdout,
+                    stderr: stderr
+                )
+            }
+        )
+        return (code, transcript, bridge)
+    }
+
+    private static func runSyntheticCaptureSelfTests() async throws {
+        // 9. >= 1 valid frame and no terminal error -> exit 0.
+        do {
+            let (sb1, surf1Opt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 10.0
+            )
+            let surf1 = surf1Opt!
+            let baseRetain = CFGetRetainCount(surf1)
+            var producerTask: Task<Void, Never>?
+
+            let result = try await runSyntheticScenario(
+                label: "Synthetic Valid",
+                start: { _, capture in
+                    capture.handleSampleBuffer(sb1)
+                    producerTask = Task {
+                        if let (sb2, _) = try? makeSampleBuffer(
+                            width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 10.02
+                        ) {
+                            capture.handleSampleBuffer(sb2)
+                        }
+                    }
+                },
+                stop: { capture in
+                    await producerTask?.value
+                    await capture.stop()
+                }
+            )
+            try expect(result.exitCode == 0, "valid capture with >=1 frame must exit 0")
+            let stdoutLines = result.transcript.filter { $0.stream == "stdout" }.map(\.line)
+            let stderrLines = result.transcript.filter { $0.stream == "stderr" }.map(\.line)
+            try expect(stdoutLines.count == 1, "valid capture must emit exactly 1 summary line")
+            try expect(stdoutLines[0].contains("submitted=2") && (stdoutLines[0].contains("consumed=1") || stdoutLines[0].contains("consumed=2")) && stdoutLines[0].contains("released=2") && stdoutLines[0].contains("errors=0"),
+                       "valid capture summary missing expected counts: \(stdoutLines[0])")
+            try expect(stderrLines.isEmpty, "valid capture without errors must not write to stderr")
+            try expect(CFGetRetainCount(surf1) == baseRetain, "valid capture must restore IOSurface retain count 1:1")
+            try expectBridgeClosed(result.bridge, "valid capture")
+        }
+
+        // 10a. 0 frames (empty capture window) -> non-zero exit with reason and counts after summary.
+        do {
+            let result = try await runSyntheticScenario(
+                label: "Synthetic Empty",
+                start: { _, _ in }
+            )
+            try expect(result.exitCode == 1, "zero-frame capture must exit non-zero")
+            let summaryIdx = result.transcript.firstIndex { $0.stream == "stdout" && $0.line.contains("Live capture finished:") }
+            let errorIdx = result.transcript.firstIndex { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }
+            try expect(summaryIdx != nil && errorIdx != nil && summaryIdx! < errorIdx!,
+                       "zero-frame capture must print summary before ERROR")
+            let errLine = result.transcript[errorIdx!].line
+            try expect(errLine.contains("no consumable frames") && errLine.contains("submitted=0") && errLine.contains("consumed=0"),
+                       "zero-frame error must preserve reason and counts: \(errLine)")
+            try expectBridgeClosed(result.bridge, "zero-frame capture")
+        }
+
+        // 10b. 0 valid frames (only incomplete skips) -> non-zero exit preserving skip count.
+        do {
+            let (idleSb, idleSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .idle, ptsSeconds: 11.0
+            )
+            let (blankSb, blankSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .blank, ptsSeconds: 11.1
+            )
+            let (suspSb, suspSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .suspended, ptsSeconds: 11.2
+            )
+            let idleBase = CFGetRetainCount(idleSurfOpt!)
+            let blankBase = CFGetRetainCount(blankSurfOpt!)
+            let suspBase = CFGetRetainCount(suspSurfOpt!)
+
+            let result = try await runSyntheticScenario(
+                label: "Synthetic SkipsOnly",
+                start: { _, capture in
+                    capture.handleSampleBuffer(idleSb)
+                    capture.handleSampleBuffer(blankSb)
+                    capture.handleSampleBuffer(suspSb)
+                }
+            )
+            try expect(result.exitCode == 1, "skips-only capture with 0 valid frames must exit non-zero")
+            let errLine = result.transcript.first { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }?.line ?? ""
+            try expect(errLine.contains("no consumable frames") && errLine.contains("submitted=0") && errLine.contains("consumed=0") && errLine.contains("skipped=3"),
+                       "skips-only error must preserve reason and counts: \(errLine)")
+            try expect(CFGetRetainCount(idleSurfOpt!) == idleBase && CFGetRetainCount(blankSurfOpt!) == blankBase && CFGetRetainCount(suspSurfOpt!) == suspBase,
+                       "skips-only capture must not leak IOSurface retains")
+            try expectBridgeClosed(result.bridge, "skips-only capture")
+        }
+
+        // 10c. 0 valid frames (only recoverable sample errors) -> non-zero exit surfacing lastSampleError.
+        do {
+            let (cpuSb1, _) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: false, frameStatus: .complete, ptsSeconds: 12.0
+            )
+            let (cpuSb2, _) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: false, frameStatus: .complete, ptsSeconds: 12.1
+            )
+            let result = try await runSyntheticScenario(
+                label: "Synthetic SampleErrorsOnly",
+                start: { _, capture in
+                    capture.handleSampleBuffer(cpuSb1)
+                    capture.handleSampleBuffer(cpuSb2)
+                }
+            )
+            try expect(result.exitCode == 1, "sample-errors-only capture with 0 valid frames must exit non-zero")
+            let errLine = result.transcript.first { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }?.line ?? ""
+            try expect(errLine.contains("no consumable frames") && errLine.contains("not IOSurface-backed") && errLine.contains("submitted=0") && errLine.contains("consumed=0") && errLine.contains("sampleErrors=2"),
+                       "sample-errors-only error must preserve reason, sample diagnostic, and counts: \(errLine)")
+            try expectBridgeClosed(result.bridge, "sample-errors-only capture")
+        }
+
+        // 11a. >= 1 frame consumed followed by terminal stream error -> non-zero exit early with reason & counts.
+        do {
+            let (sb1, surf1Opt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 13.0
+            )
+            let surf1 = surf1Opt!
+            let baseRetain = CFGetRetainCount(surf1)
+            var stopTask: Task<Void, Never>?
+            let startedAt = Date()
+
+            let result = try await runSyntheticScenario(
+                label: "Synthetic TerminalAfterFrame",
+                duration: 5.0,
+                pollIntervalNs: 2_000_000,
+                start: { bridge, capture in
+                    capture.handleSampleBuffer(sb1)
+                    stopTask = Task {
+                        for _ in 0..<1000 {
+                            if let st = try? bridge.stats(), st.consumed_total >= 1 {
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 1_000_000)
+                        }
+                        capture.handleStreamStop(error: SyntheticStreamError.disconnected("display removed"))
+                    }
+                },
+                stop: { capture in
+                    await stopTask?.value
+                    await capture.stop()
+                }
+            )
+            let elapsed = Date().timeIntervalSince(startedAt)
+            try expect(elapsed < 2.0, "terminal stream error must exit capture loop early (took \(elapsed)s)")
+            try expect(result.exitCode == 1, "terminal stream error after valid frame must exit non-zero")
+            let summaryIdx = result.transcript.firstIndex { $0.stream == "stdout" && $0.line.contains("Live capture finished:") }
+            let errorIdx = result.transcript.firstIndex { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }
+            try expect(summaryIdx != nil && errorIdx != nil && summaryIdx! < errorIdx!,
+                       "terminal error must print summary before ERROR")
+            let errLine = result.transcript[errorIdx!].line
+            try expect(errLine.contains("display removed") && errLine.contains("submitted=1") && errLine.contains("consumed=1") && errLine.contains("released=1"),
+                       "terminal error must preserve reason and frame counts: \(errLine)")
+            try expect(CFGetRetainCount(surf1) == baseRetain, "terminal error capture must restore IOSurface retain count 1:1")
+            try expectBridgeClosed(result.bridge, "terminal error after frame")
+        }
+
+        // 11b. Recoverable sample error after terminal error must not overwrite terminal error.
+        do {
+            let (sb1, surf1Opt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 14.0
+            )
+            let (cpuSb, _) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: false, frameStatus: .complete, ptsSeconds: 14.1
+            )
+            let surf1 = surf1Opt!
+            let baseRetain = CFGetRetainCount(surf1)
+
+            let result = try await runSyntheticScenario(
+                label: "Synthetic TerminalPreserved",
+                start: { _, capture in
+                    capture.handleSampleBuffer(sb1)
+                    capture.handleStreamStop(error: SyntheticStreamError.disconnected("window closed"))
+                    capture.handleSampleBuffer(cpuSb)
+                }
+            )
+            try expect(result.exitCode == 1, "terminal stream error followed by sample error must exit non-zero")
+            let errLine = result.transcript.first { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }?.line ?? ""
+            try expect(errLine.contains("window closed") && errLine.contains("submitted=1") && errLine.contains("consumed=1") && errLine.contains("sampleErrors=1"),
+                       "terminal error must not be overwritten by later sample error: \(errLine)")
+            try expect(CFGetRetainCount(surf1) == baseRetain, "terminal+sample error capture must restore IOSurface retain count 1:1")
+            try expectBridgeClosed(result.bridge, "terminal error preserved")
+        }
+
+        // 11c. 0 frames + terminal stream error -> non-zero exit preserving terminal root cause and zero counts.
+        do {
+            let result = try await runSyntheticScenario(
+                label: "Synthetic TerminalZeroFrames",
+                start: { _, capture in
+                    capture.handleStreamStop(error: SyntheticStreamError.disconnected("permission revoked"))
+                }
+            )
+            try expect(result.exitCode == 1, "terminal stream error with 0 frames must exit non-zero")
+            let errLine = result.transcript.first { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }?.line ?? ""
+            try expect(errLine.contains("permission revoked") && errLine.contains("submitted=0") && errLine.contains("consumed=0"),
+                       "terminal error with 0 frames must preserve root cause and zero counts: \(errLine)")
+            try expectBridgeClosed(result.bridge, "terminal error zero frames")
+        }
+
+        // 12a. Recoverable incomplete-frame skips alongside valid frames -> exit 0.
+        do {
+            let (idleSb, idleSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .idle, ptsSeconds: 15.0
+            )
+            let (blankSb, blankSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .blank, ptsSeconds: 15.1
+            )
+            let (valid1, validSurf1Opt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 15.2
+            )
+            let (suspSb, suspSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .suspended, ptsSeconds: 15.3
+            )
+            let (valid2, validSurf2Opt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 15.4
+            )
+            let bases = [
+                CFGetRetainCount(idleSurfOpt!),
+                CFGetRetainCount(blankSurfOpt!),
+                CFGetRetainCount(validSurf1Opt!),
+                CFGetRetainCount(suspSurfOpt!),
+                CFGetRetainCount(validSurf2Opt!),
+            ]
+
+            let result = try await runSyntheticScenario(
+                label: "Synthetic SkipsAndValid",
+                start: { _, capture in
+                    capture.handleSampleBuffer(idleSb)
+                    capture.handleSampleBuffer(blankSb)
+                    capture.handleSampleBuffer(valid1)
+                    capture.handleSampleBuffer(suspSb)
+                    capture.handleSampleBuffer(valid2)
+                }
+            )
+            try expect(result.exitCode == 0, "incomplete-frame skips alongside valid frames must exit 0")
+            let summaryLine = result.transcript.first { $0.stream == "stdout" }?.line ?? ""
+            try expect(summaryLine.contains("submitted=2") && (summaryLine.contains("consumed=1") || summaryLine.contains("consumed=2")) && summaryLine.contains("released=2") && summaryLine.contains("skipped=3") && summaryLine.contains("sampleErrors=0") && summaryLine.contains("errors=0"),
+                       "skips+valid summary mismatch: \(summaryLine)")
+            try expect(result.transcript.filter { $0.stream == "stderr" }.isEmpty,
+                       "skips+valid capture must not emit stderr")
+            let after = [
+                CFGetRetainCount(idleSurfOpt!),
+                CFGetRetainCount(blankSurfOpt!),
+                CFGetRetainCount(validSurf1Opt!),
+                CFGetRetainCount(suspSurfOpt!),
+                CFGetRetainCount(validSurf2Opt!),
+            ]
+            try expect(after == bases, "skips+valid capture must restore all IOSurface retain counts 1:1")
+            try expectBridgeClosed(result.bridge, "skips+valid capture")
+        }
+
+        // 12b. Recoverable sample error alongside valid frame with no terminal error -> exit 0.
+        do {
+            let (cpuSb, _) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: false, frameStatus: .complete, ptsSeconds: 16.0
+            )
+            let (validSb, validSurfOpt) = try makeSampleBuffer(
+                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 16.1
+            )
+            let validSurf = validSurfOpt!
+            let baseRetain = CFGetRetainCount(validSurf)
+
+            let result = try await runSyntheticScenario(
+                label: "Synthetic RecoverableSampleError",
+                start: { _, capture in
+                    capture.handleSampleBuffer(cpuSb)
+                    capture.handleSampleBuffer(validSb)
+                }
+            )
+            try expect(result.exitCode == 0, "recoverable sample error alongside valid frame must exit 0")
+            let summaryLine = result.transcript.first { $0.stream == "stdout" }?.line ?? ""
+            let stderrLines = result.transcript.filter { $0.stream == "stderr" }.map(\.line)
+            try expect(summaryLine.contains("submitted=1") && summaryLine.contains("consumed=1") && summaryLine.contains("sampleErrors=1") && summaryLine.contains("errors=1"),
+                       "recoverable sample error summary mismatch: \(summaryLine)")
+            try expect(stderrLines.contains { $0.contains("lastSampleError:") } && !stderrLines.contains { $0.hasPrefix("ERROR:") },
+                       "recoverable sample error should log diagnostic without failing CLI")
+            try expect(CFGetRetainCount(validSurf) == baseRetain, "recoverable sample error capture must restore IOSurface retain count 1:1")
+            try expectBridgeClosed(result.bridge, "recoverable sample error")
+        }
     }
 
     private static func listDisplays() async throws {
@@ -272,6 +630,87 @@ struct LumeDirectMacOSCLI {
             let app = w.owningApplication?.applicationName ?? "unknown"
             print("  windowID=\(w.windowID) app=\(app) \(Int(w.frame.width))x\(Int(w.frame.height))")
         }
+    }
+
+    private static func emitCaptureSummary(
+        _ summary: LumeCaptureSummary,
+        stdout: (String) -> Void = { print($0) },
+        stderr: (String) -> Void = { fputs("\($0)\n", Darwin.stderr) }
+    ) {
+        stdout(summary.summaryLine)
+        if let err = summary.metrics.terminalError {
+            stderr("  terminalError: \(err)")
+        }
+        if let err = summary.metrics.lastSampleError {
+            stderr("  lastSampleError: \(err)")
+        }
+    }
+
+    @discardableResult
+    private static func runCaptureSession(
+        bridge: LumeDirectTileBridge,
+        capture: LumeScreenCaptureStream,
+        label: String,
+        duration: TimeInterval,
+        pollIntervalNs: UInt64 = 8_000_000,
+        start: () async throws -> Void,
+        stop: () async -> Void,
+        stdout: (String) -> Void = { print($0) },
+        stderr: (String) -> Void = { fputs("\($0)\n", Darwin.stderr) }
+    ) async throws -> LumeCaptureSummary {
+        defer { bridge.close() }
+        try await start()
+
+        var consumedCount: UInt64 = 0
+        var loopError: Error?
+        let deadline = Date().addingTimeInterval(duration)
+        do {
+            while Date() < deadline {
+                if let frame = try bridge.consumeLatest() {
+                    consumedCount += 1
+                    try bridge.releaseFrame(frame.token)
+                }
+                if capture.metrics().terminalError != nil {
+                    break
+                }
+                try await Task.sleep(nanoseconds: pollIntervalNs)
+            }
+        } catch {
+            loopError = error
+        }
+
+        await stop()
+
+        // Drain any remaining frame before collecting stats and closing.
+        var drainError: Error?
+        do {
+            while let tail = try bridge.consumeLatest() {
+                consumedCount += 1
+                try bridge.releaseFrame(tail.token)
+            }
+        } catch {
+            drainError = error
+        }
+
+        let st = try bridge.stats()
+        let m = capture.metrics()
+        bridge.close()
+
+        let summary = LumeCaptureSummary(
+            label: label,
+            metrics: m,
+            consumed: consumedCount,
+            released: st.released_total,
+            inFlight: st.in_flight,
+            poolSubmitted: st.submitted_total
+        )
+        emitCaptureSummary(summary, stdout: stdout, stderr: stderr)
+
+        if let err = loopError ?? drainError {
+            throw err
+        }
+        try summary.validate()
+        return summary
     }
 
     private static func runLiveCapture(displayIndex: Int, windowId: CGWindowID?, fps: Int32, seconds: Int) async throws {
@@ -311,30 +750,13 @@ struct LumeDirectMacOSCLI {
             singleWindow: singleWindow
         )
         let capture = LumeScreenCaptureStream(bridge: bridge)
-        try await capture.start(filter: filter, width: width, height: height, fps: fps)
-
-        let deadline = Date().addingTimeInterval(TimeInterval(seconds))
-        var consumedCount: UInt64 = 0
-        while Date() < deadline {
-            if let frame = try bridge.consumeLatest() {
-                consumedCount += 1
-                try bridge.releaseFrame(frame.token)
-            }
-            try await Task.sleep(nanoseconds: 8_000_000)
-        }
-
-        await capture.stop()
-        // Drain any remaining frame before closing.
-        if let tail = try bridge.consumeLatest() {
-            consumedCount += 1
-            try bridge.releaseFrame(tail.token)
-        }
-        let st = try bridge.stats()
-        let m = capture.metrics()
-        bridge.close()
-        print("[direct/macos] Live capture finished: label=\"\(label)\" submitted=\(m.submitted) consumed=\(consumedCount) released=\(st.released_total) skipped=\(m.skipped) errors=\(m.errors)")
-        if let err = m.lastError {
-            fputs("  lastError: \(err)\n", stderr)
-        }
+        _ = try await runCaptureSession(
+            bridge: bridge,
+            capture: capture,
+            label: label,
+            duration: TimeInterval(seconds),
+            start: { try await capture.start(filter: filter, width: width, height: height, fps: fps) },
+            stop: { await capture.stop() }
+        )
     }
 }

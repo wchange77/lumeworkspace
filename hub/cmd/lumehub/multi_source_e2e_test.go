@@ -19,11 +19,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/bus"
+	"github.com/wchange77/lumeworkspace/hub/internal/control"
 	"github.com/wchange77/lumeworkspace/hub/internal/esphid"
+	"github.com/wchange77/lumeworkspace/hub/internal/mobile"
 	"github.com/wchange77/lumeworkspace/hub/internal/pairing"
 	"github.com/wchange77/lumeworkspace/hub/source"
 )
@@ -31,7 +34,7 @@ import (
 // Runs the real hub, authenticated source transports and local renderer bus.
 // Native media/capture and HID hardware are represented by protocol fixtures.
 func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	s := testSystem(t)
 	ios, err := pairing.LoadIdentity(filepath.Join(s.dir, "ios.key"))
@@ -68,13 +71,20 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 	renderer, watch := connect(), connect()
 	updates := make(chan bus.TileUpsert, 32)
 	watchDone := make(chan error, 1)
+	watchExited := make(chan struct{})
 	go func() {
+		defer close(watchExited)
 		watchDone <- watch.ReadTileUpdates(ctx, func(tile bus.TileUpsert) {
 			select {
 			case updates <- tile:
 			case <-ctx.Done():
 			}
 		})
+	}()
+	defer func() {
+		cancel()
+		_ = watch.Close()
+		<-watchExited
 	}()
 	nextTile := func(wait context.Context) bus.TileUpsert {
 		t.Helper()
@@ -88,12 +98,24 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 		}
 		return bus.TileUpsert{}
 	}
-	kinds := []bus.TileKind{bus.TileKindDesktop, bus.TileKindAndroid, bus.TileKindIOS, bus.TileKindMiracast}
-	var adapters [4]*testAdapter
+	kinds := []bus.TileKind{bus.TileKindDesktop, bus.TileKindAndroid, bus.TileKindIOS, bus.TileKindMiracast, bus.TileKindIOS}
+	view := mobileGeometry{1920, 1080, mobile.Viewport{DisplayWidth: 1001, DisplayHeight: 2001, X0: .25, X1: .75, Y1: 1}}
+	phone := &mixedPhone{events: make(chan mobile.Event, 8)}
+	phone.geometry.Store(&view)
+	adapters := make([]*testAdapter, len(kinds))
 	var desktop *source.Peer
+	var stopBoundIOS func()
 	for i, kind := range kinds {
-		p, _, _ := s.pair(t, string(kind))
+		name := string(kind)
+		if i == 4 {
+			name = "ios-read-only"
+		}
+		p, _, _ := s.pairKey(t, string(kind), filepath.Join(s.dir, name+".key"))
 		adapter := &testAdapter{}
+		var receiver source.Adapter = adapter
+		if kind == bus.TileKindAndroid {
+			adapter, receiver = &phone.testAdapter, phone
+		}
 		adapters[i] = adapter
 		desc := tile(uint32(i+1), kind)
 		paths := []source.Path{{ID: "lan", Address: s.addr, Transport: source.Wired}}
@@ -104,19 +126,18 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 				{ID: "wire", Address: wired.addr(), Transport: source.Wired},
 				{ID: "wifi", Address: fallback.addr(), Transport: source.WiFi},
 			}
-		} else if kind == bus.TileKindAndroid {
-			// Only the adapter knows the initial capture geometry.
-			desc.Width, desc.Height = 0, 0
-			adapter.SetSize(1920, 1080)
 		}
-		startSource(t, p, desc, adapter, paths...)
+		stop := startSource(t, p, desc, receiver, paths...)
+		if i == 2 {
+			stopBoundIOS = stop
+		}
 	}
 	seen := make(map[uint32]bus.TileUpsert)
 	for len(seen) < len(kinds) {
 		u := nextTile(ctx)
-		if u.TileID < 1 || u.TileID > 4 || u.Kind != kinds[u.TileID-1] ||
+		if u.TileID < 1 || int(u.TileID) > len(kinds) || u.Kind != kinds[u.TileID-1] ||
 			!u.Online || u.Width != 1920 || u.Height != 1080 {
-			t.Fatalf("unexpected initial four-source layout: %+v", u)
+			t.Fatalf("unexpected initial mixed-source layout: %+v", u)
 		}
 		seen[u.TileID] = u
 	}
@@ -142,10 +163,18 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 	move := func(id uint32) bus.InputEvent {
 		return bus.InputEvent{TileID: id, Kind: bus.InputKindPointerAbs, NX: .25, NY: .75}
 	}
+	status := func(id uint32) bus.TileStatus {
+		for _, row := range s.admin(t, control.OwnerRequest{Action: "status"}).Status.Tiles {
+			if row.TileID == id {
+				return row
+			}
+		}
+		return bus.TileStatus{}
+	}
 	qos(1, bus.VisibilityFocus)
 	send(bus.InputEvent{TileID: 1, Kind: bus.InputKindKey, Code: 4, Down: true})
 	qos(2, bus.VisibilityPeripheral)
-	checkFixtureQoS(t, adapters[1], scene[qosKey{2, bus.VisibilityPeripheral}], false)
+	checkFixtureQoS(t, adapters[1], scene[qosKey{2, bus.VisibilityPeripheral}], true)
 	qos(2, bus.VisibilityHidden)
 	checkFixtureQoS(t, adapters[1], scene[qosKey{2, bus.VisibilityHidden}], false)
 	qos(2, bus.VisibilityFocus)
@@ -156,15 +185,71 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 	if !desktopReleased {
 		t.Fatal("coexist_yield desktop did not release its held input on focus loss")
 	}
-	adapters[1].SetSize(1080, 1920)
-	rotated := nextTile(ctx)
-	if rotated.TileID != 2 || rotated.Kind != bus.TileKindAndroid || rotated.Width != 1080 || rotated.Height != 1920 || !rotated.Online {
-		t.Fatalf("Android did not rotate in place: %+v", rotated)
+	expectTouch := func(want mobile.Event) {
+		t.Helper()
+		select {
+		case got := <-phone.events:
+			if got != want {
+				t.Fatalf("Android touch = %+v, want %+v", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("Android did not apply touch")
+		}
 	}
-	send(move(2))
+	click := func(down bool) { send(bus.InputEvent{TileID: 2, Kind: bus.InputKindMouseBtn, Down: down}) }
+	for _, step := range []struct {
+		rotation mobile.Rotation
+		x, y     float64
+	}{{0, 0, 500}, {90, 750, 0}, {180, 1000, 1500}, {270, 250, 2000}} {
+		next := view
+		next.Viewport.Rotation = step.rotation
+		if step.rotation == 90 || step.rotation == 270 {
+			next.Width, next.Height = view.Height, view.Width
+		}
+		phone.geometry.Store(&next)
+		waitFor(t, 2*time.Second, "Android viewport committed in the same focused tile", func() bool {
+			row := status(2)
+			return row.Online && row.Focused && row.SoftwareTouch && row.MobileViewport != nil &&
+				*row.MobileViewport == next.Viewport && row.Width == next.Width && row.Height == next.Height
+		})
+		send(bus.InputEvent{TileID: 2, Kind: bus.InputKindPointerAbs, NX: .1, NY: .25})
+		click(true)
+		expectTouch(mobile.Event{Action: mobile.TouchDown, X: step.x, Y: step.y})
+		if step.rotation == 0 {
+			send(bus.InputEvent{TileID: 2, Kind: bus.InputKindPointerAbs, NX: .5, NY: .75})
+			expectTouch(mobile.Event{Action: mobile.TouchMove, X: 500, Y: 1500})
+			send(bus.InputEvent{TileID: 2, Kind: bus.InputKindWheel, NY: 99})
+			expectTouch(mobile.Event{Action: mobile.TouchScroll, X: 500, Y: 1500, ScrollDY: 12})
+			send(bus.InputEvent{TileID: 2, Kind: bus.InputKindMouseBtn, Code: 1, Down: true})
+			expectTouch(mobile.Event{Action: mobile.TouchSystem, System: mobile.SystemBack})
+			send(bus.InputEvent{TileID: 2, Kind: bus.InputKindMouseBtn, Code: 1})
+			step.x, step.y = 500, 1500
+		}
+		if step.rotation != 270 { // leave one stroke held for the next focus
+			click(false)
+			expectTouch(mobile.Event{Action: mobile.TouchUp, X: step.x, Y: step.y})
+		}
+	}
 	requireInputCode(t, renderer.SendInputEvent(ctx, move(1)), bus.ErrCodeTileNotFocused)
+	if err := focus(ctx, renderer, 5); err != nil {
+		t.Fatal(err)
+	}
+	expectTouch(mobile.Event{Action: mobile.TouchCancel, X: 250, Y: 2000})
+	send(bus.InputEvent{TileID: 5, Kind: bus.InputKindMouseBtn}) // release the suppressed Android press
+	requireInputCode(t, renderer.SendInputEvent(ctx, move(5)), bus.ErrCodeSourceUnavailable)
+	if row := status(5); !row.Online || row.SoftwareTouch {
+		t.Fatal("unbound iOS did not stay online for viewing")
+	}
 
 	qos(3, bus.VisibilityFocus)
+	send(move(3))
+	if got := hidReport(esphid.CmdHIDReport); !bytes.Equal(got, []byte{3, 0, 0, 0x20, 0xff, 0x5f}) {
+		t.Fatalf("absolute mouse report: %x", got)
+	}
+	send(bus.InputEvent{TileID: 3, Kind: bus.InputKindMouseBtn, Down: true})
+	if got := hidReport(esphid.CmdHIDReport); !bytes.Equal(got, []byte{3, 1, 0, 0x20, 0xff, 0x5f}) {
+		t.Fatalf("mouse press report: %x", got)
+	}
 	press := func(code uint32) {
 		t.Helper()
 		send(bus.InputEvent{TileID: 3, Kind: bus.InputKindKey, Code: code, Down: true})
@@ -185,9 +270,22 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("invalid input changed the real HID report: %x", got)
 	}
 	qos(4, bus.VisibilityFocus)
-	hidReport(esphid.CmdReleaseAll)
+	if got := hidReport(0x11); len(got) != 0 {
+		t.Fatalf("focus loss release payload: %x", got)
+	}
 	send(move(4))
 	requireInputCode(t, renderer.SendInputEvent(ctx, move(3)), bus.ErrCodeTileNotFocused)
+
+	qos(3, bus.VisibilityFocus)
+	press(7)
+	hidReport(esphid.CmdKeyboard)
+	stopBoundIOS()
+	if got := hidReport(0x11); len(got) != 0 {
+		t.Fatalf("disconnect release payload: %x", got)
+	}
+	for u := nextTile(ctx); u.TileID != 3 || u.Online; u = nextTile(ctx) {
+		// Drain geometry notifications and the explicit iOS disconnect before testing failover.
+	}
 
 	qos(1, bus.VisibilityFocus)
 	if !adapters[0].active("wire") {
@@ -221,7 +319,7 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 		t.Logf("desktop applied focused input after %s on the backup path", elapsed)
 	}
 	checkDesktopSignal(t, ctx, desktop, fallback.addr())
-	for i, want := range []int{2, 1, 0, 1} {
+	for i, want := range []int{2, 0, 0, 1, 0} {
 		a := adapters[i]
 		a.mu.Lock()
 		got := len(a.inputs)
@@ -229,6 +327,26 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 		if got != want {
 			t.Fatalf("software input cross-talk or loss for %s: got %d, want %d", kinds[i], got, want)
 		}
+	}
+}
+
+type mixedPhone struct {
+	testAdapter
+	geometry atomic.Pointer[mobileGeometry]
+	events   chan mobile.Event
+}
+
+func (p *mixedPhone) MobileGeometry() (int, int, mobile.Viewport) {
+	g := p.geometry.Load()
+	return g.Width, g.Height, g.Viewport
+}
+
+func (p *mixedPhone) Touch(ctx context.Context, e mobile.Event) error {
+	select {
+	case p.events <- e:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -266,8 +384,8 @@ func checkFixtureQoS(t *testing.T, adapter *testAdapter, line []byte, requireIDR
 	}
 	adapter.mu.Lock()
 	defer adapter.mu.Unlock()
-	if adapter.qos != expected || (requireIDR && !adapter.idr) {
-		t.Fatalf("adapter QoS=%+v IDR=%v, want %+v (IDR required=%v)", adapter.qos, adapter.idr, expected, requireIDR)
+	if adapter.qos != expected || adapter.idr != requireIDR {
+		t.Fatalf("adapter QoS=%+v IDR=%v, want %+v and IDR=%v", adapter.qos, adapter.idr, expected, requireIDR)
 	}
 }
 

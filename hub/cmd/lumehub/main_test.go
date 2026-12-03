@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -130,24 +131,39 @@ func (s system) controller(t *testing.T) func() *bus.Client {
 
 func (s system) pair(t *testing.T, kind string) (*source.Peer, string, string) {
 	t.Helper()
-	w := s.admin(t, control.OwnerRequest{Action: "open"})
-	if len(w.Code) != 6 || time.Until(w.ExpiresAt) < 9*time.Minute || time.Until(w.ExpiresAt) > 10*time.Minute {
+	return s.pairKey(t, kind, filepath.Join(s.dir, kind+".key"))
+}
+
+func (s system) pairKey(t *testing.T, kind, key string) (*source.Peer, string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	if err := run(ctx, []string{"pair", "--socket", s.sock, "--json"}, &out, io.Discard, nil); err != nil {
+		t.Fatal(err)
+	}
+	var w control.PairInfo
+	if err := json.Unmarshal(out.Bytes(), &w); err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(w.ExpiresAt) < 9*time.Minute || time.Until(w.ExpiresAt) > 10*time.Minute {
 		t.Fatal("unexpected pairing window")
 	}
-	key := filepath.Join(s.dir, kind+".key")
-	p, err := source.Open(key, w.HubPin)
+	invite, err := pairing.ParseURI(w.PairingURI)
+	if err != nil || len(invite.Addresses) != 1 || invite.Addresses[0] != s.addr {
+		t.Fatal("pairing URI did not contain the test Hub address")
+	}
+	p, err := source.Open(key, invite.Pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := p.Pair(ctx, s.addr, w.Code, "Test "+kind, kind); err != nil {
+	if err := p.Pair(ctx, invite.Addresses[0], invite.Code, "Test "+kind, kind); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Pair(ctx, s.addr, w.Code, "Test "+kind, kind); err == nil {
+	if err := p.Pair(ctx, invite.Addresses[0], invite.Code, "Test "+kind, kind); err == nil {
 		t.Fatal("accepted a consumed code")
 	}
-	return p, key, w.HubPin
+	return p, key, invite.Pin
 }
 
 func httpStatus(t *testing.T, p *source.Peer, addr, path string) int {
@@ -221,7 +237,7 @@ func (a *testAdapter) active(path string) bool {
 	return a.path == path && a.up
 }
 
-func startSource(t *testing.T, p *source.Peer, tile source.Tile, a *testAdapter, paths ...source.Path) func() {
+func startSource(t *testing.T, p *source.Peer, tile source.Tile, a source.Adapter, paths ...source.Path) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

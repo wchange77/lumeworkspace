@@ -39,6 +39,7 @@ android {
             // Android extracts the Hub PIE into the read-only, executable native library directory.
             useLegacyPackaging = true
             keepDebugSymbols.add("**/liblumehub.so")
+            keepDebugSymbols.add("**/liblumeairplay.so")
         }
     }
 }

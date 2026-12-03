@@ -23,6 +23,7 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Display
 import org.lumeworkspace.cast.MainActivity
+import org.lumeworkspace.cast.R
 import org.lumeworkspace.cast.MobileRotation
 import org.lumeworkspace.cast.MobileTouchEvent
 import org.lumeworkspace.cast.TouchAction
@@ -41,9 +42,31 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+/**
+ * What the cast is doing, for the UI to put in words. [CastRuntimeStatus.statusText]
+ * keeps the technical English detail for diagnostics.
+ */
+enum class CastPhase {
+    IDLE,
+    CONNECTING,
+    OPENING_MEDIA,
+    STREAMING,
+    OUT_OF_VIEW,
+    SCREEN_LOCKED,
+    APP_HIDDEN,
+    WAITING_FOR_BOX,
+    RECONNECTING,
+    STOPPED,
+    PERMISSION_DENIED,
+    NOT_PAIRED,
+    HUB_REJECTED,
+    FAILED,
+}
+
 data class CastRuntimeStatus(
     val active: Boolean = false,
     val statusText: String = "Idle",
+    val phase: CastPhase = CastPhase.IDLE,
     val visibility: TileVisibility = TileVisibility.HIDDEN,
     val codec: VideoCodec = VideoCodec.H264,
     val width: Int = 0,
@@ -147,7 +170,7 @@ class ScreenCastService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                requestStop("Stopped by user")
+                requestStop("Stopped by user", CastPhase.STOPPED)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -156,7 +179,7 @@ class ScreenCastService : Service() {
                 val codecName = intent.getStringExtra(EXTRA_CODEC) ?: VideoCodec.H264.name
                 val codec = runCatching { VideoCodec.valueOf(codecName) }.getOrDefault(VideoCodec.H264)
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
-                    publishStatus(CastRuntimeStatus(active = false, statusText = "Screen capture permission denied"))
+                    publishStatus(CastRuntimeStatus(active = false, statusText = "Screen capture permission denied", phase = CastPhase.PERMISSION_DENIED))
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -198,12 +221,12 @@ class ScreenCastService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("LumeCast Active")
-            .setContentText("Casting screen over pinned TLS 1.3")
+            .setContentTitle(getString(R.string.cast_notification_title))
+            .setContentText(getString(R.string.cast_notification_text))
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setOngoing(true)
             .setContentIntent(openPending)
-            .addAction(Notification.Action.Builder(null, "Stop", stopPending).build())
+            .addAction(Notification.Action.Builder(null, getString(R.string.cast_notification_stop), stopPending).build())
             .build()
 
         startForeground(
@@ -238,7 +261,7 @@ class ScreenCastService : Service() {
             finishWithError("Paired Hub store error")
             return
         } ?: run {
-            finishWithError("Pair with a Hub before casting")
+            finishWithError("Pair with a Hub before casting", CastPhase.NOT_PAIRED)
             return
         }
         val identity = try {
@@ -322,6 +345,7 @@ class ScreenCastService : Service() {
                         latestStatus.updateAndGet { cur ->
                             if (!cur.active) cur else cur.copy(
                                 statusText = "Streaming (${visibleQoS.visibility.wireName} · ${visibleQoS.targetFps}fps · ${visibleQoS.maxBitrateKbps}kbps · $mediaModeTag)",
+                                phase = CastPhase.STREAMING,
                                 visibility = visibleQoS.visibility,
                                 ausSent = sender.ausSent(),
                                 idrCount = hwEncoder.emittedIdrCount(),
@@ -337,8 +361,9 @@ class ScreenCastService : Service() {
                         503 -> "Waiting for receiver (HTTP 503 · retry #$attempt)"
                         else -> "Reconnecting $mediaModeTag media (retry #$attempt)"
                     }
+                    val waitPhase = if (httpStatus == 404 || httpStatus == 503) CastPhase.WAITING_FOR_BOX else CastPhase.RECONNECTING
                     latestStatus.updateAndGet { cur ->
-                        if (!cur.active) cur else cur.copy(statusText = waitText)
+                        if (!cur.active) cur else cur.copy(statusText = waitText, phase = waitPhase)
                     }.also { publishStatus(it) }
                 }
             },
@@ -350,7 +375,8 @@ class ScreenCastService : Service() {
                         MediaFailureKind.PROTOCOL_ERROR -> "Media protocol error ($reason)"
                         MediaFailureKind.RETRIES_EXHAUSTED -> "Media unavailable ($reason)"
                     }
-                    requestStop(msg)
+                    val rejected = kind == MediaFailureKind.AUTH_DENIED || kind == MediaFailureKind.TLS_UNTRUSTED
+                    requestStop(msg, if (rejected) CastPhase.HUB_REJECTED else CastPhase.FAILED)
                 }
             },
         )
@@ -393,6 +419,7 @@ class ScreenCastService : Service() {
                         CastRuntimeStatus(
                             active = true,
                             statusText = "Connected (Tile #$tileId · Hidden/Paused)",
+                            phase = CastPhase.OUT_OF_VIEW,
                             visibility = TileVisibility.HIDDEN,
                             codec = activeCodec,
                             width = hwEncoder.encodedWidth(),
@@ -415,6 +442,7 @@ class ScreenCastService : Service() {
                         cur.copy(
                             active = true,
                             statusText = "Paused (Hidden · 0 bps)",
+                            phase = CastPhase.OUT_OF_VIEW,
                             visibility = TileVisibility.HIDDEN,
                             ausSent = sender.ausSent(),
                             idrCount = hwEncoder.emittedIdrCount(),
@@ -457,6 +485,7 @@ class ScreenCastService : Service() {
                                 } else {
                                     "Paused (Captured app hidden · 0 bps)"
                                 },
+                                phase = if (locked) CastPhase.SCREEN_LOCKED else CastPhase.APP_HIDDEN,
                                 visibility = visibility,
                                 touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
                                 touchPolicy = currentTouchPolicy,
@@ -493,10 +522,12 @@ class ScreenCastService : Service() {
                     } else {
                         "Opening $mediaModeTag media (${visibility.wireName})..."
                     }
+                    val livePhase = if (mediaCtrl.isTunnelOpen()) CastPhase.STREAMING else CastPhase.OPENING_MEDIA
                     latestStatus.updateAndGet { cur ->
                         cur.copy(
                             active = true,
                             statusText = liveText,
+                            phase = livePhase,
                             visibility = visibility,
                             touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
                             touchPolicy = currentTouchPolicy,
@@ -539,6 +570,7 @@ class ScreenCastService : Service() {
             CastRuntimeStatus(
                 active = true,
                 statusText = "Connecting to ${hub.hubHost}:${hub.hubPort} over TLS 1.3...",
+                phase = CastPhase.CONNECTING,
                 visibility = TileVisibility.HIDDEN,
                 codec = codec,
                 width = encWidth,
@@ -585,7 +617,7 @@ class ScreenCastService : Service() {
             object : MediaProjection.Callback() {
                 override fun onStop() {
                     if (sessionGen.get() == gen) {
-                        requestStop("MediaProjection permission revoked")
+                        requestStop("MediaProjection permission revoked", CastPhase.STOPPED)
                     }
                 }
 
@@ -611,7 +643,7 @@ class ScreenCastService : Service() {
             object : MediaProjection.Callback() {
                 override fun onStop() {
                     if (sessionGen.get() == gen) {
-                        requestStop("MediaProjection permission revoked")
+                        requestStop("MediaProjection permission revoked", CastPhase.STOPPED)
                     }
                 }
             }
@@ -660,7 +692,7 @@ class ScreenCastService : Service() {
         controlClient?.notifyLocalFocusLoss()
         LumeAccessibilityService.cancelIfEnabled()
         latestStatus.updateAndGet { cur ->
-            if (!cur.active) cur else cur.copy(statusText = "Paused (Screen locked · 0 bps)")
+            if (!cur.active) cur else cur.copy(statusText = "Paused (Screen locked · 0 bps)", phase = CastPhase.SCREEN_LOCKED)
         }.also { publishStatus(it) }
     }
 
@@ -697,6 +729,7 @@ class ScreenCastService : Service() {
             latestStatus.updateAndGet { cur ->
                 if (!cur.active) cur else cur.copy(
                     statusText = "Streaming (${resumeQoS.visibility.wireName} · ${resumeQoS.targetFps}fps · ${resumeQoS.maxBitrateKbps}kbps)",
+                    phase = CastPhase.STREAMING,
                     visibility = resumeQoS.visibility,
                     touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
                     touchPolicy = currentTouchPolicy,
@@ -706,6 +739,7 @@ class ScreenCastService : Service() {
             latestStatus.updateAndGet { cur ->
                 if (!cur.active) cur else cur.copy(
                     statusText = "Paused (Captured app hidden · 0 bps)",
+                    phase = CastPhase.APP_HIDDEN,
                     visibility = resumeQoS.visibility,
                 )
             }.also { publishStatus(it) }
@@ -833,6 +867,7 @@ class ScreenCastService : Service() {
                     } else {
                         "Paused (Captured app hidden · 0 bps)"
                     },
+                    phase = if (locked) CastPhase.SCREEN_LOCKED else CastPhase.APP_HIDDEN,
                     touchEnabled = false,
                     touchPolicy = snap.touchPolicy,
                 )
@@ -943,9 +978,16 @@ class ScreenCastService : Service() {
                 "Streaming (${resumeQoS.visibility.wireName} · ${resumeQoS.targetFps}fps · ${resumeQoS.maxBitrateKbps}kbps)"
             else -> null
         }
+        val updatedPhase = when {
+            locked -> CastPhase.SCREEN_LOCKED
+            !contentVisible -> CastPhase.APP_HIDDEN
+            resumeQoS != null -> CastPhase.STREAMING
+            else -> null
+        }
         latestStatus.updateAndGet { cur ->
             cur.copy(
                 statusText = updatedStatusText ?: cur.statusText,
+                phase = updatedPhase ?: cur.phase,
                 width = encW,
                 height = encH,
                 rotationDegrees = snap.display.rotation.degrees,
@@ -977,20 +1019,20 @@ class ScreenCastService : Service() {
         }
     }
 
-    private fun requestStop(reason: String) {
+    private fun requestStop(reason: String, phase: CastPhase = CastPhase.FAILED) {
         sessionGen.incrementAndGet()
         captureExecutor.execute {
-            teardownActiveSession(reason, stopService = true)
+            teardownActiveSession(reason, stopService = true, phase = phase)
         }
     }
 
-    private fun finishWithError(reason: String) {
-        publishStatus(CastRuntimeStatus(active = false, statusText = reason))
+    private fun finishWithError(reason: String, phase: CastPhase = CastPhase.FAILED) {
+        publishStatus(CastRuntimeStatus(active = false, statusText = reason, phase = phase))
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun teardownActiveSession(reason: String, stopService: Boolean) {
+    private fun teardownActiveSession(reason: String, stopService: Boolean, phase: CastPhase = CastPhase.FAILED) {
         synchronized(sessionLock) {
             stopping.set(true)
             synchronized(qosLock) {
@@ -1086,6 +1128,7 @@ class ScreenCastService : Service() {
                     CastRuntimeStatus(
                         active = false,
                         statusText = reason,
+                        phase = phase,
                         visibility = TileVisibility.HIDDEN,
                         codec = activeCodec,
                         touchEnabled = LumeAccessibilityService.isEnabled(),
@@ -1114,7 +1157,7 @@ class ScreenCastService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "LumeCast Screen Capture",
+                    getString(R.string.cast_notification_channel),
                     NotificationManager.IMPORTANCE_LOW,
                 ),
             )

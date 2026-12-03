@@ -106,6 +106,7 @@ type backendQoS struct {
 type adapter struct {
 	exchange func(context.Context, any) error
 	cancel   context.CancelFunc
+	stats    *bridgeStats
 	focused  bool
 	resetErr error
 }
@@ -115,7 +116,11 @@ var _ source.LocalAdapter = (*adapter)(nil)
 func (a *adapter) QoS(ctx context.Context, q source.QoS, requestIDR bool) error {
 	ctx, cancel := context.WithTimeout(ctx, backendDeadline)
 	defer cancel()
-	if err := a.exchange(ctx, backendQoS{q, requestIDR}); err != nil {
+	err := a.exchange(ctx, backendQoS{q, requestIDR})
+	if a.stats != nil {
+		a.stats.apply(q, requestIDR, err)
+	}
+	if err != nil {
 		return err
 	}
 	a.focused = q.Visibility == "focus"
@@ -143,22 +148,7 @@ func (a *adapter) Reset() {
 	}
 }
 
-func run(ctx context.Context, c config, stderr io.Writer) error {
-	if !c.Enabled {
-		return nil
-	}
-	if err := c.validate(); err != nil {
-		return err
-	}
-	p, err := startBackend(c.Command, stderr)
-	if err != nil {
-		return fmt.Errorf("start desktop backend: %w", err)
-	}
-	defer p.close()
-	return runSource(ctx, c, p)
-}
-
-func runSource(ctx context.Context, c config, p *backend) error {
+func runSource(ctx context.Context, c config, p *backend, stats *bridgeStats) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -179,13 +169,14 @@ func runSource(ctx context.Context, c config, p *backend) error {
 	if err != nil {
 		return fmt.Errorf("prepare desktop source: %w", err)
 	}
-	a := &adapter{exchange: p.exchange, cancel: cancel}
+	a := &adapter{exchange: p.exchange, cancel: cancel, stats: stats}
 	err = source.RunLocal(ctx, c.Socket, c.KeyFile, c.DeviceID, c.tile(), a)
 	return errors.Join(err, a.resetErr)
 }
 
 func main() {
 	path := flag.String("config", "", "bridge JSON configuration (disabled by default)")
+	exportStats := flag.Bool("stats", false, "export local tile QoS statistics as JSON lines to stdout")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		flag.Usage()
@@ -198,7 +189,11 @@ func main() {
 	defer stop()
 	c, err := readConfig(*path)
 	if err == nil {
-		err = run(ctx, c, os.Stderr)
+		var stats io.Writer
+		if *exportStats {
+			stats = os.Stdout
+		}
+		err = run(ctx, c, os.Stderr, stats)
 	}
 	if err != nil && ctx.Err() == nil {
 		fmt.Fprintln(os.Stderr, "lume-desktop-bridge:", err)

@@ -16,7 +16,7 @@ android {
 
     defaultConfig {
         applicationId = "org.lumeworkspace.cast"
-        minSdk = 29
+        minSdk = 33
         targetSdk = 35
         versionCode = 300
         versionName = "0.3.0"
@@ -27,7 +27,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                arguments += listOf("-DANDROID_PLATFORM=android-29")
+                arguments += listOf("-DANDROID_PLATFORM=android-33")
             }
         }
     }

@@ -5,8 +5,8 @@ package org.lumeworkspace.cast.capture
  * Pure Annex-B access-unit normalizer for MediaCodec H.264/H.265 encoder outputs.
  *
  * Caches codec configuration parameter sets (H.264 SPS/PPS, H.265 VPS/SPS/PPS) and ensures
- * every emitted IDR/IRAP access unit carries parameter sets so receivers recover immediately
- * after hidden -> focus/peripheral resume or packet loss.
+ * every emitted IDR/IRAP access unit carries full parameter sets so receivers recover
+ * immediately after hidden -> focus/peripheral resume or packet loss.
  */
 class AnnexBAccessUnitNormalizer(
     private val codec: VideoCodec,
@@ -78,6 +78,7 @@ class AnnexBAccessUnitNormalizer(
         }
 
         fun containsParameterSets(data: ByteArray, codec: VideoCodec): Boolean {
+            var foundVps = codec != VideoCodec.H265
             var foundSps = false
             var foundPps = false
             forEachNalUnitType(data, codec) { nalType ->
@@ -87,12 +88,13 @@ class AnnexBAccessUnitNormalizer(
                         if (nalType == 8) foundPps = true
                     }
                     VideoCodec.H265 -> {
+                        if (nalType == 32) foundVps = true
                         if (nalType == 33) foundSps = true
                         if (nalType == 34) foundPps = true
                     }
                 }
             }
-            return foundSps && foundPps
+            return foundVps && foundSps && foundPps
         }
 
         private fun forEachNalUnitType(data: ByteArray, codec: VideoCodec, visitor: (Int) -> Unit) {

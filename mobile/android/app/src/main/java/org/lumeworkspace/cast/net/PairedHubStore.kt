@@ -64,8 +64,7 @@ class PairedHubStore(
     private val identityFile = File(baseDir, "identity.key")
     private val hubRecordFile = File(baseDir, "paired_hub.json")
 
-    @Synchronized
-    fun loadOrCreateIdentity(): Ed25519Identity {
+    fun loadOrCreateIdentity(): Ed25519Identity = synchronized(storeLock) {
         ensurePrivateDir()
         if (identityFile.isFile) {
             val raw = identityFile.readBytes()
@@ -78,8 +77,7 @@ class PairedHubStore(
         return created
     }
 
-    @Synchronized
-    fun loadPairedHub(): PairedHubRecord? {
+    fun loadPairedHub(): PairedHubRecord? = synchronized(storeLock) {
         if (!hubRecordFile.isFile) return null
         val text = hubRecordFile.readText(StandardCharsets.UTF_8)
         val obj = JSONObject(text)
@@ -101,8 +99,7 @@ class PairedHubStore(
         )
     }
 
-    @Synchronized
-    fun savePairedHub(record: PairedHubRecord) {
+    fun savePairedHub(record: PairedHubRecord) = synchronized(storeLock) {
         ensurePrivateDir()
         val obj = JSONObject().apply {
             put("version", STORE_VERSION)
@@ -120,8 +117,7 @@ class PairedHubStore(
         writeAtomicPrivate(hubRecordFile, (obj.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8))
     }
 
-    @Synchronized
-    fun clearPairedHub() {
+    fun clearPairedHub() = synchronized(storeLock) {
         if (hubRecordFile.exists()) {
             hubRecordFile.delete()
         }
@@ -175,5 +171,6 @@ class PairedHubStore(
 
     companion object {
         private const val STORE_VERSION = 1
+        private val storeLock = Any()
     }
 }

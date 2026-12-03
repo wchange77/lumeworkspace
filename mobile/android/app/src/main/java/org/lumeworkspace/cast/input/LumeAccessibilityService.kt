@@ -3,7 +3,11 @@ package org.lumeworkspace.cast.input
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.graphics.Path
+import android.hardware.display.DisplayManager
+import android.util.DisplayMetrics
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import org.lumeworkspace.cast.MobileRotation
 import org.lumeworkspace.cast.MobileTouchEvent
@@ -33,9 +37,9 @@ class LumeAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        val dm = resources.displayMetrics
+        val geom = lastKnownGeometry.get() ?: queryCurrentDisplayGeometry()
         synchronized(strokeLock) {
-            planner = TouchGesturePlanner(dm.widthPixels, dm.heightPixels)
+            planner = TouchGesturePlanner(geom.naturalWidth, geom.naturalHeight, geom.rotation)
             activeStroke = null
         }
         activeInstance.set(this)
@@ -77,6 +81,7 @@ class LumeAccessibilityService : AccessibilityService() {
                 executePlannedLocked(action)
             } else {
                 activeStroke = null
+                planner.rollbackActiveStroke()
             }
         }
     }
@@ -94,18 +99,34 @@ class LumeAccessibilityService : AccessibilityService() {
             is PlannedInputAction.StartStroke -> {
                 val path = Path().apply { moveTo(planned.x, planned.y) }
                 val stroke = GestureDescription.StrokeDescription(path, 0L, planned.durationMs, true)
-                activeStroke = stroke
-                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                val dispatched = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                if (dispatched) {
+                    activeStroke = stroke
+                } else {
+                    activeStroke = null
+                    planner.rollbackActiveStroke()
+                }
+                dispatched
             }
             is PlannedInputAction.ContinueStroke -> {
-                val prev = activeStroke ?: return false
+                val prev = activeStroke
+                if (prev == null) {
+                    planner.rollbackActiveStroke()
+                    return false
+                }
                 val path = Path().apply {
                     moveTo(planned.fromX, planned.fromY)
                     lineTo(planned.toX, planned.toY)
                 }
                 val next = prev.continueStroke(path, 0L, planned.durationMs, true)
-                activeStroke = next
-                dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, null)
+                val dispatched = dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, null)
+                if (dispatched) {
+                    activeStroke = next
+                } else {
+                    activeStroke = null
+                    planner.rollbackActiveStroke()
+                }
+                dispatched
             }
             is PlannedInputAction.FinishStroke -> {
                 val prev = activeStroke
@@ -139,18 +160,56 @@ class LumeAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun queryCurrentDisplayGeometry(): DisplayGeometrySnapshot {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            val rot = MobileRotation.fromSurfaceRotation(display.rotation)
+            val logicalW = metrics.widthPixels.coerceAtLeast(320)
+            val logicalH = metrics.heightPixels.coerceAtLeast(320)
+            val (natW, natH) = when (rot) {
+                MobileRotation.DEG_0, MobileRotation.DEG_180 -> logicalW to logicalH
+                MobileRotation.DEG_90, MobileRotation.DEG_270 -> logicalH to logicalW
+            }
+            return DisplayGeometrySnapshot(natW, natH, rot)
+        }
+        val res = resources.displayMetrics
+        return DisplayGeometrySnapshot(
+            naturalWidth = res.widthPixels.coerceAtLeast(320),
+            naturalHeight = res.heightPixels.coerceAtLeast(320),
+            rotation = MobileRotation.DEG_0,
+        )
+    }
+
+    data class DisplayGeometrySnapshot(
+        val naturalWidth: Int,
+        val naturalHeight: Int,
+        val rotation: MobileRotation,
+    )
+
     companion object {
         private val activeInstance = AtomicReference<LumeAccessibilityService?>(null)
+        private val lastKnownGeometry = AtomicReference<DisplayGeometrySnapshot?>(null)
 
         fun isEnabled(): Boolean = activeInstance.get() != null
 
+        /**
+         * Records the latest physical display geometry (even if AccessibilityService is not yet
+         * enabled so late enablement immediately starts synced) and updates any live instance.
+         */
         fun updateDisplayGeometryIfEnabled(
             naturalWidth: Int,
             naturalHeight: Int,
             rotation: MobileRotation,
         ) {
+            lastKnownGeometry.set(DisplayGeometrySnapshot(naturalWidth, naturalHeight, rotation))
             activeInstance.get()?.updateDisplayGeometry(naturalWidth, naturalHeight, rotation)
         }
+
+        internal fun latestRecordedGeometry(): DisplayGeometrySnapshot? = lastKnownGeometry.get()
 
         fun cancelIfEnabled() {
             activeInstance.get()?.cancelActiveStroke()

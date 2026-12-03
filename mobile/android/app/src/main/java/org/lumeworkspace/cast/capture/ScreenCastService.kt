@@ -16,7 +16,6 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -36,7 +35,11 @@ import org.lumeworkspace.cast.net.TileControlClient
 import org.lumeworkspace.cast.net.TileSize
 import org.lumeworkspace.cast.net.TileVisibility
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class CastRuntimeStatus(
@@ -57,47 +60,87 @@ data class CastRuntimeStatus(
  * hardware encoding (H.264 default, H.265 opt-in), streaming Annex-B AUs over LAU1, and
  * maintaining the TLS 1.3 mTLS Contract 3 control channel.
  *
- * Cleans up immediately on MediaProjection revocation, screen-off, focus loss, or user stop.
+ * Safety invariants:
+ * - Duplicate ACTION_START cleanly tears down any existing session before starting a new one.
+ * - Screen lock (ACTION_SCREEN_OFF) sets a strict lock gate blocking Hub QoS resume until
+ *   ACTION_USER_PRESENT, preventing lock-screen capture and restoring IDR streaming on unlock.
+ * - All encoder/VirtualDisplay rebuild & teardown runs off the Android main thread, always
+ *   detaching VirtualDisplay.surface BEFORE releasing the old encoder Surface.
  */
 class ScreenCastService : Service() {
 
+    private val sessionLock = Any()
+    private val qosLock = Any()
+    private val sessionGen = AtomicLong(0L)
     private val stopping = AtomicBoolean(false)
+    private val consecutiveMediaErrors = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lume-capture-worker").apply { isDaemon = true }
+    }
 
+    @Volatile
     private var mediaProjection: MediaProjection? = null
+
+    @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+
+    @Volatile
     private var encoder: HardwareVideoEncoder? = null
+
+    @Volatile
     private var lau1Sender: Lau1TransportSender? = null
+
+    @Volatile
     private var controlClient: TileControlClient? = null
+
+    @Volatile
     private var controlThread: Thread? = null
+
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
-    private var screenOffReceiver: BroadcastReceiver? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
 
+    @Volatile
     private var activeCodec: VideoCodec = VideoCodec.H264
+
+    @Volatile
     private var activeFps: Int = HardwareVideoEncoder.DEFAULT_FPS
+
+    @Volatile
     private var activeBitrateKbps: Int = HardwareVideoEncoder.DEFAULT_BITRATE_KBPS
+
+    @Volatile
     private var activeMaxWidth: Int = 0
-    private var lastRotation: MobileRotation = MobileRotation.DEG_0
-    private var lastDisplayWidth: Int = 0
-    private var lastDisplayHeight: Int = 0
+
+    @Volatile
+    private var currentVisibility: TileVisibility = TileVisibility.HIDDEN
+
+    @Volatile
+    private var screenLocked: Boolean = false
+
+    private var lastDisplayGeom: DisplayGeometry? = null
+
+    private data class VisibleQoSState(
+        val visibility: TileVisibility,
+        val targetFps: Int,
+        val maxWidth: Int,
+        val maxBitrateKbps: Int,
+    )
+
+    private var desiredVisibleQoS: VisibleQoSState? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopCast("Stopped by user")
+                requestStop("Stopped by user")
                 return START_NOT_STICKY
             }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
-                }
+                val resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 val codecName = intent.getStringExtra(EXTRA_CODEC) ?: VideoCodec.H264.name
                 val codec = runCatching { VideoCodec.valueOf(codecName) }.getOrDefault(VideoCodec.H264)
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
@@ -106,7 +149,10 @@ class ScreenCastService : Service() {
                     return START_NOT_STICKY
                 }
                 startForegroundMediaProjection()
-                startCastSession(resultCode, resultData, codec)
+                val gen = sessionGen.incrementAndGet()
+                captureExecutor.execute {
+                    startCastSession(gen, resultCode, resultData, codec)
+                }
                 return START_NOT_STICKY
             }
             else -> {
@@ -117,8 +163,11 @@ class ScreenCastService : Service() {
     }
 
     override fun onDestroy() {
-        stopCast("Service destroyed")
+        val gen = sessionGen.incrementAndGet()
+        teardownActiveSession("Service destroyed", stopService = false)
+        captureExecutor.shutdownNow()
         super.onDestroy()
+        if (gen < 0) Unit
     }
 
     private fun startForegroundMediaProjection() {
@@ -142,58 +191,63 @@ class ScreenCastService : Service() {
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setOngoing(true)
             .setContentIntent(openPending)
-            .addAction(
-                Notification.Action.Builder(null, "Stop", stopPending).build(),
-            )
+            .addAction(Notification.Action.Builder(null, "Stop", stopPending).build())
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+        )
     }
 
-    private fun startCastSession(resultCode: Int, resultData: Intent, codec: VideoCodec) {
-        stopping.set(false)
-        activeCodec = codec
+    private fun startCastSession(gen: Long, resultCode: Int, resultData: Intent, codec: VideoCodec) {
+        // Always tear down any previous active session cleanly before allocating new resources.
+        teardownActiveSession("Replacing active cast session", stopService = false)
+        if (sessionGen.get() != gen) return
+
+        synchronized(qosLock) {
+            stopping.set(false)
+            screenLocked = false
+            desiredVisibleQoS = null
+            currentVisibility = TileVisibility.HIDDEN
+            activeCodec = codec
+            activeFps = HardwareVideoEncoder.DEFAULT_FPS
+            activeBitrateKbps = HardwareVideoEncoder.DEFAULT_BITRATE_KBPS
+            activeMaxWidth = 0
+            consecutiveMediaErrors.set(0)
+        }
 
         val store = PairedHubStore(File(filesDir, "lume_cast"), AndroidKeyStoreEnvelope())
         val hub: PairedHubRecord = try {
             store.loadPairedHub()
-        } catch (e: Exception) {
-            publishStatus(CastRuntimeStatus(active = false, statusText = "Paired Hub store error"))
-            stopSelf()
+        } catch (_: Exception) {
+            finishWithError("Paired Hub store error")
             return
         } ?: run {
-            publishStatus(CastRuntimeStatus(active = false, statusText = "Pair with a Hub before casting"))
-            stopSelf()
+            finishWithError("Pair with a Hub before casting")
             return
         }
         val identity = try {
             store.loadOrCreateIdentity()
-        } catch (e: Exception) {
-            publishStatus(CastRuntimeStatus(active = false, statusText = "Ed25519 identity unavailable on this device"))
-            stopSelf()
+        } catch (_: Exception) {
+            finishWithError("Ed25519 identity unavailable on this device")
             return
         }
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, resultData)
         if (projection == null) {
-            publishStatus(CastRuntimeStatus(active = false, statusText = "Failed to acquire MediaProjection"))
-            stopSelf()
+            finishWithError("Failed to acquire MediaProjection")
             return
         }
         mediaProjection = projection
         projection.registerCallback(
             object : MediaProjection.Callback() {
                 override fun onStop() {
-                    stopCast("MediaProjection permission revoked")
+                    if (sessionGen.get() == gen) {
+                        requestStop("MediaProjection permission revoked")
+                    }
                 }
             },
             mainHandler,
@@ -202,17 +256,18 @@ class ScreenCastService : Service() {
         val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         displayManager = dm
         val geom = readDefaultDisplayMetrics(dm)
-        lastDisplayWidth = geom.logicalWidth
-        lastDisplayHeight = geom.logicalHeight
-        lastRotation = geom.rotation
+        lastDisplayGeom = geom
         LumeAccessibilityService.updateDisplayGeometryIfEnabled(
             geom.naturalWidth,
             geom.naturalHeight,
             geom.rotation,
         )
 
-        val encWidth = HardwareVideoEncoder.alignDimension(geom.logicalWidth)
-        val encHeight = HardwareVideoEncoder.alignDimension(geom.logicalHeight)
+        val (encWidth, encHeight) = HardwareVideoEncoder.computeScaledDimensions(
+            geom.logicalWidth,
+            geom.logicalHeight,
+            activeMaxWidth,
+        )
 
         val sender = Lau1TransportSender(
             host = hub.mediaHost,
@@ -226,14 +281,12 @@ class ScreenCastService : Service() {
         val hwEncoder = HardwareVideoEncoder(
             codec = codec,
             onEncodedAccessUnit = { auBytes, isKey, captureTsUs ->
-                try {
-                    sender.sendAccessUnit(codec, isKey, captureTsUs, auBytes)
-                    refreshMetrics(TileVisibility.FOCUS)
-                } catch (_: Exception) {
-                }
+                handleEncodedAu(gen, sender, codec, auBytes, isKey, captureTsUs)
             },
             onEncoderError = {
-                stopCast("Hardware encoder stopped")
+                if (sessionGen.get() == gen) {
+                    requestStop("Hardware encoder stopped")
+                }
             },
         )
         encoder = hwEncoder
@@ -251,11 +304,11 @@ class ScreenCastService : Service() {
                 mainHandler,
             )
         } catch (e: Exception) {
-            stopCast("Unable to start hardware capture: ${e.message ?: "encoder error"}")
+            requestStop("Unable to start hardware capture: ${e.message ?: "encoder error"}")
             return
         }
 
-        registerDisplayAndScreenObservers(dm)
+        registerDisplayAndScreenObservers(gen, dm)
 
         val initialViewport = MobileViewport(geom.naturalWidth, geom.naturalHeight, geom.rotation)
         val initialSize = TileSize(encWidth, encHeight)
@@ -273,25 +326,29 @@ class ScreenCastService : Service() {
                             statusText = "Connected (Tile #$tileId · Hidden/Paused)",
                             visibility = TileVisibility.HIDDEN,
                             codec = activeCodec,
-                            width = encWidth,
-                            height = encHeight,
-                            rotationDegrees = lastRotation.degrees,
+                            width = hwEncoder.encodedWidth(),
+                            height = hwEncoder.encodedHeight(),
+                            rotationDegrees = lastDisplayGeom?.rotation?.degrees ?: 0,
                             touchEnabled = LumeAccessibilityService.isEnabled(),
                         ),
                     )
                 }
 
                 override fun onPauseVideoEncoder(): Boolean {
+                    synchronized(qosLock) {
+                        desiredVisibleQoS = null
+                        currentVisibility = TileVisibility.HIDDEN
+                    }
                     hwEncoder.pauseVideoOutput()
-                    publishStatus(
-                        latestStatus.get().copy(
+                    latestStatus.updateAndGet { cur ->
+                        cur.copy(
                             active = true,
                             statusText = "Paused (Hidden · 0 bps)",
                             visibility = TileVisibility.HIDDEN,
                             ausSent = sender.ausSent(),
                             idrCount = hwEncoder.emittedIdrCount(),
-                        ),
-                    )
+                        )
+                    }.also { publishStatus(it) }
                     return true
                 }
 
@@ -302,20 +359,61 @@ class ScreenCastService : Service() {
                     maxBitrateKbps: Int,
                     requestImmediateIdr: Boolean,
                 ): Boolean {
-                    activeFps = targetFps
-                    activeBitrateKbps = maxBitrateKbps
-                    activeMaxWidth = maxWidth
-                    hwEncoder.resumeAndApplyQoS(targetFps, maxBitrateKbps, requestImmediateIdr)
-                    publishStatus(
-                        latestStatus.get().copy(
+                    val locked: Boolean
+                    val needsResize: Boolean
+                    synchronized(qosLock) {
+                        desiredVisibleQoS = VisibleQoSState(visibility, targetFps, maxWidth, maxBitrateKbps)
+                        currentVisibility = visibility
+                        activeFps = targetFps
+                        activeBitrateKbps = maxBitrateKbps
+                        activeMaxWidth = maxWidth
+                        locked = screenLocked
+                        val g = lastDisplayGeom
+                        needsResize = if (g != null) {
+                            val (wantW, wantH) = HardwareVideoEncoder.computeScaledDimensions(
+                                g.logicalWidth,
+                                g.logicalHeight,
+                                maxWidth,
+                            )
+                            wantW != hwEncoder.encodedWidth() || wantH != hwEncoder.encodedHeight()
+                        } else {
+                            false
+                        }
+                    }
+
+                    if (locked) {
+                        // Strict lock-screen privacy gate: refuse to resume video while screen is locked.
+                        hwEncoder.pauseVideoOutput()
+                        latestStatus.updateAndGet { cur ->
+                            cur.copy(
+                                active = true,
+                                statusText = "Paused (Screen locked · 0 bps)",
+                                visibility = visibility,
+                            )
+                        }.also { publishStatus(it) }
+                        return true
+                    }
+
+                    if (needsResize) {
+                        captureExecutor.execute {
+                            if (sessionGen.get() == gen && !stopping.get()) {
+                                reconfigureCaptureLocked(gen, dm, forceResize = true)
+                            }
+                        }
+                    } else {
+                        hwEncoder.resumeAndApplyQoS(targetFps, maxBitrateKbps, requestImmediateIdr)
+                    }
+
+                    latestStatus.updateAndGet { cur ->
+                        cur.copy(
                             active = true,
                             statusText = "Streaming (${visibility.wireName} · ${targetFps}fps · ${maxBitrateKbps}kbps)",
                             visibility = visibility,
                             touchEnabled = LumeAccessibilityService.isEnabled(),
                             ausSent = sender.ausSent(),
                             idrCount = hwEncoder.emittedIdrCount(),
-                        ),
-                    )
+                        )
+                    }.also { publishStatus(it) }
                     return true
                 }
 
@@ -331,8 +429,8 @@ class ScreenCastService : Service() {
                 override fun onDisconnected(reason: String) {
                     LumeAccessibilityService.cancelIfEnabled()
                     hwEncoder.pauseVideoOutput()
-                    if (!stopping.get()) {
-                        stopCast("Disconnected: $reason")
+                    if (sessionGen.get() == gen && !stopping.get()) {
+                        requestStop("Disconnected: $reason")
                     }
                 }
             },
@@ -357,12 +455,12 @@ class ScreenCastService : Service() {
                 try {
                     sender.open()
                 } catch (_: Exception) {
-                    // Control session can still attach and pause/resume; media socket errors surface safely.
+                    // Control session still attaches; handleEncodedAu performs bounded media reconnect when visible.
                 }
                 client.runSession()
             } catch (e: Exception) {
-                if (!stopping.get()) {
-                    stopCast("Control error: ${e.message ?: e.javaClass.simpleName}")
+                if (sessionGen.get() == gen && !stopping.get()) {
+                    requestStop("Control error: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
         }, "lume-control-session").apply {
@@ -371,13 +469,47 @@ class ScreenCastService : Service() {
         }
     }
 
-    private fun registerDisplayAndScreenObservers(dm: DisplayManager) {
+    private fun handleEncodedAu(
+        gen: Long,
+        sender: Lau1TransportSender,
+        codec: VideoCodec,
+        auBytes: ByteArray,
+        isKey: Boolean,
+        captureTsUs: Long,
+    ) {
+        if (sessionGen.get() != gen || stopping.get() || screenLocked) return
+        try {
+            sender.sendAccessUnit(codec, isKey, captureTsUs, auBytes)
+            consecutiveMediaErrors.set(0)
+            refreshMetricsOnly(sender)
+        } catch (_: IOException) {
+            val errCount = consecutiveMediaErrors.incrementAndGet()
+            if (errCount > MAX_MEDIA_RECONNECT_ATTEMPTS) {
+                requestStop("Media transport lost after $MAX_MEDIA_RECONNECT_ATTEMPTS errors")
+                return
+            }
+            try {
+                sender.reconnect()
+                encoder?.requestImmediateIdr()
+            } catch (_: IOException) {
+                if (errCount >= MAX_MEDIA_RECONNECT_ATTEMPTS) {
+                    requestStop("Media transport reconnect failed")
+                }
+            }
+        }
+    }
+
+    private fun registerDisplayAndScreenObservers(gen: Long, dm: DisplayManager) {
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) = Unit
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
-                if (displayId != Display.DEFAULT_DISPLAY || stopping.get()) return
-                handleDisplayGeometryChange(dm)
+                if (displayId != Display.DEFAULT_DISPLAY || sessionGen.get() != gen || stopping.get()) return
+                captureExecutor.execute {
+                    if (sessionGen.get() == gen && !stopping.get()) {
+                        reconfigureCaptureLocked(gen, dm, forceResize = false)
+                    }
+                }
             }
         }
         displayListener = listener
@@ -385,169 +517,260 @@ class ScreenCastService : Service() {
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                    encoder?.pauseVideoOutput()
-                    controlClient?.notifyLocalFocusLoss()
-                    LumeAccessibilityService.cancelIfEnabled()
+                if (sessionGen.get() != gen || stopping.get()) return
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> handleScreenLocked()
+                    Intent.ACTION_USER_PRESENT -> handleScreenUnlocked()
                 }
             }
         }
-        screenOffReceiver = receiver
-        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(receiver, filter)
+        screenStateReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+    }
+
+    private fun handleScreenLocked() {
+        synchronized(qosLock) {
+            screenLocked = true
+        }
+        encoder?.pauseVideoOutput()
+        controlClient?.notifyLocalFocusLoss()
+        LumeAccessibilityService.cancelIfEnabled()
+        latestStatus.updateAndGet { cur ->
+            if (!cur.active) cur else cur.copy(statusText = "Paused (Screen locked · 0 bps)")
+        }.also { publishStatus(it) }
+    }
+
+    private fun handleScreenUnlocked() {
+        val resumeQoS: VisibleQoSState?
+        synchronized(qosLock) {
+            screenLocked = false
+            resumeQoS = desiredVisibleQoS
+        }
+        if (resumeQoS != null && !stopping.get()) {
+            encoder?.resumeAndApplyQoS(
+                targetFps = resumeQoS.targetFps,
+                maxBitrateKbps = resumeQoS.maxBitrateKbps,
+                requestImmediateIdr = true,
+            )
+            latestStatus.updateAndGet { cur ->
+                if (!cur.active) cur else cur.copy(
+                    statusText = "Streaming (${resumeQoS.visibility.wireName} · ${resumeQoS.targetFps}fps · ${resumeQoS.maxBitrateKbps}kbps)",
+                    visibility = resumeQoS.visibility,
+                )
+            }.also { publishStatus(it) }
         }
     }
 
-    private fun handleDisplayGeometryChange(dm: DisplayManager) {
-        val geom = readDefaultDisplayMetrics(dm)
-        if (geom.logicalWidth == lastDisplayWidth &&
-            geom.logicalHeight == lastDisplayHeight &&
-            geom.rotation == lastRotation
-        ) {
-            return
-        }
-        lastDisplayWidth = geom.logicalWidth
-        lastDisplayHeight = geom.logicalHeight
-        lastRotation = geom.rotation
-        LumeAccessibilityService.updateDisplayGeometryIfEnabled(
-            geom.naturalWidth,
-            geom.naturalHeight,
-            geom.rotation,
-        )
+    /**
+     * Runs strictly on [captureExecutor] (never the main thread).
+     * Detaches VirtualDisplay.surface BEFORE releasing the old encoder Surface and only reports
+     * new geometry to [TileControlClient] if encoder restart succeeded.
+     */
+    private fun reconfigureCaptureLocked(gen: Long, dm: DisplayManager, forceResize: Boolean) {
+        synchronized(sessionLock) {
+            if (sessionGen.get() != gen || stopping.get()) return
+            val geom = readDefaultDisplayMetrics(dm)
+            val prev = lastDisplayGeom
+            val geomChanged = prev == null ||
+                geom.logicalWidth != prev.logicalWidth ||
+                geom.logicalHeight != prev.logicalHeight ||
+                geom.rotation != prev.rotation
 
-        val targetW = if (activeMaxWidth > 0) minOf(geom.logicalWidth, activeMaxWidth) else geom.logicalWidth
-        val scale = targetW.toDouble() / geom.logicalWidth.toDouble()
-        val encW = HardwareVideoEncoder.alignDimension(targetW)
-        val encH = HardwareVideoEncoder.alignDimension((geom.logicalHeight * scale).toInt())
+            val hwEnc = encoder ?: return
+            val vd = virtualDisplay ?: return
+            val (encW, encH) = HardwareVideoEncoder.computeScaledDimensions(
+                geom.logicalWidth,
+                geom.logicalHeight,
+                activeMaxWidth,
+            )
+            val encSizeChanged = encW != hwEnc.encodedWidth() || encH != hwEnc.encodedHeight()
+            if (!geomChanged && !(forceResize && encSizeChanged)) {
+                return
+            }
 
-        val hwEnc = encoder
-        val vd = virtualDisplay
-        if (hwEnc != null && vd != null) {
-            val wasPaused = hwEnc.isPaused()
+            lastDisplayGeom = geom
+            LumeAccessibilityService.updateDisplayGeometryIfEnabled(
+                geom.naturalWidth,
+                geom.naturalHeight,
+                geom.rotation,
+            )
+
+            // 1. Detach VirtualDisplay producer BEFORE stopping/releasing old encoder Surface.
             try {
-                val newSurface = hwEnc.start(encW, encH, activeFps, activeBitrateKbps)
+                vd.surface = null
+            } catch (_: Exception) {
+            }
+
+            // 2. Restart hardware encoder with new dimensions.
+            val newSurface = try {
+                hwEnc.start(encW, encH, activeFps, activeBitrateKbps)
+            } catch (e: Exception) {
+                requestStop("Encoder reconfigure failed: ${e.message ?: e.javaClass.simpleName}")
+                return
+            }
+
+            // 3. Re-attach VirtualDisplay and resume with immediate IDR if visible and unlocked.
+            try {
                 vd.resize(encW, encH, geom.densityDpi)
                 vd.surface = newSurface
-                if (!wasPaused) {
-                    hwEnc.resumeAndApplyQoS(activeFps, activeBitrateKbps, requestImmediateIdr = true)
-                }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                requestStop("VirtualDisplay resize failed: ${e.message ?: e.javaClass.simpleName}")
+                return
             }
-        }
 
-        controlClient?.updateGeometry(
-            newEncodedSize = TileSize(encW, encH),
-            newViewport = MobileViewport(geom.naturalWidth, geom.naturalHeight, geom.rotation),
-        )
-        publishStatus(
-            latestStatus.get().copy(
-                width = encW,
-                height = encH,
-                rotationDegrees = geom.rotation.degrees,
-            ),
-        )
+            val resumeQoS: VisibleQoSState?
+            val locked: Boolean
+            synchronized(qosLock) {
+                resumeQoS = desiredVisibleQoS
+                locked = screenLocked
+            }
+            if (!locked && resumeQoS != null) {
+                hwEnc.resumeAndApplyQoS(
+                    targetFps = resumeQoS.targetFps,
+                    maxBitrateKbps = resumeQoS.maxBitrateKbps,
+                    requestImmediateIdr = true,
+                )
+            }
+
+            // 4. Only advertise geometry to Hub AFTER encoder/VirtualDisplay rebuild succeeded.
+            controlClient?.updateGeometry(
+                newEncodedSize = TileSize(encW, encH),
+                newViewport = MobileViewport(geom.naturalWidth, geom.naturalHeight, geom.rotation),
+            )
+            latestStatus.updateAndGet { cur ->
+                cur.copy(width = encW, height = encH, rotationDegrees = geom.rotation.degrees)
+            }.also { publishStatus(it) }
+        }
     }
 
-    private fun stopCast(reason: String) {
-        if (!stopping.compareAndSet(false, true)) return
-
-        LumeAccessibilityService.cancelIfEnabled()
-        displayListener?.let { listener ->
-            try {
-                displayManager?.unregisterDisplayListener(listener)
-            } catch (_: Exception) {
-            }
+    private fun requestStop(reason: String) {
+        sessionGen.incrementAndGet()
+        captureExecutor.execute {
+            teardownActiveSession(reason, stopService = true)
         }
-        displayListener = null
+    }
 
-        screenOffReceiver?.let { receiver ->
-            try {
-                unregisterReceiver(receiver)
-            } catch (_: Exception) {
-            }
-        }
-        screenOffReceiver = null
-
-        try {
-            controlClient?.close()
-        } catch (_: Exception) {
-        }
-        controlClient = null
-        controlThread?.interrupt()
-        controlThread = null
-
-        try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
-        }
-        virtualDisplay = null
-
-        try {
-            encoder?.close()
-        } catch (_: Exception) {
-        }
-        encoder = null
-
-        try {
-            lau1Sender?.close()
-        } catch (_: Exception) {
-        }
-        lau1Sender = null
-
-        try {
-            mediaProjection?.stop()
-        } catch (_: Exception) {
-        }
-        mediaProjection = null
-
-        publishStatus(
-            CastRuntimeStatus(
-                active = false,
-                statusText = reason,
-                visibility = TileVisibility.HIDDEN,
-                codec = activeCodec,
-                touchEnabled = LumeAccessibilityService.isEnabled(),
-            ),
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+    private fun finishWithError(reason: String) {
+        publishStatus(CastRuntimeStatus(active = false, statusText = reason))
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun refreshMetrics(fallbackVisibility: TileVisibility) {
-        val current = latestStatus.get()
-        val aus = lau1Sender?.ausSent() ?: current.ausSent
-        val idrs = encoder?.emittedIdrCount() ?: current.idrCount
-        if (aus == current.ausSent && idrs == current.idrCount) return
-        publishStatus(
-            current.copy(
-                visibility = if (current.visibility == TileVisibility.HIDDEN) fallbackVisibility else current.visibility,
-                ausSent = aus,
-                idrCount = idrs,
-            ),
-        )
+    private fun teardownActiveSession(reason: String, stopService: Boolean) {
+        synchronized(sessionLock) {
+            stopping.set(true)
+            synchronized(qosLock) {
+                desiredVisibleQoS = null
+                currentVisibility = TileVisibility.HIDDEN
+                screenLocked = false
+            }
+
+            LumeAccessibilityService.cancelIfEnabled()
+
+            displayListener?.let { listener ->
+                try {
+                    displayManager?.unregisterDisplayListener(listener)
+                } catch (_: Exception) {
+                }
+            }
+            displayListener = null
+
+            screenStateReceiver?.let { receiver ->
+                try {
+                    unregisterReceiver(receiver)
+                } catch (_: Exception) {
+                }
+            }
+            screenStateReceiver = null
+
+            // 1. Close control client (emits & dispatches CANCEL before releasing native state).
+            val ctl = controlClient
+            controlClient = null
+            try {
+                ctl?.close()
+            } catch (_: Exception) {
+            }
+            val ctlThread = controlThread
+            controlThread = null
+            ctlThread?.interrupt()
+            try {
+                ctlThread?.join(500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+
+            // 2. Abort LAU1 transport first so any in-flight write in drainLoop unblocks immediately.
+            val sender = lau1Sender
+            lau1Sender = null
+            try {
+                sender?.close()
+            } catch (_: Exception) {
+            }
+
+            // 3. Release VirtualDisplay BEFORE releasing the encoder's Surface.
+            val vd = virtualDisplay
+            virtualDisplay = null
+            try {
+                vd?.surface = null
+                vd?.release()
+            } catch (_: Exception) {
+            }
+
+            val enc = encoder
+            encoder = null
+            try {
+                enc?.close()
+            } catch (_: Exception) {
+            }
+
+            val proj = mediaProjection
+            mediaProjection = null
+            try {
+                proj?.stop()
+            } catch (_: Exception) {
+            }
+
+            if (stopService) {
+                publishStatus(
+                    CastRuntimeStatus(
+                        active = false,
+                        statusText = reason,
+                        visibility = TileVisibility.HIDDEN,
+                        codec = activeCodec,
+                        touchEnabled = LumeAccessibilityService.isEnabled(),
+                    ),
+                )
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    /** Updates AU/IDR telemetry atomically without ever overwriting visibility state. */
+    private fun refreshMetricsOnly(sender: Lau1TransportSender) {
+        val aus = sender.ausSent()
+        val idrs = encoder?.emittedIdrCount() ?: 0L
+        val updated = latestStatus.updateAndGet { cur ->
+            if (cur.ausSent == aus && cur.idrCount == idrs) cur
+            else cur.copy(ausSent = aus, idrCount = idrs)
+        }
+        statusListener.get()?.invoke(updated)
     }
 
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ID,
-                        "LumeCast Screen Capture",
-                        NotificationManager.IMPORTANCE_LOW,
-                    ),
-                )
-            }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "LumeCast Screen Capture",
+                    NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
         }
     }
 
@@ -604,6 +827,7 @@ class ScreenCastService : Service() {
 
         private const val CHANNEL_ID = "lumecast_media_projection"
         private const val NOTIFICATION_ID = 7701
+        private const val MAX_MEDIA_RECONNECT_ATTEMPTS = 3
 
         private val latestStatus = AtomicReference(CastRuntimeStatus())
         private val statusListener = AtomicReference<((CastRuntimeStatus) -> Unit)?>(null)

@@ -5,18 +5,20 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Surface
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Hardware-accelerated Android MediaCodec surface encoder (H.264 default, H.265 opt-in)
- * emitting Annex-B access units with strict Contract 3 QoS pause (0 bps when hidden) and
- * immediate IDR sync-frame requests on wake or receiver key requests.
+ * emitting Annex-B access units with strict Contract 3 QoS enforcement:
+ * - `hidden` -> 0 bps video packets (via [VideoOutputGate]).
+ * - `hidden -> visible` / reconfigure -> gates output until the first IDR keyframe arrives so
+ *   stale P-frames are never transmitted.
+ * - Releases hardware MediaCodec output buffers BEFORE invoking [onEncodedAccessUnit] so slow
+ *   network writes never starve the codec or race with teardown.
  */
 class HardwareVideoEncoder(
     val codec: VideoCodec,
@@ -25,14 +27,18 @@ class HardwareVideoEncoder(
 ) : AutoCloseable {
 
     private val lock = Any()
-    private val paused = AtomicBoolean(true) // Starts hidden/paused until Hub sends visible tile.qos
+    private val outputGate = VideoOutputGate()
     private val suppressedWhileHidden = AtomicLong(0L)
+    private val droppedPreIdr = AtomicLong(0L)
+    private val droppedFpsPacing = AtomicLong(0L)
     private val emittedIdrCount = AtomicLong(0L)
 
     @Volatile
     private var running = false
 
+    @Volatile
     private var mediaCodec: MediaCodec? = null
+
     private var inputSurface: Surface? = null
     private var drainThread: Thread? = null
     private val normalizer = AnnexBAccessUnitNormalizer(codec)
@@ -42,13 +48,18 @@ class HardwareVideoEncoder(
     private var currentFps: Int = DEFAULT_FPS
     private var currentBitrateBps: Int = DEFAULT_BITRATE_KBPS * 1000
 
-    fun isPaused(): Boolean = paused.get()
+    fun isPaused(): Boolean = outputGate.isPaused()
     fun suppressedHiddenCount(): Long = suppressedWhileHidden.get()
+    fun droppedPreIdrCount(): Long = droppedPreIdr.get()
+    fun droppedFpsPacingCount(): Long = droppedFpsPacing.get()
     fun emittedIdrCount(): Long = emittedIdrCount.get()
+    fun encodedWidth(): Int = synchronized(lock) { currentWidth }
+    fun encodedHeight(): Int = synchronized(lock) { currentHeight }
 
     /**
      * Starts or reconfigures the hardware encoder and returns the new input [Surface] for
-     * VirtualDisplay attachment. Dimensions are aligned down to hardware-safe multiples of 16.
+     * VirtualDisplay attachment. Caller MUST detach any existing VirtualDisplay surface BEFORE
+     * calling [start] on an already-running encoder and MUST run this off the Android main thread.
      */
     @Throws(IOException::class)
     fun start(
@@ -77,9 +88,7 @@ class HardwareVideoEncoder(
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_I_FRAME_INTERVAL_SEC)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
 
         try {
@@ -94,6 +103,7 @@ class HardwareVideoEncoder(
             currentFps = safeFps
             currentBitrateBps = safeBitrateBps
             normalizer.reset()
+            outputGate.pause()
             running = true
 
             drainThread = Thread({ drainLoop(mc) }, "lume-hw-enc-drain").apply {
@@ -112,15 +122,16 @@ class HardwareVideoEncoder(
 
     /** Enforces Contract 3 `hidden`: stops emitting any video packets (0 bps) while keeping control alive. */
     fun pauseVideoOutput() {
-        paused.set(true)
+        outputGate.pause()
     }
 
-    /** Applies Contract 3 visible QoS parameters and requests an immediate IDR when resuming. */
+    /** Applies Contract 3 visible QoS parameters, gates output until first IDR, and requests sync frame. */
     fun resumeAndApplyQoS(
         targetFps: Int,
         maxBitrateKbps: Int,
         requestImmediateIdr: Boolean,
     ) {
+        val wasPaused = outputGate.isPaused()
         synchronized(lock) {
             val mc = mediaCodec ?: return
             val nextBps = (maxBitrateKbps.coerceIn(250, 50_000)) * 1000
@@ -136,13 +147,14 @@ class HardwareVideoEncoder(
             }
             currentFps = targetFps.coerceIn(1, 120)
         }
-        paused.set(false)
-        if (requestImmediateIdr) {
+        outputGate.resume(targetFps, requestImmediateIdr = requestImmediateIdr || wasPaused)
+        if (requestImmediateIdr || wasPaused) {
             requestImmediateIdr()
         }
     }
 
     fun requestImmediateIdr() {
+        outputGate.requireKeyFrame()
         synchronized(lock) {
             val mc = mediaCodec ?: return
             val params = Bundle().apply {
@@ -163,7 +175,7 @@ class HardwareVideoEncoder(
 
     private fun stopLocked() {
         running = false
-        paused.set(true)
+        outputGate.pause()
         val mc = mediaCodec
         mediaCodec = null
         val surface = inputSurface
@@ -176,8 +188,9 @@ class HardwareVideoEncoder(
         } catch (_: Exception) {
         }
         thread?.interrupt()
+        // Wait for drainLoop to exit codec operations cleanly before stopping/releasing MediaCodec.
         try {
-            thread?.join(500L)
+            thread?.join(STOP_JOIN_TIMEOUT_MS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
@@ -199,7 +212,7 @@ class HardwareVideoEncoder(
     private fun drainLoop(mc: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         try {
-            while (running) {
+            while (running && mediaCodec === mc) {
                 val outIndex = mc.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
                 if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER ||
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED
@@ -208,6 +221,8 @@ class HardwareVideoEncoder(
                 }
                 if (outIndex < 0) continue
 
+                var normalized: AnnexBAccessUnitNormalizer.NormalizedAu? = null
+                var eos = false
                 try {
                     if (info.size > 0) {
                         val buf = mc.getOutputBuffer(outIndex)
@@ -216,35 +231,36 @@ class HardwareVideoEncoder(
                             buf.limit(info.offset + info.size)
                             val raw = ByteArray(info.size)
                             buf.get(raw)
-
                             val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isSync = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            val normalized = normalizer.process(raw, isConfig, isSync)
-
-                            if (normalized != null) {
-                                if (paused.get()) {
-                                    // Strict Contract 3 hidden invariant: 0 bps video packets emitted.
-                                    suppressedWhileHidden.incrementAndGet()
-                                } else {
-                                    if (normalized.isKeyFrame) {
-                                        emittedIdrCount.incrementAndGet()
-                                    }
-                                    val captureTsUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-                                    onEncodedAccessUnit(normalized.bytes, normalized.isKeyFrame, captureTsUs)
-                                }
-                            }
+                            normalized = normalizer.process(raw, isConfig, isSync)
                         }
                     }
+                    eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                 } finally {
+                    // Always release the hardware output buffer BEFORE dispatching over the network.
                     mc.releaseOutputBuffer(outIndex, false)
                 }
 
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    break
+                if (normalized != null && running) {
+                    val nowNs = SystemClock.elapsedRealtimeNanos()
+                    when (outputGate.evaluate(normalized.isKeyFrame, nowNs)) {
+                        FrameEmitDecision.DROP_HIDDEN -> suppressedWhileHidden.incrementAndGet()
+                        FrameEmitDecision.DROP_AWAITING_IDR -> droppedPreIdr.incrementAndGet()
+                        FrameEmitDecision.DROP_FPS_PACING -> droppedFpsPacing.incrementAndGet()
+                        FrameEmitDecision.EMIT -> {
+                            if (normalized.isKeyFrame) {
+                                emittedIdrCount.incrementAndGet()
+                            }
+                            onEncodedAccessUnit(normalized.bytes, normalized.isKeyFrame, nowNs / 1_000L)
+                        }
+                    }
                 }
+
+                if (eos) break
             }
         } catch (e: Exception) {
-            if (running) {
+            if (running && mediaCodec === mc) {
                 onEncoderError(e)
             }
         }
@@ -256,10 +272,21 @@ class HardwareVideoEncoder(
         private const val DEFAULT_I_FRAME_INTERVAL_SEC = 2
         private const val REPEAT_FRAME_AFTER_US = 100_000L
         private const val DEQUEUE_TIMEOUT_US = 15_000L
+        private const val STOP_JOIN_TIMEOUT_MS = 1_500L
 
         fun alignDimension(size: Int): Int {
             val clamped = size.coerceIn(64, 4096)
             return (clamped and 0xFFFFFFF0.toInt()).coerceAtLeast(64)
+        }
+
+        fun computeScaledDimensions(logicalWidth: Int, logicalHeight: Int, maxWidth: Int): Pair<Int, Int> {
+            val safeW = logicalWidth.coerceAtLeast(64)
+            val safeH = logicalHeight.coerceAtLeast(64)
+            val targetW = if (maxWidth > 0) minOf(safeW, maxWidth) else safeW
+            val scale = targetW.toDouble() / safeW.toDouble()
+            val encW = alignDimension(targetW)
+            val encH = alignDimension((safeH * scale).toInt())
+            return encW to encH
         }
 
         private fun selectHardwareEncoderName(mimeType: String): String? {
@@ -268,14 +295,10 @@ class HardwareVideoEncoder(
             for (info in list.codecInfos) {
                 if (!info.isEncoder) continue
                 if (!info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }) continue
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    if (info.isHardwareAccelerated) {
-                        return info.name
-                    }
-                    if (!info.isSoftwareOnly && fallback == null) {
-                        fallback = info.name
-                    }
-                } else if (fallback == null) {
+                if (info.isHardwareAccelerated) {
+                    return info.name
+                }
+                if (!info.isSoftwareOnly && fallback == null) {
                     fallback = info.name
                 }
             }

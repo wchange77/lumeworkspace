@@ -77,7 +77,10 @@ data class HubAck(
 object ControlProtocol {
     const val PROTOCOL_VERSION = 1
     const val SOURCE_UPGRADE_PROTOCOL = "lume-source-v1"
-    const val MAX_LINE_BYTES = 64 * 1024
+
+    // Generously accommodates a 64 KiB UTF-8 clipboard payload with JSON escaping + envelope
+    // while strictly bounding memory against hostile frames; decoded clipboard remains <= 64 KiB.
+    const val MAX_LINE_BYTES = 256 * 1024
     const val KIND_ANDROID = "android"
 
     const val TYPE_SOURCE_ATTACH = "source.attach"
@@ -273,7 +276,7 @@ object ControlProtocol {
 
     private fun parseEnvelope(line: String): JSONObject {
         val rawBytes = line.toByteArray(StandardCharsets.UTF_8)
-        require(rawBytes.size <= MAX_LINE_BYTES) { "NDJSON line exceeds 64 KiB limit" }
+        require(rawBytes.size <= MAX_LINE_BYTES) { "NDJSON line exceeds $MAX_LINE_BYTES-byte limit" }
         val obj = JSONObject(line)
         val version = obj.optInt("v", -1)
         require(version == PROTOCOL_VERSION) { "Unsupported Contract 3 version: $version" }

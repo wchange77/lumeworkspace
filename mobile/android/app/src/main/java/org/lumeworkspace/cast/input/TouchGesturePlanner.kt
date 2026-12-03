@@ -45,6 +45,11 @@ class TouchGesturePlanner(
 
     fun isStrokeActive(): Boolean = strokeActive
 
+    /** Rolls back stroke state if Android AccessibilityService.dispatchGesture() fails. */
+    fun rollbackActiveStroke() {
+        strokeActive = false
+    }
+
     fun logicalWidth(): Int = when (rotation) {
         MobileRotation.DEG_0, MobileRotation.DEG_180 -> naturalWidth
         MobileRotation.DEG_90, MobileRotation.DEG_270 -> naturalHeight

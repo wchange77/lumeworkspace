@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
-import android.os.Build
 import android.os.PersistableBundle
 import org.lumeworkspace.cast.MobileTouchBridge
 import org.lumeworkspace.cast.TouchBridgeBackend
@@ -13,14 +12,12 @@ import java.nio.charset.StandardCharsets
 
 /**
  * Enforces mobile/PROTOCOL.md section 4 clipboard hygiene:
- * - Strictly caps payloads at 64 KiB UTF-8 via MobileTouchBridge.validateClipboard.
- * - Marks sensitive clipboard items with ClipDescription.EXTRA_IS_SENSITIVE so Android's
- *   clipboard overlay masks passwords/OTPs.
+ * - Strictly caps decoded payloads at 64 KiB UTF-8 via MobileTouchBridge.validateClipboard.
+ * - Marks sensitive clipboard items with ClipDescription.EXTRA_IS_SENSITIVE (API 33+) so
+ *   Android's clipboard overlay masks passwords/OTPs.
  * - Never logs clipboard contents.
  */
 object ClipboardGuard {
-    const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
-
     fun isValidPayload(
         text: String,
         sensitive: Boolean,
@@ -43,12 +40,7 @@ object ClipboardGuard {
         val clip = ClipData.newPlainText("LumeCast", text)
         if (sensitive) {
             val extras = PersistableBundle().apply {
-                val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    ClipDescription.EXTRA_IS_SENSITIVE
-                } else {
-                    EXTRA_IS_SENSITIVE_COMPAT
-                }
-                putBoolean(key, true)
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }
             clip.description.extras = extras
         }

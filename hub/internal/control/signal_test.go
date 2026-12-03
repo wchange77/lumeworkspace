@@ -70,7 +70,7 @@ func TestCrossDeskGatewayOnlyForwardPairedDesktopAndClosesRevokedSocket(t *testi
 	}
 	hub, desktop, phone, unknown := newID(""), newID("desktop"), newID("ios"), newID("")
 	busServer, _ := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{RequireSource: true})
-	g := NewGateway(store, manager, hub, busServer, proxy)
+	g := NewGateway(store, manager, hub, busServer, proxy, nil)
 	web := g.Server()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

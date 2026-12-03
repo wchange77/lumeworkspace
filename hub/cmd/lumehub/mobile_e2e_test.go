@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -133,7 +134,11 @@ func TestPairedMobileTouchAndRotation(t *testing.T) {
 	view.Viewport.Rotation, view.Width, view.Height = 180, 1080, 1920
 	phone.geometry.Store(&view)
 	expect(phone, mobile.Event{Action: mobile.TouchCancel, X: 750, Y: 1000})
-	rotated := status().Tiles[0]
+	var rotated bus.TileStatus
+	waitFor(t, time.Second, "committed rotation after cancel acknowledgement", func() bool {
+		rotated = status().Tiles[0]
+		return rotated.MobileViewport != nil && rotated.MobileViewport.Rotation == 180
+	})
 	if rotated.TileID != 1 || !rotated.Focused || !rotated.Online ||
 		rotated.Width != 1080 || rotated.Height != 1920 || rotated.MobileViewport == nil ||
 		rotated.MobileViewport.Rotation != 180 {
@@ -178,6 +183,8 @@ type mobileFixture struct {
 	events   chan mobile.Event
 	geometry atomic.Pointer[mobileGeometry]
 	rejectUp atomic.Bool
+	stop     func()
+	pressed  atomic.Bool
 }
 
 func startMobileFixture(t *testing.T, peer *source.Peer, addr string, id uint32, kind bus.TileKind, view mobileGeometry) *mobileFixture {
@@ -218,6 +225,7 @@ func startMobileFixture(t *testing.T, peer *source.Peer, addr string, id uint32,
 	go func() {
 		defer close(done)
 		defer conn.Close()
+		defer p.pressed.Store(false) // the receiving fixture cancels locally on EOF
 		for {
 			var frame struct {
 				bus.Envelope
@@ -244,8 +252,16 @@ func startMobileFixture(t *testing.T, peer *source.Peer, addr string, id uint32,
 					t.Errorf("unexpected touch frame for %s: %v", kind, err)
 					return
 				}
-				p.events <- e
 				ack.OK = !(e.Action == mobile.TouchUp && p.rejectUp.Swap(false))
+				switch e.Action {
+				case mobile.TouchDown:
+					p.pressed.Store(true)
+				case mobile.TouchUp, mobile.TouchCancel:
+					if ack.OK {
+						p.pressed.Store(false)
+					}
+				}
+				p.events <- e
 			case bus.TypeTileQoS:
 			default:
 				t.Errorf("unexpected source command %q", frame.Type)
@@ -256,7 +272,7 @@ func startMobileFixture(t *testing.T, peer *source.Peer, addr string, id uint32,
 			}
 		}
 	}()
-	t.Cleanup(func() {
+	p.stop = sync.OnceFunc(func() {
 		_ = conn.Close()
 		select {
 		case <-done:
@@ -264,5 +280,6 @@ func startMobileFixture(t *testing.T, peer *source.Peer, addr string, id uint32,
 			t.Error("mobile fixture did not stop")
 		}
 	})
+	t.Cleanup(p.stop)
 	return p
 }

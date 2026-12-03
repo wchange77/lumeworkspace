@@ -25,6 +25,29 @@ lumehub devices --json
 
 Opted-in mobile sources also report their live viewport and supported software touch in `status --json`; `devices` distinguishes an attached source from a trusted but offline device. See [mobile source framing](./SOURCE_PROTOCOL.md#mobile-viewport-and-touch-opt-in). iOS input still requires a physical HID binding.
 
+```sh
+lumehub watch --json
+lumehub doctor --json --socket HUB_SOCKET --trust-store TRUST_FILE --listen :9443
+lumehub doctor --hid-serial TTY_DEVICE --coturn-conf TURN_CONFIG_FILE
+lumehub devices --json --limit 20
+lumehub devices --json --limit 20 --cursor CURSOR
+```
+
+`watch` uses the running Hub's owner IPC and sends NDJSON metadata only. Take a `status` snapshot first; the stream has no replay. Each reader gets at most 20 events per second with a 32-event queue; a `dropped` count reports loss without delaying input. `doctor` checks the supplied local configuration, not the Internet; missing offline endpoints are warnings and insecure files are failures. It does not open or reset a serial device, inspect the trust file's contents, or print TURN secret values. Its TURN check covers the generated file's permissions and policy, not the running container's flags.
+
+### Device profiles and recovery
+
+```sh
+lumehub device-config DEVICE_ID --alias "Editing tablet" --slot 11
+lumehub backup --file PRIVATE_DIR/trust-backup.json
+lumehub restore --file PRIVATE_DIR/trust-backup.json
+lumehub rotate DEVICE_ID --public-key PUBLIC_KEY
+```
+
+A profile reconnects the source so the renderer uses the saved alias. A fixed slot is exclusive: configure the source with that same tile ID. The Hub rejects mismatches instead of rewriting Contract 3 IDs. `--slot 0` clears a reservation. With no paging flags, `devices --json` keeps its original `devices` array and reads the bounded pages internally; if the registry changes during a scan, restart it.
+
+Confirm a replacement **public** key over a trusted channel. Remote IDs are derived from the new key; for a local adapter also supply `--new-id` and update its configuration. Update any operator-configured `-hid` binding to use the replacement ID. The old identity is revoked and disconnected; its alias and reserved slot transfer in the same trust transaction. Backups exclude identity seeds, codes and backend credentials. Use a private directory on a filesystem that supports hard links. Restore merges rather than overwrites: existing revocations cannot be rolled back, conflicting keys or slot assignments fail, and imported revocations disconnect currently attached devices. On a blank registry use the latest approved backup; it cannot reconstruct revocations that were never recorded in the file.
+
 ## Local TileControlBus
 
 Examples here use NDJSON and `"v":1`; the three frozen messages are unchanged. `lumehub identity -key KEY_FILE` creates an adapter identity and prints only its base64 public key. The owner provisions a local renderer or bridge with `lumehub admin -id DEVICE_ID -label LABEL -public-key PUBLIC_KEY trust-local`. Remote pairing credentials do not grant this permission.
@@ -52,7 +75,7 @@ The hub sends `RELEASE_ALL` on focus loss and video source loss, clears held inp
 
 ## Network paths and self-hosting
 
-Configure discovery with `-listen :9443 -discover LAN_INTERFACE,SECOND_LAN_INTERFACE`, and classify the source's eligible interface names as wired or Wi-Fi. Discovery answers signed queries from paired devices only. It is IPv4 link-local multicast; prioritize explicit paths or configure a public relay when multicast is unavailable. The source binds LAN dials to the matching interface address. Selection is wired, then Wi-Fi, then the configured relay. After a broken link, the same device reattaches the same tile and its last QoS is reapplied. A better path must stay healthy for the recovery hold before returning to it.
+Configure discovery with `-listen :9443 -discover LAN_INTERFACE,SECOND_LAN_INTERFACE`, and classify the source's eligible interfaces as wired, Wi-Fi or USB. Discovery answers signed queries from paired devices only. It is IPv4 link-local multicast; use an explicit path when multicast is unavailable. The source binds LAN dials to the matching interface address. Selection is wired, Wi-Fi, USB tether or authenticated loopback, then the configured relay. A recently failed path waits behind viable paths across reconnects. On a planned switch, the proven target is tried first and the previous live path is retained as a fallback. A better path must earn a continuous healthy window before promotion. The same tile reattaches with its last QoS, but input is never replayed.
 
 See [deployment](./deploy/README.md) for LAN box, public Docker, and public relay modes. The WSS gateway accepts paired desktop keys only. It does not expose upstream administration or status endpoints. A stock desktop client without the paired TLS transport hook cannot connect through this gateway. Native CrossDesk/MiniRTC and phone bridges must implement the adapter operations; the Go tests exercise those boundaries with controlled adapters rather than claiming physical video, HID, or ICE failover results.
 
@@ -82,3 +105,5 @@ On Linux the HID tests also use a temporary pseudo-terminal for binary serial I/
 `TestMixedSourcesControlPlaneEndToEnd` runs the real Hub, its local NDJSON bus and paired source sessions, with a self-hosted WSS protocol fixture, four source adapters and a virtual HID endpoint. It measures recovery through the first applied input, not just a TCP handshake. This does not run the native desktop or mobile capture apps.
 
 The E2E feeds the scene's NDJSON wire fixture directly to the bus. To compare that fixture with the current Rust renderer, point `LUME_TEST_RUSTC` at an installed compiler binary and run `go test ./cmd/lumehub -run TestSceneQoSFixtureMatchesRust`. The Go E2E itself does not require Rust.
+
+See [v0.2 resilience design and measurements](./RESILIENCE.md) for the latency regression, fault injection, and fuzz commands.

@@ -237,7 +237,7 @@ func Discover(ctx context.Context, id *pairing.Identity, hubPin string, links ma
 	}()
 	for {
 		for name, kind := range links {
-			if kind != failover.TransportWired && kind != failover.TransportWiFi {
+			if kind != failover.TransportWired && kind != failover.TransportWiFi && kind != failover.TransportUSB {
 				continue
 			}
 			_, ip, subnet := interfaceIPv4(name)

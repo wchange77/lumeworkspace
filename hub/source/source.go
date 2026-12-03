@@ -29,6 +29,7 @@ type (
 const (
 	Wired = failover.TransportWired
 	WiFi  = failover.TransportWiFi
+	USB   = failover.TransportUSB
 	Relay = failover.TransportSelfHostedRelay
 )
 
@@ -66,7 +67,7 @@ func (p *Peer) SignalingTLS() *tls.Config {
 }
 
 // Run restores the same tile over explicitly configured paths or paired LAN
-// discovery. interfaces maps OS interface names to Wired or WiFi.
+// discovery. interfaces maps OS interface names to Wired, WiFi, or USB.
 func (p *Peer) Run(ctx context.Context, tile Tile, adapter Adapter, paths []Path, interfaces map[string]Transport) error {
 	r := failover.NewRegistry()
 	for _, path := range paths {

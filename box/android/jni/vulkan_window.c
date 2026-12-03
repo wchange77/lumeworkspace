@@ -3,6 +3,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static void wait_idle(void* context) {
     BoxVulkan* gpu = context;
@@ -35,7 +36,7 @@ static void close_window(BoxVulkan* gpu) {
         vkDestroySurfaceKHR(gpu->instance, gpu->surface, NULL);
         vkDestroyInstance(gpu->instance, NULL);
     }
-    *gpu = (BoxVulkan){0};
+    *gpu = (BoxVulkan){.timing_enabled = gpu->timing_enabled};
 }
 
 BoxVulkan* box_vulkan_create(void) {
@@ -54,6 +55,22 @@ bool box_vulkan_video_supported(const BoxVulkan* gpu) {
 
 bool box_vulkan_window_changed(const BoxVulkan* gpu) {
     return gpu->window_changed;
+}
+
+void box_vulkan_set_timing(BoxVulkan* gpu, bool enabled) {
+    gpu->timing_enabled = enabled;
+    gpu->scene_timing = (BoxStageTiming){0};
+    gpu->last_present_timing = (BoxStageTiming){0};
+}
+
+BoxStageTiming box_vulkan_timing(const BoxVulkan* gpu) {
+    return gpu->last_present_timing;
+}
+
+static uint64_t monotonic_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
 bool box_vk_memory_type(BoxVulkan* gpu, uint32_t bits, VkMemoryPropertyFlags required, uint32_t* index) {
@@ -330,10 +347,11 @@ bool box_vk_begin(BoxVulkan* gpu) {
         }));
 }
 
-bool box_vk_finish(BoxVulkan* gpu, VkSemaphore wait, VkSemaphore signal) {
+bool box_vk_finish(BoxVulkan* gpu, VkSemaphore wait, VkSemaphore signal, uint64_t* submit_ns) {
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    if (!VK_OK(vkEndCommandBuffer(gpu->cmd)) || !VK_OK(vkResetFences(gpu->device, 1, &gpu->fence)) ||
-        !VK_OK(vkQueueSubmit(gpu->queue, 1, &(VkSubmitInfo){
+    if (!VK_OK(vkEndCommandBuffer(gpu->cmd)) || !VK_OK(vkResetFences(gpu->device, 1, &gpu->fence))) return false;
+    if (submit_ns != NULL) *submit_ns = monotonic_ns();
+    if (!VK_OK(vkQueueSubmit(gpu->queue, 1, &(VkSubmitInfo){
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = wait != VK_NULL_HANDLE,
             .pWaitSemaphores = &wait, .pWaitDstStageMask = &stage,
             .commandBufferCount = 1, .pCommandBuffers = &gpu->cmd,
@@ -373,13 +391,13 @@ LumeBoxGpu box_vulkan_callbacks(BoxVulkan* gpu) {
 int32_t box_vulkan_present(void* context, const LumeBoxWarpDraw* draw) {
     BoxVulkan* gpu = context;
     if (gpu->swapchain == VK_NULL_HANDLE) return -1;
-    if (gpu->scene_vsync != draw->source_vsync_ns) return 0;
+    if (gpu->scene_vsync != draw->source_vsync_ns) return LUME_BOX_SKIPPED;
     uint32_t index;
     VkResult acquired = vkAcquireNextImageKHR(gpu->device, gpu->swapchain, 0, gpu->acquired, VK_NULL_HANDLE, &index);
-    if (acquired == VK_NOT_READY || acquired == VK_TIMEOUT) return 0;
-    if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (acquired == VK_NOT_READY || acquired == VK_TIMEOUT) return LUME_BOX_SKIPPED;
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR || acquired == VK_ERROR_SURFACE_LOST_KHR) {
         gpu->window_changed = true;
-        return 0;
+        return LUME_BOX_SKIPPED;
     }
     if (acquired != VK_SUBOPTIMAL_KHR && acquired != VK_SUCCESS) return -1;
     if (box_vk_draw_warp(gpu, draw, index) != 0) {
@@ -388,13 +406,19 @@ int32_t box_vulkan_present(void* context, const LumeBoxWarpDraw* draw) {
         return -1;
     }
     VkSemaphore ready = gpu->swap_images[index].ready;
+    uint64_t request_ns = gpu->timing_enabled ? monotonic_ns() : 0;
     VkResult status = vkQueuePresentKHR(gpu->queue, &(VkPresentInfoKHR){
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &ready,
         .swapchainCount = 1, .pSwapchains = &gpu->swapchain, .pImageIndices = &index,
     });
-    if (status == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_ERROR_SURFACE_LOST_KHR) {
         gpu->window_changed = true;
-        return 0;
+        return LUME_BOX_SKIPPED;
     }
-    return status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR ? 0 : -1;
+    if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) return LUME_BOX_RENDER_ERROR;
+    if (gpu->timing_enabled) {
+        gpu->last_present_timing = gpu->scene_timing;
+        gpu->last_present_timing.present_request_ns = request_ns;
+    }
+    return LUME_BOX_OK;
 }

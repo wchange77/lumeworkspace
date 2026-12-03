@@ -17,6 +17,10 @@ use crate::backend::CBackend;
 pub use crate::backend::{LumeBoxDraw, LumeBoxGpu, LumeBoxTileDraw};
 use crate::{BoxRuntime, LumeBoxFrameSource, LumeBoxStats, RuntimeError};
 
+use crate::LumeBoxPresentationStats;
+#[cfg(unix)]
+use ed25519_dalek::{Signer, SigningKey};
+
 pub type LumeBoxHandle = u64;
 
 pub const LUME_BOX_ABI_VERSION: u32 = 1;
@@ -228,6 +232,108 @@ unsafe fn create(
             Ok(handle)
         })
         .unwrap_or(Err(LUME_BOX_INVALID_HANDLE))
+}
+
+#[cfg(unix)]
+unsafe fn scene_key(seed: LumeBoxBytes) -> Result<SigningKey, i32> {
+    if seed.len != 32 || seed.data.is_null() {
+        return Err(LUME_BOX_INVALID_ARGUMENT);
+    }
+    Ok(SigningKey::from_bytes(unsafe {
+        &*seed.data.cast::<[u8; 32]>()
+    }))
+}
+
+/// Derives the 32-byte public key used for owner-socket enrollment.
+///
+/// # Safety
+/// The seed and output must be valid 32-byte buffers through this call.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_scene_public_key(seed: LumeBoxBytes, out: *mut u8) -> i32 {
+    #[cfg(unix)]
+    return ffi_status(|| {
+        if out.is_null() {
+            return LUME_BOX_INVALID_ARGUMENT;
+        }
+        match unsafe { scene_key(seed) } {
+            Ok(key) => {
+                unsafe {
+                    out.copy_from_nonoverlapping(key.verifying_key().as_bytes().as_ptr(), 32)
+                };
+                LUME_BOX_OK
+            }
+            Err(status) => status,
+        }
+    });
+    #[cfg(not(unix))]
+    {
+        let _ = (seed, out);
+        LUME_BOX_UNSUPPORTED
+    }
+}
+
+/// Attaches the enrolled scene client. Two empty buffers detach it.
+///
+/// # Safety
+/// The UTF-8 socket path and app-private seed must be readable during the call.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_attach_hub(
+    handle: LumeBoxHandle,
+    socket: LumeBoxBytes,
+    seed: LumeBoxBytes,
+) -> i32 {
+    with_runtime(handle, |runtime| {
+        #[cfg(unix)]
+        {
+            if socket.len == 0 && seed.len == 0 {
+                runtime.disconnect_hub();
+                return LUME_BOX_OK;
+            }
+            let path = match unsafe { bytes_text(socket) } {
+                Ok(path) if !path.is_empty() => path,
+                _ => return LUME_BOX_INVALID_ARGUMENT,
+            };
+            let key = match unsafe { scene_key(seed) } {
+                Ok(key) => key,
+                Err(status) => return status,
+            };
+            match crate::HubClient::connect(path.as_ref(), "scene", |transcript| {
+                Ok(key.sign(transcript).to_bytes())
+            }) {
+                Ok(client) => {
+                    runtime.attach_hub(client);
+                    LUME_BOX_OK
+                }
+                Err(_) => LUME_BOX_HUB_ERROR,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (runtime, socket, seed);
+            LUME_BOX_UNSUPPORTED
+        }
+    })
+}
+
+/// Reports an offline watch edge for a registered receiver, even after a rapid reconnect.
+///
+/// # Safety
+/// The output must be writable for one tile ID.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_take_offline_tile(handle: LumeBoxHandle, out: *mut u32) -> i32 {
+    with_runtime(handle, |_runtime| {
+        if out.is_null() || !out.is_aligned() {
+            return LUME_BOX_INVALID_ARGUMENT;
+        }
+        #[cfg(unix)]
+        for (id, source) in &mut _runtime.sources {
+            if std::mem::take(&mut source.saw_disconnect) {
+                unsafe { out.write(*id) };
+                return LUME_BOX_OK;
+            }
+        }
+        LUME_BOX_SKIPPED
+    })
 }
 
 /// Loads the profile and optionally authenticates to the local Hub.
@@ -507,38 +613,90 @@ pub unsafe extern "C" fn lume_box_present_warp(
     present: Option<LumeBoxPresentWarp>,
     context: *mut c_void,
 ) -> i32 {
+    unsafe { present_warp(handle, display_vsync_ns, present, context, false) }
+}
+
+/// Like `lume_box_present_warp`, with an explicit callback result for a skipped request.
+///
+/// # Safety
+/// The callback, context and borrowed draw data follow the same rules as `lume_box_present_warp`.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_try_present_warp(
+    handle: LumeBoxHandle,
+    display_vsync_ns: u64,
+    present: Option<LumeBoxPresentWarp>,
+    context: *mut c_void,
+) -> i32 {
+    unsafe { present_warp(handle, display_vsync_ns, present, context, true) }
+}
+
+unsafe fn present_warp(
+    handle: LumeBoxHandle,
+    display_vsync_ns: u64,
+    present: Option<LumeBoxPresentWarp>,
+    context: *mut c_void,
+    reports_skips: bool,
+) -> i32 {
     with_runtime(handle, |runtime| {
         let Some(present) = present else {
             return LUME_BOX_INVALID_ARGUMENT;
         };
-        let frame = match runtime.prepare_warp(display_vsync_ns) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return LUME_BOX_SKIPPED,
-            Err(error) => return error_status(error),
+        let status = match runtime.prepare_warp(display_vsync_ns) {
+            Ok(Some(frame)) => {
+                let eyes: Vec<_> = frame
+                    .eyes
+                    .iter()
+                    .map(|eye| LumeBoxWarpEye {
+                        viewport: eye.viewport,
+                        vertices: eye.mesh.vertices.as_ptr(),
+                        vertex_count: eye.mesh.vertices.len() as u32,
+                        indices: eye.mesh.indices.as_ptr(),
+                        index_count: eye.mesh.indices.len() as u32,
+                        push: eye.push,
+                    })
+                    .collect();
+                let draw = LumeBoxWarpDraw {
+                    source_vsync_ns: frame.source_vsync_ns,
+                    display_vsync_ns: frame.display_vsync_ns,
+                    eyes: eyes.as_ptr(),
+                    eye_count: eyes.len() as u32,
+                };
+                match unsafe { present(context, &draw) } {
+                    LUME_BOX_OK => LUME_BOX_OK,
+                    LUME_BOX_SKIPPED if reports_skips => LUME_BOX_SKIPPED,
+                    _ => LUME_BOX_RENDER_ERROR,
+                }
+            }
+            Ok(None) => LUME_BOX_SKIPPED,
+            Err(error) => error_status(error),
         };
-        let eyes: Vec<_> = frame
-            .eyes
-            .iter()
-            .map(|eye| LumeBoxWarpEye {
-                viewport: eye.viewport,
-                vertices: eye.mesh.vertices.as_ptr(),
-                vertex_count: eye.mesh.vertices.len() as u32,
-                indices: eye.mesh.indices.as_ptr(),
-                index_count: eye.mesh.indices.len() as u32,
-                push: eye.push,
-            })
-            .collect();
-        let draw = LumeBoxWarpDraw {
-            source_vsync_ns: frame.source_vsync_ns,
-            display_vsync_ns: frame.display_vsync_ns,
-            eyes: eyes.as_ptr(),
-            eye_count: eyes.len() as u32,
-        };
-        if unsafe { present(context, &draw) } == 0 {
-            LUME_BOX_OK
-        } else {
-            LUME_BOX_RENDER_ERROR
+        runtime.record_present(status == LUME_BOX_OK);
+        status
+    })
+}
+
+/// Counts a display opportunity the host abandoned before the final pass.
+#[no_mangle]
+pub extern "C" fn lume_box_skip_present(handle: LumeBoxHandle) -> i32 {
+    with_runtime(handle, |runtime| {
+        runtime.record_present(false);
+        LUME_BOX_SKIPPED
+    })
+}
+
+/// # Safety
+/// The output must be writable for one presentation stats value.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_get_presentation_stats(
+    handle: LumeBoxHandle,
+    out: *mut LumeBoxPresentationStats,
+) -> i32 {
+    with_runtime(handle, |runtime| {
+        if out.is_null() || !out.is_aligned() {
+            return LUME_BOX_INVALID_ARGUMENT;
         }
+        unsafe { out.write(runtime.presentation_stats()) };
+        LUME_BOX_OK
     })
 }
 
@@ -572,228 +730,4 @@ pub unsafe extern "C" fn lume_box_get_stats(handle: LumeBoxHandle, out: *mut Lum
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn shell_abi_layout_matches_the_header() {
-        use lume_render::vulkan::{EyeView, Vertex};
-        use std::mem::{align_of, offset_of, size_of};
-
-        assert_eq!(LUME_BOX_TILE_FOCUSED, lume_render::vulkan::TILE_FOCUSED);
-        assert_eq!(
-            LUME_BOX_TILE_HEAD_LOCKED,
-            lume_render::vulkan::TILE_HEAD_LOCKED
-        );
-        macro_rules! layout {
-            ($ty:ty, $size:literal, $align:literal, $($field:ident: $offset:literal),+) => {
-                assert_eq!(size_of::<$ty>(), $size);
-                assert_eq!(align_of::<$ty>(), $align);
-                $(assert_eq!(offset_of!($ty, $field), $offset);)+
-            };
-        }
-        layout!(LumeBoxBytes, 16, 8, data: 0, len: 8);
-        layout!(LumeBoxConfig, 72, 8, abi_version: 0, imu_rate_hz: 4, profile_path: 8,
-            hub_path: 24, hub_device_id: 40, sign_context: 56, sign: 64);
-        layout!(LumeBoxImuSample, 32, 8, gyro_rad_s: 0, accel_m_s2: 12, timestamp_ns: 24);
-        layout!(LumeBoxWorkspace, 24, 8, layout: 0, distance_m: 4, scale: 8, snap_rad: 12, dwell_ns: 16);
-        layout!(LumeBoxFrameSource, 24, 8, pool: 0, consume_latest: 8, release_frame: 16);
-        layout!(LumeBoxStats, 48, 8, frames_submitted: 0, sensor_to_scanout_ns: 8,
-            late_latch_delta_ns: 16, released_tokens: 24, release_errors: 32,
-            active_tiles: 40, reserved: 44);
-        layout!(Vertex, 20, 4, position: 0, uv: 12);
-        layout!(EyeView, 144, 4, viewport: 0, clip_from_eye: 16, eye_from_world: 80);
-        layout!(LumeBoxTileDraw, 56, 8, tile_id: 0, flags: 4, image: 8, frame: 16, vertices: 24,
-            vertex_count: 32, indices: 40, index_count: 48);
-        layout!(LumeBoxDraw, 48, 8, vsync_ns: 0, scanout_midpoint_ns: 8, eyes: 16,
-            eye_count: 24, tiles: 32, tile_count: 40);
-        layout!(LumeBoxGpu, 72, 8, context: 0, allocation_id: 8, import_image: 16,
-            destroy_image: 24, submit: 32, fence_status: 40, destroy_fence: 48,
-            wait_idle: 56, set_window: 64);
-        layout!(lume_render::vulkan::TilePush, 80, 4, clip_from_world: 0, style: 64);
-        layout!(WarpPush, 80, 4, render_clip_from_final_ndc: 0, source_rect: 64);
-        layout!(WarpVertex, 16, 4, display_ndc: 0, optical_uv: 8);
-        layout!(LumeBoxWarpEye, 128, 8, viewport: 0, vertices: 16, vertex_count: 24,
-            indices: 32, index_count: 40, push: 44);
-        layout!(LumeBoxWarpDraw, 32, 8, source_vsync_ns: 0, display_vsync_ns: 8,
-            eyes: 16, eye_count: 24);
-    }
-
-    #[test]
-    fn panic_is_returned_as_an_abi_status() {
-        assert_eq!(ffi_status(|| panic!("synthetic panic")), LUME_BOX_PANIC);
-    }
-
-    #[test]
-    fn inline_profile_and_local_tile_lifecycle() {
-        unsafe extern "C" fn import(
-            _: *mut c_void,
-            _: *const lume_render::LumeFrameDescriptor,
-            _: u32,
-            _: *mut u64,
-        ) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn submit(_: *mut c_void, _: *const LumeBoxDraw, _: *mut u64) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn drop_resource(_: *mut c_void, _: u64) {}
-        unsafe extern "C" fn pending(_: *mut c_void, _: u64) -> i32 {
-            0
-        }
-        unsafe extern "C" fn idle(_: *mut c_void) {}
-        unsafe extern "C" fn window(_: *mut c_void, _: *mut c_void) -> i32 {
-            0
-        }
-
-        let empty = LumeBoxBytes {
-            data: std::ptr::null(),
-            len: 0,
-        };
-        let config = LumeBoxConfig {
-            abi_version: LUME_BOX_ABI_VERSION,
-            imu_rate_hz: 200,
-            profile_path: empty,
-            hub_path: empty,
-            hub_device_id: empty,
-            sign_context: std::ptr::null_mut(),
-            sign: None,
-        };
-        let gpu = LumeBoxGpu {
-            context: std::ptr::null_mut(),
-            allocation_id: None,
-            import_image: Some(import),
-            destroy_image: Some(drop_resource),
-            submit: Some(submit),
-            fence_status: Some(pending),
-            destroy_fence: Some(drop_resource),
-            wait_idle: Some(idle),
-            set_window: Some(window),
-        };
-        let mut handle = 7;
-        let oversized = LumeBoxBytes {
-            data: std::ptr::null(),
-            len: 4097,
-        };
-        assert_eq!(
-            unsafe { lume_box_create_json(&config, oversized, &gpu, &mut handle) },
-            LUME_BOX_INVALID_ARGUMENT
-        );
-        assert_eq!(handle, 0);
-        let json = br#"{"display":{"panel_width":800,"panel_height":480,"refresh_hz":60,"horizontal_fov_deg":50,"vertical_fov_deg":30,"stereo_layout":"sbs_full"},"eye_offsets_m":[[0,0,0],[0,0,0]]}"#;
-        let profile = LumeBoxBytes {
-            data: json.as_ptr(),
-            len: json.len(),
-        };
-        assert_eq!(
-            unsafe { lume_box_create_json(&config, profile, &gpu, &mut handle) },
-            LUME_BOX_OK
-        );
-        for id in 1..=8 {
-            assert_eq!(
-                lume_box_set_local_tile(handle, id, 800, 480, 1),
-                LUME_BOX_OK
-            );
-            assert_eq!(lume_box_remove_local_tile(handle, id), LUME_BOX_OK);
-        }
-        assert_eq!(lume_box_destroy(handle), LUME_BOX_OK);
-        assert_eq!(
-            lume_box_remove_local_tile(handle, 1),
-            LUME_BOX_INVALID_HANDLE
-        );
-    }
-
-    #[test]
-    fn failed_window_detach_consumes_handle_and_releases_window_once() {
-        use lume_glasses::{DisplayProfile, StereoLayout};
-        use lume_render::LumeFrameDescriptor;
-        use std::cell::Cell;
-        use std::ptr;
-
-        #[derive(Default)]
-        struct State {
-            handle: Cell<LumeBoxHandle>,
-            reentry: Cell<i32>,
-            events: RefCell<Vec<&'static str>>,
-        }
-
-        unsafe extern "C" fn import(
-            _: *mut c_void,
-            _: *const LumeFrameDescriptor,
-            _: u32,
-            _: *mut u64,
-        ) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn submit(_: *mut c_void, _: *const LumeBoxDraw, _: *mut u64) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn release_resource(_: *mut c_void, _: u64) {}
-        unsafe extern "C" fn fence_status(_: *mut c_void, _: u64) -> i32 {
-            0
-        }
-
-        unsafe extern "C" fn idle(ctx: *mut c_void) {
-            let state = unsafe { &*ctx.cast::<State>() };
-            state.events.borrow_mut().push("idle");
-            state.reentry.set(lume_box_step(state.handle.get(), 0, 0));
-        }
-        unsafe extern "C" fn fail_detach(ctx: *mut c_void, window: *mut c_void) -> i32 {
-            let state = unsafe { &*ctx.cast::<State>() };
-            state
-                .events
-                .borrow_mut()
-                .push(if window.is_null() { "detach" } else { "attach" });
-            -1
-        }
-        unsafe extern "C" fn release_window(window: *mut c_void) {
-            let state = unsafe { &*window.cast::<State>() };
-            state.events.borrow_mut().push("release");
-        }
-
-        let state = State::default();
-        let context = ptr::from_ref(&state).cast_mut().cast();
-        let mut backend = CBackend::new(LumeBoxGpu {
-            context,
-            allocation_id: None,
-            import_image: Some(import),
-            destroy_image: Some(release_resource),
-            submit: Some(submit),
-            fence_status: Some(fence_status),
-            destroy_fence: Some(release_resource),
-            wait_idle: Some(idle),
-            set_window: Some(fail_detach),
-        })
-        .unwrap();
-        unsafe { backend.set_test_window(context, release_window) };
-        let profile = GlassesProfile {
-            display: DisplayProfile {
-                panel_width: 800,
-                panel_height: 480,
-                refresh_hz: 60.0,
-                horizontal_fov_deg: 28.0,
-                vertical_fov_deg: 40.0,
-                stereo_layout: StereoLayout::Mono,
-            },
-            eye_offsets_m: [[0.0; 3]; 2],
-            distortion: Default::default(),
-        };
-        let runtime = Runtime::new(profile, HeadTracker::new(500).unwrap(), backend).unwrap();
-        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-        state.handle.set(handle);
-        let previous = RUNTIMES.with(|cell| cell.borrow_mut().insert(handle, runtime));
-        assert!(previous.is_none());
-
-        let status = lume_box_destroy(handle);
-        let stale_status = lume_box_step(handle, 0, 0);
-        let repeated_status = lume_box_destroy(handle);
-        // Keep even a broken implementation's callback context alive through drop.
-        RUNTIMES.with(|cell| drop(cell.borrow_mut().remove(&handle)));
-        assert_eq!(status, LUME_BOX_RENDER_ERROR);
-        assert_eq!(stale_status, LUME_BOX_INVALID_HANDLE);
-        assert_eq!(repeated_status, LUME_BOX_INVALID_HANDLE);
-        assert_eq!(state.reentry.get(), LUME_BOX_BUSY);
-        assert_eq!(*state.events.borrow(), ["idle", "detach", "release"]);
-    }
-}
+mod tests;

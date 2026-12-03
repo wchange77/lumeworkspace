@@ -26,6 +26,8 @@ pub(crate) struct FrameSource {
     pool: *mut LumeFramePool,
     consume_latest: ConsumeLatest,
     release_frame: ReleaseFrame,
+    #[cfg(unix)]
+    pub(crate) saw_disconnect: bool,
 }
 
 impl FrameSource {
@@ -37,6 +39,8 @@ impl FrameSource {
             pool: table.pool,
             consume_latest: table.consume_latest?,
             release_frame: table.release_frame?,
+            #[cfg(unix)]
+            saw_disconnect: false,
         })
     }
 

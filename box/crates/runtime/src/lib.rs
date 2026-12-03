@@ -60,6 +60,14 @@ pub struct LumeBoxStats {
     pub reserved: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct LumeBoxPresentationStats {
+    pub frames_submitted: u64,
+    pub present_requests: u64,
+    pub frames_skipped: u64,
+}
+
 /// One render-thread owner of pose, scene, frame sources, and GPU leases.
 pub struct BoxRuntime<B: VulkanBackend, P: PoseProvider> {
     #[cfg(unix)]
@@ -69,6 +77,8 @@ pub struct BoxRuntime<B: VulkanBackend, P: PoseProvider> {
     sources: BTreeMap<u32, FrameSource>,
     token_counts: Rc<TokenCounts>,
     stats: LumeBoxStats,
+    present_requests: u64,
+    frames_skipped: u64,
     #[cfg(unix)]
     gaze: Option<Ray>,
 }
@@ -109,6 +119,8 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
             sources: BTreeMap::new(),
             token_counts: Rc::default(),
             stats: LumeBoxStats::default(),
+            present_requests: 0,
+            frames_skipped: 0,
             #[cfg(unix)]
             gaze: None,
         })
@@ -158,7 +170,9 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
 
     #[cfg(unix)]
     pub fn attach_hub(&mut self, hub: HubClient) {
-        self.disconnect_hub();
+        if self.hub.is_some() || !self.scene().tiles().is_empty() {
+            self.clear_scene();
+        }
         self.hub = Some(hub);
     }
 
@@ -217,7 +231,7 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
     }
 
     /// Services control traffic even when the vsync is early or the GPU is busy.
-    /// Returns true for a submitted presentation.
+    /// Returns true when the backend submitted a scene draw.
     pub fn tick(
         &mut self,
         now_ns: u64,
@@ -301,6 +315,11 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
                 let Some(tile) = hub.next_update()? else {
                     break;
                 };
+                if !tile.online {
+                    if let Some(source) = self.sources.get_mut(&tile.tile_id) {
+                        source.saw_disconnect = true;
+                    }
+                }
                 self.renderer
                     .upsert_tile(tile)
                     .map_err(|_| std::io::Error::other("scene tile capacity reached"))?;
@@ -313,19 +332,24 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
     #[cfg(unix)]
     fn disconnect_hub(&mut self) {
         if self.hub.take().is_some() {
-            self.renderer.quiesce();
-            let ids: Vec<_> = self
-                .scene()
-                .tiles()
-                .iter()
-                .map(|tile| tile.tile_id)
-                .collect();
-            for id in ids {
-                self.renderer.remove_tile(id);
-            }
-            self.stats.active_tiles = 0;
-            self.gaze = None;
+            self.clear_scene();
         }
+    }
+
+    #[cfg(unix)]
+    fn clear_scene(&mut self) {
+        self.renderer.quiesce();
+        let tiles: Vec<_> = self
+            .scene()
+            .tiles()
+            .iter()
+            .map(|tile| tile.tile_id)
+            .collect();
+        for id in tiles {
+            self.renderer.remove_tile(id);
+        }
+        self.stats.active_tiles = 0;
+        self.gaze = None;
     }
 
     /// Delivers pointer input after all earlier QoS commands are acknowledged.
@@ -362,6 +386,23 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
             release_errors: self.token_counts.failed.get(),
             ..self.stats
         }
+    }
+
+    pub fn presentation_stats(&self) -> LumeBoxPresentationStats {
+        LumeBoxPresentationStats {
+            frames_submitted: self.stats.frames_submitted,
+            present_requests: self.present_requests,
+            frames_skipped: self.frames_skipped,
+        }
+    }
+
+    fn record_present(&mut self, accepted: bool) {
+        let count = if accepted {
+            &mut self.present_requests
+        } else {
+            &mut self.frames_skipped
+        };
+        *count = count.saturating_add(1);
     }
 
     pub fn quiesce(&mut self) -> &mut B {

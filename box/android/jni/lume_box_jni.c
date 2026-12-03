@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <jni.h>
 #include <android/native_window_jni.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 
 #include "lume_box_android.h"
 #include "lume_box_vulkan.h"
+#include "lume_rtc_android.h"
 
 #define JNI_BOX(name) Java_org_lumeworkspace_box_LumeBox_##name
 
@@ -18,6 +20,8 @@ typedef struct RtcBinding {
     BoxHost* host;
     uint32_t tile;
     jlong handle;
+    LumeRtcTile* receiver;
+    bool retiring;
 } RtcBinding;
 
 struct BoxHost {
@@ -69,6 +73,9 @@ static LumePoolStatus release_frame(LumeFramePool* pool, LumeFrameToken token) {
     if (binding == NULL || token == LUME_FRAME_TOKEN_INVALID) {
         return LUME_POOL_ERR_INVALID_TOKEN;
     }
+    if (binding->receiver != NULL) {
+        return lume_rtc_tile_release_frame(binding->receiver, token) == 0 ? LUME_POOL_OK : LUME_POOL_ERR_INVALID_TOKEN;
+    }
     BoxHost* host = binding->host;
     JNIEnv* env = host->env;
     jint status = (*env)->CallStaticIntMethod(env, host->rtc, host->rtc_release, binding->handle, (jlong)token);
@@ -79,6 +86,11 @@ static LumePoolStatus consume_latest(LumeFramePool* pool, LumeFrameDescriptor* o
     RtcBinding* binding = (RtcBinding*)(void*)pool;
     if (binding == NULL || out == NULL || token == NULL) {
         return LUME_POOL_ERR_INVALID_ARG;
+    }
+    if (binding->receiver != NULL) {
+        int result = lume_rtc_tile_consume_latest_ahb(binding->receiver, out, token);
+        if (result == 1) return LUME_POOL_OK;
+        return result == 0 ? LUME_POOL_EMPTY : LUME_POOL_ERR_INVALID_ARG;
     }
     BoxHost* host = binding->host;
     JNIEnv* env = host->env;
@@ -122,6 +134,53 @@ static LumePoolStatus consume_latest(LumeFramePool* pool, LumeFrameDescriptor* o
     };
     *token = acquired;
     return LUME_POOL_OK;
+}
+
+/* Called only after the runtime has returned every GPU lease for this binding. */
+static int release_binding(RtcBinding* binding) {
+    if (binding->receiver != NULL) {
+        binding->retiring = true;
+        lume_rtc_tile_stop(binding->receiver);
+        int status = lume_rtc_tile_destroy(binding->receiver);
+        if (status == -EBUSY) return LUME_BOX_BUSY;
+        if (status != 0) return LUME_BOX_FRAME_SOURCE_ERROR;
+    }
+    *binding = (RtcBinding){0};
+    return LUME_BOX_OK;
+}
+
+static void retry_retired(BoxHost* host) {
+    for (unsigned i = 0; i < TILE_SLOTS; ++i) {
+        if (host->bindings[i].retiring) (void)release_binding(&host->bindings[i]);
+    }
+}
+
+static RtcBinding* binding_for(BoxHost* host, uint32_t id) {
+    RtcBinding* empty = NULL;
+    for (unsigned i = 0; i < TILE_SLOTS; ++i) {
+        RtcBinding* slot = &host->bindings[i];
+        if (slot->tile == id) return slot;
+        if (slot->tile == 0 && empty == NULL) empty = slot;
+    }
+    return empty;
+}
+
+static int unbind_receiver(BoxHost* host, RtcBinding* binding) {
+    int status = lume_box_set_frame_source(host->runtime, binding->tile, NULL);
+    if (status != LUME_BOX_OK && status != LUME_BOX_FRAME_SOURCE_ERROR) return status;
+    box_vulkan_forget_tile(host->gpu, binding->tile);
+    int closed = release_binding(binding);
+    return closed == LUME_BOX_OK ? status : closed;
+}
+
+static int bind_source(BoxHost* host, RtcBinding* binding) {
+    LumeBoxFrameSource source = {(LumeFramePool*)(void*)binding, consume_latest, release_frame};
+    int status = lume_box_set_frame_source(host->runtime, binding->tile, &source);
+    if (status != LUME_BOX_OK && status != LUME_BOX_PANIC) {
+        int closed = release_binding(binding);
+        if (closed != LUME_BOX_OK) return closed;
+    }
+    return status;
 }
 
 static void free_host(BoxHost* host) {
@@ -201,11 +260,53 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeDestroy)(JNIEnv* env, jclass cls, jlong han
     BoxHost* host = get_host(handle);
     if (host == NULL) return LUME_BOX_INVALID_HANDLE;
     host->env = env;
+    int release_status = LUME_BOX_OK;
+    for (unsigned i = 0; i < TILE_SLOTS; ++i) {
+        RtcBinding* binding = &host->bindings[i];
+        if (binding->receiver != NULL) {
+            int status = unbind_receiver(host, binding);
+            if (binding->receiver != NULL) return LUME_BOX_BUSY;
+            if (status != LUME_BOX_OK) release_status = status;
+        }
+    }
     int status = lume_box_destroy(host->runtime);
     if (status != LUME_BOX_BUSY) {
         hosts[((uint64_t)handle & 255) - 1] = NULL;
         free_host(host);
     }
+    return status == LUME_BOX_OK ? release_status : status;
+}
+
+JNIEXPORT jint JNICALL JNI_BOX(nativeScenePublicKey)(JNIEnv* env, jclass cls, jbyteArray seed, jbyteArray out) {
+    (void)cls;
+    if (seed == NULL || out == NULL || (*env)->GetArrayLength(env, seed) != 32 ||
+        (*env)->GetArrayLength(env, out) != 32) return LUME_BOX_INVALID_ARGUMENT;
+    jbyte* bytes = (*env)->GetByteArrayElements(env, seed, NULL);
+    if (bytes == NULL) return LUME_BOX_BUSY;
+    uint8_t public_key[32];
+    int status = lume_box_scene_public_key((LumeBoxBytes){(const uint8_t*)bytes, 32}, public_key);
+    (*env)->ReleaseByteArrayElements(env, seed, bytes, JNI_ABORT);
+    if (status == LUME_BOX_OK) (*env)->SetByteArrayRegion(env, out, 0, 32, (const jbyte*)public_key);
+    return status;
+}
+
+JNIEXPORT jint JNICALL JNI_BOX(nativeAttachHub)(JNIEnv* env, jclass cls, jlong handle, jbyteArray path, jbyteArray seed) {
+    (void)cls;
+    BoxHost* host = get_host(handle);
+    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
+    host->env = env;
+    if (path == NULL && seed == NULL) return lume_box_attach_hub(host->runtime, (LumeBoxBytes){0}, (LumeBoxBytes){0});
+    if (path == NULL || seed == NULL || (*env)->GetArrayLength(env, seed) != 32) return LUME_BOX_INVALID_ARGUMENT;
+    jsize len = (*env)->GetArrayLength(env, path);
+    uint8_t socket_path[PROFILE_LIMIT];
+    if (len <= 0 || (size_t)len > sizeof socket_path) return LUME_BOX_INVALID_ARGUMENT;
+    (*env)->GetByteArrayRegion(env, path, 0, len, (jbyte*)socket_path);
+    if (clear_exception(env)) return LUME_BOX_INVALID_ARGUMENT;
+    jbyte* bytes = (*env)->GetByteArrayElements(env, seed, NULL);
+    if (bytes == NULL) return LUME_BOX_BUSY;
+    int status = lume_box_attach_hub(host->runtime, (LumeBoxBytes){socket_path, (size_t)len},
+                                    (LumeBoxBytes){(const uint8_t*)bytes, 32});
+    (*env)->ReleaseByteArrayElements(env, seed, bytes, JNI_ABORT);
     return status;
 }
 
@@ -274,7 +375,9 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeTile)(JNIEnv* env, jclass cls, jlong handle
     int status = lume_box_remove_local_tile(host->runtime, id);
     if (status == LUME_BOX_OK || status == LUME_BOX_FRAME_SOURCE_ERROR) {
         for (unsigned i = 0; i < TILE_SLOTS; ++i) {
-            if (host->bindings[i].tile == id) host->bindings[i] = (RtcBinding){0};
+            if (host->bindings[i].tile == id && release_binding(&host->bindings[i]) != LUME_BOX_OK) {
+                return LUME_BOX_BUSY;
+            }
         }
         box_vulkan_forget_tile(host->gpu, id);
     }
@@ -286,16 +389,8 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeBindRtcTile)(JNIEnv* env, jclass cls, jlong
     BoxHost* host = get_host(handle);
     if (host == NULL) return LUME_BOX_INVALID_HANDLE;
     host->env = env;
-    if (tile <= 0) return LUME_BOX_INVALID_ARGUMENT;
-    RtcBinding* binding = NULL;
-    for (unsigned i = 0; i < TILE_SLOTS; ++i) {
-        RtcBinding* slot = &host->bindings[i];
-        if (slot->tile == (uint32_t)tile) {
-            binding = slot;
-            break;
-        }
-        if (slot->tile == 0 && binding == NULL) binding = slot;
-    }
+    if (tile == 0) return LUME_BOX_INVALID_ARGUMENT;
+    RtcBinding* binding = binding_for(host, (uint32_t)tile);
     if (rtc != 0) {
         jint count = (*env)->CallStaticIntMethod(env, host->rtc, host->rtc_stats, rtc, host->frame);
         if (clear_exception(env) || count != FRAME_FIELDS) return LUME_BOX_INVALID_ARGUMENT;
@@ -304,18 +399,37 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeBindRtcTile)(JNIEnv* env, jclass cls, jlong
         return LUME_BOX_OK;
     }
     if (binding->tile != 0) {
-        int status = lume_box_set_frame_source(host->runtime, (uint32_t)tile, NULL);
-        if (status == LUME_BOX_OK || status == LUME_BOX_FRAME_SOURCE_ERROR) {
-            *binding = (RtcBinding){0};
-            box_vulkan_forget_tile(host->gpu, (uint32_t)tile);
-        }
+        int status = unbind_receiver(host, binding);
+        if (rtc == 0 && status == LUME_BOX_BUSY && binding->retiring) return LUME_BOX_OK;
         if (status != LUME_BOX_OK || rtc == 0) return status;
     }
-    *binding = (RtcBinding){host, (uint32_t)tile, rtc};
-    LumeBoxFrameSource source = {(LumeFramePool*)(void*)binding, consume_latest, release_frame};
-    int status = lume_box_set_frame_source(host->runtime, (uint32_t)tile, &source);
-    if (status != LUME_BOX_OK && status != LUME_BOX_PANIC) *binding = (RtcBinding){0};
-    return status;
+    *binding = (RtcBinding){.host = host, .tile = (uint32_t)tile, .handle = rtc};
+    return bind_source(host, binding);
+}
+
+JNIEXPORT jint JNICALL JNI_BOX(nativeOpenReceiver)(JNIEnv* env, jclass cls, jlong handle, jint tile,
+                                                  jint width, jint height) {
+    (void)cls;
+    BoxHost* host = get_host(handle);
+    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
+    host->env = env;
+    if (tile == 0 || width < 1 || width > 8192 || height < 1 || height > 8192) return LUME_BOX_INVALID_ARGUMENT;
+    retry_retired(host);
+    RtcBinding* binding = binding_for(host, (uint32_t)tile);
+    if (binding == NULL || binding->retiring) return 0;
+    if (binding->tile != 0) return LUME_BOX_BUSY;
+    LumeRtcTileConfig cfg = {.tile_id = (uint32_t)tile, .codec = LUME_CODEC_H264,
+        .width = (uint32_t)width, .height = (uint32_t)height,
+        .max_width = (uint32_t)width, .max_height = (uint32_t)height, .initial = LUME_TILE_FOCUS,
+        .rx_transport = LUME_AU_TRANSPORT_TCP, .rx_bind_addr = "127.0.0.1", .rx_port = 0};
+    LumeRtcTile* receiver = NULL;
+    if (lume_rtc_tile_create(&cfg, &receiver) != 0) return 0;
+    *binding = (RtcBinding){.host = host, .tile = (uint32_t)tile, .receiver = receiver};
+    LumeRtcTileStats stats = {0};
+    if (lume_rtc_tile_start(receiver) == 0) lume_rtc_tile_get_stats(receiver, &stats);
+    if (stats.rx_port == 0 || stats.rx_port > UINT16_MAX) return release_binding(binding);
+    int status = bind_source(host, binding);
+    return status == LUME_BOX_OK ? (jint)stats.rx_port : status;
 }
 
 JNIEXPORT jboolean JNICALL JNI_BOX(nativeSupportsVideo)(JNIEnv* env, jclass cls, jlong handle) {
@@ -330,19 +444,62 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeFrame)(JNIEnv* env, jclass cls, jlong handl
     BoxHost* host = get_host(handle);
     if (host == NULL) return LUME_BOX_INVALID_HANDLE;
     host->env = env;
-    if (now <= 0 || vsync <= now) return LUME_BOX_INVALID_ARGUMENT;
-    if (host->window == NULL) return LUME_BOX_SKIPPED;
+    if (now <= 0 || vsync <= 0) return LUME_BOX_INVALID_ARGUMENT;
+    retry_retired(host);
+    if (host->window == NULL || vsync <= now) return lume_box_skip_present(host->runtime);
     if (box_vulkan_window_changed(host->gpu)) {
         int status = lume_box_detach_window(host->runtime);
-        if (status != LUME_BOX_OK) return status;
+        if (status != LUME_BOX_OK) {
+            lume_box_skip_present(host->runtime);
+            return status;
+        }
         status = lume_box_attach_window(host->runtime, host->window);
         if (status != LUME_BOX_OK) {
             ANativeWindow_release(host->window);
             host->window = NULL;
+            lume_box_skip_present(host->runtime);
             return status;
         }
     }
     int status = lume_box_step(host->runtime, (uint64_t)now, (uint64_t)vsync);
-    if (status < 0) return status;
-    return lume_box_present_warp(host->runtime, (uint64_t)vsync, box_vulkan_present, host->gpu);
+    if (status < 0) {
+        lume_box_skip_present(host->runtime);
+        return status;
+    }
+    return lume_box_try_present_warp(host->runtime, (uint64_t)vsync, box_vulkan_present, host->gpu);
+}
+
+JNIEXPORT jint JNICALL JNI_BOX(nativeSetStageTiming)(JNIEnv* env, jclass cls, jlong handle, jboolean enabled) {
+    (void)env;
+    (void)cls;
+    BoxHost* host = get_host(handle);
+    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
+    box_vulkan_set_timing(host->gpu, enabled == JNI_TRUE);
+    return LUME_BOX_OK;
+}
+
+JNIEXPORT jlong JNICALL JNI_BOX(nativeTakeOfflineTile)(JNIEnv* env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    BoxHost* host = get_host(handle);
+    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
+    uint32_t id = 0;
+    int status = lume_box_take_offline_tile(host->runtime, &id);
+    return status < 0 ? (jlong)status : (jlong)id;
+}
+
+JNIEXPORT jint JNICALL JNI_BOX(nativePresentationStats)(JNIEnv* env, jclass cls, jlong handle, jlongArray out) {
+    (void)cls;
+    BoxHost* host = get_host(handle);
+    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
+    if (out == NULL || (*env)->GetArrayLength(env, out) < 8) return LUME_BOX_INVALID_ARGUMENT;
+    LumeBoxPresentationStats counters;
+    int status = lume_box_get_presentation_stats(host->runtime, &counters);
+    if (status != LUME_BOX_OK) return status;
+    BoxStageTiming sample = box_vulkan_timing(host->gpu);
+    const jlong values[] = {(jlong)counters.frames_submitted, (jlong)counters.present_requests,
+        (jlong)counters.frames_skipped, (jlong)sample.decode_ready_ns, (jlong)sample.scene_submit_ns,
+        (jlong)sample.present_request_ns, (jlong)sample.tile_id, (jlong)sample.frame_seq};
+    (*env)->SetLongArrayRegion(env, out, 0, sizeof values / sizeof values[0], values);
+    return clear_exception(env) ? LUME_BOX_INVALID_ARGUMENT : LUME_BOX_OK;
 }

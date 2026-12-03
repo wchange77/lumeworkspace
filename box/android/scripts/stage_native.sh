@@ -135,10 +135,13 @@ PY
 if [[ ! $box_so -ef "$work/liblume_box.so" ]]; then
     install -m 0644 -- "$box_so" "$work/liblume_box.so"
 fi
+if [[ ! $rtc_so -ef "$out/liblume_rtc.so" ]]; then
+    install -m 0644 -- "$rtc_so" "$out/liblume_rtc.so"
+fi
 "$cc" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wpedantic -fvisibility=hidden \
     -ffile-prefix-map="$repo"=. -I"$work" -I"$repo/box/include" -I"$repo/rtc/include" \
     "$android/jni/lume_box_jni.c" "$android/jni/vulkan_window.c" "$android/jni/vulkan_scene.c" \
-    -L"$work" -llume_box -landroid -lvulkan -Wl,--no-undefined -Wl,-soname,liblume_box_jni.so \
+    -L"$work" -llume_box -L"$out" -llume_rtc -landroid -lvulkan -Wl,--no-undefined -Wl,-soname,liblume_box_jni.so \
     -Wl,--version-script="$android/jni/liblume_box_jni.map" -o "$work/liblume_box_jni.so"
 java="$android/java/org/lumeworkspace/box/LumeBox.java"
 sed -nE 's/.*private static native [a-z]+ (native[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_LumeBox_\1/p' "$java" |
@@ -147,9 +150,6 @@ exports "$work/liblume_box_jni.so" > "$work/jni.exports"
 diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ from LumeBox.java"
 
 install -m 0644 -- "$work/liblume_box.so" "$work/liblume_box_jni.so" "$out/"
-if [[ ! $rtc_so -ef "$out/liblume_rtc.so" ]]; then
-    install -m 0644 -- "$rtc_so" "$out/liblume_rtc.so"
-fi
 if [[ ! $hub_bin -ef "$out/liblumehub.so" ]]; then
     install -m 0755 -- "$hub_bin" "$out/liblumehub.so"
 fi

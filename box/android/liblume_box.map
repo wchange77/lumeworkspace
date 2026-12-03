@@ -3,6 +3,9 @@
     global:
         lume_box_create;
         lume_box_create_json;
+        lume_box_scene_public_key;
+        lume_box_attach_hub;
+        lume_box_take_offline_tile;
         lume_box_destroy;
         lume_box_push_imu;
         lume_box_set_frame_source;
@@ -15,6 +18,9 @@
         lume_box_detach_window;
         lume_box_step;
         lume_box_present_warp;
+        lume_box_try_present_warp;
+        lume_box_skip_present;
+        lume_box_get_presentation_stats;
         lume_box_gaze_button;
         lume_box_get_stats;
     local: *;

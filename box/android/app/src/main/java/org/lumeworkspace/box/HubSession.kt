@@ -12,14 +12,14 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
+import java.security.SecureRandom
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
-
-internal data class HubTile(val id: Int, val width: Int, val height: Int, val online: Boolean)
 
 internal data class Pairing(val code: String, val uri: Uri?, val expires: Instant)
 
@@ -35,6 +35,27 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private val executable = File(context.applicationInfo.nativeLibraryDir, "liblumehub.so")
     private val state = context.getDir("hub", Context.MODE_PRIVATE)
     private val socket = File(state, "bus.sock")
+    private val preferences = context.getSharedPreferences("scene", Context.MODE_PRIVATE)
+    private val sceneSeed by lazy {
+        synchronized(SCENE_KEY_LOCK) {
+            val saved = preferences.getString("ed25519", null)
+            if (saved == null) {
+                val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                val encoded = Base64.getEncoder().encodeToString(seed)
+                if (!preferences.edit().putString("ed25519", encoded).commit()) {
+                    throw IOException("Scene identity could not be saved")
+                }
+                seed
+            } else {
+                Base64.getDecoder().decode(saved).also {
+                    if (it.size != 32) throw IOException("Invalid scene identity")
+                }
+            }
+        }
+    }
+    @Volatile private var sceneEnrolled = false
+    @Volatile private var bindingUnsupported = false
+    private var unconfirmedMediaOwner: Process? = null // Only used on the render thread.
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val executor = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var daemon: Process? = null
@@ -83,6 +104,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
 
     private fun launch(): Boolean {
         try {
+            sceneEnrolled = false
+            bindingUnsupported = false
             Os.chmod(state.path, 448) // 0700, required by the Hub's owner socket.
             daemon = ProcessBuilder(
                 executable.path, "--socket", socket.path,
@@ -169,14 +192,17 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
                 (0 until entries.length().coerceAtMost(64)).mapNotNull { index ->
                     val tile = entries.getJSONObject(index)
                     val id = tile.getLong("tile_id")
-                    if (id !in 1L..Int.MAX_VALUE.toLong()) null
-                    else HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), tile.getBoolean("online"))
+                    if (id !in 1L..0xffff_ffffL) null
+                    else HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), tile.getBoolean("online"),
+                        tile.optString("kind") in SOURCE_KINDS)
                 }
             }
             ready = true
             statusChanged(HubStatus("Hub running", tiles, pairing, true))
+            if (!sceneEnrolled) enrollScene()
         } catch (_: Exception) {
             ready = false
+            tiles = emptyList()
             statusChanged(HubStatus("Waiting for Hub", tiles, pairing))
         }
     }
@@ -200,11 +226,62 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }.distinct().take(MAX_PAIRING_URI_ADDRESSES).toList()
     }
 
-    private fun request(action: String): JSONObject = LocalSocket().use { client ->
+    private class OwnerRejection(val reason: String) : IOException("Hub rejected the owner request")
+
+    private fun enrollScene() {
+        try {
+            val publicKey = Base64.getEncoder().encodeToString(LumeBox.scenePublicKey(sceneSeed))
+            request("trust-local", JSONObject().put("device_id", "scene").put("label", "Box Scene")
+                .put("public_key", publicKey))
+            sceneEnrolled = true
+        } catch (rejected: OwnerRejection) {
+            // A persisted enrollment still has to prove possession on both bus sockets.
+            sceneEnrolled = rejected.reason == "pairing: device already exists"
+        } catch (_: Exception) {
+            sceneEnrolled = false
+        }
+    }
+
+    fun attachScene(runtime: LumeBox): Boolean = sceneEnrolled && runtime.attachHub(socket.path, sceneSeed)
+
+    fun bindMedia(id: Int, port: Int): Boolean {
+        require(id != 0 && port in 0..65535)
+        val owner = daemon
+        if (port != 0 && bindingUnsupported) return false
+        val confirmed = try {
+            request("bind-media", JSONObject().put("tile_id", id.toUInt().toLong()).put("port", port), 250)
+            true
+        } catch (rejected: OwnerRejection) {
+            if (rejected.reason == "unknown owner action" || rejected.reason == "invalid owner request") {
+                bindingUnsupported = true
+            }
+            port == 0 && bindingUnsupported
+        } catch (_: Exception) {
+            port == 0 && (bindingUnsupported || owner?.isAlive != true)
+        }
+        if (port == 0 && !confirmed) unconfirmedMediaOwner = owner
+        return confirmed
+    }
+
+    /** A live Hub can still forward to a recycled port after an unanswered unbind. */
+    fun stopMediaOwner() {
+        val owner = unconfirmedMediaOwner ?: return
+        unconfirmedMediaOwner = null
+        if (owner.isAlive) {
+            owner.destroyForcibly()
+            try {
+                owner.waitFor(1, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    private fun request(action: String, fields: JSONObject = JSONObject(), timeoutMs: Int = 1000): JSONObject = LocalSocket().use { client ->
         // Android LocalSocket creates its native fd during connect(); setting soTimeout earlier throws IOException.
         client.connect(LocalSocketAddress(File(state, "bus.sock.admin").path, LocalSocketAddress.Namespace.FILESYSTEM))
-        client.soTimeout = 1000
-        client.outputStream.write((JSONObject().put("action", action).toString() + "\n").toByteArray(Charsets.UTF_8))
+        client.soTimeout = timeoutMs
+        client.outputStream.write((fields.put("action", action).toString() + "\n").toByteArray(Charsets.UTF_8))
         val line = ByteArrayOutputStream()
         val input = client.inputStream.buffered()
         while (line.size() < 65_536) {
@@ -215,7 +292,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             if (ch == '\n'.code) {
                 val response = JSONObject(line.toString(Charsets.UTF_8.name()))
                 if (!response.getBoolean("ok")) {
-                    throw IOException("Hub rejected the owner request")
+                    throw OwnerRejection(response.optString("error"))
                 }
                 return@use response
             }
@@ -251,5 +328,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             daemon?.destroyForcibly()
             Thread.currentThread().interrupt()
         }
+    }
+
+    private companion object {
+        val SCENE_KEY_LOCK = Any()
+        val SOURCE_KINDS = setOf("desktop", "android", "ios", "miracast")
     }
 }

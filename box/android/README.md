@@ -1,6 +1,6 @@
 # LumeBox for Android
 
-LumeBox 0.3.0 runs on ARM64 Android 9 or later. The workspace uses Vulkan 1.1 and the existing Box stereo and warp shaders. Hardware video also needs MediaCodec and Vulkan Android hardware-buffer import. The Hub controls and license screen are available on devices without Vulkan.
+LumeBox runs on ARM64 Android 9 or later. The workspace uses Vulkan 1.1 and the Box stereo and warp shaders. Hardware video also needs MediaCodec and Vulkan Android hardware-buffer import. The Hub controls and license screen are available on devices without Vulkan.
 
 ## Build the APK on Ubuntu 24.04
 
@@ -24,14 +24,19 @@ Omit `--apk` to stage just the four native files under `app/build/generated/lume
 1. Open LumeBox for a calibration-free stereo preview. Use **Open profile** to choose a UTF-8 `GlassesProfile` JSON file up to 4 KiB. The profile controls panel geometry, eye offsets and any supplied distortion. Use **Reset profile** to return to the preview. See the [profile schema](../README.md#runtime-display-profiles).
 2. Use **Layout** to switch between Theater Arc and Dual Row. **Recenter** brings the tiles back to your current direction. The app uses an Android dynamic gyro when the system exposes one and otherwise uses the built-in gyro or rotation vector. A device without motion sensors shows a fixed view. Host sensor integrations can feed generic timestamped samples through `LumeBox.pushImu`.
 3. Open pairing when ready to enroll a source. The panel shows the temporary pairing code and a `lume://pair` URI with the Hub's address and public key pin when a LAN address is available. It also shows the Hub's connected tiles. The app starts the Hub in the foreground and stops it on leaving the activity.
-4. For video bring-up, enable **Local video via ADB** to open an H.264 LAU1 loopback receiver for each connected Hub tile in the workspace, up to six. The panel shows each receiver's TCP port. Forward that port over USB and send a stream with the matching tile ID. The tile list comes from the Hub's owner socket. Video uses the [RTC bring-up transport](../../rtc/android/README.md#bring-up-with-a-real-stream) and its Contract 1 frame leases.
+4. A paired source coming online opens its H.264 receiver on loopback. A Hub supporting `bind-media` forwards the paired stream to that port. The Box enrolls its app-private Ed25519 scene key through the owner socket. Head movement then sends focus, peripheral and hidden QoS over the authenticated scene connection. When the last source leaves, the stereo preview returns.
+5. **Local video via ADB** shows the receiver ports and display counters. Use a displayed port to test over USB, including with an older Hub that lacks media forwarding.
 
 ```sh
 adb forward "tcp:$PORT" "tcp:$PORT"
 build/lume-au-send --file "$STREAM" --port "$PORT" --tile "$TILE_ID" --tcp
 ```
 
-APK pairing enrolls sources in the Hub control plane. The loopback LAU1 receiver handles video bring-up independently of that connection.
+## Presentation measurements
+
+`LumeBox.getPresentationStats` counts scene submissions, present requests accepted by Vulkan, and display ticks ending without an accepted request. A tick can present an earlier completed scene. A skipped acquisition, an out-of-date swapchain, or a failed final pass counts as one skipped tick.
+
+Enable `setStageTiming(true)` or the diagnostic switch to sample the latest accepted present. Read the stats after each frame to collect samples. Decode readiness comes from the freshest new local decoder frame in that scene, identified by tile and sequence. Scene submit and present request are sampled immediately before their Vulkan queue calls. All three timestamps are nanoseconds on Android `CLOCK_MONOTONIC` (the `System.nanoTime()` clock). A missing stage reads zero. Measuring when the display emits light requires an external sensor.
 
 ## Check without a device
 

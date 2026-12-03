@@ -3,12 +3,28 @@ package org.lumeworkspace.box
 
 import java.util.Locale
 
+internal enum class AirPlayPhase {
+    UNAVAILABLE,
+    OFF,
+    STARTING,
+    PAUSED,
+    READY,
+    PIN_PROMPT,
+    CONNECTING,
+    CONNECTED,
+    STREAMING,
+    START_FAILED,
+    STOPPED,
+}
+
 internal data class AirPlayStatus(
     val available: Boolean = false,
     val enabled: Boolean = false,
     val pinRequired: Boolean = false,
     val running: Boolean = false,
     val connected: Boolean = false,
+    val phase: AirPlayPhase = AirPlayPhase.UNAVAILABLE,
+    val displayName: String = "LumeBox",
     val pinCode: String? = null,
     val clientName: String? = null,
     val width: Int = 0,

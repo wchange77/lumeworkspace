@@ -21,11 +21,12 @@ Omit `--apk` to stage just the four native files under `app/build/generated/lume
 
 ## Run the workspace
 
-1. Open LumeBox for a calibration-free stereo preview. Use **Open profile** to choose a UTF-8 `GlassesProfile` JSON file up to 4 KiB. The profile controls panel geometry, eye offsets and any supplied distortion. Use **Reset profile** to return to the preview. See the [profile schema](../README.md#runtime-display-profiles).
+1. Open LumeBox for a calibration-free stereo preview. The panel follows the system language (English or Simplified Chinese). Under **Advanced options**, use **Open profile** to choose a UTF-8 `GlassesProfile` JSON file up to 4 KiB. The profile controls panel geometry, eye offsets and any supplied distortion. Use **Reset profile** to return to the preview. See the [profile schema](../README.md#runtime-display-profiles).
 2. Use **Layout** to switch between Theater Arc and Dual Row. **Recenter** brings the tiles back to your current direction. The app uses an Android dynamic gyro when the system exposes one and otherwise uses the built-in gyro or rotation vector. A device without motion sensors shows a fixed view. Host sensor integrations can feed generic timestamped samples through `LumeBox.pushImu`.
-3. Open pairing when ready to enroll a source. The panel shows the temporary pairing code and a `lume://pair` URI with the Hub's address and public key pin when a LAN address is available. It also shows the Hub's connected tiles. The app starts the Hub in the foreground and stops it on leaving the activity.
-4. A paired source coming online opens its H.264 receiver on loopback. A Hub supporting `bind-media` forwards the paired stream to that port. The Box enrolls its app-private Ed25519 scene key through the owner socket. Head movement then sends focus, peripheral and hidden QoS over the authenticated scene connection. When the last source leaves, the stereo preview returns.
-5. **Local video via ADB** shows the receiver ports and display counters. Use a displayed port to test over USB, including with an older Hub that lacks media forwarding.
+3. Pairing sits at the top of the panel. **Show pairing code** opens a Hub pairing window and shows the 6-digit code, a countdown bar and a QR code of the `lume://pair` link, which carries the Hub's address and public key pin. The QR code needs a LAN address; it keeps the first three addresses so it stays coarse enough to scan, and the full link is under **Advanced options**. In 3D SBS the overlay copies the panel into both eyes, so each eye shows the same square code. **Screens** lists each paired source with its Hub state: connecting, in focus, in view, paused (out of view) or offline. The app starts the Hub in the foreground and stops it on leaving the activity.
+4. While a source is streaming and nobody touches a control for 8 seconds, the panel folds into a translucent capsule at the top right that shows the screen count. **Hide** in the panel header and the capsule fold and unfold it by hand. The panel never folds while a pairing code is on show.
+5. A paired source coming online opens its H.264 receiver on loopback. A Hub supporting `bind-media` forwards the paired stream to that port. The Box enrolls its app-private Ed25519 scene key through the owner socket. Head movement then sends focus, peripheral and hidden QoS over the authenticated scene connection. When the last source leaves, the stereo preview returns.
+6. **Local video via ADB**, under **Advanced options**, shows the receiver ports and display counters. Use a displayed port to test over USB, including with an older Hub that lacks media forwarding.
 
 ```sh
 adb forward "tcp:$PORT" "tcp:$PORT"
@@ -50,4 +51,4 @@ bash ./tools/audit-public.sh
 
 The C11 host test uses JDK 17 JNI headers, a fake window and the Rust host library. It checks generational handles, wrong-thread and stale access, and the Contract 1 `1/0/error` translation and frame return.
 
-Run `gradle -p box/android :app:testDebugUnitTest` to check the IMU axis mapping on the JVM.
+Run `gradle -p box/android :app:testDebugUnitTest` to check the IMU axis mapping, the QR encoder (each test code is read back through Reed-Solomon syndromes) and the panel state rules on the JVM.

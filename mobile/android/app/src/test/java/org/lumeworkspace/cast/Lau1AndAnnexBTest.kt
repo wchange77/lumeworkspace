@@ -9,10 +9,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lumeworkspace.cast.capture.AnnexBAccessUnitNormalizer
+import org.lumeworkspace.cast.capture.FrameEmitDecision
 import org.lumeworkspace.cast.capture.Lau1Framer
 import org.lumeworkspace.cast.capture.Lau1KeyRequest
 import org.lumeworkspace.cast.capture.Lau1TransportSender
 import org.lumeworkspace.cast.capture.VideoCodec
+import org.lumeworkspace.cast.capture.VideoOutputGate
 import org.lumeworkspace.cast.net.MediaTransportKind
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -49,12 +51,11 @@ class Lau1AndAnnexBTest {
         assertEquals(42L, bb.long)
         assertEquals(123_456_789L, bb.long)
         assertEquals(3000, bb.int)
-        assertEquals(0, bb.short.toInt() and 0xFFFF) // frag_index
-        assertEquals(1, bb.short.toInt() and 0xFFFF) // frag_count
-        assertEquals(0, bb.short.toInt() and 0xFFFF) // frag_size == 0 when frag_count == 1
-        assertEquals(0, bb.short.toInt() and 0xFFFF) // reserved
+        assertEquals(0, bb.short.toInt() and 0xFFFF)
+        assertEquals(1, bb.short.toInt() and 0xFFFF)
+        assertEquals(0, bb.short.toInt() and 0xFFFF)
+        assertEquals(0, bb.short.toInt() and 0xFFFF)
 
-        // UDP fragmentation: 3000 bytes @ 1200 -> 3 datagrams (1200, 1200, 600).
         val dgrams = Lau1Framer.buildUdpDatagrams(
             tileId = 5L,
             streamId = 99L,
@@ -78,7 +79,6 @@ class Lau1AndAnnexBTest {
             assertEquals(1200, h.getShort(40).toInt() and 0xFFFF)
         }
 
-        // Reassemble payload and verify exact equality.
         val reassembled = ByteArray(au.size)
         System.arraycopy(dgrams[0], 44, reassembled, 0, 1200)
         System.arraycopy(dgrams[1], 44, reassembled, 1200, 1200)
@@ -93,12 +93,10 @@ class Lau1AndAnnexBTest {
         assertEquals(Lau1Framer.KEY_REQUEST_BYTES, pkt.size)
         assertEquals(expected, Lau1Framer.parseKeyRequest(pkt))
 
-        // Corrupt reserved field -> rejected.
         val bad = pkt.copyOf()
         bad[43] = 1
         assertNull(Lau1Framer.parseKeyRequest(bad))
 
-        // Real TCP loopback test: send AU and receive KEY_REQUEST back on same socket.
         val gotReq = AtomicReference<Lau1KeyRequest?>(null)
         val latch = CountDownLatch(1)
         val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
@@ -155,7 +153,7 @@ class Lau1AndAnnexBTest {
     }
 
     @Test
-    fun annexBNormalizerPrependsCachedParameterSetsToKeyframes() {
+    fun annexBNormalizerPrependsCachedParameterSetsIncludingH265Vps() {
         val h264Norm = AnnexBAccessUnitNormalizer(VideoCodec.H264)
         val spsPps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x68, 0xCE.toByte())
         val idrOnly = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte())
@@ -176,18 +174,50 @@ class Lau1AndAnnexBTest {
         assertFalse(normP!!.isKeyFrame)
         assertArrayEquals(pFrame, normP.bytes)
 
-        // H.265 IDR_W_RADL (NAL type 19 -> header byte (19 << 1) = 0x26).
+        // H.265 requires VPS (32) + SPS (33) + PPS (34): an IDR with only SPS+PPS must still prepend cached VPS+SPS+PPS.
         val h265Norm = AnnexBAccessUnitNormalizer(VideoCodec.H265)
         val hevcCfg = byteArrayOf(
             0, 0, 0, 1, 0x40, 0x01, // VPS (32)
             0, 0, 0, 1, 0x42, 0x01, // SPS (33)
             0, 0, 0, 1, 0x44, 0x01, // PPS (34)
         )
-        val hevcIdr = byteArrayOf(0, 0, 0, 1, 0x26, 0x01, 0xAA.toByte())
+        val hevcIdrNoVps = byteArrayOf(
+            0, 0, 0, 1, 0x42, 0x01, // SPS (33)
+            0, 0, 0, 1, 0x44, 0x01, // PPS (34)
+            0, 0, 0, 1, 0x26, 0x01, 0xAA.toByte(), // IDR_W_RADL (19)
+        )
+        assertFalse(AnnexBAccessUnitNormalizer.containsParameterSets(hevcIdrNoVps, VideoCodec.H265))
         assertNull(h265Norm.process(hevcCfg, isCodecConfig = true, isSyncFlag = false))
-        val normHevcIdr = h265Norm.process(hevcIdr, isCodecConfig = false, isSyncFlag = false)
+        val normHevcIdr = h265Norm.process(hevcIdrNoVps, isCodecConfig = false, isSyncFlag = false)
         assertNotNull(normHevcIdr)
         assertTrue(normHevcIdr!!.isKeyFrame)
-        assertEquals(hevcCfg.size + hevcIdr.size, normHevcIdr.bytes.size)
+        assertTrue(AnnexBAccessUnitNormalizer.containsParameterSets(normHevcIdr.bytes, VideoCodec.H265))
+        assertEquals(hevcCfg.size + hevcIdrNoVps.size, normHevcIdr.bytes.size)
+    }
+
+    @Test
+    fun videoOutputGateDropsHiddenStalePreIdrAndExcessFpsFrames() {
+        val gate = VideoOutputGate()
+        assertTrue(gate.isPaused())
+        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = true, nowNs = 1_000_000L))
+
+        // Resuming gates output until the first IDR arrives so stale P-frames are never emitted.
+        gate.resume(targetFps = 15, requestImmediateIdr = true)
+        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false, nowNs = 10_000_000L))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true, nowNs = 20_000_000L))
+
+        // At 15 fps (~66.7ms nominal, 60ms paced threshold), a P-frame 16ms later is paced out.
+        assertEquals(FrameEmitDecision.DROP_FPS_PACING, gate.evaluate(isKeyFrame = false, nowNs = 36_000_000L))
+        // Keyframes are never dropped by FPS pacing.
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true, nowNs = 40_000_000L))
+        // After >= 60ms, next P-frame emits cleanly.
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = false, nowNs = 110_000_000L))
+
+        // Returning to hidden immediately pauses and re-arms IDR gating.
+        gate.pause()
+        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = true, nowNs = 200_000_000L))
+        gate.resume(targetFps = 60, requestImmediateIdr = false)
+        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false, nowNs = 220_000_000L))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true, nowNs = 230_000_000L))
     }
 }

@@ -3,6 +3,7 @@ package org.lumeworkspace.cast
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lumeworkspace.cast.input.LumeAccessibilityService
@@ -30,12 +31,20 @@ class TouchAndGesturePlannerTest {
     }
 
     @Test
-    fun dragLifecycleCancelScrollBoundsAndSystemActions() {
+    fun dragLifecycleRollbackCancelScrollBoundsAndSystemActions() {
         val planner = TouchGesturePlanner(1080, 2400, MobileRotation.DEG_0)
         assertFalse(planner.isStrokeActive())
 
         // Orphan MOVE before DOWN is a no-op.
         assertEquals(PlannedInputAction.NoOp, planner.plan(MobileTouchEvent(TouchAction.MOVE, 100.0, 200.0)))
+
+        // Simulate failed dispatchGesture on StartStroke -> rollback clears strokeActive.
+        val failedDown = planner.plan(MobileTouchEvent(TouchAction.DOWN, 100.0, 200.0))
+        assertTrue(failedDown is PlannedInputAction.StartStroke)
+        assertTrue(planner.isStrokeActive())
+        planner.rollbackActiveStroke()
+        assertFalse(planner.isStrokeActive())
+        assertEquals(PlannedInputAction.NoOp, planner.plan(MobileTouchEvent(TouchAction.MOVE, 150.0, 250.0)))
 
         val down = planner.plan(MobileTouchEvent(TouchAction.DOWN, 100.0, 200.0))
         assertTrue(down is PlannedInputAction.StartStroke)
@@ -49,13 +58,11 @@ class TouchAndGesturePlannerTest {
         assertEquals(300f, move.toX, 1e-3f)
         assertEquals(450f, move.toY, 1e-3f)
 
-        // Mid-drag rotation or CANCEL cleanly lifts finger.
         val cancel = planner.plan(MobileTouchEvent(TouchAction.CANCEL, 300.0, 450.0))
         assertTrue(cancel is PlannedInputAction.FinishStroke && cancel.cancelled)
         assertFalse(planner.isStrokeActive())
         assertEquals(PlannedInputAction.NoOp, planner.plan(MobileTouchEvent(TouchAction.CANCEL)))
 
-        // Bounded scroll swipe stays inside display and <= 35% of display height.
         val scroll = planner.plan(MobileTouchEvent(TouchAction.SCROLL, 540.0, 1200.0, scrollDy = 99.0))
         assertTrue(scroll is PlannedInputAction.ScrollSwipe)
         scroll as PlannedInputAction.ScrollSwipe
@@ -63,7 +70,6 @@ class TouchAndGesturePlannerTest {
         assertTrue(span in 24f..(2400f * 0.35f + 1f))
         assertTrue(scroll.startY in 0f..2399f && scroll.endY in 0f..2399f)
 
-        // All system actions map cleanly.
         for (sys in listOf(SystemAction.BACK, SystemAction.HOME, SystemAction.RECENTS, SystemAction.NOTIFICATIONS)) {
             val planned = planner.plan(MobileTouchEvent(TouchAction.SYS_ACTION, sysAction = sys))
             assertEquals(PlannedInputAction.GlobalSystemAction(sys), planned)
@@ -71,8 +77,15 @@ class TouchAndGesturePlannerTest {
     }
 
     @Test
-    fun accessibilityServiceDegradesCleanlyToViewOnlyWhenDisabled() {
+    fun accessibilityServiceDegradesCleanlyToViewOnlyAndCachesLatestGeometryForLateEnable() {
         assertFalse(LumeAccessibilityService.isEnabled())
+        LumeAccessibilityService.updateDisplayGeometryIfEnabled(1080, 2400, MobileRotation.DEG_270)
+        val recorded = LumeAccessibilityService.latestRecordedGeometry()
+        assertNotNull(recorded)
+        assertEquals(1080, recorded!!.naturalWidth)
+        assertEquals(2400, recorded.naturalHeight)
+        assertEquals(MobileRotation.DEG_270, recorded.rotation)
+
         val outcome = LumeAccessibilityService.dispatchOrViewOnly(
             MobileTouchEvent(TouchAction.DOWN, px = 500.0, py = 500.0),
         )
@@ -92,11 +105,9 @@ class TouchAndGesturePlannerTest {
             assertEquals(500.0, down.px, 1e-6)
             assertEquals(1000.0, down.py, 1e-6)
 
-            // Rotating mid-drag must emit CANCEL.
             val rotCancel = bridge.setViewport(vp0.copy(rotation = MobileRotation.DEG_90))
             assertEquals(TouchAction.CANCEL, rotCancel.action)
 
-            // Start another drag and verify cancelAndClose emits CANCEL.
             bridge.onPointerAbs(0.5, 0.5)
             assertEquals(TouchAction.DOWN, bridge.onButton(0, true).action)
             val closeCancel = bridge.cancelAndClose()

@@ -25,6 +25,7 @@
 #define LUME_JNI(name) Java_org_lumeworkspace_cast_MobileTouchBridge_##name
 
 enum {
+    /* shortcut: fixed 16-slot session table; upgrade to dynamic table if concurrent mobile tiles exceed 16 */
     MAX_TOUCH_SESSIONS = 16,
     EVENT_FIELDS = 5,
     POINT_FIELDS = 2,
@@ -455,9 +456,15 @@ JNIEXPORT jint JNICALL LUME_JNI(nativeValidateClipboard)(JNIEnv* env,
     if ((size_t)len > LUME_MOBILE_MAX_CLIPBOARD_BYTES) {
         return (jint)LUME_MOBILE_ERR_OUT_OF_RANGE;
     }
-    /* Avoid copying sensitive clipboard contents unnecessarily; pass a non-null marker. */
-    static const char kNonEmptySentinel = 'x';
-    return (jint)lume_mobile_validate_clipboard(&kNonEmptySentinel, (size_t)len, sensitive != JNI_FALSE);
+    /* Pin actual byte array for bounds-clean C11 validation; release with JNI_ABORT (no write-back, never logged). */
+    jbyte* raw = (*env)->GetByteArrayElements(env, utf8_bytes, NULL);
+    if (raw == NULL) {
+        return (jint)LUME_MOBILE_ERR_INVALID_ARG;
+    }
+    LumeMobileTouchStatus st =
+        lume_mobile_validate_clipboard((const char*)raw, (size_t)len, sensitive != JNI_FALSE);
+    (*env)->ReleaseByteArrayElements(env, utf8_bytes, raw, JNI_ABORT);
+    return (jint)st;
 }
 
 JNIEXPORT jint JNICALL LUME_JNI(nativeDecodeWireEvent)(JNIEnv* env,

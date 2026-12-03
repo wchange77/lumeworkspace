@@ -21,7 +21,9 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.Principal
 import java.security.PrivateKey
@@ -44,47 +46,120 @@ class PairingAndTlsTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun parsePairingUriAcceptsValidAndRejectsPlaintextOrMalformed() {
-        val pin = "a".repeat(64)
-        val uri = "lume://pair?host=hub.local&port=8443&pin=$pin&code=123456&label=Pixel+Test&tile_id=7&media_port=5010&media_transport=udp"
-        val parsed = PairingTarget.parseUri(uri)
-        assertEquals("hub.local", parsed.host)
-        assertEquals(8443, parsed.port)
+    fun parseMultiAddressPairingUriMatchesHubUriGoRoundTrip() {
+        val pin = "ab".repeat(32)
+        val addrs = listOf(
+            "hub.example:9443",
+            "198.51.100.4:9443",
+            "[2001:db8::5]:9443",
+            "[fe80::1%lan0.42]:9443",
+        )
+        val raw = buildUri("012345", pin.uppercase(), addrs)
+        assertTrue(raw.contains("addr=%5Bfe80%3A%3A1%25lan0.42%5D%3A9443"))
+
+        val parsed = PairingTarget.parseUri(
+            rawUri = raw,
+            label = "Pixel Test",
+            tileId = 7L,
+            mediaPort = 5010,
+            mediaTransport = MediaTransportKind.UDP,
+        )
+        assertEquals(addrs, parsed.addresses)
+        assertEquals("hub.example", parsed.host)
+        assertEquals(9443, parsed.port)
         assertEquals(pin, parsed.hubPin)
-        assertEquals("123456", parsed.code)
+        assertEquals("012345", parsed.code)
         assertEquals("Pixel Test", parsed.label)
         assertEquals(7L, parsed.tileId)
         assertEquals(5010, parsed.mediaPort)
         assertEquals(MediaTransportKind.UDP, parsed.mediaTransport)
 
+        // Round-trip encodeUri() preserves code, canonical lowercase pin, and ordered addresses.
+        val reencoded = parsed.encodeUri()
+        assertTrue(reencoded.contains("addr=%5Bfe80%3A%3A1%25lan0.42%5D%3A9443"))
+        val reparsed = PairingTarget.parseUri(reencoded)
+        assertEquals(parsed.addresses, reparsed.addresses)
+        assertEquals(parsed.hubPin, reparsed.hubPin)
+        assertEquals(parsed.code, reparsed.code)
+
         // Code and full pin must never leak in toString().
         val redacted = parsed.toString()
-        assertFalse(redacted.contains("123456"))
+        assertFalse(redacted.contains("012345"))
         assertFalse(redacted.contains(pin))
+    }
 
-        // Alias forms: hub_pin + addr=[::1]:9443
-        val alias = PairingTarget.parseUri("lume://pair?addr=%5B%3A%3A1%5D%3A9443&hub_pin=${pin.uppercase()}&code=000042")
-        assertEquals("::1", alias.host)
-        assertEquals(9443, alias.port)
-        assertEquals(pin, alias.hubPin)
-        assertEquals("000042", alias.code)
+    @Test
+    fun parsePairingUriRejectsAllInvalidHubUriGoVectors() {
+        val pin = "a".repeat(64)
+        val valid = buildUri("123456", pin, listOf("hub.example:9443"))
 
-        // Reject insecure / invalid inputs.
         val badUris = listOf(
-            "http://pair?host=hub.local&port=8443&pin=$pin&code=123456",
-            "https://pair?host=hub.local&port=8443&pin=$pin&code=123456",
-            "lume://other?host=hub.local&port=8443&pin=$pin&code=123456",
-            "lume://pair?host=hub.local&port=0&pin=$pin&code=123456",
-            "lume://pair?host=hub.local&port=8443&pin=deadbeef&code=123456",
-            "lume://pair?host=hub.local&port=8443&pin=$pin&code=12345",
-            "lume://pair?host=hub.local&port=8443&pin=$pin&code=abcdef",
-            "lume://pair?host=hub.local&port=8443&code=123456",
-            "lume://pair?host=hub.local&port=8443&pin=$pin&code=123456&code=999999",
+            valid.replaceFirst("lume:", "https:"),
+            valid.replaceFirst("lume:", "http:"),
+            valid.replaceFirst("://pair", "://other"),
+            valid.replaceFirst("://pair", "://peer@pair"),
+            valid.replaceFirst("://pair", "://pair:9443"),
+            valid.replaceFirst("pair?", "pair/?"),
+            valid.replaceFirst("pair?", "pair/evil?"),
+            "$valid#",
+            "$valid#frag",
+            "$valid%ZZ",
+            "$valid&",
+            valid.replaceFirst("?", "?&"),
+            valid.replaceFirst("&", "&&"),
+            "$valid&pin=$pin",
+            "$valid&code=000000",
+            "$valid&addr=hub.example%3A9443",
+            "$valid&token=fixture",
+            "$valid&insecure=true",
+            "lume://pair?code=123456&pin=$pin",
+            buildUri("１２３４５６", pin, listOf("hub.example:9443")),
+            buildUri("12345", pin, listOf("hub.example:9443")),
+            buildUri("abcdef", pin, listOf("hub.example:9443")),
+            buildUri("123456", "z".repeat(64), listOf("hub.example:9443")),
+            buildUri("123456", pin.substring(0, 62), listOf("hub.example:9443")),
+            // More than 8 candidate addresses.
+            buildUri("123456", pin, (1..9).map { "198.51.100.$it:9443" }),
+            // Over 4096 character total URI limit.
+            "lume://pair?code=123456&pin=$pin&addr=" + "a".repeat(4050) + ".example:9443",
         )
         for (bad in badUris) {
             try {
                 PairingTarget.parseUri(bad)
-                fail("Expected IllegalArgumentException for: $bad")
+                fail("Expected IllegalArgumentException for invalid URI: $bad")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+
+        val badAddrs = listOf(
+            "",
+            ":9443",
+            "hub.example",
+            "hub.example:65536",
+            "hub.example:0",
+            "hub.example:+443",
+            "hub.example:443\r\n",
+            "hub..example:9443",
+            "-hub.example:9443",
+            "198.51.100.999:9443",
+            "0.0.0.0:9443",
+            "[::]:9443",
+            "[198.51.100.4]:9443",
+            "https://hub.example:9443",
+            "2001:db8::5:9443",
+            "[2001:db8:::5]:9443",
+            "[2001:db8::5%lan0]:9443",
+            "[fe80::1]:9443",
+            "[fe80::1%]:9443",
+            "[fe80::1%lan 0]:9443",
+            "[fe80::1%lan0/1]:9443",
+            "[fe80::1%lan0%1]:9443",
+            "[::ffff:198.51.100.4%lan0]:9443",
+        )
+        for (addr in badAddrs) {
+            try {
+                PairingTarget.parseUri(buildUri("123456", pin, listOf(addr)))
+                fail("Expected IllegalArgumentException for invalid addr: $addr")
             } catch (_: IllegalArgumentException) {
             }
         }
@@ -121,7 +196,7 @@ class PairingAndTlsTest {
     }
 
     @Test
-    fun pinnedTls13MtlsEnrollsWithTrustedHubAndRejectsUntrustedCert() {
+    fun pinnedTls13MtlsEnrollsWithMultiAddressFailoverAndRejectsUntrustedCert() {
         val hubId = Ed25519Identity.generate()
         val wrongHubId = Ed25519Identity.generate()
         val clientId = Ed25519Identity.generate()
@@ -171,9 +246,12 @@ class PairingAndTlsTest {
             }
         }
 
+        // Reserve and immediately close a local port to act as an unreachable first candidate address.
+        val deadPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
         try {
             val port = server.localPort
-            val pairingClient = PairingClient(connectTimeoutMs = 2000, readTimeoutMs = 2000)
+            val pairingClient = PairingClient(connectTimeoutMs = 1500, readTimeoutMs = 2000)
 
             // 1. Untrusted Hub pin MUST be rejected during TLS 1.3 handshake.
             val untrustedTarget = PairingTarget.fromManual(
@@ -189,7 +267,7 @@ class PairingAndTlsTest {
             } catch (_: IOException) {
             }
 
-            // 2. Wrong pairing code returns HTTP 403 and fails enrollment.
+            // 2. Wrong pairing code returns HTTP 403 and fails enrollment without retrying.
             val badCodeTarget = PairingTarget.fromManual(
                 host = "127.0.0.1",
                 port = port,
@@ -203,18 +281,19 @@ class PairingAndTlsTest {
                 assertTrue(e.message.orEmpty().contains("403"))
             }
 
-            // 3. Correct pinned Ed25519 fingerprint + 6-digit code succeeds over TLS 1.3 mTLS.
-            val validTarget = PairingTarget.fromManual(
-                host = "127.0.0.1",
-                port = port,
-                hubPin = hubId.deviceId,
-                code = "654321",
+            // 3. Multi-address URI falls over from unreachable candidate 1 to live candidate 2.
+            val multiUri = buildUri("654321", hubId.deviceId, listOf("127.0.0.1:$deadPort", "127.0.0.1:$port"))
+            val multiTarget = PairingTarget.parseUri(
+                rawUri = multiUri,
                 label = "Test Android",
                 tileId = 3L,
             )
-            val paired = pairingClient.enroll(validTarget, clientId)
+            val paired = pairingClient.enroll(multiTarget, clientId)
+            assertEquals("127.0.0.1", paired.hubHost)
+            assertEquals(port, paired.hubPort)
             assertEquals(hubId.deviceId, paired.hubPin)
             assertEquals(clientId.deviceId, paired.deviceId)
+            assertEquals(3L, paired.tileId)
             assertEquals("android", observedKind.get())
             assertEquals(clientId.deviceId, observedClientId.get())
 
@@ -233,6 +312,16 @@ class PairingAndTlsTest {
     }
 
     companion object {
+        fun buildUri(code: String, pin: String, addrs: List<String>): String {
+            val parts = ArrayList<String>(addrs.size + 2)
+            for (addr in addrs) {
+                parts.add("addr=" + URLEncoder.encode(addr, StandardCharsets.UTF_8.name()))
+            }
+            parts.add("code=" + URLEncoder.encode(code, StandardCharsets.UTF_8.name()))
+            parts.add("pin=" + URLEncoder.encode(pin, StandardCharsets.UTF_8.name()))
+            return "lume://pair?" + parts.joinToString("&")
+        }
+
         fun startMockHubTlsServer(
             hubIdentity: Ed25519Identity,
             handler: (SSLSocket, X509Certificate) -> Unit,

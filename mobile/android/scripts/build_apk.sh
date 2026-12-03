@@ -5,8 +5,8 @@
 # Requirements (GitHub Actions ubuntu-24.04 or local macOS/Linux):
 #   - JDK 17..21 (JAVA_HOME pointing to JDK 17 or 21; Gradle 8.7 targets Java 17 bytecode)
 #   - Android SDK (ANDROID_HOME or ANDROID_SDK_ROOT) with platform android-35,
-#     build-tools 34+/35+, CMake 3.22+, and NDK r26+ (verified with NDK r28.2)
-#   - Gradle 8.7+ on PATH (or cached in $GRADLE_USER_HOME/wrapper/dists/gradle-8.7-bin)
+#     build-tools 35.0.0+ (for zipalign -P 16), CMake 3.22+, and NDK r26+ (verified with NDK r28.2)
+#   - Gradle 8.7..8.x on PATH (or cached in $GRADLE_USER_HOME/wrapper/dists/gradle-8.*-bin)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -75,24 +75,50 @@ detect_android_sdk() {
   return 1
 }
 
-# 3. Resolve Gradle command (gradlew if wrapper jar present, else gradle on PATH or cached 8.7).
+# Validate that a Gradle binary is in the AGP 8.5.2 supported range (8.7 <= version < 9.0).
+gradle_version_supported() {
+  local bin="$1"
+  local ver major minor
+  ver=$(JAVA_HOME="$JAVA_HOME" "$bin" --version 2>/dev/null | sed -n 's/^Gradle \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n1 || true)
+  if [[ -z "$ver" ]]; then
+    return 1
+  fi
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  if [[ "$major" -eq 8 && "$minor" -ge 7 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# 3. Resolve Gradle 8.7..8.x (gradlew if wrapper jar present, else PATH, else cached 8.x dist).
 detect_gradle() {
   if [[ -x "$ANDROID_DIR/gradlew" && -f "$ANDROID_DIR/gradle/wrapper/gradle-wrapper.jar" ]]; then
-    echo "$ANDROID_DIR/gradlew"
-    return 0
+    if gradle_version_supported "$ANDROID_DIR/gradlew"; then
+      echo "$ANDROID_DIR/gradlew"
+      return 0
+    fi
   fi
   if command -v gradle >/dev/null 2>&1; then
-    command -v gradle
-    return 0
+    local sys_gradle
+    sys_gradle="$(command -v gradle)"
+    if gradle_version_supported "$sys_gradle"; then
+      echo "$sys_gradle"
+      return 0
+    else
+      echo "WARN: Ignoring incompatible system gradle at $sys_gradle (AGP 8.5.2 requires Gradle 8.7..8.x)." >&2
+    fi
   fi
   local ghome="${GRADLE_USER_HOME:-$HOME/.gradle}"
-  local cached
-  cached=$(find "$ghome/wrapper/dists/gradle-8.7-bin" -maxdepth 4 -path "*/gradle-8.7/bin/gradle" 2>/dev/null | head -n1 || true)
-  if [[ -n "$cached" && -x "$cached" ]]; then
-    echo "$cached"
-    return 0
-  fi
-  echo "ERROR: Gradle 8.7+ not found on PATH (and no cached gradle-8.7-bin)." >&2
+  local cand
+  while IFS= read -r cand; do
+    if [[ -n "$cand" && -x "$cand" ]] && gradle_version_supported "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done < <(find "$ghome/wrapper/dists" -maxdepth 5 -path "*/gradle-8.*/bin/gradle" 2>/dev/null | sort -V -r || true)
+
+  echo "ERROR: Compatible Gradle 8.7..8.x not found (AGP 8.5.2 does not support Gradle <8.7 or 9.x)." >&2
   echo "       On GitHub Actions ubuntu-24.04 use gradle/actions/setup-gradle@v4 with gradle-version: '8.7'." >&2
   return 1
 }
@@ -130,7 +156,7 @@ echo "[lumecast] ANDROID_HOME=$ANDROID_HOME"
 echo "[lumecast] GRADLE=$GRADLE_BIN"
 
 cd "$ANDROID_DIR"
-"$GRADLE_BIN" --no-daemon "${GRADLE_EXTRA_ARGS[@]}" \
+"$GRADLE_BIN" --no-daemon ${GRADLE_EXTRA_ARGS[@]+"${GRADLE_EXTRA_ARGS[@]}"} \
   :app:testDebugUnitTest \
   :app:assembleDebug \
   :app:assembleRelease
@@ -152,8 +178,15 @@ fi
 
 ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name zipalign 2>/dev/null | sort -V | tail -n1 || true)
 if [[ -n "$ZIPALIGN" && -x "$ZIPALIGN" ]]; then
-  echo "[lumecast] Verifying 16 KB native-library zip alignment..."
-  "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-debug.apk"
-  "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-release-unsigned.apk"
-  echo "[lumecast] 16 KB alignment OK for debug and release APKs."
+  ZIPALIGN_HELP=$("$ZIPALIGN" 2>&1 || true)
+  if printf '%s\n' "$ZIPALIGN_HELP" | grep -q -- '-P '; then
+    echo "[lumecast] Verifying 16 KB native-library zip alignment..."
+    "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-debug.apk"
+    "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-release-unsigned.apk"
+    echo "[lumecast] 16 KB alignment OK for debug and release APKs."
+  else
+    echo "[lumecast] WARN: $ZIPALIGN lacks -P 16 (install build-tools;35.0.0+ for 16 KB alignment check); running 4-byte check..."
+    "$ZIPALIGN" -c 4 "$DIST_DIR/lumecast-android-debug.apk"
+    "$ZIPALIGN" -c 4 "$DIST_DIR/lumecast-android-release-unsigned.apk"
+  fi
 fi

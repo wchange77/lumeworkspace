@@ -73,6 +73,24 @@ static void JNICALL fake_get_byte_region(JNIEnv* env,
     memcpy(buf, ((const jbyte*)fa->data) + start, (size_t)len);
 }
 
+static jbyte* JNICALL fake_get_byte_elements(JNIEnv* env, jbyteArray array, jboolean* is_copy)
+{
+    (void)env;
+    if (is_copy != NULL) {
+        *is_copy = JNI_FALSE;
+    }
+    FakeArray* fa = (FakeArray*)array;
+    return fa != NULL ? (jbyte*)fa->data : NULL;
+}
+
+static void JNICALL fake_release_byte_elements(JNIEnv* env, jbyteArray array, jbyte* elems, jint mode)
+{
+    (void)env;
+    (void)array;
+    (void)elems;
+    assert(mode == JNI_ABORT);
+}
+
 static bool near(double a, double b)
 {
     return fabs(a - b) < 1e-6;
@@ -198,11 +216,13 @@ static void test_rotations_drag_back_scroll_and_cancel(JNIEnv* env)
 
 static void test_clipboard_and_wire_decode(JNIEnv* env)
 {
+    static uint8_t max_clip[LUME_MOBILE_MAX_CLIPBOARD_BYTES + 1u];
+    memset(max_clip, 'a', sizeof(max_clip));
     uint8_t small_clip[8] = "secret!";
     FakeArray small_arr = { 7, small_clip };
     FakeArray empty_arr = { 0, small_clip };
-    FakeArray max_arr = { (jsize)LUME_MOBILE_MAX_CLIPBOARD_BYTES, small_clip };
-    FakeArray over_arr = { (jsize)(LUME_MOBILE_MAX_CLIPBOARD_BYTES + 1u), small_clip };
+    FakeArray max_arr = { (jsize)LUME_MOBILE_MAX_CLIPBOARD_BYTES, max_clip };
+    FakeArray over_arr = { (jsize)(LUME_MOBILE_MAX_CLIPBOARD_BYTES + 1u), max_clip };
 
     assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
                env, NULL, (jbyteArray)&small_arr, JNI_TRUE) == LUME_MOBILE_OK);
@@ -257,6 +277,8 @@ int main(void)
     table.GetArrayLength = fake_get_array_length;
     table.SetDoubleArrayRegion = fake_set_double_region;
     table.GetByteArrayRegion = fake_get_byte_region;
+    table.GetByteArrayElements = fake_get_byte_elements;
+    table.ReleaseByteArrayElements = fake_release_byte_elements;
     JNIEnv env = &table;
 
     test_handle_lifecycle_and_forged_handles(&env);

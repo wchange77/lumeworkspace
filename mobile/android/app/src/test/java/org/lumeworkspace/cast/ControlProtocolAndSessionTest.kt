@@ -11,12 +11,14 @@ import org.junit.Test
 import org.lumeworkspace.cast.net.ClipboardGuard
 import org.lumeworkspace.cast.net.ControlProtocol
 import org.lumeworkspace.cast.net.Ed25519Identity
+import org.lumeworkspace.cast.net.IncomingHubCommand
 import org.lumeworkspace.cast.net.PairedHubRecord
 import org.lumeworkspace.cast.net.TileControlCallbacks
 import org.lumeworkspace.cast.net.TileControlClient
 import org.lumeworkspace.cast.net.TileSize
 import org.lumeworkspace.cast.net.TileVisibility
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -45,7 +47,6 @@ class ControlProtocolAndSessionTest {
             val input = BufferedInputStream(sock.inputStream)
             val output = sock.outputStream
 
-            // Read HTTP/1.1 Upgrade request.
             val reqLine = PairingAndTlsTest.readAsciiLine(input)
             assertTrue(reqLine.startsWith("GET /v1/source HTTP/1.1"))
             var sawUpgrade = false
@@ -62,7 +63,6 @@ class ControlProtocolAndSessionTest {
             )
             output.flush()
 
-            // Expect source.attach with kind="android" and mobile_viewport.
             val attachLine = ControlProtocol.readBoundedLine(input)
             val attachJson = JSONObject(attachLine)
             attachedObj.set(attachJson)
@@ -183,7 +183,6 @@ class ControlProtocolAndSessionTest {
             }.apply { start() }
 
             assertTrue(clientReadyForRotation.await(5, TimeUnit.SECONDS))
-            // Rotate phone 90 deg mid-drag: must cancel active touch and advertise new size/viewport on ping.
             client.updateGeometry(
                 newEncodedSize = TileSize(2400, 1080),
                 newViewport = MobileViewport(1080, 2400, MobileRotation.DEG_90),
@@ -209,17 +208,13 @@ class ControlProtocolAndSessionTest {
             assertEquals(1080, pingAck.getJSONObject("size").getInt("height"))
             assertEquals(90, pingAck.getJSONObject("mobile_viewport").getInt("rotation"))
 
-            // Hidden -> focus triggered immediate IDR; hidden + disconnect triggered pause.
             assertEquals(1, idrCalls.get())
             assertTrue(pausedCalls.get() >= 2)
 
-            // Events: DOWN -> CANCEL (mid-drag rotation) -> DOWN -> CANCEL (abrupt disconnect).
             assertEquals(
                 listOf(TouchAction.DOWN, TouchAction.CANCEL, TouchAction.DOWN, TouchAction.CANCEL),
                 receivedEvents.map { it.action },
             )
-
-            // Sensitive clipboard delivered cleanly.
             assertEquals(10, clipboardLen.get())
             assertTrue(clipboardSensitive.get())
         } finally {
@@ -229,16 +224,138 @@ class ControlProtocolAndSessionTest {
     }
 
     @Test
-    fun clipboardRejectsEmptyAndOversizeOver64KiB() {
-        val exact64k = "a".repeat(MobileTouchBridge.MAX_CLIPBOARD_BYTES)
-        val over64k = "a".repeat(MobileTouchBridge.MAX_CLIPBOARD_BYTES + 1)
+    fun closeMidDragEmitsCancelOnceAndPostCloseGeometryUpdateDoesNotThrow() {
+        val hubId = Ed25519Identity.generate()
+        val clientId = Ed25519Identity.generate()
+        val dragActive = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
 
+        val server = PairingAndTlsTest.startMockHubTlsServer(hubId) { sock, _ ->
+            val input = BufferedInputStream(sock.inputStream)
+            val output = sock.outputStream
+            while (PairingAndTlsTest.readAsciiLine(input).isNotEmpty()) {
+                // drain upgrade headers
+            }
+            output.write(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: lume-source-v1\r\n\r\n"
+                    .toByteArray(StandardCharsets.US_ASCII),
+            )
+            output.flush()
+            ControlProtocol.readBoundedLine(input) // source.attach
+            output.write("{\"v\":1,\"type\":\"ack\",\"ok\":true}\n".toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+
+            val downWire = encodeWireEvent(TouchAction.DOWN.code, 400.0, 800.0, 0.0, 0)
+            val touchMsg = JSONObject().apply {
+                put("v", 1)
+                put("type", "mobile.touch")
+                put("data", Base64.getEncoder().encodeToString(downWire))
+            }.toString() + "\n"
+            output.write(touchMsg.toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+            assertTrue(ControlProtocol.parseAck(ControlProtocol.readBoundedLine(input)).ok)
+
+            dragActive.countDown()
+            releaseServer.await(5, TimeUnit.SECONDS)
+        }
+
+        val events = Collections.synchronizedList(ArrayList<MobileTouchEvent>())
+        val hub = PairedHubRecord(
+            hubHost = "127.0.0.1",
+            hubPort = server.localPort,
+            hubPin = hubId.deviceId,
+            deviceId = clientId.deviceId,
+            tileId = 9L,
+            label = "Race Test",
+        )
+        val client = TileControlClient(
+            hub = hub,
+            identity = clientId,
+            initialEncodedSize = TileSize(1080, 2400),
+            initialViewport = MobileViewport(1080, 2400, MobileRotation.DEG_0),
+            callbacks = object : TileControlCallbacks {
+                override fun onPauseVideoEncoder(): Boolean = true
+                override fun onConfigureAndResumeVideo(
+                    visibility: TileVisibility,
+                    targetFps: Int,
+                    maxWidth: Int,
+                    maxBitrateKbps: Int,
+                    requestImmediateIdr: Boolean,
+                ): Boolean = true
+
+                override fun onTouchEvent(event: MobileTouchEvent): Boolean {
+                    events.add(event)
+                    return true
+                }
+
+                override fun onClipboardSet(text: String, sensitive: Boolean): Boolean = true
+                override fun onDisconnected(reason: String) {
+                    disconnected.countDown()
+                }
+            },
+        )
+
+        try {
+            val runner = Thread {
+                try {
+                    client.runSession()
+                } catch (_: Exception) {
+                }
+            }.apply { start() }
+
+            assertTrue(dragActive.await(5, TimeUnit.SECONDS))
+            // Close externally while a drag is active: MUST emit CANCEL and MUST NOT throw on subsequent updates.
+            client.close()
+            client.updateGeometry(
+                TileSize(2400, 1080),
+                MobileViewport(1080, 2400, MobileRotation.DEG_90),
+            )
+            client.notifyLocalFocusLoss()
+
+            assertTrue(disconnected.await(5, TimeUnit.SECONDS))
+            runner.join(2000)
+
+            assertEquals(listOf(TouchAction.DOWN, TouchAction.CANCEL), events.map { it.action })
+            assertTrue(client.snapshot().closed)
+        } finally {
+            releaseServer.countDown()
+            server.close()
+        }
+    }
+
+    @Test
+    fun clipboardAllowsFull64KiBWithJsonEscapingAndRejects64KiBPlusOne() {
+        // Exact 64 KiB UTF-8 payload including JSON-escapable quotes/newlines so wire line > 64 KiB.
+        val block = "a\"b\nc\\d!" // 8 bytes -> expands in JSON escaping
+        val exact64k = block.repeat(MobileTouchBridge.MAX_CLIPBOARD_BYTES / block.length)
+        assertEquals(MobileTouchBridge.MAX_CLIPBOARD_BYTES, exact64k.toByteArray(StandardCharsets.UTF_8).size)
+
+        val over64k = exact64k + "x"
         assertTrue(ClipboardGuard.isValidPayload("otp-123456", sensitive = true))
-        assertTrue(ClipboardGuard.isValidPayload(exact64k, sensitive = false))
+        assertTrue(ClipboardGuard.isValidPayload(exact64k, sensitive = true))
         assertFalse(ClipboardGuard.isValidPayload("", sensitive = false))
         assertFalse(ClipboardGuard.isValidPayload(over64k, sensitive = false))
 
-        // ControlProtocol also rejects oversize clipboard.set frames at the boundary.
+        // Full 64 KiB escaped clipboard.set MUST round-trip cleanly through readBoundedLine + parseCommand.
+        val validJsonLine = JSONObject().apply {
+            put("v", 1)
+            put("type", "clipboard.set")
+            put("text", exact64k)
+            put("sensitive", true)
+        }.toString() + "\n"
+        assertTrue(validJsonLine.toByteArray(StandardCharsets.UTF_8).size > MobileTouchBridge.MAX_CLIPBOARD_BYTES)
+
+        val readBack = ControlProtocol.readBoundedLine(
+            BufferedInputStream(ByteArrayInputStream(validJsonLine.toByteArray(StandardCharsets.UTF_8))),
+        )
+        val cmd = ControlProtocol.parseCommand(readBack, expectedTileId = 1L)
+        assertTrue(cmd is IncomingHubCommand.ClipboardSet)
+        cmd as IncomingHubCommand.ClipboardSet
+        assertEquals(exact64k, cmd.text)
+        assertTrue(cmd.sensitive)
+
+        // 64 KiB + 1 byte decoded UTF-8 MUST still be rejected at the boundary.
         val oversizeFrame = JSONObject().apply {
             put("v", 1)
             put("type", "clipboard.set")

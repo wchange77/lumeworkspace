@@ -28,6 +28,8 @@ type OwnerRequest struct {
 	Cursor    string  `json:"cursor,omitempty"`
 	Limit     int     `json:"limit,omitempty"`
 	File      string  `json:"file,omitempty"`
+	TileID    uint32  `json:"tile_id,omitempty"`
+	Port      *uint16 `json:"port,omitempty"`
 }
 
 type OwnerResponse struct {
@@ -143,6 +145,11 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		})
 	case "revoke":
 		err = g.Revoke(req.DeviceID)
+	case "bind-media":
+		if req.TileID == 0 || req.Port == nil {
+			return OwnerResponse{Error: "bind-media requires a nonzero tile_id and a port"}
+		}
+		g.bindMedia(req.TileID, *req.Port)
 	case "device-config":
 		var slot uint32
 		if req.Slot != nil {

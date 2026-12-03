@@ -58,6 +58,9 @@ func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
 		t.Helper()
 		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 		f, err := Read(conn)
+		for err == nil && f.Command == CmdHeartbeat && command != CmdHeartbeat {
+			f, err = Read(conn)
+		}
 		if err != nil || f.Command != command {
 			t.Fatalf("read command %x, want %x: %v", f.Command, command, err)
 		}
@@ -80,6 +83,11 @@ func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
 	receive(old, CmdReleaseAll)
 	press(0xe3)
 	receive(old, CmdKeyboard)
+	for i := 0; i < 2; i++ {
+		if got := receive(old, CmdHeartbeat).Payload; len(got) != 0 {
+			t.Fatalf("expected an empty heartbeat, got %x", got)
+		}
+	}
 	if err := trigger(old); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +99,7 @@ func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
 	}
 	current := accept()
 	receive(current, CmdReleaseAll)
+	receive(current, CmdHeartbeat) // Idle reconnect must not replay a held key.
 	press(4)
 	if got := receive(current, CmdKeyboard).Payload; !bytes.Equal(got, []byte{0, 0, 4, 0, 0, 0, 0, 0}) {
 		t.Fatalf("stale input survived reconnect: %x", got)

@@ -13,6 +13,7 @@ const (
 	CmdKeyboard   = 0x02
 	CmdHIDReport  = 0x10
 	CmdReleaseAll = 0x11
+	CmdHeartbeat  = 0x25
 	CmdNAK        = 0x26
 
 	headerBytes = 5

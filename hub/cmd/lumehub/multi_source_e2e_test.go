@@ -58,7 +58,7 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 	hidReport := func(command byte) []byte {
 		t.Helper()
 		_ = hid.SetReadDeadline(time.Now().Add(time.Second))
-		f, err := esphid.Read(hid)
+		f, err := readHIDInput(hid)
 		if err != nil || f.Command != command {
 			t.Fatalf("HID command %x, want %x: %v", f.Command, command, err)
 		}

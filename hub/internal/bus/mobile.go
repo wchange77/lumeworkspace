@@ -102,6 +102,9 @@ func (s *Server) pingSource(id uint32, link *sourceLink) bool {
 }
 
 func (l *sourceLink) close() {
+	if l.cancel != nil {
+		l.cancel()
+	}
 	if l.touch != nil {
 		e := l.touch.Cancel()
 		if pending := l.touchPending; e.Action == mobile.TouchNone && pending.Action != mobile.TouchNone {

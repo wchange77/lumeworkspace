@@ -49,7 +49,7 @@ DxgiTile::DxgiTile(uint32_t tile_id) : tile_id_(tile_id) {
 DxgiTile::~DxgiTile() { lume_frame_pool_destroy(pool_); }
 
 void DxgiTile::Lease::Reset() noexcept {
-  handle.close();
+  if (handle && CloseHandle(handle.detach())) ++counts.closed;
   texture = nullptr;
   Close(capture);
 }
@@ -119,6 +119,7 @@ LumePoolStatus DxgiTile::Submit(ID3D11Texture2D* texture, HANDLE handle, uint64_
     lume_frame_pool_cancel_acquire(pool_, reservation);
     return LUME_POOL_ERR_INVALID_ARG;
   }
+  ++lease->counts.opened;
   lease->texture.copy_from(texture);
   lease->capture = capture;
   const auto ready_us = MonotonicMicros();
@@ -162,8 +163,22 @@ LumeFramePoolStats DxgiTile::Stats() const {
   return stats;
 }
 
-WgcSource::WgcSource(ID3D11Device* device, uint32_t tile_id) : tile_(tile_id) {
+NtHandleStats DxgiTile::Handles() const {
+  std::lock_guard lock(mutex_);
+  NtHandleStats stats;
+  for (const auto& lease : leases_) {
+    stats.opened += lease.counts.opened;
+    stats.closed += lease.counts.closed;
+  }
+  return stats;
+}
+
+WgcSource::WgcSource(ID3D11Device* device, uint32_t tile_id,
+                     winrt::Windows::Foundation::TimeSpan min_interval)
+    : tile_(tile_id), min_interval_(min_interval) {
   if (!device) throw std::invalid_argument("WGC requires a D3D11 device");
+  frame_ready_->attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  winrt::check_bool(static_cast<bool>(*frame_ready_));
   winrt::com_ptr<IDXGIDevice> dxgi;
   winrt::check_hresult(device->QueryInterface(__uuidof(IDXGIDevice), dxgi.put_void()));
   winrt::com_ptr<::IInspectable> native;
@@ -194,9 +209,11 @@ void WgcSource::SelectMonitor(HMONITOR monitor) {
 
 void WgcSource::SetTarget(CaptureItem item, HWND window) {
   if (item_) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
-  on_close_ = item.Closed(winrt::auto_revoke, [flag = closed_](const auto&, const auto&) noexcept {
-    flag->store(true);
-  });
+  on_close_ = item.Closed(winrt::auto_revoke,
+      [flag = closed_, ready = frame_ready_](const auto&, const auto&) noexcept {
+        flag->store(true);
+        SetEvent(ready->get());
+      });
   item_ = std::move(item);
   window_ = window;
 }
@@ -214,16 +231,34 @@ void WgcSource::Start(Graphics::SizeInt32 size) {
   if (size.Width <= 0 || size.Height <= 0) winrt::throw_hresult(E_INVALIDARG);
   size_ = size;
   pool_ = CapturePool::CreateFreeThreaded(device_, kCaptureFormat, kCaptureBuffers, size_);
+  on_frame_ = pool_.FrameArrived(winrt::auto_revoke,
+      [ready = frame_ready_](const auto&, const auto&) noexcept { SetEvent(ready->get()); });
   session_ = pool_.CreateCaptureSession(item_);
   session_.IsCursorCaptureEnabled(false);
+  next_capture_.reset();
+  if (min_interval_.count() > 0) {
+    if (auto pacing = session_.try_as<Graphics::Capture::IGraphicsCaptureSession5>()) {
+      pacing.MinUpdateInterval(min_interval_);
+    } else {
+      next_capture_.emplace();
+    }
+  }
   session_.StartCapture();
   tile_.SetVisibility(visibility_);
 }
 
 void WgcSource::Stop() noexcept {
+  on_frame_.revoke();
   Close(session_);
   Close(pool_);
-  exports_ = {};
+  for (auto& exported : exports_) {
+    if (exported.handle && CloseHandle(exported.handle.detach())) ++stats_.exports.closed;
+    exported.identity = nullptr;
+  }
+}
+
+void WgcSource::WaitForFrame(DWORD timeout_ms) const {
+  if (WaitForSingleObject(frame_ready_->get(), timeout_ms) == WAIT_FAILED) winrt::throw_last_error();
 }
 
 HANDLE WgcSource::Export(ID3D11Texture2D* texture) {
@@ -240,6 +275,7 @@ HANDLE WgcSource::Export(ID3D11Texture2D* texture) {
   winrt::check_hresult(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ,
                                                      nullptr, vacancy->handle.put()));
   vacancy->identity = std::move(identity);
+  ++stats_.exports.opened;
   return vacancy->handle.get();
 }
 
@@ -263,12 +299,14 @@ HRESULT WgcSource::Poll() {
     for (int i = 0; i < kCaptureBuffers; ++i) {
       auto next = pool_.TryGetNextFrame();
       if (!next) break;
+      if (frame) ++stats_.discarded_frames;
       Close(frame);
       frame = std::move(next);
     }
     if (!frame) return S_FALSE;
     const auto actual = frame.ContentSize();
     if (actual.Width != size_.Width || actual.Height != size_.Height) {
+      ++stats_.discarded_frames;
       Close(frame);
       tile_.Drain();
       // Start a fresh pool so resized static windows get an initial frame,
@@ -279,13 +317,23 @@ HRESULT WgcSource::Poll() {
       return S_FALSE;
     }
 
+    const auto timestamp = frame.SystemRelativeTime();
+    if (next_capture_ && timestamp < *next_capture_) {
+      ++stats_.paced_frames;
+      Close(frame);
+      return S_FALSE;
+    }
     auto access = frame.Surface().as<Direct3DSurfaceAccess>();
     winrt::com_ptr<ID3D11Texture2D> texture;
     winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), texture.put_void()));
-    const auto captured = std::chrono::duration_cast<std::chrono::microseconds>(frame.SystemRelativeTime()).count();
-    const auto status = tile_.Submit(texture.get(), Export(texture.get()),
-                                    captured > 0 ? static_cast<uint64_t>(captured) : 0u, frame);
-    if (status == LUME_POOL_OK) return S_OK;  // The lease keeps the source buffer pinned.
+    const auto captured = std::chrono::duration_cast<std::chrono::microseconds>(timestamp).count();
+    if (captured <= 0) winrt::throw_hresult(E_UNEXPECTED);
+    const auto status = tile_.Submit(texture.get(), Export(texture.get()), static_cast<uint64_t>(captured), frame);
+    if (status == LUME_POOL_OK) {
+      if (next_capture_) *next_capture_ = timestamp + min_interval_;
+      return S_OK;  // The lease keeps the source buffer pinned.
+    }
+    ++stats_.discarded_frames;
     Close(frame);
     return status == LUME_POOL_ERR_FULL || status == LUME_POOL_ERR_PAUSED ? S_FALSE : E_FAIL;
   } catch (const winrt::hresult_error& error) {

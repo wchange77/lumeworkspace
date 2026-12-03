@@ -40,7 +40,8 @@ shopt -s nullglob
 for library in "$app"/Contents/Frameworks/*.dylib; do
     codesign --force --sign "$identity" ${opts[@]+"${opts[@]}"} "$library"
 done
-for helper in "$app"/Contents/MacOS/*_updater; do
+for helper in "$app"/Contents/MacOS/*_updater "$app"/Contents/MacOS/lume-hubbridge; do
+    [[ -f "$helper" ]] || continue
     codesign --force --sign "$identity" ${opts[@]+"${opts[@]}"} "$helper"
 done
 codesign --force --sign "$identity" ${opts[@]+"${opts[@]}"} ${requirement[@]+"${requirement[@]}"} \

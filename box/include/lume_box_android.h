@@ -170,6 +170,8 @@ typedef struct LumeBoxGpu {
  * Use a copied numeric handle and copied samples in JNI.
  */
 int32_t lume_box_create(const LumeBoxConfig*, const LumeBoxGpu*, LumeBoxHandle* out);
+/* UTF-8 GlassesProfile JSON, 1 to 4096 bytes. Set config.profile_path.len to zero. */
+int32_t lume_box_create_json(const LumeBoxConfig*, LumeBoxBytes json, const LumeBoxGpu*, LumeBoxHandle* out);
 /* Consumes the handle even if detaching the window or returning a token fails. */
 int32_t lume_box_destroy(LumeBoxHandle);
 int32_t lume_box_push_imu(LumeBoxHandle, LumeBoxImuSample);
@@ -181,6 +183,8 @@ int32_t lume_box_push_imu(LumeBoxHandle, LumeBoxImuSample);
 int32_t lume_box_set_frame_source(LumeBoxHandle, uint32_t tile_id, const LumeBoxFrameSource*);
 int32_t lume_box_set_local_tile(LumeBoxHandle, uint32_t tile_id, uint32_t width,
                                 uint32_t height, uint32_t online);
+/* Standalone only. Removes the tile and unregisters its frame source. */
+int32_t lume_box_remove_local_tile(LumeBoxHandle, uint32_t tile_id);
 int32_t lume_box_configure_workspace(LumeBoxHandle, LumeBoxWorkspace);
 int32_t lume_box_recenter_workspace(LumeBoxHandle);
 int32_t lume_box_set_tile_anchor(LumeBoxHandle, uint32_t tile_id, uint32_t head_locked);

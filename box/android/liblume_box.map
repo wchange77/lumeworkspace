@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+{
+    global:
+        lume_box_create;
+        lume_box_create_json;
+        lume_box_destroy;
+        lume_box_push_imu;
+        lume_box_set_frame_source;
+        lume_box_set_local_tile;
+        lume_box_remove_local_tile;
+        lume_box_configure_workspace;
+        lume_box_recenter_workspace;
+        lume_box_set_tile_anchor;
+        lume_box_attach_window;
+        lume_box_detach_window;
+        lume_box_step;
+        lume_box_present_warp;
+        lume_box_gaze_button;
+        lume_box_get_stats;
+    local: *;
+};

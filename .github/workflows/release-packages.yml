@@ -1,0 +1,1043 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (major.minor.patch, optional v prefix; defaults to 0.3.0 on branch dispatch)'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Publish assets to GitHub Release (only allowed when dispatched on a v* tag)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Validate version & public audit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run public hygiene & contract conformance audit
+        run: bash ./tools/audit-public.sh
+
+      - name: Resolve and validate release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_full = os.environ["REF_FULL"]
+          ref_name = os.environ["REF_NAME"]
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+
+          def normalize(raw: str) -> str:
+              ver = raw.removeprefix("v")
+              if (not re.fullmatch(r"(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}", ver)
+                      or any(int(p) > 65535 for p in ver.split("."))):
+                  raise SystemExit(
+                      f"Invalid release version {raw!r}: expected major.minor.patch "
+                      "(optional leading v, numeric components 0..65535)"
+                  )
+              return ver
+
+          if ref_full.startswith("refs/tags/v"):
+              tag_version = normalize(ref_name)
+              if input_version:
+                  req_version = normalize(input_version)
+                  if req_version != tag_version:
+                      raise SystemExit(
+                          f"Input version {req_version!r} does not match tag {ref_name!r}"
+                      )
+              version = tag_version
+              tag = ref_name
+          else:
+              version = normalize(input_version or "0.3.0")
+              tag = f"v{version}"
+
+          if not re.fullmatch(r"v(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}", tag):
+              raise SystemExit(f"Invalid release tag {tag!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+          print(f"Resolved release version={version} tag={tag} event={event_name}")
+          PY
+
+  hub-binaries:
+    name: Hub Binaries (5 zero-CGO targets)
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Build and verify all 5 Hub targets
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hub-dist"
+          mkdir -p "$out"
+          bash hub/scripts/build-targets.sh --version "$RELEASE_VERSION" "$out"
+          (
+            cd "$out"
+            sha256sum -c SHA256SUMS.txt
+          )
+          observed="$("$out/lumehub-linux-amd64" --version)"
+          expected="lumehub ${RELEASE_VERSION}"
+          if [[ "$observed" != "$expected" ]]; then
+            echo "ERROR: unexpected lumehub --version: got '$observed', expected '$expected'" >&2
+            exit 1
+          fi
+          ls -la "$out"
+
+      - name: Upload Hub binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-hub-binaries
+          path: ${{ runner.temp }}/hub-dist/*
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Desktop Package (Windows x64)
+    needs: prepare-release
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: desktop/hubbridge/go.mod
+
+      - name: Set up Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.1"
+
+      - name: Install Rust 1.92.0
+        uses: dtolnay/rust-toolchain@3334128f4a3bea6d0d6718ee50ff473f7f275e31 # 1.92.0
+
+      - name: Windows installer tools
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\7-Zip" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build Windows installer and smoke test payload
+        env:
+          LUME_USE_PREINSTALLED_RUST: "1"
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: pwsh
+        run: |
+          $rust = rustc --version
+          if ($LASTEXITCODE -ne 0 -or $rust -notmatch '^rustc 1\.92\.0 ') {
+            throw 'The preinstalled Rust 1.92.0 toolchain is required.'
+          }
+          Write-Output $rust
+          $buildArgs = @(
+            'desktop/scripts/build_desktop.py',
+            '--work-dir', 'C:\lume',
+            '--output', "$env:RUNNER_TEMP/lume/dist",
+            '--version', "$env:RELEASE_VERSION",
+            '--jobs', '4',
+            '--bundle-hubbridge'
+          )
+          python @buildArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify service registration on clean Windows runner
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $installer = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/lume/dist" -Filter 'lumeworkspace-win-*.exe'
+          if (@($installer).Count -ne 1) { throw 'Expected exactly one Windows installer.' }
+          ./desktop/scripts/smoke_windows_service.ps1 -Installer $installer.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build lume-direct-win.exe when Windows SDK 10.0.26100+ is present
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: pwsh
+        run: |
+          $releaseOut = Join-Path $env:RUNNER_TEMP 'release-out'
+          New-Item -ItemType Directory -Path $releaseOut -Force | Out-Null
+          if (!(Test-Path -LiteralPath 'desktop\direct_win\build_msvc.cmd')) {
+            Write-Output '::notice::Skipping lume-direct-win.exe: desktop/direct_win/build_msvc.cmd not found.'
+            exit 0
+          }
+          $kitsInclude = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $sdkVersions = @()
+          if (Test-Path -LiteralPath $kitsInclude) {
+            $sdkVersions = Get-ChildItem -LiteralPath $kitsInclude -Directory |
+              Where-Object { $_.Name -match '^10\.0\.(\d+)\.0$' -and [int]$Matches[1] -ge 26100 } |
+              Sort-Object { [version]$_.Name } -Descending
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = $null
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
+          }
+          $vcvars = if ($vsPath) { Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat' } else { $null }
+          if (-not $sdkVersions -or -not $vcvars -or -not (Test-Path -LiteralPath $vcvars)) {
+            Write-Output '::notice::Skipping lume-direct-win.exe: requires x64 MSVC and Windows SDK 10.0.26100.0 or newer.'
+            exit 0
+          }
+          $sdk = $sdkVersions[0].Name
+          $directBuild = Join-Path $env:RUNNER_TEMP 'direct-win-build'
+          $batPath = Join-Path $env:RUNNER_TEMP 'build-direct-win.cmd'
+          @(
+            '@echo off'
+            "call `"$vcvars`" $sdk || exit /b 1"
+            "call desktop\direct_win\build_msvc.cmd `"$directBuild`" c++17 || exit /b 1"
+          ) | Set-Content -LiteralPath $batPath -Encoding Ascii
+          cmd.exe /d /c $batPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $directExe = Join-Path $directBuild 'lume-direct-win.exe'
+          & $directExe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath $directExe -Destination (Join-Path $releaseOut "lume-direct-win-x64-$env:RELEASE_VERSION.exe") -Force
+
+      - name: Stage Windows release outputs and checksums
+        shell: pwsh
+        run: |
+          $releaseOut = Join-Path $env:RUNNER_TEMP 'release-out'
+          New-Item -ItemType Directory -Path $releaseOut -Force | Out-Null
+          Copy-Item -Path "$env:RUNNER_TEMP/lume/dist/*.exe" -Destination $releaseOut -Force
+          $pyScript = @'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "release-out"
+          files = sorted(p for p in out.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+          if not files:
+              raise SystemExit("No Windows release files staged")
+          lines = []
+          for path in files:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              lines.append(f"{h.hexdigest()}  {path.name}\n")
+          (out / "SHA256SUMS.txt").write_bytes("".join(lines).encode("ascii"))
+          print("".join(lines), end="")
+          '@
+          $pyScript | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-windows
+          path: ${{ runner.temp }}/release-out/*
+          if-no-files-found: error
+
+  desktop-macos-arm64:
+    name: Desktop Package (macOS ARM64)
+    needs: prepare-release
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: desktop/hubbridge/go.mod
+
+      - name: Set up Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.1"
+
+      - name: Select stable Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+
+      - name: Build macOS ARM64 DMG and smoke test payload
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 desktop/scripts/build_desktop.py \
+            --work-dir "$RUNNER_TEMP/lume" \
+            --output "$RUNNER_TEMP/lume/dist" \
+            --version "$RELEASE_VERSION" \
+            --jobs 4 \
+            --bundle-hubbridge \
+            --adhoc-mac-test
+
+      - name: Build and self-test lume-direct-macos (arm64)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-out"
+          mkdir -p "$out"
+          bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"
+          install -m 0755 "$RUNNER_TEMP/direct-macos-build/lume-direct-macos" \
+            "$out/lume-direct-macos-arm64-${RELEASE_VERSION}"
+          cp -f "$RUNNER_TEMP/lume/dist/"*.dmg "$out/"
+          (
+            cd "$out"
+            LC_ALL=C shasum -a 256 -- *.dmg "lume-direct-macos-arm64-${RELEASE_VERSION}" \
+              | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Upload macOS ARM64 desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-macos-arm64
+          path: ${{ runner.temp }}/release-out/*
+          if-no-files-found: error
+
+  desktop-macos-intel:
+    name: Desktop Package (macOS Intel x86_64)
+    needs: prepare-release
+    runs-on: macos-26-intel
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: desktop/hubbridge/go.mod
+
+      - name: Set up Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.1"
+
+      - name: Select stable Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+
+      - name: Build macOS Intel DMG and smoke test payload
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 desktop/scripts/build_desktop.py \
+            --work-dir "$RUNNER_TEMP/lume" \
+            --output "$RUNNER_TEMP/lume/dist" \
+            --version "$RELEASE_VERSION" \
+            --jobs 4 \
+            --bundle-hubbridge \
+            --adhoc-mac-test
+
+      - name: Build and self-test lume-direct-macos (x86_64)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-out"
+          mkdir -p "$out"
+          bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"
+          install -m 0755 "$RUNNER_TEMP/direct-macos-build/lume-direct-macos" \
+            "$out/lume-direct-macos-x86_64-${RELEASE_VERSION}"
+          cp -f "$RUNNER_TEMP/lume/dist/"*.dmg "$out/"
+          (
+            cd "$out"
+            LC_ALL=C shasum -a 256 -- *.dmg "lume-direct-macos-x86_64-${RELEASE_VERSION}" \
+              | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Upload macOS Intel desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-macos-intel
+          path: ${{ runner.temp }}/release-out/*
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Desktop Package (Linux Ubuntu 24.04 .deb)
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: desktop/hubbridge/go.mod
+
+      - name: Set up Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.1"
+
+      - name: Install Linux desktop dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libatspi2.0-dev libdbus-1-dev libdrm-dev libfreetype-dev \
+            libfribidi-dev libfuse-dev libfuse3-dev libgl-dev libpipewire-0.3-dev \
+            libpcre2-dev libpulse-dev libsndio-dev libwayland-dev wayland-protocols libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev \
+            libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xkb-dev libxcb-xtest0-dev \
+            libxcursor-dev libxext-dev libxfixes-dev libxft-dev libxi-dev libxinerama-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxrender-dev libxss-dev \
+            libxtst-dev libxv-dev xutils-dev
+
+      - name: Verify idempotent desktop layer preparation
+        run: |
+          set -euo pipefail
+          python3 desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --prepare-only
+          python3 desktop/scripts/build_desktop.py --work-dir "$RUNNER_TEMP/lume" --prepare-only
+          git -C "$RUNNER_TEMP/lume/source" diff --check
+
+      - name: Build Linux .deb packages and smoke test payloads
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 desktop/scripts/build_desktop.py \
+            --work-dir "$RUNNER_TEMP/lume" \
+            --output "$RUNNER_TEMP/lume/dist" \
+            --version "$RELEASE_VERSION" \
+            --jobs 4 \
+            --wayland \
+            --bundle-hubbridge
+          (
+            cd "$RUNNER_TEMP/lume/dist"
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload Linux desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-linux
+          path: ${{ runner.temp }}/lume/dist/*
+          if-no-files-found: error
+
+  android-box-apk:
+    name: Android AR Box APK (ARM64 Vulkan + RTC + Hub)
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Install Rust stable with aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-android-box-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-android-box-cargo-
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Install Android SDK/NDK 26.3.11579264 and Ninja
+        run: |
+          set -euo pipefail
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ninja-build
+          fi
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || { echo "ERROR: sdkmanager not found under $ANDROID_ROOT" >&2; exit 1; }
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" 'platforms;android-34' 'build-tools;34.0.0' 'ndk;26.3.11579264'
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Run host Box JNI ASan/UBSan tests
+        run: bash box/android/jni/tests/run.sh
+
+      - name: Stage native ARM64 libraries and build LumeBox APK
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash box/android/scripts/stage_native.sh --apk --ndk "$ANDROID_HOME/ndk/26.3.11579264"
+          out="$RUNNER_TEMP/box-apk-dist"
+          mkdir -p "$out"
+          apk="$out/lumebox-android-arm64-${RELEASE_VERSION}.apk"
+          install -m 0644 box/android/build/lumebox-android-arm64.apk "$apk"
+          python3 - "$apk" <<'PY'
+          import sys
+          import zipfile
+
+          required = {
+              "lib/arm64-v8a/liblume_box.so",
+              "lib/arm64-v8a/liblume_box_jni.so",
+              "lib/arm64-v8a/liblume_rtc.so",
+              "lib/arm64-v8a/liblumehub.so",
+              "assets/LICENSE",
+              "assets/THIRD_PARTY_NOTICES.md",
+          }
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+          missing = sorted(required - names)
+          if missing:
+              raise SystemExit(f"LumeBox APK missing required entries: {missing}")
+          print(f"Verified {len(required)} required entries in {sys.argv[1]}")
+          PY
+          (
+            cd "$out"
+            LC_ALL=C sha256sum -- "lumebox-android-arm64-${RELEASE_VERSION}.apk" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload Android AR Box APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-box-apk
+          path: ${{ runner.temp }}/box-apk-dist/*
+          if-no-files-found: error
+
+  android-mobile-apk:
+    name: Android Mobile Cast APK (arm64-v8a + armeabi-v7a)
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Install Android SDK 35, CMake 3.22.1, NDK 28.2 and Ninja
+        run: |
+          set -euo pipefail
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ninja-build
+          fi
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || { echo "ERROR: sdkmanager not found under $ANDROID_ROOT" >&2; exit 1; }
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358'
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Run host Mobile JNI C11 ASan/UBSan tests
+        run: |
+          set -euo pipefail
+          cmake -S mobile/android/app/src/main/cpp -B "$RUNNER_TEMP/mobile-host-jni" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build "$RUNNER_TEMP/mobile-host-jni"
+          ctest --test-dir "$RUNNER_TEMP/mobile-host-jni" --output-on-failure -V
+
+      - name: Build and verify LumeCast Android APKs
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          ANDROID_NDK_VERSION: "28.2.13676358"
+          ANDROID_CMAKE_VERSION: "3.22.1"
+        run: |
+          set -euo pipefail
+          bash mobile/android/scripts/build_apk.sh
+          out="$RUNNER_TEMP/mobile-apk-dist"
+          mkdir -p "$out"
+          install -m 0644 mobile/android/dist/lumecast-android-debug.apk \
+            "$out/lumecast-android-${RELEASE_VERSION}.apk"
+          install -m 0644 mobile/android/dist/lumecast-android-release-unsigned.apk \
+            "$out/lumecast-android-${RELEASE_VERSION}-release-unsigned.apk"
+          (
+            cd "$out"
+            LC_ALL=C sha256sum -- \
+              "lumecast-android-${RELEASE_VERSION}-release-unsigned.apk" \
+              "lumecast-android-${RELEASE_VERSION}.apk" \
+              | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload Android Mobile Cast APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-mobile-apk
+          path: ${{ runner.temp }}/mobile-apk-dist/*
+          if-no-files-found: error
+
+  ios-cast-ipa:
+    name: iOS Mobile Cast Unsigned IPA (arm64, iOS 16+)
+    needs: prepare-release
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select stable Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+
+      - name: Set up Go for optional X.509 cross-check
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          xcodegen --version
+
+      - name: Run LumeCast iOS Core Swift unit tests
+        shell: bash
+        run: bash ios/LumeCast/scripts/build_ios.sh --test
+
+      - name: Build and verify unsigned iOS IPA
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ios-dist"
+          mkdir -p "$out"
+          bash ios/LumeCast/scripts/build_ios.sh --unsigned-ipa \
+            --version "$RELEASE_VERSION" \
+            --out "$out"
+          ipa="$out/lumecast-ios-unsigned-${RELEASE_VERSION}.ipa"
+          test -f "$ipa"
+          (
+            cd "$out"
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Upload iOS Cast IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios-cast-ipa
+          path: ${{ runner.temp }}/ios-dist/*
+          if-no-files-found: error
+
+  assemble-release:
+    name: Assemble unified bundle, ban-check & SHA256SUMS.txt
+    needs:
+      - prepare-release
+      - hub-binaries
+      - desktop-windows
+      - desktop-macos-arm64
+      - desktop-macos-intel
+      - desktop-linux
+      - android-box-apk
+      - android-mobile-apk
+      - ios-cast-ipa
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/raw-artifacts
+
+      - name: Verify per-job checksums, enforce ban gate, and build merged SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+          import shutil
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          raw_root = Path(os.environ["RUNNER_TEMP"]) / "raw-artifacts"
+          bundle = Path(os.environ["RUNNER_TEMP"]) / "release-bundle"
+          bundle.mkdir(parents=True, exist_ok=True)
+
+          expected_dirs = [
+              "release-hub-binaries",
+              "release-desktop-windows",
+              "release-desktop-macos-arm64",
+              "release-desktop-macos-intel",
+              "release-desktop-linux",
+              "release-android-box-apk",
+              "release-android-mobile-apk",
+              "release-ios-cast-ipa",
+          ]
+          banned_tokens = ("usbmmidd", "mttvdd", "deviceinstaller", "crossdesk")
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def check_name(label: str) -> None:
+              low = label.casefold()
+              for token in banned_tokens:
+                  if token in low:
+                      raise SystemExit(f"Banned artifact/entry detected ({token}): {label}")
+
+          staged: dict[str, Path] = {}
+          for dirname in expected_dirs:
+              sub = raw_root / dirname
+              if not sub.is_dir():
+                  raise SystemExit(f"Missing expected artifact directory: {dirname}")
+              manifest = sub / "SHA256SUMS.txt"
+              if not manifest.is_file():
+                  raise SystemExit(f"Missing required per-job manifest: {dirname}/SHA256SUMS.txt")
+              verified_names: set[str] = set()
+              for line in manifest.read_text(encoding="ascii").splitlines():
+                  if not line.strip():
+                      continue
+                  m = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+                  if not m:
+                      raise SystemExit(f"Malformed checksum line in {dirname}/SHA256SUMS.txt: {line!r}")
+                  digest, rel = m.groups()
+                  if rel in verified_names:
+                      raise SystemExit(f"Duplicate entry in {dirname}/SHA256SUMS.txt: {rel}")
+                  target = sub / rel
+                  if not target.is_file() or target.parent != sub:
+                      raise SystemExit(f"Checksum target missing or invalid in {dirname}: {rel}")
+                  if sha256_file(target) != digest:
+                      raise SystemExit(f"Checksum mismatch in {dirname}: {rel}")
+                  verified_names.add(rel)
+              files = sorted(p for p in sub.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+              if not files:
+                  raise SystemExit(f"Artifact directory is empty: {dirname}")
+              file_names = {p.name for p in files}
+              if verified_names != file_names:
+                  uncovered = sorted(file_names - verified_names)
+                  extra = sorted(verified_names - file_names)
+                  raise SystemExit(
+                      f"Per-job manifest coverage mismatch in {dirname}: "
+                      f"uncovered={uncovered}, extra={extra}"
+                  )
+              for src in files:
+                  check_name(src.name)
+                  if src.name in staged:
+                      raise SystemExit(f"Duplicate release asset filename across jobs: {src.name}")
+                  dst = bundle / src.name
+                  shutil.copy2(src, dst)
+                  staged[src.name] = dst
+
+          # Deep archive entry scan for banned commercial/legacy filenames (.apk, .ipa, .zip, .deb)
+          for name, path in sorted(staged.items()):
+              suffix = path.suffix.lower()
+              if suffix in {".apk", ".ipa", ".zip"}:
+                  with zipfile.ZipFile(path) as zf:
+                      for member in zf.namelist():
+                          check_name(f"{name}!{member}")
+              elif suffix == ".deb":
+                  listing = subprocess.check_output(["dpkg-deb", "--contents", str(path)], text=True)
+                  for line in listing.splitlines():
+                      parts = line.split(None, 5)
+                      if parts:
+                          check_name(f"{name}!{parts[-1]}")
+
+          lines = [
+              f"{sha256_file(staged[name])}  {name}\n"
+              for name in sorted(staged.keys())
+          ]
+          (bundle / "SHA256SUMS.txt").write_bytes("".join(lines).encode("ascii"))
+          print(f"Assembled {len(staged)} release assets for v{os.environ['RELEASE_VERSION']}:")
+          print("".join(lines), end="")
+          PY
+          (
+            cd "$RUNNER_TEMP/release-bundle"
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumeworkspace-release-${{ needs.prepare-release.outputs.version }}
+          path: ${{ runner.temp }}/release-bundle/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release assets
+    needs:
+      - prepare-release
+      - assemble-release
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || inputs.publish_release == true)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - name: Download unified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: lumeworkspace-release-${{ needs.prepare-release.outputs.version }}
+          path: ${{ runner.temp }}/publish-assets
+
+      - name: Re-verify bundle integrity and ban gate before upload
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/publish-assets"
+          test -f SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          for f in *; do
+            low="${f,,}"
+            case "$low" in
+              *usbmmidd*|*mttvdd*|*deviceinstaller*|*crossdesk*)
+                echo "ERROR: banned asset detected prior to publish: $f" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Create draft release if missing and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/publish-assets"
+          if ! gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "LumeWorkspace ${RELEASE_TAG}" \
+              --generate-notes \
+              --draft
+          fi
+          assets=()
+          for f in *; do
+            [[ -f "$f" ]] && assets+=("$f")
+          done
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "ERROR: no assets found to upload" >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$REPO" --clobber -- "${assets[@]}"

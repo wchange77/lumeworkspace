@@ -59,8 +59,21 @@ if command -v cmake >/dev/null 2>&1; then
   run_step "HW Physical HID C11 bridge" run_cmake_c11 "hw/esp-hid"
   run_step "Direct-Plug C11 capture bridge" run_cmake_c11 "direct"
   run_step "Mobile Cast & Touch C11 bridge" run_cmake_c11 "mobile/bridge"
+  run_cmake_interop() {
+    local bdir="$ROOT/tools/interop/.build-release-check"
+    rm -rf "$bdir"
+    local rc=0
+    cmake -S "$ROOT/tools/interop" -B "$bdir" \
+      -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+      -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" && \
+      cmake --build "$bdir" && \
+      ctest --test-dir "$bdir" --output-on-failure || rc=$?
+    rm -rf "$bdir"
+    return $rc
+  }
+  run_step "Cross-subsystem C11/C++17 ABI interop" run_cmake_interop
 else
-  record SKIP "C11 suites (rtc, hw/esp-hid, direct, mobile/bridge)" "cmake not installed"
+  record SKIP "C11 suites (rtc, hw/esp-hid, direct, mobile/bridge, interop)" "cmake not installed"
 fi
 
 # 3b. macOS ScreenCaptureKit -> IOSurfaceRef zero-copy Swift bridge (Darwin only)

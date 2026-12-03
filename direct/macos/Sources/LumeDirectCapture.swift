@@ -18,6 +18,7 @@ public enum LumeDirectMacError: Error, CustomStringConvertible, Equatable {
     case unsupportedPixelBuffer(String)
     case closed
     case captureUnavailable(String)
+    case captureFailed(String)
 
     public var description: String {
         switch self {
@@ -26,6 +27,86 @@ public enum LumeDirectMacError: Error, CustomStringConvertible, Equatable {
         case .unsupportedPixelBuffer(let msg): return "unsupported pixel buffer: \(msg)"
         case .closed: return "direct capture bridge is closed"
         case .captureUnavailable(let msg): return "ScreenCaptureKit unavailable: \(msg)"
+        case .captureFailed(let msg): return "capture failed: \(msg)"
+        }
+    }
+}
+
+public struct LumeCaptureMetrics: Equatable, Sendable {
+    public let submitted: UInt64
+    public let skipped: UInt64
+    public let sampleErrors: UInt64
+    public let lastSampleError: String?
+    public let terminalError: String?
+
+    public init(
+        submitted: UInt64 = 0,
+        skipped: UInt64 = 0,
+        sampleErrors: UInt64 = 0,
+        lastSampleError: String? = nil,
+        terminalError: String? = nil
+    ) {
+        self.submitted = submitted
+        self.skipped = skipped
+        self.sampleErrors = sampleErrors
+        self.lastSampleError = lastSampleError
+        self.terminalError = terminalError
+    }
+
+    public var errors: UInt64 {
+        sampleErrors + (terminalError == nil ? 0 : 1)
+    }
+
+    public var lastError: String? {
+        terminalError ?? lastSampleError
+    }
+}
+
+public struct LumeCaptureSummary: Equatable, Sendable {
+    public let label: String
+    public let metrics: LumeCaptureMetrics
+    public let consumed: UInt64
+    public let released: UInt64
+    public let inFlight: UInt32
+    public let poolSubmitted: UInt64
+
+    public init(
+        label: String,
+        metrics: LumeCaptureMetrics,
+        consumed: UInt64,
+        released: UInt64,
+        inFlight: UInt32,
+        poolSubmitted: UInt64
+    ) {
+        self.label = label
+        self.metrics = metrics
+        self.consumed = consumed
+        self.released = released
+        self.inFlight = inFlight
+        self.poolSubmitted = poolSubmitted
+    }
+
+    public var summaryLine: String {
+        "[direct/macos] Live capture finished: label=\"\(label)\" submitted=\(metrics.submitted) consumed=\(consumed) released=\(released) skipped=\(metrics.skipped) sampleErrors=\(metrics.sampleErrors) errors=\(metrics.errors)"
+    }
+
+    public func validate() throws {
+        let counts = "label=\"\(label)\" submitted=\(metrics.submitted) consumed=\(consumed) released=\(released) skipped=\(metrics.skipped) sampleErrors=\(metrics.sampleErrors)"
+        if let terminalError = metrics.terminalError {
+            throw LumeDirectMacError.captureFailed(
+                "stream stopped with error: \(terminalError) (\(counts))"
+            )
+        }
+        if consumed == 0 || metrics.submitted == 0 {
+            let detail = metrics.lastSampleError.map { "; lastSampleError=\($0)" } ?? ""
+            throw LumeDirectMacError.captureFailed(
+                "no consumable frames captured during window\(detail) (\(counts))"
+            )
+        }
+        if inFlight != 0 || poolSubmitted != released {
+            throw LumeDirectMacError.captureFailed(
+                "frame pool accounting mismatch: inFlight=\(inFlight) poolSubmitted=\(poolSubmitted) released=\(released) (\(counts))"
+            )
         }
     }
 }
@@ -299,8 +380,9 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
     private var lastHeight: Int = 0
     private var submittedCount: UInt64 = 0
     private var skippedCount: UInt64 = 0
-    private var errorCount: UInt64 = 0
-    private var lastError: String?
+    private var sampleErrorCount: UInt64 = 0
+    private var lastSampleError: String?
+    private var terminalError: String?
 
     public init(bridge: LumeDirectTileBridge) {
         self.bridge = bridge
@@ -324,7 +406,16 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
             self.lastWidth = max(1, width)
             self.lastHeight = max(1, height)
         }
-        try await newStream.startCapture()
+        do {
+            try await newStream.startCapture()
+        } catch {
+            stateLock.withLock {
+                if self.stream === newStream {
+                    self.stream = nil
+                }
+            }
+            throw error
+        }
     }
 
     public func updateVisibility(_ visibility: LumeDirectTileVisibility) async throws {
@@ -360,14 +451,28 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
         if let activeStream {
             try? await activeStream.stopCapture()
         }
+        // Flush any already-queued sample callbacks before callers drain/close the bridge.
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { cont.resume() }
+        }
     }
 
-    public func metrics() -> (submitted: UInt64, skipped: UInt64, errors: UInt64, lastError: String?) {
-        stateLock.withLock { (submittedCount, skippedCount, errorCount, lastError) }
+    public func metrics() -> LumeCaptureMetrics {
+        stateLock.withLock {
+            LumeCaptureMetrics(
+                submitted: submittedCount,
+                skipped: skippedCount,
+                sampleErrors: sampleErrorCount,
+                lastSampleError: lastSampleError,
+                terminalError: terminalError
+            )
+        }
     }
 
-    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen else { return }
+    /// Ingests a screen sample buffer into the tile bridge. Recoverable skips
+    /// (incomplete/paused frames) and sample-level errors are tracked separately
+    /// from terminal stream-stop errors.
+    public func handleSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         do {
             let outcome = try bridge.submitSampleBuffer(sampleBuffer)
             stateLock.withLock {
@@ -380,16 +485,35 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
             }
         } catch {
             stateLock.withLock {
-                errorCount += 1
-                lastError = "\(error)"
+                sampleErrorCount += 1
+                lastSampleError = "\(error)"
             }
         }
     }
 
+    /// Records a terminal stream-stop error without allowing subsequent sample
+    /// errors to overwrite the root stream failure.
+    public func handleStreamStop(error: Error) {
+        stateLock.withLock {
+            if terminalError == nil {
+                terminalError = "\(error)"
+            }
+        }
+    }
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        handleSampleBuffer(sampleBuffer)
+    }
+
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         stateLock.withLock {
-            errorCount += 1
-            lastError = "\(error)"
+            if self.stream === stream {
+                self.stream = nil
+            }
+            if terminalError == nil {
+                terminalError = "\(error)"
+            }
         }
     }
 }

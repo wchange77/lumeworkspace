@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
@@ -112,9 +114,9 @@ func (id *Identity) ServerTLS() *tls.Config {
 // ClientTLS trusts only the public key obtained via the owner-controlled
 // pairing channel (e.g. a QR code). Never take this pin from discovery.
 func (id *Identity) ClientTLS(pin string) (*tls.Config, error) {
-	raw, err := hex.DecodeString(pin)
-	if err != nil || len(raw) != 32 {
-		return nil, errors.New("pairing: invalid hub public-key pin")
+	pin, err := normalizeHubPin(pin)
+	if err != nil {
+		return nil, err
 	}
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{id.cert},
@@ -122,12 +124,21 @@ func (id *Identity) ClientTLS(pin string) (*tls.Config, error) {
 		InsecureSkipVerify: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
 			pub, err := PeerKey(&state)
-			if err != nil || subtle.ConstantTimeCompare([]byte(KeyID(pub)), []byte(hex.EncodeToString(raw))) != 1 {
+			if err != nil || subtle.ConstantTimeCompare([]byte(KeyID(pub)), []byte(pin)) != 1 {
 				return errors.New("pairing: hub key does not match pin")
 			}
 			return nil
 		},
 	}, nil
+}
+
+func normalizeHubPin(pin string) (string, error) {
+	if len(pin) == sha256.Size*2 {
+		if _, err := hex.DecodeString(pin); err == nil {
+			return strings.ToLower(pin), nil
+		}
+	}
+	return "", errors.New("pairing: invalid hub public-key pin")
 }
 
 // PeerKey obtains a key whose possession was proven by the TLS handshake.

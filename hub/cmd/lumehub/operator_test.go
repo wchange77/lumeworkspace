@@ -71,22 +71,23 @@ func TestOperatorCLIEndToEnd(t *testing.T) {
 		return out
 	}
 	if out := cli("pair"); !regexp.MustCompile(`(?m)^Pairing code: [0-9]{6}$`).Match(out) ||
-		!bytes.Contains(out, []byte("Hub fingerprint:")) || !bytes.Contains(out, []byte("LAN addresses:")) {
-		t.Fatal("human pairing output did not include code, fingerprint, and addresses")
+		!bytes.Contains(out, []byte("Hub fingerprint:")) || !bytes.Contains(out, []byte("LAN addresses:")) ||
+		!bytes.Contains(out, []byte("Pairing URI: lume://pair?")) {
+		t.Fatal("human pairing output did not include code, fingerprint, addresses, and a QR-ready URI")
 	}
-	var win struct {
-		Code      string    `json:"code"`
-		HubPin    string    `json:"hub_pin"`
-		ExpiresAt time.Time `json:"expires_at"`
-		Addresses []string  `json:"addresses"`
-	}
+	var win control.PairInfo
 	before := time.Now()
 	if err := json.Unmarshal(cli("pair", "--ttl", "90s", "--json"), &win); err != nil {
 		t.Fatal(err)
 	}
 	if win.ExpiresAt.Before(before.Add(90*time.Second)) ||
-		win.ExpiresAt.After(time.Now().Add(90*time.Second)) || win.Addresses == nil {
-		t.Fatal("wrong custom expiry or missing LAN address list")
+		win.ExpiresAt.After(time.Now().Add(90*time.Second)) || win.Addresses == nil || win.PairingURI == "" {
+		t.Fatal("wrong custom expiry or missing LAN address list or pairing URI")
+	}
+	invite, err := pairing.ParseURI(win.PairingURI)
+	if err != nil || invite.Code != win.Code || invite.Pin != win.HubPin ||
+		len(invite.Addresses) != 1 || invite.Addresses[0] != s.addr || len(win.Addresses) != 0 {
+		t.Fatal("pairing URI did not describe the Hub's local listener without advertising loopback on the LAN")
 	}
 	if out, err := invoke("pair", "--ttl", "0s"); err == nil || len(out) != 0 {
 		t.Fatal("invalid TTL should fail without printing a code")
@@ -116,7 +117,18 @@ func TestOperatorCLIEndToEnd(t *testing.T) {
 		t.Fatalf("unpaired tile watch: %+v, %v", ack, err)
 	}
 	label := "iPhone\n\x1b[31m"
-	if err := p.Pair(ctx, s.addr, win.Code, label, "ios"); err != nil {
+	wrongHub, err := pairing.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPeer, err := source.Open(key, wrongHub.Pin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrongPeer.Pair(ctx, invite.Addresses[0], invite.Code, label, "ios"); err == nil || !strings.Contains(err.Error(), "hub key does not match pin") {
+		t.Fatal("the wrong fingerprint did not fail the TLS handshake")
+	}
+	if err := p.Pair(ctx, invite.Addresses[0], invite.Code, label, "ios"); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range adminRoutes {

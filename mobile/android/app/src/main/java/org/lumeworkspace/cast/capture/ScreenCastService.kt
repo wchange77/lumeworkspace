@@ -16,6 +16,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -24,7 +25,7 @@ import android.view.Display
 import org.lumeworkspace.cast.MainActivity
 import org.lumeworkspace.cast.MobileRotation
 import org.lumeworkspace.cast.MobileTouchEvent
-import org.lumeworkspace.cast.MobileViewport
+import org.lumeworkspace.cast.TouchAction
 import org.lumeworkspace.cast.input.LumeAccessibilityService
 import org.lumeworkspace.cast.net.AndroidKeyStoreEnvelope
 import org.lumeworkspace.cast.net.ClipboardGuard
@@ -32,7 +33,6 @@ import org.lumeworkspace.cast.net.PairedHubRecord
 import org.lumeworkspace.cast.net.PairedHubStore
 import org.lumeworkspace.cast.net.TileControlCallbacks
 import org.lumeworkspace.cast.net.TileControlClient
-import org.lumeworkspace.cast.net.TileSize
 import org.lumeworkspace.cast.net.TileVisibility
 import java.io.File
 import java.io.IOException
@@ -51,6 +51,7 @@ data class CastRuntimeStatus(
     val height: Int = 0,
     val rotationDegrees: Int = 0,
     val touchEnabled: Boolean = false,
+    val touchPolicy: TouchInputPolicy = TouchInputPolicy.FULL_DISPLAY,
     val ausSent: Long = 0L,
     val idrCount: Long = 0L,
 )
@@ -81,6 +82,9 @@ class ScreenCastService : Service() {
 
     @Volatile
     private var mediaProjection: MediaProjection? = null
+
+    @Volatile
+    private var projectionCallback: MediaProjection.Callback? = null
 
     @Volatile
     private var virtualDisplay: VirtualDisplay? = null
@@ -120,7 +124,13 @@ class ScreenCastService : Service() {
     private var screenLocked: Boolean = false
 
     @Volatile
-    private var lastDisplayGeom: DisplayGeometry? = null
+    private var capturedContentVisible: Boolean = true
+
+    @Volatile
+    private var currentTouchPolicy: TouchInputPolicy = TouchInputPolicy.FULL_DISPLAY
+
+    @Volatile
+    private var geometryCoordinator: CaptureGeometryCoordinator? = null
 
     private data class VisibleQoSState(
         val visibility: TileVisibility,
@@ -210,6 +220,8 @@ class ScreenCastService : Service() {
         synchronized(qosLock) {
             stopping.set(false)
             screenLocked = false
+            capturedContentVisible = true
+            currentTouchPolicy = TouchInputPolicy.FULL_DISPLAY
             desiredVisibleQoS = null
             currentVisibility = TileVisibility.HIDDEN
             activeCodec = codec
@@ -236,6 +248,23 @@ class ScreenCastService : Service() {
             return
         }
 
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        displayManager = dm
+        val geom = readDefaultDisplayMetrics(dm)
+        val coordinator = CaptureGeometryCoordinator(
+            initialDisplay = geom,
+            initialMaxWidth = activeMaxWidth,
+            initialFps = activeFps,
+        )
+        geometryCoordinator = coordinator
+        val initialSnap = coordinator.snapshot()
+        currentTouchPolicy = initialSnap.touchPolicy
+        LumeAccessibilityService.updateDisplayGeometryIfEnabled(
+            geom.naturalWidth,
+            geom.naturalHeight,
+            geom.rotation,
+        )
+
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, resultData)
         if (projection == null) {
@@ -243,32 +272,12 @@ class ScreenCastService : Service() {
             return
         }
         mediaProjection = projection
-        projection.registerCallback(
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    if (sessionGen.get() == gen) {
-                        requestStop("MediaProjection permission revoked")
-                    }
-                }
-            },
-            mainHandler,
-        )
+        val projCb = createMediaProjectionCallback(gen, dm)
+        projectionCallback = projCb
+        projection.registerCallback(projCb, mainHandler)
 
-        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        displayManager = dm
-        val geom = readDefaultDisplayMetrics(dm)
-        lastDisplayGeom = geom
-        LumeAccessibilityService.updateDisplayGeometryIfEnabled(
-            geom.naturalWidth,
-            geom.naturalHeight,
-            geom.rotation,
-        )
-
-        val (encWidth, encHeight) = HardwareVideoEncoder.computeScaledDimensions(
-            geom.logicalWidth,
-            geom.logicalHeight,
-            activeMaxWidth,
-        )
+        val encWidth = initialSnap.encodedSize.width
+        val encHeight = initialSnap.encodedSize.height
 
         val sender = Lau1TransportSender(
             host = hub.mediaHost,
@@ -311,8 +320,8 @@ class ScreenCastService : Service() {
 
         registerDisplayAndScreenObservers(gen, dm)
 
-        val initialViewport = MobileViewport(geom.naturalWidth, geom.naturalHeight, geom.rotation)
-        val initialSize = TileSize(encWidth, encHeight)
+        val initialViewport = initialSnap.viewport
+        val initialSize = initialSnap.encodedSize
 
         val client = TileControlClient(
             hub = hub,
@@ -321,6 +330,8 @@ class ScreenCastService : Service() {
             initialViewport = initialViewport,
             callbacks = object : TileControlCallbacks {
                 override fun onAttached(tileId: Long) {
+                    val snap = geometryCoordinator?.snapshot()
+                    val policy = snap?.touchPolicy ?: currentTouchPolicy
                     publishStatus(
                         CastRuntimeStatus(
                             active = true,
@@ -329,8 +340,9 @@ class ScreenCastService : Service() {
                             codec = activeCodec,
                             width = hwEncoder.encodedWidth(),
                             height = hwEncoder.encodedHeight(),
-                            rotationDegrees = lastDisplayGeom?.rotation?.degrees ?: 0,
-                            touchEnabled = LumeAccessibilityService.isEnabled(),
+                            rotationDegrees = snap?.display?.rotation?.degrees ?: 0,
+                            touchEnabled = LumeAccessibilityService.isEnabled() && policy.allowsTouchInjection,
+                            touchPolicy = policy,
                         ),
                     )
                 }
@@ -362,6 +374,7 @@ class ScreenCastService : Service() {
                 ): Boolean {
                     val safeFps = HardwareVideoEncoder.clampFps(targetFps)
                     val locked: Boolean
+                    val contentVisible: Boolean
                     val needsReconfigure: Boolean
                     synchronized(qosLock) {
                         desiredVisibleQoS = VisibleQoSState(visibility, safeFps, maxWidth, maxBitrateKbps)
@@ -370,17 +383,24 @@ class ScreenCastService : Service() {
                         activeBitrateKbps = maxBitrateKbps
                         activeMaxWidth = maxWidth
                         locked = screenLocked
+                        contentVisible = capturedContentVisible
                         needsReconfigure = needsEncoderReconfigure(hwEncoder, maxWidth, safeFps)
                     }
 
-                    if (locked) {
-                        // Strict lock-screen privacy gate: refuse to resume video while screen is locked.
+                    if (locked || !contentVisible) {
+                        // Strict privacy & visibility gate: refuse to resume video while locked or hidden.
                         hwEncoder.pauseVideoOutput()
                         latestStatus.updateAndGet { cur ->
                             cur.copy(
                                 active = true,
-                                statusText = "Paused (Screen locked · 0 bps)",
+                                statusText = if (locked) {
+                                    "Paused (Screen locked · 0 bps)"
+                                } else {
+                                    "Paused (Captured app hidden · 0 bps)"
+                                },
                                 visibility = visibility,
+                                touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
+                                touchPolicy = currentTouchPolicy,
                             )
                         }.also { publishStatus(it) }
                         return true
@@ -389,13 +409,19 @@ class ScreenCastService : Service() {
                     if (needsReconfigure) {
                         captureExecutor.execute {
                             if (sessionGen.get() == gen && !stopping.get()) {
-                                reconfigureCaptureLocked(gen, dm, forceReconfigure = true)
+                                reconfigureQoSLocked(gen, dm)
                             }
                         }
                     } else {
                         hwEncoder.resumeAndApplyQoS(maxBitrateKbps, requestImmediateIdr)
-                        if (screenLocked) {
+                        if (screenLocked || !capturedContentVisible) {
                             hwEncoder.pauseVideoOutput()
+                        }
+                        // Keep CaptureGeometryCoordinator's active QoS caps synced exclusively on captureExecutor.
+                        captureExecutor.execute {
+                            if (sessionGen.get() == gen && !stopping.get()) {
+                                reconfigureQoSLocked(gen, dm)
+                            }
                         }
                     }
 
@@ -404,7 +430,8 @@ class ScreenCastService : Service() {
                             active = true,
                             statusText = "Streaming (${visibility.wireName} · ${safeFps}fps · ${maxBitrateKbps}kbps)",
                             visibility = visibility,
-                            touchEnabled = LumeAccessibilityService.isEnabled(),
+                            touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
+                            touchPolicy = currentTouchPolicy,
                             ausSent = sender.ausSent(),
                             idrCount = hwEncoder.emittedIdrCount(),
                         )
@@ -413,6 +440,13 @@ class ScreenCastService : Service() {
                 }
 
                 override fun onTouchEvent(event: MobileTouchEvent): Boolean {
+                    if (event.action == TouchAction.CANCEL) {
+                        LumeAccessibilityService.cancelIfEnabled()
+                        return true
+                    }
+                    if (!currentTouchPolicy.allowsTouchInjection) {
+                        return true
+                    }
                     LumeAccessibilityService.dispatchOrViewOnly(event)
                     return true
                 }
@@ -472,7 +506,7 @@ class ScreenCastService : Service() {
         isKey: Boolean,
         captureTsUs: Long,
     ) {
-        if (sessionGen.get() != gen || stopping.get() || screenLocked) return
+        if (sessionGen.get() != gen || stopping.get() || screenLocked || !capturedContentVisible) return
         try {
             sender.sendAccessUnit(codec, isKey, captureTsUs, auBytes)
             consecutiveMediaErrors.set(0)
@@ -494,6 +528,44 @@ class ScreenCastService : Service() {
         }
     }
 
+    private fun createMediaProjectionCallback(gen: Long, dm: DisplayManager): MediaProjection.Callback {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (sessionGen.get() == gen) {
+                        requestStop("MediaProjection permission revoked")
+                    }
+                }
+
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    if (sessionGen.get() != gen || stopping.get()) return
+                    captureExecutor.execute {
+                        if (sessionGen.get() == gen && !stopping.get()) {
+                            handleCapturedContentResizeLocked(gen, dm, width, height)
+                        }
+                    }
+                }
+
+                override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                    if (sessionGen.get() != gen || stopping.get()) return
+                    captureExecutor.execute {
+                        if (sessionGen.get() == gen && !stopping.get()) {
+                            handleCapturedContentVisibilityLocked(gen, dm, isVisible)
+                        }
+                    }
+                }
+            }
+        } else {
+            object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (sessionGen.get() == gen) {
+                        requestStop("MediaProjection permission revoked")
+                    }
+                }
+            }
+        }
+    }
+
     private fun registerDisplayAndScreenObservers(gen: Long, dm: DisplayManager) {
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) = Unit
@@ -502,7 +574,7 @@ class ScreenCastService : Service() {
                 if (displayId != Display.DEFAULT_DISPLAY || sessionGen.get() != gen || stopping.get()) return
                 captureExecutor.execute {
                     if (sessionGen.get() == gen && !stopping.get()) {
-                        reconfigureCaptureLocked(gen, dm, forceReconfigure = false)
+                        handleDisplayChangedLocked(gen, dm)
                     }
                 }
             }
@@ -542,18 +614,20 @@ class ScreenCastService : Service() {
     private fun handleScreenUnlocked(gen: Long, dm: DisplayManager) {
         val resumeQoS: VisibleQoSState?
         val hwEnc = encoder
+        val contentVisible: Boolean
         val needsReconfigure: Boolean
         synchronized(qosLock) {
             screenLocked = false
             resumeQoS = desiredVisibleQoS
-            needsReconfigure = resumeQoS != null && hwEnc != null &&
+            contentVisible = capturedContentVisible
+            needsReconfigure = contentVisible && resumeQoS != null && hwEnc != null &&
                 needsEncoderReconfigure(hwEnc, resumeQoS.maxWidth, resumeQoS.targetFps)
         }
-        if (resumeQoS != null && !stopping.get()) {
+        if (resumeQoS != null && contentVisible && !stopping.get()) {
             if (needsReconfigure) {
                 captureExecutor.execute {
                     if (sessionGen.get() == gen && !stopping.get()) {
-                        reconfigureCaptureLocked(gen, dm, forceReconfigure = true)
+                        reconfigureQoSLocked(gen, dm)
                     }
                 }
             } else {
@@ -561,13 +635,22 @@ class ScreenCastService : Service() {
                     maxBitrateKbps = resumeQoS.maxBitrateKbps,
                     requestImmediateIdr = true,
                 )
-                if (screenLocked) {
+                if (screenLocked || !capturedContentVisible) {
                     hwEnc?.pauseVideoOutput()
                 }
             }
             latestStatus.updateAndGet { cur ->
                 if (!cur.active) cur else cur.copy(
                     statusText = "Streaming (${resumeQoS.visibility.wireName} · ${resumeQoS.targetFps}fps · ${resumeQoS.maxBitrateKbps}kbps)",
+                    visibility = resumeQoS.visibility,
+                    touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
+                    touchPolicy = currentTouchPolicy,
+                )
+            }.also { publishStatus(it) }
+        } else if (resumeQoS != null && !contentVisible && !stopping.get()) {
+            latestStatus.updateAndGet { cur ->
+                if (!cur.active) cur else cur.copy(
+                    statusText = "Paused (Captured app hidden · 0 bps)",
                     visibility = resumeQoS.visibility,
                 )
             }.also { publishStatus(it) }
@@ -579,149 +662,258 @@ class ScreenCastService : Service() {
         maxWidth: Int,
         targetFps: Int,
     ): Boolean {
-        val g = lastDisplayGeom
-        if (g == null) {
+        val snap = geometryCoordinator?.snapshot()
+        if (snap == null) {
             return HardwareVideoEncoder.clampFps(targetFps) != hwEnc.encodedFps()
         }
         return HardwareVideoEncoder.needsEncoderReconfigure(
             encodedWidth = hwEnc.encodedWidth(),
             encodedHeight = hwEnc.encodedHeight(),
             encodedFps = hwEnc.encodedFps(),
-            logicalWidth = g.logicalWidth,
-            logicalHeight = g.logicalHeight,
+            logicalWidth = snap.captureWidth,
+            logicalHeight = snap.captureHeight,
             maxWidth = maxWidth,
             targetFps = targetFps,
         )
     }
 
-    /**
-     * Runs strictly on [captureExecutor] (never the main thread).
-     * Detaches VirtualDisplay.surface BEFORE releasing the old encoder Surface and only reports
-     * new geometry to [TileControlClient] if encoder restart succeeded.
-     */
-    private fun reconfigureCaptureLocked(gen: Long, dm: DisplayManager, forceReconfigure: Boolean) {
+    private fun handleDisplayChangedLocked(gen: Long, dm: DisplayManager) {
         synchronized(sessionLock) {
             if (sessionGen.get() != gen || stopping.get()) return
-            val geom = readDefaultDisplayMetrics(dm)
-            val prev = lastDisplayGeom
-            val geomChanged = prev == null ||
-                geom.logicalWidth != prev.logicalWidth ||
-                geom.logicalHeight != prev.logicalHeight ||
-                geom.rotation != prev.rotation
+            val coordinator = geometryCoordinator ?: return
+            val plan = coordinator.onDisplayChanged(readDefaultDisplayMetrics(dm))
+            applyCapturePlanLocked(gen, dm, plan, resumeIfPaused = false)
+        }
+    }
 
-            val hwEnc = encoder ?: return
-            val vd = virtualDisplay ?: return
+    private fun handleCapturedContentResizeLocked(gen: Long, dm: DisplayManager, width: Int, height: Int) {
+        synchronized(sessionLock) {
+            if (sessionGen.get() != gen || stopping.get()) return
+            val coordinator = geometryCoordinator ?: return
+            val plan = coordinator.onCapturedContentResize(width, height)
+            applyCapturePlanLocked(gen, dm, plan, resumeIfPaused = false)
+        }
+    }
 
+    private fun handleCapturedContentVisibilityLocked(gen: Long, dm: DisplayManager, isVisible: Boolean) {
+        synchronized(sessionLock) {
+            if (sessionGen.get() != gen || stopping.get()) return
+            val coordinator = geometryCoordinator ?: return
+            val plan = coordinator.onCapturedContentVisibilityChanged(isVisible)
+            applyCapturePlanLocked(gen, dm, plan, resumeIfPaused = isVisible)
+        }
+    }
+
+    private fun reconfigureQoSLocked(gen: Long, dm: DisplayManager) {
+        synchronized(sessionLock) {
+            if (sessionGen.get() != gen || stopping.get()) return
+            val coordinator = geometryCoordinator ?: return
             val targetMaxWidth: Int
             val targetFps: Int
-            val targetBitrateKbps: Int
-            val initialResumeQoS: VisibleQoSState?
-            val initialLocked: Boolean
             synchronized(qosLock) {
                 targetMaxWidth = activeMaxWidth
                 targetFps = HardwareVideoEncoder.clampFps(activeFps)
-                targetBitrateKbps = activeBitrateKbps
-                initialResumeQoS = desiredVisibleQoS
-                initialLocked = screenLocked
             }
+            val plan = coordinator.onQoSChanged(targetMaxWidth, targetFps)
+            applyCapturePlanLocked(gen, dm, plan, resumeIfPaused = true)
+        }
+    }
 
-            val (encW, encH) = HardwareVideoEncoder.computeScaledDimensions(
-                geom.logicalWidth,
-                geom.logicalHeight,
-                targetMaxWidth,
+    /**
+     * Runs strictly on [captureExecutor] while holding [sessionLock] (never the main thread).
+     * Detaches VirtualDisplay.surface BEFORE releasing the old encoder Surface and only reports
+     * new geometry to [TileControlClient] if encoder/VirtualDisplay rebuild succeeded.
+     */
+    private fun applyCapturePlanLocked(
+        gen: Long,
+        dm: DisplayManager,
+        plan: CaptureUpdatePlan,
+        resumeIfPaused: Boolean,
+    ) {
+        if (sessionGen.get() != gen || stopping.get()) return
+        val hwEnc = encoder ?: return
+        val vd = virtualDisplay ?: return
+        val snap = plan.snapshot
+
+        if (plan.isNoOp) {
+            if (resumeIfPaused) {
+                maybeResumeVideoOutput(hwEnc)
+            }
+            return
+        }
+
+        // 1. Apply touch downgrade & cancel any active stroke BEFORE encoder/VD rebuild so no
+        //    mis-mapped taps can be injected while single-app or hidden content is transitioning.
+        if (!snap.touchPolicy.allowsTouchInjection) {
+            currentTouchPolicy = snap.touchPolicy
+            controlClient?.setTouchInputAllowed(false)
+        }
+        if (plan.cancelActiveTouchStroke) {
+            LumeAccessibilityService.cancelIfEnabled()
+            if (!plan.updateControlGeometry) {
+                controlClient?.notifyLocalFocusLoss()
+            }
+        }
+        if (plan.updateDisplayTouchGeometry) {
+            LumeAccessibilityService.updateDisplayGeometryIfEnabled(
+                snap.display.naturalWidth,
+                snap.display.naturalHeight,
+                snap.display.rotation,
             )
-            val encSizeChanged = encW != hwEnc.encodedWidth() || encH != hwEnc.encodedHeight()
-            val encFpsChanged = targetFps != hwEnc.encodedFps()
-            if (!geomChanged && !(forceReconfigure && (encSizeChanged || encFpsChanged))) {
-                if (forceReconfigure && !initialLocked && initialResumeQoS != null && hwEnc.isPaused()) {
-                    hwEnc.resumeAndApplyQoS(
-                        maxBitrateKbps = initialResumeQoS.maxBitrateKbps,
-                        requestImmediateIdr = true,
-                    )
-                    if (screenLocked) {
-                        hwEnc.pauseVideoOutput()
-                    }
-                }
-                return
-            }
+        }
 
-            lastDisplayGeom = geom
-            if (geomChanged) {
-                LumeAccessibilityService.updateDisplayGeometryIfEnabled(
-                    geom.naturalWidth,
-                    geom.naturalHeight,
-                    geom.rotation,
+        // 2. Enforce captured-content visibility gating (API 34+ onCapturedContentVisibilityChanged).
+        if (plan.pauseForHiddenContent) {
+            val locked: Boolean
+            synchronized(qosLock) {
+                capturedContentVisible = false
+                locked = screenLocked
+            }
+            hwEnc.pauseVideoOutput()
+            latestStatus.updateAndGet { cur ->
+                if (!cur.active) cur else cur.copy(
+                    statusText = if (locked) {
+                        "Paused (Screen locked · 0 bps)"
+                    } else {
+                        "Paused (Captured app hidden · 0 bps)"
+                    },
+                    touchEnabled = false,
+                    touchPolicy = snap.touchPolicy,
                 )
+            }.also { publishStatus(it) }
+            return
+        }
+        if (plan.resumeFromHiddenContent) {
+            synchronized(qosLock) {
+                capturedContentVisible = true
             }
+        }
 
-            // 1. Detach VirtualDisplay producer BEFORE stopping/releasing old encoder Surface.
+        val targetBitrateKbps = synchronized(qosLock) { activeBitrateKbps }
+        val encW = snap.encodedSize.width
+        val encH = snap.encodedSize.height
+        val encFps = snap.encodedFps
+
+        // 3. Reuse existing MediaProjection & VirtualDisplay; detach surface BEFORE restarting codec.
+        if (plan.reconfigureEncoder) {
             try {
                 vd.surface = null
             } catch (_: Exception) {
             }
 
-            // 2. Restart hardware encoder with new dimensions and pre-encode KEY_MAX_FPS_TO_ENCODER.
             val newSurface = try {
-                hwEnc.start(encW, encH, targetFps, targetBitrateKbps)
+                hwEnc.start(encW, encH, encFps, targetBitrateKbps)
             } catch (e: Exception) {
                 requestStop("Encoder reconfigure failed: ${e.message ?: e.javaClass.simpleName}")
                 return
             }
 
-            // 3. Re-attach VirtualDisplay and resume with immediate IDR if visible and unlocked.
             try {
-                if (geomChanged || encSizeChanged) {
-                    vd.resize(encW, encH, geom.densityDpi)
+                if (plan.resizeVirtualDisplay) {
+                    vd.resize(encW, encH, snap.display.densityDpi)
                 }
                 vd.surface = newSurface
             } catch (e: Exception) {
                 requestStop("VirtualDisplay resize failed: ${e.message ?: e.javaClass.simpleName}")
                 return
             }
-
-            val resumeQoS: VisibleQoSState?
-            val locked: Boolean
-            val needsFollowUpReconfigure: Boolean
-            synchronized(qosLock) {
-                resumeQoS = desiredVisibleQoS
-                locked = screenLocked
-                needsFollowUpReconfigure = !locked && resumeQoS != null &&
-                    HardwareVideoEncoder.needsEncoderReconfigure(
-                        encodedWidth = encW,
-                        encodedHeight = encH,
-                        encodedFps = targetFps,
-                        logicalWidth = geom.logicalWidth,
-                        logicalHeight = geom.logicalHeight,
-                        maxWidth = resumeQoS.maxWidth,
-                        targetFps = resumeQoS.targetFps,
-                    )
+        } else if (plan.resizeVirtualDisplay) {
+            try {
+                vd.resize(encW, encH, snap.display.densityDpi)
+            } catch (e: Exception) {
+                requestStop("VirtualDisplay resize failed: ${e.message ?: e.javaClass.simpleName}")
+                return
             }
-            if (needsFollowUpReconfigure) {
-                captureExecutor.execute {
-                    if (sessionGen.get() == gen && !stopping.get()) {
-                        reconfigureCaptureLocked(gen, dm, forceReconfigure = true)
-                    }
+        }
+
+        // 4. Advertise geometry & touch policy to Hub AFTER encoder/VirtualDisplay rebuild succeeded.
+        if (plan.updateControlGeometry) {
+            controlClient?.updateGeometry(
+                newEncodedSize = snap.encodedSize,
+                newViewport = snap.viewport,
+                touchInputAllowed = snap.touchPolicy.allowsTouchInjection,
+            )
+        }
+        // Restore full-display touch only after encoder/VD rebuild and geometry update succeeded.
+        currentTouchPolicy = snap.touchPolicy
+
+        // 5. Resume with fresh IDR if visible & unlocked, or schedule follow-up if QoS changed mid-rebuild.
+        val resumeQoS: VisibleQoSState?
+        val locked: Boolean
+        val contentVisible: Boolean
+        val needsFollowUpReconfigure: Boolean
+        synchronized(qosLock) {
+            resumeQoS = desiredVisibleQoS
+            locked = screenLocked
+            contentVisible = capturedContentVisible
+            needsFollowUpReconfigure = !locked && contentVisible && resumeQoS != null &&
+                HardwareVideoEncoder.needsEncoderReconfigure(
+                    encodedWidth = hwEnc.encodedWidth(),
+                    encodedHeight = hwEnc.encodedHeight(),
+                    encodedFps = hwEnc.encodedFps(),
+                    logicalWidth = snap.captureWidth,
+                    logicalHeight = snap.captureHeight,
+                    maxWidth = resumeQoS.maxWidth,
+                    targetFps = resumeQoS.targetFps,
+                )
+        }
+        if (needsFollowUpReconfigure) {
+            captureExecutor.execute {
+                if (sessionGen.get() == gen && !stopping.get()) {
+                    reconfigureQoSLocked(gen, dm)
                 }
-            } else if (!locked && resumeQoS != null) {
+            }
+        } else if (!locked && contentVisible && resumeQoS != null) {
+            val wantIdr = plan.requestImmediateIdr || hwEnc.isPaused()
+            if (hwEnc.isPaused() || plan.reconfigureEncoder || plan.resumeFromHiddenContent) {
                 hwEnc.resumeAndApplyQoS(
                     maxBitrateKbps = resumeQoS.maxBitrateKbps,
-                    requestImmediateIdr = true,
+                    requestImmediateIdr = wantIdr,
                 )
-                if (screenLocked) {
-                    hwEnc.pauseVideoOutput()
-                }
+            } else if (wantIdr) {
+                hwEnc.requestImmediateIdr()
             }
+            if (screenLocked || !capturedContentVisible) {
+                hwEnc.pauseVideoOutput()
+            }
+        }
 
-            // 4. Only advertise geometry to Hub AFTER encoder/VirtualDisplay rebuild succeeded.
-            if (geomChanged || encSizeChanged) {
-                controlClient?.updateGeometry(
-                    newEncodedSize = TileSize(encW, encH),
-                    newViewport = MobileViewport(geom.naturalWidth, geom.naturalHeight, geom.rotation),
-                )
+        val updatedStatusText = when {
+            locked -> "Paused (Screen locked · 0 bps)"
+            !contentVisible -> "Paused (Captured app hidden · 0 bps)"
+            resumeQoS != null ->
+                "Streaming (${resumeQoS.visibility.wireName} · ${resumeQoS.targetFps}fps · ${resumeQoS.maxBitrateKbps}kbps)"
+            else -> null
+        }
+        latestStatus.updateAndGet { cur ->
+            cur.copy(
+                statusText = updatedStatusText ?: cur.statusText,
+                width = encW,
+                height = encH,
+                rotationDegrees = snap.display.rotation.degrees,
+                touchEnabled = LumeAccessibilityService.isEnabled() && snap.touchPolicy.allowsTouchInjection,
+                touchPolicy = snap.touchPolicy,
+            )
+        }.also { publishStatus(it) }
+    }
+
+    private fun maybeResumeVideoOutput(hwEnc: HardwareVideoEncoder) {
+        val resumeQoS: VisibleQoSState?
+        val locked: Boolean
+        val contentVisible: Boolean
+        synchronized(qosLock) {
+            resumeQoS = desiredVisibleQoS
+            locked = screenLocked
+            contentVisible = capturedContentVisible
+        }
+        if (!locked && contentVisible && resumeQoS != null && hwEnc.isPaused()) {
+            hwEnc.resumeAndApplyQoS(
+                maxBitrateKbps = resumeQoS.maxBitrateKbps,
+                requestImmediateIdr = true,
+            )
+            if (screenLocked || !capturedContentVisible) {
+                hwEnc.pauseVideoOutput()
             }
-            latestStatus.updateAndGet { cur ->
-                cur.copy(width = encW, height = encH, rotationDegrees = geom.rotation.degrees)
-            }.also { publishStatus(it) }
         }
     }
 
@@ -745,7 +937,10 @@ class ScreenCastService : Service() {
                 desiredVisibleQoS = null
                 currentVisibility = TileVisibility.HIDDEN
                 screenLocked = false
+                capturedContentVisible = true
             }
+            currentTouchPolicy = TouchInputPolicy.FULL_DISPLAY
+            geometryCoordinator = null
 
             LumeAccessibilityService.cancelIfEnabled()
 
@@ -807,6 +1002,14 @@ class ScreenCastService : Service() {
 
             val proj = mediaProjection
             mediaProjection = null
+            val projCb = projectionCallback
+            projectionCallback = null
+            if (proj != null && projCb != null) {
+                try {
+                    proj.unregisterCallback(projCb)
+                } catch (_: Exception) {
+                }
+            }
             try {
                 proj?.stop()
             } catch (_: Exception) {
@@ -852,15 +1055,6 @@ class ScreenCastService : Service() {
         }
     }
 
-    private data class DisplayGeometry(
-        val logicalWidth: Int,
-        val logicalHeight: Int,
-        val naturalWidth: Int,
-        val naturalHeight: Int,
-        val densityDpi: Int,
-        val rotation: MobileRotation,
-    )
-
     private fun readDefaultDisplayMetrics(dm: DisplayManager): DisplayGeometry {
         val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
         val metrics = DisplayMetrics()
@@ -868,30 +1062,18 @@ class ScreenCastService : Service() {
             @Suppress("DEPRECATION")
             display.getRealMetrics(metrics)
             val rot = MobileRotation.fromSurfaceRotation(display.rotation)
-            val logicalW = metrics.widthPixels.coerceAtLeast(320)
-            val logicalH = metrics.heightPixels.coerceAtLeast(320)
-            val (natW, natH) = when (rot) {
-                MobileRotation.DEG_0, MobileRotation.DEG_180 -> logicalW to logicalH
-                MobileRotation.DEG_90, MobileRotation.DEG_270 -> logicalH to logicalW
-            }
-            return DisplayGeometry(
-                logicalWidth = logicalW,
-                logicalHeight = logicalH,
-                naturalWidth = natW,
-                naturalHeight = natH,
-                densityDpi = metrics.densityDpi.coerceAtLeast(160),
+            return DisplayGeometry.fromLogical(
+                logicalWidth = metrics.widthPixels,
+                logicalHeight = metrics.heightPixels,
+                densityDpi = metrics.densityDpi,
                 rotation = rot,
             )
         }
         val res = resources.displayMetrics
-        val w = res.widthPixels.coerceAtLeast(320)
-        val h = res.heightPixels.coerceAtLeast(320)
-        return DisplayGeometry(
-            logicalWidth = w,
-            logicalHeight = h,
-            naturalWidth = w,
-            naturalHeight = h,
-            densityDpi = res.densityDpi.coerceAtLeast(160),
+        return DisplayGeometry.fromLogical(
+            logicalWidth = res.widthPixels,
+            logicalHeight = res.heightPixels,
+            densityDpi = res.densityDpi,
             rotation = MobileRotation.DEG_0,
         )
     }

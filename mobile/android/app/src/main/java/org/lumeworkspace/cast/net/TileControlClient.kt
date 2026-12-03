@@ -67,12 +67,36 @@ class TileControlClient(
     fun snapshot(): SessionSnapshot = stateMachine.snapshot()
 
     /**
-     * Reports a live rotation or resolution change from Android DisplayManager / capture.
-     * Immediately emits LUME_TOUCH_CANCEL if a finger drag is active and schedules the
-     * updated size + mobile_viewport on the next `source.ping` ack. Safe after [close].
+     * Reports a live rotation, resolution, or single-app content resize from Android
+     * DisplayManager / MediaProjection. Immediately emits LUME_TOUCH_CANCEL if a finger drag
+     * is active, enforces safe view-only mode when [touchInputAllowed] is false, and schedules
+     * updated size + mobile_viewport on the next `source.ping` ack without changing tile_id.
+     * Safe after [close].
      */
-    fun updateGeometry(newEncodedSize: TileSize, newViewport: MobileViewport) {
-        val effects = stateMachine.onLocalGeometryChanged(newEncodedSize, newViewport)
+    fun updateGeometry(
+        newEncodedSize: TileSize,
+        newViewport: MobileViewport,
+        touchInputAllowed: Boolean? = null,
+    ) {
+        val effects = if (touchInputAllowed != null) {
+            stateMachine.onLocalGeometryChanged(newEncodedSize, newViewport, touchInputAllowed)
+        } else {
+            stateMachine.onLocalGeometryChanged(newEncodedSize, newViewport)
+        }
+        for (effect in effects) {
+            if (effect is SessionEffect.DispatchTouch) {
+                callbacks.onTouchEvent(effect.event)
+            }
+        }
+    }
+
+    /**
+     * Switches touch injection between enabled (full-display capture) and view-only (partial
+     * single-app or hidden content capture), cancelling any active stroke before downgrading.
+     * Safe after [close].
+     */
+    fun setTouchInputAllowed(allowed: Boolean) {
+        val effects = stateMachine.setTouchInputAllowed(allowed)
         for (effect in effects) {
             if (effect is SessionEffect.DispatchTouch) {
                 callbacks.onTouchEvent(effect.event)

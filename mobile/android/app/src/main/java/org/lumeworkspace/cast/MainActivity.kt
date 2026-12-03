@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +28,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.lumeworkspace.cast.capture.CastRuntimeStatus
 import org.lumeworkspace.cast.capture.ScreenCastService
+import org.lumeworkspace.cast.capture.TouchInputPolicy
 import org.lumeworkspace.cast.capture.VideoCodec
 import org.lumeworkspace.cast.input.LumeAccessibilityService
 import org.lumeworkspace.cast.net.AndroidKeyStoreEnvelope
@@ -384,8 +386,13 @@ class MainActivity : Activity() {
 
     private fun requestScreenCapture() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION)
     }
 
     private fun stopScreenCapture() {
@@ -423,11 +430,16 @@ class MainActivity : Activity() {
         startCastButton.isEnabled = true
     }
 
-    private fun refreshAccessibilityState() {
-        accessibilityStatusView.text = if (LumeAccessibilityService.isEnabled()) {
-            "Input control: Touch & system actions ENABLED (AccessibilityService)"
-        } else {
-            "Input control: View-only fallback (AccessibilityService disabled)"
+    private fun refreshAccessibilityState(status: CastRuntimeStatus = ScreenCastService.currentStatus()) {
+        accessibilityStatusView.text = when {
+            !LumeAccessibilityService.isEnabled() ->
+                "Input control: View-only fallback (AccessibilityService disabled)"
+            status.active && status.touchPolicy == TouchInputPolicy.VIEW_ONLY_PARTIAL_CAPTURE ->
+                "Input control: View-only (single-app/partial capture)"
+            status.active && status.touchPolicy == TouchInputPolicy.VIEW_ONLY_CONTENT_HIDDEN ->
+                "Input control: View-only (captured app hidden)"
+            else ->
+                "Input control: Touch & system actions ENABLED (AccessibilityService)"
         }
     }
 
@@ -437,9 +449,15 @@ class MainActivity : Activity() {
         } else {
             ""
         }
+        val inputTag = if (status.active && !status.touchPolicy.allowsTouchInjection) {
+            " · View-only"
+        } else {
+            ""
+        }
         castStatusView.text =
-            "Cast: ${status.statusText}$geom · ${status.codec.displayName} · AUs=${status.ausSent} IDR=${status.idrCount}"
+            "Cast: ${status.statusText}$geom$inputTag · ${status.codec.displayName} · AUs=${status.ausSent} IDR=${status.idrCount}"
         stopCastButton.isEnabled = status.active
+        refreshAccessibilityState(status)
     }
 
     private fun requestNotificationsPermissionIfNeeded() {

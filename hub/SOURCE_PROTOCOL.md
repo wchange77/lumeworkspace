@@ -13,6 +13,14 @@ The owner CLI's `pairing_uri` is `lume://pair?code=CODE&pin=PIN&addr=HOST%3APORT
 
 The desktop signaling client presents the same paired key on its WSS connection to `/`. Continue using the upstream consent/password flow for the target session. The native client must not fall back to an ungated public signaling endpoint or an independent unpaired LAN mode.
 
+## Protected LAN media (LAU1)
+
+On the local owner socket (`bus.sock.admin`), send `{"action":"bind-media","tile_id":1,"port":PORT}`. The Hub dials only `127.0.0.1:PORT` over TCP; configure the LAU1 receiver to listen on loopback only. The binding is in memory and is not restored after a Hub restart. Port 0 removes the binding and immediately closes both sides of any open tunnel.
+
+After the source attachment is online, use the same pinned TLS 1.3 endpoint and paired Ed25519 client identity to request `GET /v1/media?tile_id=1 HTTP/1.1` with `Connection: Upgrade` and `Upgrade: lume-media-v1`. A valid nonzero uint32 tile ID must be supplied once. An unpaired or revoked key is denied; a paired key that does not currently own the online source gets HTTP 403. The Hub returns HTTP 404 if the owner has not bound the tile, or HTTP 503 if the receiver is unavailable.
+
+After `101 Switching Protocols` with the matching upgrade headers, the connection carries raw LAU1 bytes in both directions: H.264 access units to the receiver and LAU1 IDR requests back to the sender. There is no additional framing. A new connection for the same tile closes the old tunnel before connecting to the receiver. Source loss, unbinding, revocation or Hub shutdown closes the tunnel. Do not expose a bare LAU1 LAN listener or fall back to one.
+
 ## Commands
 
 | Message | Native adapter action |

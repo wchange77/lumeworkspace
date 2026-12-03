@@ -197,12 +197,85 @@ static void test_boundary_rejections(void)
            LUME_EHID_BRIDGE_ERR_INVALID_ARG);
 }
 
+typedef struct UsbFixture {
+    LumeEhidUsbReport reports[16];
+    size_t count;
+    size_t budget;
+} UsbFixture;
+
+static bool send_report(void* ctx, const LumeEhidUsbReport* r)
+{
+    UsbFixture* usb = ctx;
+    if (usb->budget == 0u) {
+        return false;
+    }
+    assert(usb->count < sizeof usb->reports / sizeof usb->reports[0]);
+    usb->budget--;
+    usb->reports[usb->count++] = *r;
+    return true;
+}
+
+static void test_session_watchdog(void)
+{
+    LumeEhidSession session = {0};
+    UsbFixture usb = {.budget = 8u};
+    uint8_t nak;
+    uint32_t now = UINT32_MAX - 100;
+    const uint8_t keys[8] = {8u, 0u, 4u};
+    const uint8_t rel[] = {LUME_EHID_REPORT_REL, 1u, 0u, 0u, 0u};
+    const uint8_t abs[] = {LUME_EHID_REPORT_ABS, 2u, 0x34u, 0x12u, 0x78u, 0x56u};
+
+    assert(!lume_ehid_session_poll(&session, now, send_report, &usb));
+    assert(usb.count == 0u); /* No active UART session at boot. */
+    assert(lume_ehid_session_frame(&session, now, LUME_EHID_CMD_KEYBOARD, keys, sizeof keys, send_report, &usb, &nak));
+    assert(lume_ehid_session_frame(&session, now, LUME_EHID_CMD_HID_REPORT, rel, sizeof rel, send_report, &usb, &nak));
+    assert(lume_ehid_session_frame(&session, now, LUME_EHID_CMD_HID_REPORT, abs, sizeof abs, send_report, &usb, &nak));
+    assert(usb.count == 3u && usb.reports[0].data[0] == 8u && usb.reports[0].data[2] == 4u);
+    assert(usb.reports[1].data[0] == 1u && usb.reports[2].data[0] == 2u);
+    for (int i = 0; i < 8; ++i) {
+        now += 250u; /* also exercises the monotonic counter wrapping */
+        assert(!lume_ehid_session_frame(&session, now, LUME_EHID_CMD_HEARTBEAT, NULL, 0u, send_report, &usb, &nak));
+        assert(nak == LUME_EHID_NAK_OK && usb.count == 3u);
+    }
+
+    now += LUME_EHID_HOST_TIMEOUT_MS - 1u;
+    assert(lume_ehid_session_frame(&session, now, LUME_EHID_CMD_KEYBOARD, keys, 1u, send_report, &usb, &nak));
+    assert(nak == LUME_EHID_NAK_BAD_LENGTH && usb.count == 3u);
+    usb.budget = 1u; /* only the keyboard release can be accepted on this poll */
+    assert(lume_ehid_session_poll(&session, ++now, send_report, &usb));
+    assert(usb.count == 4u && usb.reports[3].itf == LUME_EHID_ITF_KEYBOARD);
+    const uint8_t zero[8] = {0};
+    assert(memcmp(usb.reports[3].data, zero, sizeof zero) == 0);
+    assert(!lume_ehid_session_poll(&session, ++now, send_report, &usb));
+    assert(usb.count == 4u);
+    usb.budget = 3u;
+    lume_ehid_session_poll(&session, ++now, send_report, &usb);
+    assert(usb.count == 7u && usb.reports[4].id == LUME_EHID_REPORT_REL);
+    assert(memcmp(usb.reports[4].data, zero, 4) == 0);
+    assert(usb.reports[5].id == LUME_EHID_REPORT_ABS && usb.reports[5].data[0] == 0u);
+    assert(memcmp(usb.reports[5].data + 1, abs + 2, 4) == 0);
+    assert(usb.reports[6].id == LUME_EHID_REPORT_CONSUMER && usb.reports[6].data[0] == 0u);
+
+    usb.budget = 8u;
+    now += 2u * LUME_EHID_HOST_TIMEOUT_MS;
+    lume_ehid_session_poll(&session, now, send_report, &usb);
+    assert(usb.count == 7u); /* A lost session releases only once. */
+    assert(lume_ehid_session_frame(&session, now, LUME_EHID_CMD_RELEASE_ALL, NULL, 0u, send_report, &usb, &nak));
+    assert(!lume_ehid_session_frame(&session, ++now, LUME_EHID_CMD_HEARTBEAT, NULL, 0u, send_report, &usb, &nak));
+    assert(usb.count == 11u); /* Only the reconnect's neutral reports, no old key. */
+    assert(usb.reports[7].itf == LUME_EHID_ITF_KEYBOARD && memcmp(usb.reports[7].data, zero, sizeof zero) == 0);
+    const uint8_t fresh_key[8] = {0u, 0u, 5u};
+    assert(lume_ehid_session_frame(&session, ++now, LUME_EHID_CMD_KEYBOARD, fresh_key, sizeof fresh_key, send_report, &usb, &nak));
+    assert(usb.count == 12u && memcmp(usb.reports[11].data, fresh_key, sizeof fresh_key) == 0);
+}
+
 int main(void)
 {
     test_frame_roundtrip_and_corruption();
     test_pointer_and_mouse_roundtrip();
     test_keyboard_rollover_and_focus_lost_release();
     test_boundary_rejections();
-    printf("[hw/esp-hid] ALL 4 test suites passed.\n");
+    test_session_watchdog();
+    printf("[hw/esp-hid] ALL 5 test suites passed.\n");
     return 0;
 }

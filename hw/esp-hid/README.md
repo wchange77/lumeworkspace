@@ -18,6 +18,8 @@ Sanitized, hardware-independent C11 protocol core and host translator for ESP32-
 
 `lume_ehid_bridge` translates Contract 3 `input.event` messages (`pointer_abs`, `pointer_rel`, `mouse_btn`, `wheel`, `key`) into wire frames while tracking active keyboard modifiers, 6-key rollover state, and mouse buttons. On tile focus loss or link drop, `lume_ehid_bridge_focus_lost()` emits `LUME_EHID_CMD_RELEASE_ALL` (`0x11`) so no stuck keys or buttons remain on the target device.
 
+The Hub sends `RELEASE_ALL` first on reconnect and sends an empty `HEARTBEAT` (`0x25`) every 250 ms, including while idle or holding a key. The dongle echoes heartbeats. Once the dongle has received valid input or a heartbeat, 1 s without either triggers one neutral release. It retries any neutral reports not accepted by USB and does not queue input for replay while the release is pending.
+
 ## Build & Verify (Host C11 + Sanitizers)
 
 ```bash

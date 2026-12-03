@@ -12,6 +12,56 @@ void lume_ehid_hid_init(LumeEhidState* st)
     }
 }
 
+static void session_release(LumeEhidSession* st)
+{
+    st->active = false;
+    if (st->next_report == st->report_count) {
+        st->next_report = 0;
+        st->report_count = lume_ehid_hid_release_all(&st->hid, st->pending);
+    }
+}
+
+bool lume_ehid_session_poll(LumeEhidSession* st, uint32_t now_ms, LumeEhidSendReport send, void* ctx)
+{
+    bool expired = st->active && (uint32_t)(now_ms - st->last_ms) >= LUME_EHID_HOST_TIMEOUT_MS;
+    if (expired) {
+        session_release(st);
+    }
+    while (st->next_report < st->report_count && send(ctx, &st->pending[st->next_report])) {
+        st->next_report++;
+    }
+    return expired;
+}
+
+bool lume_ehid_session_frame(LumeEhidSession* st, uint32_t now_ms, uint8_t cmd,
+                             const uint8_t* data, size_t len, LumeEhidSendReport send,
+                             void* ctx, uint8_t* nak)
+{
+    lume_ehid_session_poll(st, now_ms, send, ctx);
+    LumeEhidState next = st->hid;
+    LumeEhidUsbReport reports[LUME_EHID_MAX_REPORTS_PER_FRAME];
+    bool handled;
+    int count = lume_ehid_hid_map(&next, cmd, data, len, reports, nak, &handled);
+    if (*nak != LUME_EHID_NAK_OK) {
+        return handled;
+    }
+    if (cmd == LUME_EHID_CMD_RELEASE_ALL) {
+        session_release(st);
+        lume_ehid_session_poll(st, now_ms, send, ctx);
+    } else if (handled || cmd == LUME_EHID_CMD_HEARTBEAT) {
+        st->active = true;
+        st->last_ms = now_ms;
+        /* Never put new input ahead of a pending neutral report, or replay it later. */
+        if (handled && st->next_report == st->report_count) {
+            st->hid = next;
+            for (int i = 0; i < count; ++i) {
+                send(ctx, &reports[i]);
+            }
+        }
+    }
+    return handled;
+}
+
 static uint8_t clamp_rel_byte(uint8_t v)
 {
     /* HID descriptor logical minimum is -127; remap -128 (0x80) to -127 (0x81). */

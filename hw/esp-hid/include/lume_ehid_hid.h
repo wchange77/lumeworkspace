@@ -66,6 +66,29 @@ int lume_ehid_hid_map(LumeEhidState* st,
 int lume_ehid_hid_release_all(LumeEhidState* st,
                               LumeEhidUsbReport out[LUME_EHID_MAX_REPORTS_PER_FRAME]);
 
+#define LUME_EHID_HOST_TIMEOUT_MS 1000u
+
+typedef bool (*LumeEhidSendReport)(void* ctx, const LumeEhidUsbReport* report);
+
+typedef struct LumeEhidSession {
+    LumeEhidState hid;
+    uint32_t last_ms;
+    bool active;
+    LumeEhidUsbReport pending[LUME_EHID_MAX_REPORTS_PER_FRAME];
+    int next_report;
+    int report_count;
+} LumeEhidSession;
+
+/* Start zeroed. Poll even with no UART data; use a wrapping monotonic ms clock.
+ * The callback returns true only if the USB endpoint accepted the report.
+ * Returns true once when a host session expires. */
+bool lume_ehid_session_poll(LumeEhidSession* st, uint32_t now_ms, LumeEhidSendReport send, void* ctx);
+
+/* Process a validated wire frame. Returns false for link-layer commands. */
+bool lume_ehid_session_frame(LumeEhidSession* st, uint32_t now_ms, uint8_t cmd,
+                             const uint8_t* data, size_t len, LumeEhidSendReport send,
+                             void* ctx, uint8_t* nak);
+
 #ifdef __cplusplus
 }
 #endif

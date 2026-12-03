@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	writeTimeout = 150 * time.Millisecond
-	retryDelay   = 200 * time.Millisecond
+	writeTimeout   = 150 * time.Millisecond
+	retryDelay     = 200 * time.Millisecond
+	heartbeatEvery = 250 * time.Millisecond // ESP-HID expires the lease after 1 s.
 )
 
 var ErrDisconnected = errors.New("esp-hid: physical link is disconnected")
@@ -76,12 +77,20 @@ func (b *Bridge) Run(ctx context.Context, onConnect, onDisconnect func()) {
 					onConnect()
 				}
 				stop := context.AfterFunc(ctx, b.disconnect)
+				linkCtx, cancel := context.WithCancel(ctx)
+				heartbeatDone := make(chan struct{})
+				go func() {
+					defer close(heartbeatDone)
+					b.heartbeat(linkCtx)
+				}()
 				for {
 					frame, err := Read(conn)
 					if err != nil || frame.Command == CmdNAK {
 						break
 					}
 				}
+				cancel()
+				<-heartbeatDone
 				stop()
 				b.disconnect()
 				if onDisconnect != nil {
@@ -92,6 +101,25 @@ func (b *Bridge) Run(ctx context.Context, onConnect, onDisconnect func()) {
 		select {
 		case <-ctx.Done():
 		case <-time.After(retryDelay):
+		}
+	}
+}
+
+func (b *Bridge) heartbeat(ctx context.Context) {
+	ticker := time.NewTicker(heartbeatEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.mu.Lock()
+			if b.conn != nil && ctx.Err() == nil {
+				if err := write(context.Background(), b.conn, Frame{Command: CmdHeartbeat}); err != nil {
+					b.closeLocked()
+				}
+			}
+			b.mu.Unlock()
 		}
 	}
 }

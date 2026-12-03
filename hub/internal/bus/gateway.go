@@ -26,6 +26,8 @@ type sourceLink struct {
 	reader  *bufio.Reader
 	writer  *bufio.Writer
 	allowed func() bool
+	session context.Context
+	cancel  context.CancelFunc
 
 	// The owning tile lock serializes the stream and mobile gesture state.
 	// stateMu also protects the viewport snapshot used by diagnostics.
@@ -100,7 +102,9 @@ func (s *Server) attachFrame(conn net.Conn, r *bufio.Reader, w *bufio.Writer, id
 		_ = writeAck(w, errAck(ErrCodeInvalidPayload, "invalid mobile viewport or source kind"))
 		return
 	}
-	link := &sourceLink{conn: conn, reader: r, writer: w, allowed: allowed, viewport: req.Viewport}
+	session, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	link := &sourceLink{conn: conn, reader: r, writer: w, allowed: allowed, viewport: req.Viewport, session: session, cancel: cancel}
 	if !s.attach(link, id, tile) {
 		return
 	}
@@ -111,6 +115,18 @@ func (s *Server) attachFrame(conn net.Conn, r *bufio.Reader, w *bufio.Writer, id
 			return
 		}
 	}
+}
+
+// SourceSession returns the lifetime of an attached online source owned by id.
+// A remembered, offline tile does not authorize a new stream.
+func (s *Server) SourceSession(tileID uint32, id string) context.Context {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	tile, link := s.tiles[tileID], s.sources[tileID]
+	if tile == nil || tile.owner != id || !tile.Tile.Online || link == nil {
+		return nil
+	}
+	return link.session
 }
 
 func (s *Server) source(id uint32) *sourceLink {

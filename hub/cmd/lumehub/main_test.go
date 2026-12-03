@@ -178,6 +178,15 @@ func httpStatus(t *testing.T, p *source.Peer, addr, path string) int {
 	return resp.StatusCode
 }
 
+func readHIDInput(r io.Reader) (esphid.Frame, error) {
+	for {
+		f, err := esphid.Read(r)
+		if err != nil || f.Command != esphid.CmdHeartbeat {
+			return f, err
+		}
+	}
+}
+
 type testAdapter struct {
 	source.Geometry
 	mu      sync.Mutex
@@ -300,7 +309,7 @@ func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 	hidFrame := func(want byte) []byte {
 		t.Helper()
 		_ = hid.SetReadDeadline(time.Now().Add(2 * time.Second))
-		got, err := esphid.Read(hid)
+		got, err := readHIDInput(hid)
 		if err != nil || got.Command != want {
 			t.Fatalf("HID command = %x, want %x: %v", got.Command, want, err)
 		}

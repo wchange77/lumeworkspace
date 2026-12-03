@@ -51,7 +51,7 @@ func runChaos(t *testing.T, seed int64) {
 	hid := func(want byte) {
 		t.Helper()
 		_ = physical.SetReadDeadline(time.Now().Add(2 * time.Second))
-		f, err := esphid.Read(physical)
+		f, err := readHIDInput(physical)
 		if err != nil || f.Command != want {
 			t.Fatalf("HID command %x, want %x, error %v", f.Command, want, err)
 		}

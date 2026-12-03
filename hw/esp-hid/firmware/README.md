@@ -4,6 +4,7 @@
 
 ## Notes
 - Configure `CONFIG_LUME_USB_VID` and `CONFIG_LUME_USB_PID` in your ESP-IDF `sdkconfig` (defaults to Espressif open-source dev IDs; zero proprietary VID/PIDs are shipped).
+- If integrating into a separate ESP-IDF component, include `esp_timer` in its dependencies for the monotonic host watchdog.
 - For host-side bringup without physical hardware, run the POSIX PTY simulator instead:
 
 ```bash

@@ -45,7 +45,7 @@ func TestOperatorCLIEndToEnd(t *testing.T) {
 	report := func(want byte) {
 		t.Helper()
 		_ = hid.SetReadDeadline(time.Now().Add(time.Second))
-		frame, err := esphid.Read(hid)
+		frame, err := readHIDInput(hid)
 		if err != nil || frame.Command != want {
 			t.Fatalf("HID command %x, want %x: %v", frame.Command, want, err)
 		}

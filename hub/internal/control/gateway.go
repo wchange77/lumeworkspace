@@ -21,6 +21,7 @@ import (
 )
 
 const sourceProtocol = "lume-source-v1"
+const mediaProtocol = "lume-media-v1"
 
 type Gateway struct {
 	store    *pairing.TrustStore
@@ -34,10 +35,14 @@ type Gateway struct {
 	live   map[net.Conn]string
 	closed bool
 	wg     sync.WaitGroup
+
+	mediaSetup sync.Mutex
+	media      map[uint32]*mediaBinding // guarded by mu
 }
 
 func NewGateway(store *pairing.TrustStore, pairs *pairing.Manager, hub *pairing.Identity, b *bus.Server, signaler http.Handler, events *Events) *Gateway {
-	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, events: events, live: make(map[net.Conn]string)}
+	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, events: events,
+		live: make(map[net.Conn]string), media: make(map[uint32]*mediaBinding)}
 }
 
 type connKey struct{}
@@ -86,6 +91,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/source" && wantsUpgrade(r, sourceProtocol):
 		g.serveSource(w, dev)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/media" && r.ProtoMinor == 1 && wantsUpgrade(r, mediaProtocol):
+		g.serveMedia(w, r, dev.ID)
 	case g.signaler != nil && dev.Kind == "desktop" && r.Method == http.MethodGet && r.URL.Path == "/" && wantsUpgrade(r, "websocket"):
 		conn, _ := r.Context().Value(connKey{}).(net.Conn)
 		if conn == nil || !g.track(conn, id) {
@@ -189,6 +196,7 @@ func (g *Gateway) Revoke(id string) error {
 }
 
 func (g *Gateway) disconnectDevice(id string) {
+	g.closeMedia(id)
 	if dev, ok := g.store.Get(id); ok && dev.Kind == "android" {
 		g.bus.CloseMobileTouch(id)
 	}
@@ -207,11 +215,15 @@ func (g *Gateway) closeLive(id string) {
 	g.mu.Unlock()
 	for _, conn := range conns {
 		// Shutdown and revocation must not wait on a peer's TLS close-notify.
-		if secured, ok := conn.(*tls.Conn); ok {
-			conn = secured.NetConn()
-		}
-		_ = conn.Close()
+		forceClose(conn)
 	}
+}
+
+func forceClose(conn net.Conn) {
+	if secured, ok := conn.(*tls.Conn); ok {
+		conn = secured.NetConn()
+	}
+	_ = conn.Close()
 }
 
 // Close also closes hijacked connections, which http.Server.Close does not own.
@@ -219,6 +231,7 @@ func (g *Gateway) Close() {
 	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()
+	g.closeMedia("")
 	g.bus.CloseMobileTouch("")
 	g.closeLive("")
 	g.wg.Wait()

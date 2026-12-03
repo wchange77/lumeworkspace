@@ -9,12 +9,47 @@
 
 struct BoxVulkan { int unused; };
 struct ANativeWindow { int refs; };
+struct LumeRtcTile { uint32_t id; bool stopped; };
+static LumeRtcTile receiver;
+static bool receiver_busy;
+
+int lume_rtc_tile_create(const LumeRtcTileConfig* cfg, LumeRtcTile** out) {
+    assert(receiver.id == 0 && cfg->tile_id == UINT32_MAX && cfg->codec == LUME_CODEC_H264);
+    assert(cfg->rx_transport == LUME_AU_TRANSPORT_TCP && cfg->rx_port == 0);
+    assert(strcmp(cfg->rx_bind_addr, "127.0.0.1") == 0);
+    receiver = (LumeRtcTile){.id = cfg->tile_id};
+    *out = &receiver;
+    return 0;
+}
+int lume_rtc_tile_start(LumeRtcTile* tile) { assert(tile == &receiver); return 0; }
+void lume_rtc_tile_get_stats(LumeRtcTile* tile, LumeRtcTileStats* out) {
+    assert(tile == &receiver);
+    out->rx_port = 4567;
+}
+int lume_rtc_tile_consume_latest_ahb(LumeRtcTile* tile, LumeFrameDescriptor* out, LumeFrameToken* token) {
+    assert(tile == &receiver && !tile->stopped);
+    out->tile_id = tile->id;
+    *token = 13;
+    return 1;
+}
+int lume_rtc_tile_release_frame(LumeRtcTile* tile, LumeFrameToken token) {
+    assert(tile == &receiver && token == 13);
+    return 0;
+}
+void lume_rtc_tile_stop(LumeRtcTile* tile) { assert(tile == &receiver); tile->stopped = true; }
+int lume_rtc_tile_destroy(LumeRtcTile* tile) {
+    assert(tile == &receiver && tile->stopped);
+    if (receiver_busy) return -EBUSY;
+    tile->id = 0;
+    return 0;
+}
 
 static ANativeWindow window;
 static int rtc_class, stats_method, consume_method, release_method;
 static int consume_result, releases;
 static jlong frame_fields[] = {41, 17, 5, 640, 480, 600, 700};
 static bool pending_exception;
+static jlong presentation[8];
 static int clears, local_refs, global_refs;
 static JNIEnv* last_global_delete_env;
 enum Failure {
@@ -53,6 +88,11 @@ bool box_vulkan_video_supported(const BoxVulkan* gpu) { return gpu != NULL; }
 bool box_vulkan_window_changed(const BoxVulkan* gpu) { (void)gpu; return false; }
 void box_vulkan_forget_tile(BoxVulkan* gpu, uint32_t tile) { (void)gpu; (void)tile; }
 int32_t box_vulkan_present(void* gpu, const LumeBoxWarpDraw* draw) { (void)gpu; (void)draw; return 0; }
+void box_vulkan_set_timing(BoxVulkan* gpu, bool enabled) { gpu->unused = enabled; }
+BoxStageTiming box_vulkan_timing(const BoxVulkan* gpu) {
+    return gpu->unused ? (BoxStageTiming){.decode_ready_ns = 2, .scene_submit_ns = 3, .present_request_ns = 4,
+                                          .tile_id = 1, .frame_seq = 7} : (BoxStageTiming){0};
+}
 
 static int32_t no_import(void* ctx, const LumeFrameDescriptor* frame, uint32_t sampling, uint64_t* image) {
     (void)ctx; (void)frame; (void)sampling; (void)image;
@@ -161,7 +201,14 @@ static void exception_clear(JNIEnv* env) {
 
 static jsize array_length(JNIEnv* env, jarray array) {
     (void)env;
+    if (array == (jarray)presentation) return 8;
     return inject(PROFILE_LENGTH) ? 0 : ((const Bytes*)array)->size;
+}
+
+static void set_longs(JNIEnv* env, jlongArray out, jsize start, jsize length, const jlong* values) {
+    (void)env;
+    assert(out == (jlongArray)presentation && start == 0 && length == 8);
+    memcpy(presentation, values, sizeof presentation);
 }
 
 static void byte_array(JNIEnv* env, jbyteArray source, jsize start, jsize length, jbyte* bytes) {
@@ -169,6 +216,21 @@ static void byte_array(JNIEnv* env, jbyteArray source, jsize start, jsize length
     assert(start == 0 && length == ((const Bytes*)source)->size);
     if (inject(COPY_PROFILE)) return;
     memcpy(bytes, ((const Bytes*)source)->data, (size_t)length);
+}
+
+static jbyte* byte_elements(JNIEnv* env, jbyteArray source, jboolean* copy) {
+    (void)env;
+    assert(copy == NULL);
+    return (jbyte*)((Bytes*)source)->data;
+}
+
+static void release_bytes(JNIEnv* env, jbyteArray source, jbyte* bytes, jint mode) {
+    assert(mode == JNI_ABORT && bytes == byte_elements(env, source, NULL));
+}
+
+static void set_bytes(JNIEnv* env, jbyteArray out, jsize start, jsize length, const jbyte* bytes) {
+    assert(start == 0 && length == array_length(env, out));
+    memcpy(byte_elements(env, out, NULL), bytes, (size_t)length);
 }
 
 static void long_array(JNIEnv* env, jlongArray source, jsize start, jsize length, jlong* values) {
@@ -182,10 +244,22 @@ static const struct JNINativeInterface_ methods = {
     .NewLongArray = new_array, .NewGlobalRef = new_ref, .DeleteGlobalRef = delete_global,
     .DeleteLocalRef = delete_local, .ExceptionCheck = exception_check, .ExceptionClear = exception_clear,
     .GetArrayLength = array_length, .GetByteArrayRegion = byte_array,
-    .GetLongArrayRegion = long_array,
+    .GetByteArrayElements = byte_elements, .ReleaseByteArrayElements = release_bytes, .SetByteArrayRegion = set_bytes,
+    .GetLongArrayRegion = long_array, .SetLongArrayRegion = set_longs,
 };
 static JNIEnv fake_env = &methods;
 static JNIEnv refreshed_env = &methods;
+
+static void test_scene_identity(jlong handle) {
+    char seed[32] = {0}, public_key[32] = {0};
+    uint8_t expected[32];
+    Bytes input = {seed, 32}, output = {public_key, 32};
+    assert(lume_box_scene_public_key((LumeBoxBytes){(uint8_t*)seed, 32}, expected) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeScenePublicKey)(&fake_env, NULL, (jbyteArray)&input, (jbyteArray)&output) == LUME_BOX_OK);
+    assert(memcmp(public_key, expected, 32) == 0);
+    assert(JNI_BOX(nativeAttachHub)(&fake_env, NULL, handle, NULL, NULL) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeAttachHub)(&fake_env, NULL, handle, NULL, (jbyteArray)&input) == LUME_BOX_INVALID_ARGUMENT);
+}
 
 static void test_create_failures(jbyteArray profile) {
     for (enum Failure call = COPY_PROFILE; call <= GLOBAL_FRAME; ++call) {
@@ -245,6 +319,7 @@ int main(void) {
     test_create_failures((jbyteArray)&profile);
     jlong first = JNI_BOX(nativeCreate)(&fake_env, NULL, (jbyteArray)&profile);
     assert(first > 0);
+    test_scene_identity(first);
     assert(local_refs == 0 && global_refs == 2);
     assert(JNI_BOX(nativeRecenter)(&fake_env, NULL, first + HOST_SLOTS) == LUME_BOX_INVALID_HANDLE);
     pthread_t thread;
@@ -257,8 +332,30 @@ int main(void) {
     assert(get_host(first)->env == &refreshed_env);
     assert(window.refs == 0);
     test_rtc(get_host(first), first);
+    assert(JNI_BOX(nativeOpenReceiver)(&fake_env, NULL, first, -1, 640, 480) == 4567);
+    LumeFramePool* pool = (LumeFramePool*)(void*)binding_for(get_host(first), UINT32_MAX);
+    LumeFrameDescriptor frame = {0};
+    LumeFrameToken token = 0;
+    assert(consume_latest(pool, &frame, &token) == LUME_POOL_OK && frame.tile_id == UINT32_MAX);
+    assert(release_frame(pool, token) == LUME_POOL_OK);
+    receiver_busy = true;
+    assert(JNI_BOX(nativeBindRtcTile)(&fake_env, NULL, first, -1, 0) == LUME_BOX_OK);
+    assert(receiver.stopped && receiver.id == UINT32_MAX);
+    receiver_busy = false;
     assert(JNI_BOX(nativeFrame)(&refreshed_env, NULL, first, 1, 2) == LUME_BOX_SKIPPED);
+    assert(receiver.id == 0);
+    assert(JNI_BOX(nativePresentationStats)(&fake_env, NULL, first, (jlongArray)presentation) == LUME_BOX_OK);
+    assert(presentation[0] == 0 && presentation[1] == 0 && presentation[2] == 1 && presentation[5] == 0);
+    assert(JNI_BOX(nativeSetStageTiming)(&fake_env, NULL, first, JNI_TRUE) == LUME_BOX_OK);
+    assert(JNI_BOX(nativePresentationStats)(&fake_env, NULL, first, (jlongArray)presentation) == LUME_BOX_OK);
+    assert(presentation[3] == 2 && presentation[4] == 3 && presentation[5] == 4 &&
+           presentation[6] == 1 && presentation[7] == 7);
     assert(get_host(first)->env == &refreshed_env);
+    assert(JNI_BOX(nativeOpenReceiver)(&fake_env, NULL, first, -1, 640, 480) == 4567);
+    receiver_busy = true;
+    assert(JNI_BOX(nativeDestroy)(&fake_env, NULL, first) == LUME_BOX_BUSY);
+    assert(get_host(first) != NULL && receiver.stopped);
+    receiver_busy = false;
     assert(JNI_BOX(nativeDestroy)(&fake_env, NULL, first) == LUME_BOX_OK);
     assert(global_refs == 0 && last_global_delete_env == &fake_env);
     jlong second = JNI_BOX(nativeCreate)(&fake_env, NULL, (jbyteArray)&profile);

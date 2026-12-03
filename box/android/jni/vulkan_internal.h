@@ -75,6 +75,8 @@ struct BoxVulkan {
     BoxImage layers[2];
     VkDescriptorSet layer_set;
     uint64_t scene_vsync;
+    bool timing_enabled;
+    BoxStageTiming scene_timing, last_present_timing;
     BoxTileImage cached_tiles[BOX_MAX_TILES];
 };
 
@@ -82,7 +84,7 @@ bool box_vk_memory_type(BoxVulkan*, uint32_t bits, VkMemoryPropertyFlags, uint32
 VkImageView box_vk_view(BoxVulkan*, VkImage, VkFormat, const void* next);
 VkFramebuffer box_vk_framebuffer(BoxVulkan*, VkRenderPass, VkImageView, VkExtent2D);
 bool box_vk_begin(BoxVulkan*);
-bool box_vk_finish(BoxVulkan*, VkSemaphore wait, VkSemaphore signal);
+bool box_vk_finish(BoxVulkan*, VkSemaphore wait, VkSemaphore signal, uint64_t* submit_ns);
 
 bool box_vk_create_scene(BoxVulkan*);
 void box_vk_destroy_scene(BoxVulkan*);

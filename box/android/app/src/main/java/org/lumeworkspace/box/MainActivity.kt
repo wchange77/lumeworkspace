@@ -113,18 +113,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
         }
         addControls(root)
-        renderer = RenderHost(getSystemService(SensorManager::class.java), null) { text, ports ->
+        hub = HubSession(this) { update ->
+            runOnUiThread {
+                if (visible && !isDestroyed) updateHub(update)
+            }
+        }
+        renderer = RenderHost(getSystemService(SensorManager::class.java), hub) { text, ports ->
             runOnUiThread {
                 if (visible && !isDestroyed) {
                     setRenderStatus(text)
                     receivers = ports
                     showTiles()
                 }
-            }
-        }
-        hub = HubSession(this) { update ->
-            runOnUiThread {
-                if (visible && !isDestroyed) updateHub(update)
             }
         }
         surfaceView.holder.addCallback(this)
@@ -140,7 +140,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pairingInFlight = false
         hubRetryInFlight = false
         updateHub(HubStatus("Starting Hub"))
-        hub.start()
         renderer.resume()
     }
 
@@ -168,7 +167,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         hubRetrySeq++
         pairingInFlight = false
         hubRetryInFlight = false
-        hub.stop()
         renderer.pause()
         super.onStop()
     }
@@ -179,9 +177,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         licenseDialog?.dismiss()
         licenseDialog = null
         documents.shutdownNow()
-        hub.close()
         surfaceView.holder.removeCallback(this)
         renderer.close()
+        hub.close()
         super.onDestroy()
     }
 
@@ -342,7 +340,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 setPadding(dp(8), dp(8), dp(8), dp(8))
                 setOnCheckedChangeListener { _, checked ->
                     localVideo = checked
-                    renderer.setTiles(hubStatus.tiles, localVideo)
+                    renderer.setDiagnostics(checked)
+                    showTiles()
                 }
             },
             LinearLayout.LayoutParams(
@@ -434,7 +433,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         updateRetryControls()
         updatePairingControls()
         showTiles()
-        renderer.setTiles(state.tiles, localVideo)
+        renderer.setTiles(if (state.ready) state.tiles else emptyList())
     }
 
     private fun updateRetryControls() {
@@ -553,8 +552,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun showTiles() {
         val summary = hubStatus.tiles.joinToString("\n") {
             val connection = if (it.online) "connected" else "offline"
-            val port = receivers[it.id]?.let { port -> " · TCP $port" }.orEmpty()
-            "Tile ${it.id} · $connection$port"
+            val port = if (localVideo) receivers[it.id]?.let { port -> " · 127.0.0.1:$port" }.orEmpty() else ""
+            "Tile ${it.wireId} · $connection$port"
         }
         if (summary.isEmpty()) {
             tilesText.setTextColor(Palette.TEXT_SECONDARY)

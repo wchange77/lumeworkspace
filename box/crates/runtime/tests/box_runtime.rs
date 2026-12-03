@@ -282,6 +282,92 @@ fn fatal_command_ack_disconnects_and_retires_in_flight_frame() {
 }
 
 #[test]
+fn receiver_observes_disconnect_even_if_the_tile_is_already_online_again() {
+    let fixture = Fixture::new();
+    let gpu = Rc::new(RefCell::new(Ledger::default()));
+    let pool = Pool::new(u32::MAX, &gpu);
+    let (runtime, mut watch, _command) = create_with_hub(&fixture, &gpu_table(&gpu));
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(runtime.0, pool.id, &pool.source()) },
+        LUME_BOX_OK
+    );
+    for online in [true, false, true] {
+        watch
+            .get_mut()
+            .write_all(upsert(pool.id, 640, 480, online).as_bytes())
+            .unwrap();
+    }
+    let replay = Replay {
+        handle: runtime.0,
+        ts: 0,
+        yaw: 0.0,
+    };
+    replay.control_only();
+    let mut tile = 0;
+    assert_eq!(
+        unsafe { lume_box_take_offline_tile(runtime.0, &mut tile) },
+        LUME_BOX_OK
+    );
+    assert_eq!(tile, u32::MAX);
+    assert_eq!(
+        unsafe { lume_box_take_offline_tile(runtime.0, &mut tile) },
+        LUME_BOX_SKIPPED
+    );
+}
+
+#[test]
+fn submitted_scene_counts_skipped_and_failed_presents_separately() {
+    unsafe extern "C" fn present(context: *mut c_void, _: *const LumeBoxWarpDraw) -> i32 {
+        unsafe { *context.cast::<i32>() }
+    }
+
+    let fixture = Fixture::new();
+    let gpu = Rc::new(RefCell::new(Ledger::default()));
+    let runtime = create(&fixture.0.join("profile.json"), None, &gpu_table(&gpu));
+    let handle = runtime.0;
+    let mut replay = Replay {
+        handle,
+        ts: 0,
+        yaw: 0.0,
+    };
+    replay.sample(0.0);
+    replay.frame();
+    gpu.borrow_mut().ready = true;
+    for (mut outcome, accepted, skipped) in [
+        (LUME_BOX_SKIPPED, 0, 1),
+        (LUME_BOX_RENDER_ERROR, 0, 2),
+        (LUME_BOX_OK, 1, 2),
+    ] {
+        let context = ptr::from_mut(&mut outcome).cast();
+        assert_eq!(
+            unsafe {
+                lume_box_try_present_warp(handle, replay.ts + 4_000_000, Some(present), context)
+            },
+            outcome
+        );
+        let mut stats = lume_box::LumeBoxPresentationStats::default();
+        assert_eq!(
+            unsafe { lume_box_get_presentation_stats(handle, &mut stats) },
+            LUME_BOX_OK
+        );
+        assert_eq!(
+            (
+                stats.frames_submitted,
+                stats.present_requests,
+                stats.frames_skipped
+            ),
+            (1, accepted, skipped)
+        );
+    }
+    let mut legacy_failure = 1;
+    let context = ptr::from_mut(&mut legacy_failure).cast();
+    assert_eq!(
+        unsafe { lume_box_present_warp(handle, replay.ts + 4_000_000, Some(present), context) },
+        LUME_BOX_RENDER_ERROR
+    );
+}
+
+#[test]
 fn c_abi_presents_latest_fenced_layers_with_the_later_pose() {
     #[derive(Default)]
     struct Snapshot {

@@ -76,6 +76,12 @@ typedef struct LumeBoxStats {
     uint32_t reserved;
 } LumeBoxStats;
 
+typedef struct LumeBoxPresentationStats {
+    uint64_t frames_submitted;  /* Scene draws accepted by the backend. */
+    uint64_t present_requests;  /* Final present requests accepted by the driver. */
+    uint64_t frames_skipped;    /* Display opportunities without an accepted present. */
+} LumeBoxPresentationStats;
+
 typedef struct LumeBoxVertex {
     float position[3];
     float uv[2];
@@ -172,6 +178,12 @@ typedef struct LumeBoxGpu {
 int32_t lume_box_create(const LumeBoxConfig*, const LumeBoxGpu*, LumeBoxHandle* out);
 /* UTF-8 GlassesProfile JSON, 1 to 4096 bytes. Set config.profile_path.len to zero. */
 int32_t lume_box_create_json(const LumeBoxConfig*, LumeBoxBytes json, const LumeBoxGpu*, LumeBoxHandle* out);
+/* Raw 32-byte Ed25519 seed and public key. Only the public key goes to the owner socket. */
+int32_t lume_box_scene_public_key(LumeBoxBytes seed, uint8_t out[32]);
+/* Authenticates both scene sockets. Two empty buffers detach and return to standalone mode. */
+int32_t lume_box_attach_hub(LumeBoxHandle, LumeBoxBytes socket_path, LumeBoxBytes seed);
+/* Drains one disconnect seen for a registered source. SKIPPED means the list is empty. */
+int32_t lume_box_take_offline_tile(LumeBoxHandle, uint32_t* tile_id);
 /* Consumes the handle even if detaching the window or returning a token fails. */
 int32_t lume_box_destroy(LumeBoxHandle);
 int32_t lume_box_push_imu(LumeBoxHandle, LumeBoxImuSample);
@@ -197,6 +209,11 @@ int32_t lume_box_step(LumeBoxHandle, uint64_t now_ns, uint64_t display_vsync_ns)
  * success. The host retains those images through the final GPU read fence.
  */
 int32_t lume_box_present_warp(LumeBoxHandle, uint64_t display_vsync_ns, LumeBoxPresentWarp, void*);
+/* The callback may also return LUME_BOX_SKIPPED if no present request was accepted. */
+int32_t lume_box_try_present_warp(LumeBoxHandle, uint64_t display_vsync_ns, LumeBoxPresentWarp, void*);
+/* Use once if a display tick ends before present_warp. Returns LUME_BOX_SKIPPED. */
+int32_t lume_box_skip_present(LumeBoxHandle);
+int32_t lume_box_get_presentation_stats(LumeBoxHandle, LumeBoxPresentationStats* out);
 int32_t lume_box_gaze_button(LumeBoxHandle, uint32_t code, uint32_t down);
 int32_t lume_box_get_stats(LumeBoxHandle, LumeBoxStats* out);
 

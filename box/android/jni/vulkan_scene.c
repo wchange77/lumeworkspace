@@ -451,8 +451,23 @@ int32_t box_vk_submit(void* context, const LumeBoxDraw* draw, uint64_t* fence) {
     for (uint32_t i = 0; i < draw->tile_count; ++i) {
         if (draw->tiles[i].image != 0 && !update_tile(gpu, &draw->tiles[i])) return -1;
     }
+    BoxStageTiming timing = {0};
     if (!draw_layer(gpu, draw, 0) || !draw_layer(gpu, draw, 1) ||
-        !box_vk_finish(gpu, VK_NULL_HANDLE, VK_NULL_HANDLE)) return -1;
+        !box_vk_finish(gpu, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                       gpu->timing_enabled ? &timing.scene_submit_ns : NULL)) return -1;
+    if (gpu->timing_enabled) {
+        for (uint32_t i = 0; i < draw->tile_count; ++i) {
+            const LumeFrameDescriptor* frame = draw->tiles[i].frame;
+            if (frame == NULL || frame->decode_done_ts_us > timing.scene_submit_ns / 1000) continue;
+            uint64_t ready_ns = frame->decode_done_ts_us * 1000;
+            if (ready_ns > timing.decode_ready_ns) {
+                timing.decode_ready_ns = ready_ns;
+                timing.tile_id = frame->tile_id;
+                timing.frame_seq = frame->frame_seq;
+            }
+        }
+        gpu->scene_timing = timing;
+    }
     gpu->scene_vsync = draw->vsync_ns;
     *fence = draw->vsync_ns;
     return 0;
@@ -469,5 +484,5 @@ int32_t box_vk_draw_warp(BoxVulkan* gpu, const LumeBoxWarpDraw* draw, uint32_t i
                        mesh->indices, mesh->index_count)) return -1;
     }
     vkCmdEndRenderPass(gpu->cmd);
-    return box_vk_finish(gpu, gpu->acquired, gpu->swap_images[index].ready) ? 0 : -1;
+    return box_vk_finish(gpu, gpu->acquired, gpu->swap_images[index].ready, NULL) ? 0 : -1;
 }

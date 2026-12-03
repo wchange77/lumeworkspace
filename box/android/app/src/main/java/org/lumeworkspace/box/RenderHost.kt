@@ -13,7 +13,7 @@ import kotlin.math.roundToLong
 
 internal class RenderHost(
     sensors: SensorManager,
-    private var profile: String,
+    private var profile: String? = null,
     private val status: (String, Map<Int, Int>) -> Unit,
 ) {
     private data class Source(val tile: HubTile, val rtc: Long, val port: Int)
@@ -92,6 +92,12 @@ internal class RenderHost(
         stopBox()
     }
 
+    fun setInitialProfile(json: String) = handler.post {
+        if (profile != null) return@post
+        profile = json
+        startSurface()
+    }
+
     fun useProfile(json: String, onResult: (Boolean) -> Unit) = handler.post {
         val candidate = try {
             LumeBox.create(json)
@@ -126,12 +132,13 @@ internal class RenderHost(
 
     private fun startSurface(prepared: LumeBox? = null) {
         val window = surface
-        if (!active || window?.isValid != true) {
+        val activeProfile = profile
+        if (!active || window?.isValid != true || (prepared == null && activeProfile == null)) {
             prepared?.close()
             return
         }
         try {
-            val runtime = prepared ?: LumeBox.create(profile)
+            val runtime = prepared ?: LumeBox.create(activeProfile!!)
             box = runtime
             runtime.setSurface(window)
             runtime.setLayout(layout)
@@ -140,6 +147,8 @@ internal class RenderHost(
             syncTiles(runtime)
             drawing = true
             frames.postFrameCallback(frameClock)
+        } catch (_: IllegalArgumentException) {
+            fail("Invalid GlassesProfile")
         } catch (_: IllegalStateException) {
             fail("Vulkan 1.1 display is unavailable")
         }

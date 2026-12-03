@@ -429,9 +429,18 @@ struct ContentView: View {
                             .monospacedDigit()
                     }
                 }
-                LabeledContent("Sent") {
-                    Text("\(viewModel.telemetry.framesSent) frames (\(viewModel.telemetry.keyFramesSent) IDR) · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.telemetry.bytesSent, UInt64(Int64.max))), countStyle: .binary))")
+                LabeledContent("Send Completed") {
+                    Text("\(viewModel.telemetry.framesCompleted) frames (\(viewModel.telemetry.keyFramesCompleted) IDR) · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.telemetry.bytesCompleted, UInt64(Int64.max))), countStyle: .binary))")
                         .monospacedDigit()
+                }
+                if viewModel.telemetry.framesQueued > 0
+                    || viewModel.telemetry.framesDropped > 0
+                    || viewModel.telemetry.framesFailed > 0
+                    || viewModel.telemetry.inFlightFrames > 0 {
+                    LabeledContent("Pipeline") {
+                        Text("\(viewModel.telemetry.framesQueued) queued · \(viewModel.telemetry.framesDropped) dropped · \(viewModel.telemetry.framesFailed) failed · \(viewModel.telemetry.inFlightFrames) in-flight")
+                            .monospacedDigit()
+                    }
                 }
             }
 

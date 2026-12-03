@@ -202,6 +202,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         var targetEncH: Int32 = 2
         var activeEncoder: LumeVideoToolboxEncoder?
         var activeSession: LumeHubSession?
+        var activeSender: LumeAUMediaSender?
 
         stateLock.lock()
         if !isTornDown {
@@ -223,6 +224,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
             shouldEncode = (visibility != .hidden) && !systemPaused
             activeEncoder = encoder
             activeSession = hubSession
+            activeSender = mediaSender
         }
         stateLock.unlock()
 
@@ -241,6 +243,12 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         guard shouldEncode, let activeEncoder else {
             return
         }
+        // Extend transport backpressure before VideoToolbox encode to keep ReplayKit peak RAM low.
+        if let activeSender, !activeSender.hasAdmissionHeadroom {
+            activeSender.recordPreEncodeDrop()
+            publishTelemetrySnapshot(force: false, overrideState: .streaming, errorMessage: nil)
+            return
+        }
         activeEncoder.encode(sampleBuffer: sampleBuffer, targetWidth: targetEncW, targetHeight: targetEncH)
     }
 
@@ -253,6 +261,9 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
             transport: config.auTransport,
             tileID: config.tileID,
             onKeyFrameRequest: { [weak self] _ in
+                self?.requestIDRFromReceiver()
+            },
+            onNeedKeyFrame: { [weak self] in
                 self?.requestIDRFromReceiver()
             },
             onError: { [weak self] err in
@@ -384,9 +395,15 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
                 encodedHeight: height,
                 rotation: rot,
                 codec: codecName,
-                framesSent: finalStats?.framesSent ?? 0,
-                bytesSent: finalStats?.bytesSent ?? 0,
-                keyFramesSent: finalStats?.keyFramesSent ?? 0,
+                framesQueued: finalStats?.framesQueued ?? 0,
+                bytesQueued: finalStats?.bytesQueued ?? 0,
+                framesCompleted: finalStats?.framesCompleted ?? 0,
+                bytesCompleted: finalStats?.bytesCompleted ?? 0,
+                keyFramesCompleted: finalStats?.keyFramesCompleted ?? 0,
+                framesFailed: finalStats?.framesFailed ?? 0,
+                framesDropped: finalStats?.framesDropped ?? 0,
+                inFlightFrames: 0,
+                inFlightBytes: 0,
                 lastError: errorMessage
             )
         )
@@ -432,9 +449,15 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
                 encodedHeight: h,
                 rotation: rot,
                 codec: codecName,
-                framesSent: stats?.framesSent ?? 0,
-                bytesSent: stats?.bytesSent ?? 0,
-                keyFramesSent: stats?.keyFramesSent ?? 0,
+                framesQueued: stats?.framesQueued ?? 0,
+                bytesQueued: stats?.bytesQueued ?? 0,
+                framesCompleted: stats?.framesCompleted ?? 0,
+                bytesCompleted: stats?.bytesCompleted ?? 0,
+                keyFramesCompleted: stats?.keyFramesCompleted ?? 0,
+                framesFailed: stats?.framesFailed ?? 0,
+                framesDropped: stats?.framesDropped ?? 0,
+                inFlightFrames: stats?.inFlightFrames ?? 0,
+                inFlightBytes: stats?.inFlightBytes ?? 0,
                 lastError: errorMessage
             )
         )

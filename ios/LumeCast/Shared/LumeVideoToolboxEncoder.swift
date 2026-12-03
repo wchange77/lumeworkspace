@@ -15,7 +15,7 @@ import VideoToolbox
 /// - Dynamic bitrate and FPS cap updates apply in-place; dimension or codec changes
 ///   reconfigure cleanly and emit an immediate IDR with prepended VPS/SPS/PPS.
 /// - Bounded in-flight frame cap protects the ReplayKit Broadcast Upload Extension's
-///   strict 50 MB memory budget.
+///   strict 50 MB memory budget alongside `LumeAUMediaSender`'s bounded transport admission.
 public final class LumeVideoToolboxEncoder: @unchecked Sendable {
     public struct EncodedAccessUnit: Sendable {
         public let codec: LumeAUFraming.Codec
@@ -212,7 +212,8 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
             }
 
             var frameProps: CFDictionary?
-            if forceNextIDR {
+            let requestedIDR = forceNextIDR
+            if requestedIDR {
                 let dict: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any]
                 frameProps = dict as CFDictionary
                 forceNextIDR = false
@@ -238,10 +239,16 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
                 defer { self?.releaseInFlightSlot() }
                 guard let self else { return }
                 guard encodeStatus == noErr else {
+                    if requestedIDR && !self.isCurrentlyPausedOrInvalidated() {
+                        self.requestImmediateIDR()
+                    }
                     self.emitErrorAsync(EncoderError.encodeFailed(encodeStatus))
                     return
                 }
                 guard !flags.contains(.frameDropped), let sample = encodedSampleBuffer else {
+                    if requestedIDR && !self.isCurrentlyPausedOrInvalidated() {
+                        self.requestImmediateIDR()
+                    }
                     return
                 }
                 if self.isCurrentlyPausedOrInvalidated() {
@@ -256,13 +263,21 @@ public final class LumeVideoToolboxEncoder: @unchecked Sendable {
                         captureTimestampUS: captureTSUS
                     ) {
                         auCallback(au)
+                    } else if requestedIDR {
+                        self.requestImmediateIDR()
                     }
                 } catch {
+                    if requestedIDR && !self.isCurrentlyPausedOrInvalidated() {
+                        self.requestImmediateIDR()
+                    }
                     self.emitErrorAsync(error)
                 }
             }
 
             if status != noErr {
+                if requestedIDR {
+                    forceNextIDR = true
+                }
                 releaseInFlightSlot()
                 emitErrorAsync(EncoderError.encodeFailed(status))
             }

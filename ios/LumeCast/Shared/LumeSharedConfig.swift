@@ -25,11 +25,6 @@ public enum LumeSharedConfig {
     public static let maxErrorMessageLength = 200
 }
 
-public enum LumeAUTransport: String, Codable, CaseIterable, Equatable, Sendable {
-    case tcp
-    case udp
-}
-
 public enum LumePreferredCodec: String, Codable, CaseIterable, Equatable, Sendable {
     case h264
     case h265
@@ -104,6 +99,14 @@ public struct LumePairedHubConfig: Codable, Equatable, Sendable {
 }
 
 /// Non-secret live broadcast telemetry written by the Broadcast Extension and read by the UI.
+///
+/// Pipeline stages are reported separately:
+/// - `framesQueued` / `bytesQueued`: frames admitted into the bounded media send pipeline.
+/// - `framesCompleted` / `bytesCompleted` / `keyFramesCompleted`: frames whose local transport
+///   send callbacks all succeeded (all UDP fragments completed). This indicates local send handoff
+///   completion, NOT remote receipt or remote display.
+/// - `framesFailed`: frames with at least one failed send callback.
+/// - `framesDropped`: frames dropped before transport handoff (backpressure, awaiting IDR, or pause).
 public struct LumeBroadcastTelemetry: Codable, Equatable, Sendable {
     public enum State: String, Codable, Equatable, Sendable {
         case idle
@@ -119,11 +122,41 @@ public struct LumeBroadcastTelemetry: Codable, Equatable, Sendable {
     public let encodedHeight: Int
     public let rotation: Int
     public let codec: String
-    public let framesSent: UInt64
-    public let bytesSent: UInt64
-    public let keyFramesSent: UInt64
+    public let framesQueued: UInt64
+    public let bytesQueued: UInt64
+    public let framesCompleted: UInt64
+    public let bytesCompleted: UInt64
+    public let keyFramesCompleted: UInt64
+    public let framesFailed: UInt64
+    public let framesDropped: UInt64
+    public let inFlightFrames: Int
+    public let inFlightBytes: Int
     public let lastError: String?
     public let updatedAtEpochSeconds: Double
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case visibility
+        case encodedWidth
+        case encodedHeight
+        case rotation
+        case codec
+        case framesQueued
+        case bytesQueued
+        case framesCompleted
+        case bytesCompleted
+        case keyFramesCompleted
+        case framesFailed
+        case framesDropped
+        case inFlightFrames
+        case inFlightBytes
+        case lastError
+        case updatedAtEpochSeconds
+        // Legacy keys from v0.3.0/v0.3.1 UserDefaults snapshots (read-only migration fallback).
+        case legacyFramesSent = "framesSent"
+        case legacyBytesSent = "bytesSent"
+        case legacyKeyFramesSent = "keyFramesSent"
+    }
 
     public init(
         state: State,
@@ -132,9 +165,15 @@ public struct LumeBroadcastTelemetry: Codable, Equatable, Sendable {
         encodedHeight: Int = 0,
         rotation: Int = 0,
         codec: String = LumePreferredCodec.h264.rawValue,
-        framesSent: UInt64 = 0,
-        bytesSent: UInt64 = 0,
-        keyFramesSent: UInt64 = 0,
+        framesQueued: UInt64 = 0,
+        bytesQueued: UInt64 = 0,
+        framesCompleted: UInt64 = 0,
+        bytesCompleted: UInt64 = 0,
+        keyFramesCompleted: UInt64 = 0,
+        framesFailed: UInt64 = 0,
+        framesDropped: UInt64 = 0,
+        inFlightFrames: Int = 0,
+        inFlightBytes: Int = 0,
         lastError: String? = nil,
         updatedAtEpochSeconds: Double = Date().timeIntervalSince1970
     ) {
@@ -144,11 +183,85 @@ public struct LumeBroadcastTelemetry: Codable, Equatable, Sendable {
         self.encodedHeight = max(0, encodedHeight)
         self.rotation = LumeControlProtocol.MobileViewport.normalizeRotation(rotation)
         self.codec = codec
-        self.framesSent = framesSent
-        self.bytesSent = bytesSent
-        self.keyFramesSent = keyFramesSent
+        self.framesQueued = framesQueued
+        self.bytesQueued = bytesQueued
+        self.framesCompleted = framesCompleted
+        self.bytesCompleted = bytesCompleted
+        self.keyFramesCompleted = keyFramesCompleted
+        self.framesFailed = framesFailed
+        self.framesDropped = framesDropped
+        self.inFlightFrames = max(0, inFlightFrames)
+        self.inFlightBytes = max(0, inFlightBytes)
         self.lastError = lastError.map(Self.sanitizeError)
         self.updatedAtEpochSeconds = updatedAtEpochSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let state = try c.decode(State.self, forKey: .state)
+        let visibility = try c.decodeIfPresent(LumeControlProtocol.Visibility.self, forKey: .visibility) ?? .hidden
+        let encodedWidth = try c.decodeIfPresent(Int.self, forKey: .encodedWidth) ?? 0
+        let encodedHeight = try c.decodeIfPresent(Int.self, forKey: .encodedHeight) ?? 0
+        let rotation = try c.decodeIfPresent(Int.self, forKey: .rotation) ?? 0
+        let codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? LumePreferredCodec.h264.rawValue
+        let framesCompleted = try c.decodeIfPresent(UInt64.self, forKey: .framesCompleted)
+            ?? c.decodeIfPresent(UInt64.self, forKey: .legacyFramesSent)
+            ?? 0
+        let bytesCompleted = try c.decodeIfPresent(UInt64.self, forKey: .bytesCompleted)
+            ?? c.decodeIfPresent(UInt64.self, forKey: .legacyBytesSent)
+            ?? 0
+        let keyFramesCompleted = try c.decodeIfPresent(UInt64.self, forKey: .keyFramesCompleted)
+            ?? c.decodeIfPresent(UInt64.self, forKey: .legacyKeyFramesSent)
+            ?? 0
+        let framesQueued = try c.decodeIfPresent(UInt64.self, forKey: .framesQueued) ?? framesCompleted
+        let bytesQueued = try c.decodeIfPresent(UInt64.self, forKey: .bytesQueued) ?? bytesCompleted
+        let framesFailed = try c.decodeIfPresent(UInt64.self, forKey: .framesFailed) ?? 0
+        let framesDropped = try c.decodeIfPresent(UInt64.self, forKey: .framesDropped) ?? 0
+        let inFlightFrames = try c.decodeIfPresent(Int.self, forKey: .inFlightFrames) ?? 0
+        let inFlightBytes = try c.decodeIfPresent(Int.self, forKey: .inFlightBytes) ?? 0
+        let lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        let updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAtEpochSeconds) ?? 0
+
+        self.init(
+            state: state,
+            visibility: visibility,
+            encodedWidth: encodedWidth,
+            encodedHeight: encodedHeight,
+            rotation: rotation,
+            codec: codec,
+            framesQueued: framesQueued,
+            bytesQueued: bytesQueued,
+            framesCompleted: framesCompleted,
+            bytesCompleted: bytesCompleted,
+            keyFramesCompleted: keyFramesCompleted,
+            framesFailed: framesFailed,
+            framesDropped: framesDropped,
+            inFlightFrames: inFlightFrames,
+            inFlightBytes: inFlightBytes,
+            lastError: lastError,
+            updatedAtEpochSeconds: updatedAt
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(state, forKey: .state)
+        try c.encode(visibility, forKey: .visibility)
+        try c.encode(encodedWidth, forKey: .encodedWidth)
+        try c.encode(encodedHeight, forKey: .encodedHeight)
+        try c.encode(rotation, forKey: .rotation)
+        try c.encode(codec, forKey: .codec)
+        try c.encode(framesQueued, forKey: .framesQueued)
+        try c.encode(bytesQueued, forKey: .bytesQueued)
+        try c.encode(framesCompleted, forKey: .framesCompleted)
+        try c.encode(bytesCompleted, forKey: .bytesCompleted)
+        try c.encode(keyFramesCompleted, forKey: .keyFramesCompleted)
+        try c.encode(framesFailed, forKey: .framesFailed)
+        try c.encode(framesDropped, forKey: .framesDropped)
+        try c.encode(inFlightFrames, forKey: .inFlightFrames)
+        try c.encode(inFlightBytes, forKey: .inFlightBytes)
+        try c.encodeIfPresent(lastError, forKey: .lastError)
+        try c.encode(updatedAtEpochSeconds, forKey: .updatedAtEpochSeconds)
     }
 
     public static let idle = LumeBroadcastTelemetry(state: .idle)

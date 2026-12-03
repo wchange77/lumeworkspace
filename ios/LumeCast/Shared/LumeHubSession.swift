@@ -782,13 +782,37 @@ public final class LumeHubSession: @unchecked Sendable {
     }
 }
 
-/// Sends `LAU1` Annex-B access units over TCP or MTU-fragmented UDP and listens on the
-/// same socket for 52-byte `LAU1` key-frame requests sent by `lume_au_receiver`.
+/// Sends `LAU1` Annex-B access units over TCP or MTU-fragmented UDP with bounded in-flight
+/// frame and byte admission, and listens on the same socket for 52-byte `LAU1` key-frame
+/// requests sent by `lume_au_receiver`.
+///
+/// Concurrency invariants:
+/// - All bounded admission, pause/stop transitions, and stats snapshots run under `LumeMediaSendPipeline`'s
+///   leaf `stateLock` (never `queue.sync`), strictly preserving
+///   `teardownQueue -> hubsession -> vtencoder -> ausender -> stateLock`.
+/// - Upward callbacks (`onKeyFrameRequest`, `onNeedKeyFrame`, `onError`) dispatch asynchronously
+///   on `callbackQueue` so `ausender` never blocks or calls upward synchronously.
 public final class LumeAUMediaSender: @unchecked Sendable {
-    public struct Stats: Equatable, Sendable {
-        public let framesSent: UInt64
-        public let bytesSent: UInt64
-        public let keyFramesSent: UInt64
+    public typealias Stats = LumeMediaSendPipeline.Stats
+    public typealias Limits = LumeMediaSendPipeline.Limits
+    public typealias EnqueueOutcome = LumeMediaSendPipeline.EnqueueOutcome
+
+    private final class NWConnectionTransportSink: LumeMediaTransportSink, @unchecked Sendable {
+        private let connection: NWConnection
+
+        init(connection: NWConnection) {
+            self.connection = connection
+        }
+
+        func sendPacket(_ data: Data, completion: @escaping @Sendable (Error?) -> Void) {
+            connection.send(content: data, completion: .contentProcessed { err in
+                completion(err)
+            })
+        }
+
+        func cancelTransport() {
+            connection.cancel()
+        }
     }
 
     private let queue = DispatchQueue(label: "org.lumeworkspace.cast.ausender", qos: .userInteractive)
@@ -800,128 +824,110 @@ public final class LumeAUMediaSender: @unchecked Sendable {
     private let streamID: UInt32
     private let onKeyFrameRequest: @Sendable (LumeAUFraming.KeyFrameRequest) -> Void
     private let onError: (@Sendable (Error) -> Void)?
+    private let pipeline: LumeMediaSendPipeline
 
-    private var connection: NWConnection?
-    private var isPaused: Bool = true
-    private var isStopped: Bool = false
-    private var seq: UInt64 = 0
     private var tcpKeyReqBuffer = Data()
-    private var framesSent: UInt64 = 0
-    private var bytesSent: UInt64 = 0
-    private var keyFramesSent: UInt64 = 0
 
     public init(
         host: String,
         port: UInt16,
         transport: LumeAUTransport,
         tileID: UInt32,
+        limits: Limits = .default,
         onKeyFrameRequest: @escaping @Sendable (LumeAUFraming.KeyFrameRequest) -> Void,
+        onNeedKeyFrame: (@Sendable () -> Void)? = nil,
         onError: (@Sendable (Error) -> Void)? = nil
     ) {
         self.host = host
         self.port = port
         self.transport = transport
-        self.tileID = max(1, tileID)
+        let normalizedTileID = max(1, tileID)
+        self.tileID = normalizedTileID
         let randID = UInt32.random(in: 1...UInt32.max)
         self.streamID = randID
         self.onKeyFrameRequest = onKeyFrameRequest
         self.onError = onError
+
+        // On TCP a transport send failure breaks framing continuity, so escalate to `onError`.
+        // On UDP transient datagram send errors are non-fatal: the pipeline records the failed
+        // frame without counting completion and triggers `onNeedKeyFrame` for clean IDR recovery,
+        // while fatal socket `.failed` state updates still escalate via `stateUpdateHandler`.
+        let tcpSendErrorHandler: (@Sendable (Error) -> Void)? = (transport == .tcp) ? onError : nil
+        self.pipeline = LumeMediaSendPipeline(
+            transport: transport,
+            tileID: normalizedTileID,
+            streamID: randID,
+            limits: limits,
+            sendQueue: queue,
+            callbackQueue: callbackQueue,
+            onNeedKeyFrame: onNeedKeyFrame,
+            onSendError: tcpSendErrorHandler,
+            onFramingError: onError
+        )
     }
 
     deinit {
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
-        connection = nil
+        pipeline.stop()
+    }
+
+    /// Returns `true` when the sender is active and below both in-flight frame and byte caps.
+    public var hasAdmissionHeadroom: Bool {
+        pipeline.hasAdmissionHeadroom
     }
 
     public func start() {
-        queue.async { [weak self] in
-            guard let self, self.connection == nil, !self.isStopped else { return }
-            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
-                self.emitErrorAsync(LumeHubSessionError.invalidAddress("\(self.host):\(self.port)"))
-                return
-            }
-            let params: NWParameters
-            switch self.transport {
-            case .tcp:
-                let tcp = NWProtocolTCP.Options()
-                tcp.noDelay = true
-                params = NWParameters(tls: nil, tcp: tcp)
-            case .udp:
-                params = NWParameters.udp
-            }
-            let conn = NWConnection(host: NWEndpoint.Host(self.host), port: nwPort, using: params)
-            self.connection = conn
-            conn.stateUpdateHandler = { [weak self] state in
-                guard let self, !self.isStopped else { return }
-                switch state {
-                case .ready:
-                    self.receiveKeyRequestsLocked(conn: conn)
-                case .failed(let err):
-                    self.emitErrorAsync(LumeHubSessionError.connectionFailed(err.localizedDescription))
-                default:
-                    break
-                }
-            }
-            conn.start(queue: self.queue)
+        guard !pipeline.stopped else { return }
+        guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
+            emitErrorAsync(LumeHubSessionError.invalidAddress("\(self.host):\(self.port)"))
+            return
         }
+        let params: NWParameters
+        switch self.transport {
+        case .tcp:
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            params = NWParameters(tls: nil, tcp: tcp)
+        case .udp:
+            params = NWParameters.udp
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(self.host), port: nwPort, using: params)
+        let sink = NWConnectionTransportSink(connection: conn)
+        guard pipeline.attachTransport(sink) else {
+            conn.cancel()
+            return
+        }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, !self.pipeline.stopped else { return }
+            switch state {
+            case .ready:
+                self.receiveKeyRequestsLocked(conn: conn)
+            case .failed(let err):
+                self.emitErrorAsync(LumeHubSessionError.connectionFailed(err.localizedDescription))
+            default:
+                break
+            }
+        }
+        conn.start(queue: self.queue)
     }
 
     public func setPaused(_ paused: Bool) {
-        queue.sync {
-            isPaused = paused
-        }
+        pipeline.setPaused(paused)
     }
 
-    public func send(au: LumeVideoToolboxEncoder.EncodedAccessUnit) {
-        queue.async { [weak self] in
-            guard let self, !self.isStopped, !self.isPaused, let conn = self.connection else {
-                return
-            }
-            self.seq &+= 1
-            let currentSeq = self.seq
-            do {
-                switch self.transport {
-                case .tcp:
-                    let msg = try LumeAUFraming.encodeTCPMessage(
-                        codec: au.codec,
-                        isKeyFrame: au.isKeyFrame,
-                        tileID: self.tileID,
-                        streamID: self.streamID,
-                        seq: currentSeq,
-                        captureTimestampUS: au.captureTimestampUS,
-                        annexB: au.annexB
-                    )
-                    self.framesSent &+= 1
-                    self.bytesSent &+= UInt64(msg.count)
-                    if au.isKeyFrame { self.keyFramesSent &+= 1 }
-                    conn.send(content: msg, completion: .contentProcessed { [weak self] err in
-                        if let err { self?.emitErrorAsync(err) }
-                    })
+    public func recordPreEncodeDrop() {
+        pipeline.recordPreEncodeDrop()
+    }
 
-                case .udp:
-                    let datagrams = try LumeAUFraming.encodeUDPDatagrams(
-                        codec: au.codec,
-                        isKeyFrame: au.isKeyFrame,
-                        tileID: self.tileID,
-                        streamID: self.streamID,
-                        seq: currentSeq,
-                        captureTimestampUS: au.captureTimestampUS,
-                        annexB: au.annexB
-                    )
-                    self.framesSent &+= 1
-                    if au.isKeyFrame { self.keyFramesSent &+= 1 }
-                    for dgram in datagrams {
-                        self.bytesSent &+= UInt64(dgram.count)
-                        conn.send(content: dgram, completion: .contentProcessed { [weak self] err in
-                            if let err { self?.emitErrorAsync(err) }
-                        })
-                    }
-                }
-            } catch {
-                self.emitErrorAsync(error)
-            }
-        }
+    @discardableResult
+    public func send(au: LumeVideoToolboxEncoder.EncodedAccessUnit) -> EnqueueOutcome {
+        pipeline.enqueue(
+            LumeMediaAccessUnit(
+                codec: au.codec,
+                annexB: au.annexB,
+                isKeyFrame: au.isKeyFrame,
+                captureTimestampUS: au.captureTimestampUS
+            )
+        )
     }
 
     private func emitErrorAsync(_ error: Error) {
@@ -939,31 +945,21 @@ public final class LumeAUMediaSender: @unchecked Sendable {
     }
 
     public func snapshotStats() -> Stats {
-        queue.sync {
-            Stats(framesSent: framesSent, bytesSent: bytesSent, keyFramesSent: keyFramesSent)
-        }
+        pipeline.snapshotStats()
     }
 
     public func stop() {
-        queue.sync {
-            stopLocked()
+        pipeline.stop()
+        queue.async { [weak self] in
+            self?.tcpKeyReqBuffer.removeAll(keepingCapacity: false)
         }
-    }
-
-    private func stopLocked() {
-        isStopped = true
-        isPaused = true
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
-        connection = nil
-        tcpKeyReqBuffer.removeAll(keepingCapacity: false)
     }
 
     private func receiveKeyRequestsLocked(conn: NWConnection) {
         switch transport {
         case .udp:
             conn.receiveMessage { [weak self] data, _, _, err in
-                guard let self, !self.isStopped else { return }
+                guard let self, !self.pipeline.stopped else { return }
                 if let data, data.count == LumeAUFraming.keyRequestPacketBytes,
                    let req = try? LumeAUFraming.decodeKeyFrameRequest(data),
                    req.tileID == self.tileID,
@@ -977,7 +973,7 @@ public final class LumeAUMediaSender: @unchecked Sendable {
 
         case .tcp:
             conn.receive(minimumIncompleteLength: 1, maximumLength: 512) { [weak self] data, _, isComplete, err in
-                guard let self, !self.isStopped else { return }
+                guard let self, !self.pipeline.stopped else { return }
                 if let data, !data.isEmpty {
                     self.tcpKeyReqBuffer.append(data)
                     while self.tcpKeyReqBuffer.count >= LumeAUFraming.keyRequestPacketBytes {
@@ -985,7 +981,8 @@ public final class LumeAUMediaSender: @unchecked Sendable {
                         self.tcpKeyReqBuffer.removeFirst(LumeAUFraming.keyRequestPacketBytes)
                         guard let req = try? LumeAUFraming.decodeKeyFrameRequest(pkt) else {
                             // TCP stream cannot resynchronize after malformed framing.
-                            self.stopLocked()
+                            self.tcpKeyReqBuffer.removeAll(keepingCapacity: false)
+                            self.pipeline.stop()
                             return
                         }
                         if req.tileID == self.tileID && (req.streamID == 0 || req.streamID == self.streamID) {

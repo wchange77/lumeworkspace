@@ -12,6 +12,8 @@ import Foundation
 /// - `LumeAnnexB` H.264/H.265 AVCC/HVCC -> Annex-B conversion + keyframe detection
 /// - `LumeControlProtocol` Contract 3 / `SOURCE_PROTOCOL.md` v1 state machine, `hidden` -> 0 bps,
 ///   in-place rotation geometry updates, strict `source_unavailable` on software input, 64 KiB clipboard cap
+/// - `LumeMediaSendPipeline` bounded frame/byte admission, whole-frame overflow drop, IDR recovery,
+///   failed send vs UDP all-fragment completion accounting, and non-blocking `hidden`/`stop` under stalls
 /// - `LumeCryptoIdentity` RFC 8410 Ed25519 DER cert round-trip, pin verification, non-Ed25519/malformed rejection,
 ///   constant-time compare, and bidirectional Go `crypto/x509` interop cross-check when `go` is on PATH.
 @main
@@ -25,10 +27,15 @@ enum LumeCastCoreTestRunner {
         run("LumeAUFraming 44-byte big-endian wire layout", testAUFramingWireLayout)
         run("LumeAUFraming TCP and UDP fragmentation/reassembly", testAUFramingTCPAndUDP)
         run("LumeAUFraming key-frame request and malformed rejection", testAUFramingKeyRequestsAndErrors)
+        run("LumeAUFraming wireFootprint matches serialized TCP and UDP bytes", testAUFramingWireFootprint)
         run("LumeAnnexB H.264 and H.265 conversion", testAnnexBConversion)
         run("LumeAnnexB error handling", testAnnexBErrors)
         run("LumeControlProtocol attach, QoS, hidden 0 bps, wake IDR", testControlProtocolLifecycle)
         run("LumeControlProtocol view-only input rejection and clipboard cap", testControlProtocolViewOnlyAndClipboard)
+        run("LumeMediaSendPipeline bounded in-flight frames and bytes under stalled callbacks", testMediaPipelineBoundedInFlight)
+        run("LumeMediaSendPipeline failed sends and UDP all-fragment completion accounting", testMediaPipelineFailuresAndUDPFragments)
+        run("LumeMediaSendPipeline overflow recovery requests fresh IDR before accepting frames", testMediaPipelineOverflowRecoveryIDR)
+        run("LumeMediaSendPipeline hidden and stop return promptly under stalled and blocked sends", testMediaPipelineHiddenAndStopUnderStall)
         run("LumeCryptoIdentity Ed25519 DER round-trip and strict pinning", testCryptoIdentityPinning)
         run("LumeCryptoIdentity Go crypto/x509 bidirectional cross-check", testCryptoIdentityGoInterop)
 
@@ -735,6 +742,654 @@ func main() {
         try LumeCryptoIdentity.verifyPinnedEd25519Certificate(certDER: goDER, expectedPinHex: goPin)
         try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
             try LumeCryptoIdentity.verifyPinnedEd25519Certificate(certDER: goDER, expectedPinHex: swiftPin)
+        }
+    }
+
+    // MARK: - 6. LumeMediaSendPipeline Backpressure, Accounting & Recovery Tests
+
+    private enum MockSendError: Error, Equatable {
+        case brokenPipe
+        case enobufs
+        case cancelled
+    }
+
+    private final class AtomicCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: Int = 0
+
+        func increment() {
+            lock.lock()
+            storage += 1
+            lock.unlock()
+        }
+
+        var value: Int {
+            lock.lock()
+            let v = storage
+            lock.unlock()
+            return v
+        }
+    }
+
+    /// Controllable delayed/stalled mock transport sink that holds completion callbacks
+    /// until the test explicitly settles them, and can optionally block inside `sendPacket`.
+    private final class MockMediaTransportSink: LumeMediaTransportSink, @unchecked Sendable {
+        struct PendingPacket {
+            let data: Data
+            let completion: @Sendable (Error?) -> Void
+        }
+
+        private let lock = NSLock()
+        private var packets: [PendingPacket] = []
+        private var cancels: Int = 0
+        private let blockFirstSendEntered: DispatchSemaphore?
+        private let blockFirstSendRelease: DispatchSemaphore?
+        private var didBlockFirstSend = false
+
+        init(
+            blockFirstSendEntered: DispatchSemaphore? = nil,
+            blockFirstSendRelease: DispatchSemaphore? = nil
+        ) {
+            self.blockFirstSendEntered = blockFirstSendEntered
+            self.blockFirstSendRelease = blockFirstSendRelease
+        }
+
+        func sendPacket(_ data: Data, completion: @escaping @Sendable (Error?) -> Void) {
+            var shouldBlock = false
+            lock.lock()
+            packets.append(PendingPacket(data: data, completion: completion))
+            if !didBlockFirstSend && blockFirstSendEntered != nil && blockFirstSendRelease != nil {
+                didBlockFirstSend = true
+                shouldBlock = true
+            }
+            lock.unlock()
+
+            if shouldBlock {
+                blockFirstSendEntered?.signal()
+                blockFirstSendRelease?.wait()
+            }
+        }
+
+        func cancelTransport() {
+            lock.lock()
+            cancels += 1
+            lock.unlock()
+        }
+
+        var packetCount: Int {
+            lock.lock()
+            let c = packets.count
+            lock.unlock()
+            return c
+        }
+
+        var cancelCount: Int {
+            lock.lock()
+            let c = cancels
+            lock.unlock()
+            return c
+        }
+
+        func packetData(at index: Int) -> Data {
+            lock.lock()
+            let d = packets[index].data
+            lock.unlock()
+            return d
+        }
+
+        func complete(at index: Int, error: Error? = nil) {
+            lock.lock()
+            let cb = packets[index].completion
+            lock.unlock()
+            cb(error)
+        }
+
+        func completeRange(_ range: Range<Int>, error: Error? = nil) {
+            for idx in range {
+                complete(at: idx, error: error)
+            }
+        }
+    }
+
+    private static func makeSampleAU(payloadBytes: Int, isKeyFrame: Bool, tsUS: UInt64 = 1_000) -> LumeMediaAccessUnit {
+        var payload = Data(repeating: isKeyFrame ? 0x65 : 0x41, count: max(5, payloadBytes))
+        payload[0] = 0x00
+        payload[1] = 0x00
+        payload[2] = 0x00
+        payload[3] = 0x01
+        payload[4] = isKeyFrame ? 0x65 : 0x41
+        return LumeMediaAccessUnit(
+            codec: .h264,
+            annexB: payload,
+            isKeyFrame: isKeyFrame,
+            captureTimestampUS: tsUS
+        )
+    }
+
+    private static func testAUFramingWireFootprint() throws {
+        for size in [6, 1199, 1200, 1201, 3000, 50_000] {
+            let payload = Data(repeating: 0xAA, count: size)
+            let tcpMsg = try LumeAUFraming.encodeTCPMessage(
+                codec: .h264,
+                isKeyFrame: true,
+                tileID: 1,
+                streamID: 2,
+                seq: 3,
+                captureTimestampUS: 4,
+                annexB: payload
+            )
+            let tcpFP = try LumeAUFraming.wireFootprint(transport: .tcp, codec: .h264, annexBCount: size)
+            try expectEqual(tcpFP.packetCount, 1)
+            try expectEqual(tcpFP.wireBytes, tcpMsg.count)
+
+            let udpDgrams = try LumeAUFraming.encodeUDPDatagrams(
+                codec: .h265,
+                isKeyFrame: false,
+                tileID: 1,
+                streamID: 2,
+                seq: 3,
+                captureTimestampUS: 4,
+                annexB: payload
+            )
+            let udpFP = try LumeAUFraming.wireFootprint(transport: .udp, codec: .h265, annexBCount: size)
+            try expectEqual(udpFP.packetCount, udpDgrams.count)
+            try expectEqual(udpFP.wireBytes, udpDgrams.reduce(0) { $0 + $1.count })
+        }
+
+        try expectThrows(LumeAUFraming.FramingError.emptyAU) {
+            _ = try LumeAUFraming.wireFootprint(transport: .tcp, codec: .h264, annexBCount: 0)
+        }
+        try expectThrows(LumeAUFraming.FramingError.invalidCodec) {
+            _ = try LumeAUFraming.wireFootprint(transport: .udp, codec: .none, annexBCount: 100)
+        }
+        try expectThrows(LumeAUFraming.FramingError.auTooLarge) {
+            _ = try LumeAUFraming.wireFootprint(
+                transport: .tcp,
+                codec: .h264,
+                annexBCount: Int(LumeAUFraming.limitMaxAUBytes) + 1
+            )
+        }
+        try expectThrows(LumeAUFraming.FramingError.invalidFragmentSize) {
+            _ = try LumeAUFraming.wireFootprint(
+                transport: .udp,
+                codec: .h264,
+                annexBCount: 100,
+                maxFragmentPayload: 1450
+            )
+        }
+    }
+
+    private static func testMediaPipelineBoundedInFlight() throws {
+        // 1. Frame-count cap on TCP under continuous input with stalled completions.
+        do {
+            let sendQ = DispatchQueue(label: "test.media.tcp.send")
+            let cbQ = DispatchQueue(label: "test.media.tcp.cb")
+            let sink = MockMediaTransportSink()
+            let limits = LumeMediaSendPipeline.Limits(maxInFlightFrames: 3, maxInFlightBytes: 1_000_000)
+            let pipeline = LumeMediaSendPipeline(
+                transport: .tcp,
+                tileID: 10,
+                streamID: 77,
+                limits: limits,
+                transportSink: sink,
+                sendQueue: sendQ,
+                callbackQueue: cbQ
+            )
+            pipeline.setPaused(false)
+
+            let expectedWire = LumeAUFraming.headerBytes + 500
+            for i in 0..<200 {
+                let outcome = pipeline.enqueue(makeSampleAU(payloadBytes: 500, isKeyFrame: i == 0, tsUS: UInt64(i)))
+                if i < 3 {
+                    try expectEqual(outcome, .queued(seq: UInt64(i + 1), wireBytes: expectedWire, packetCount: 1))
+                } else {
+                    let isDropped: Bool
+                    switch outcome {
+                    case .droppedBackpressure, .droppedAwaitingKeyFrame:
+                        isDropped = true
+                    default:
+                        isDropped = false
+                    }
+                    try expect(isDropped, "Frame \(i) must be dropped under stalled link")
+                }
+                let live = pipeline.snapshotStats()
+                try expect(live.inFlightFrames <= limits.maxInFlightFrames, "inFlightFrames exceeded cap: \(live.inFlightFrames)")
+                try expect(live.inFlightBytes <= limits.maxInFlightBytes, "inFlightBytes exceeded cap: \(live.inFlightBytes)")
+            }
+
+            sendQ.sync {}
+            cbQ.sync {}
+            let stats = pipeline.snapshotStats()
+            try expectEqual(stats.framesQueued, 3)
+            try expectEqual(stats.bytesQueued, UInt64(3 * expectedWire))
+            try expectEqual(stats.keyFramesQueued, 1)
+            try expectEqual(stats.framesCompleted, 0, "Stalled sends must not count as completed")
+            try expectEqual(stats.bytesCompleted, 0)
+            try expectEqual(stats.framesFailed, 0)
+            try expectEqual(stats.framesDropped, 197)
+            try expectEqual(stats.bytesDropped, UInt64(197 * expectedWire))
+            try expectEqual(stats.inFlightFrames, 3)
+            try expectEqual(stats.inFlightBytes, 3 * expectedWire)
+            try expectEqual(stats.peakInFlightFrames, 3)
+            try expectEqual(stats.peakInFlightBytes, 3 * expectedWire)
+            try expectEqual(sink.packetCount, 3, "Mock sink must never accumulate unbounded packets")
+
+            // Complete first frame -> releases exact 1 frame and exact wire bytes.
+            sink.complete(at: 0, error: nil)
+            let afterOne = pipeline.snapshotStats()
+            try expectEqual(afterOne.framesCompleted, 1)
+            try expectEqual(afterOne.bytesCompleted, UInt64(expectedWire))
+            try expectEqual(afterOne.keyFramesCompleted, 1)
+            try expectEqual(afterOne.inFlightFrames, 2)
+            try expectEqual(afterOne.inFlightBytes, 2 * expectedWire)
+            pipeline.stop()
+        }
+
+        // 2. Byte-count cap hit BEFORE frame cap on fragmented UDP -> whole frames dropped, zero partial frames.
+        do {
+            let sendQ = DispatchQueue(label: "test.media.udp.bytes.send")
+            let cbQ = DispatchQueue(label: "test.media.udp.bytes.cb")
+            let sink = MockMediaTransportSink()
+            // 1500 B Annex-B over UDP = 2 fragments (1244 + 344 = 1588 wire bytes).
+            // Cap of 3500 bytes allows 2 frames (3176 B), rejecting frame 3 (4764 B > 3500 B)
+            // even though maxInFlightFrames == 10.
+            let limits = LumeMediaSendPipeline.Limits(maxInFlightFrames: 10, maxInFlightBytes: 3500)
+            let pipeline = LumeMediaSendPipeline(
+                transport: .udp,
+                tileID: 11,
+                streamID: 88,
+                limits: limits,
+                transportSink: sink,
+                sendQueue: sendQ,
+                callbackQueue: cbQ
+            )
+            pipeline.setPaused(false)
+
+            let expectedWire = 1500 + 2 * LumeAUFraming.headerBytes // 1588
+            for i in 0..<102 {
+                let outcome = pipeline.enqueue(makeSampleAU(payloadBytes: 1500, isKeyFrame: i == 0, tsUS: UInt64(i)))
+                if i < 2 {
+                    try expectEqual(outcome, .queued(seq: UInt64(i + 1), wireBytes: expectedWire, packetCount: 2))
+                } else {
+                    let isDropped: Bool
+                    switch outcome {
+                    case .droppedBackpressure, .droppedAwaitingKeyFrame:
+                        isDropped = true
+                    default:
+                        isDropped = false
+                    }
+                    try expect(isDropped, "UDP frame \(i) must be dropped whole when byte cap reached")
+                }
+            }
+
+            sendQ.sync {}
+            cbQ.sync {}
+            let stats = pipeline.snapshotStats()
+            try expectEqual(stats.framesQueued, 2)
+            try expectEqual(stats.framesDropped, 100)
+            try expectEqual(stats.bytesDropped, UInt64(100 * expectedWire))
+            try expectEqual(stats.inFlightFrames, 2)
+            try expectEqual(stats.inFlightBytes, 2 * expectedWire)
+            try expectEqual(stats.peakInFlightBytes, 2 * expectedWire)
+            try expect(stats.peakInFlightBytes <= limits.maxInFlightBytes, "peakInFlightBytes exceeded limit")
+            // Exactly 2 frames * 2 datagrams = 4 datagrams (no partial 3rd frame).
+            try expectEqual(sink.packetCount, 4)
+
+            // Oversize single frame exceeding maxInFlightBytes even when drained is dropped cleanly.
+            sink.completeRange(0..<4, error: nil)
+            let oversize = pipeline.enqueue(makeSampleAU(payloadBytes: 4000, isKeyFrame: true, tsUS: 999))
+            try expectEqual(oversize, .droppedBackpressure(wireBytes: 4000 + 4 * LumeAUFraming.headerBytes))
+            try expectEqual(sink.packetCount, 4, "Oversize frame must never emit partial fragments")
+            try expectEqual(pipeline.snapshotStats().inFlightBytes, 0)
+            pipeline.stop()
+        }
+    }
+
+    private static func testMediaPipelineFailuresAndUDPFragments() throws {
+        // 1. TCP send failure must NEVER increment completed, and triggers IDR recovery.
+        do {
+            let sendQ = DispatchQueue(label: "test.media.fail.tcp.send")
+            let cbQ = DispatchQueue(label: "test.media.fail.tcp.cb")
+            let sink = MockMediaTransportSink()
+            let idrRequests = AtomicCounter()
+            let sendErrors = AtomicCounter()
+            let pipeline = LumeMediaSendPipeline(
+                transport: .tcp,
+                tileID: 12,
+                streamID: 99,
+                transportSink: sink,
+                sendQueue: sendQ,
+                callbackQueue: cbQ,
+                onNeedKeyFrame: { idrRequests.increment() },
+                onSendError: { _ in sendErrors.increment() }
+            )
+            pipeline.setPaused(false)
+
+            let expectedWire = LumeAUFraming.headerBytes + 256
+            let res = pipeline.enqueue(makeSampleAU(payloadBytes: 256, isKeyFrame: true))
+            try expectEqual(res, .queued(seq: 1, wireBytes: expectedWire, packetCount: 1))
+            sendQ.sync {}
+            try expectEqual(sink.packetCount, 1)
+
+            sink.complete(at: 0, error: MockSendError.brokenPipe)
+            cbQ.sync {}
+
+            let stats = pipeline.snapshotStats()
+            try expectEqual(stats.framesQueued, 1)
+            try expectEqual(stats.framesCompleted, 0, "Failed TCP send must NOT increment framesCompleted")
+            try expectEqual(stats.bytesCompleted, 0)
+            try expectEqual(stats.keyFramesCompleted, 0)
+            try expectEqual(stats.framesFailed, 1)
+            try expectEqual(stats.bytesFailed, UInt64(expectedWire))
+            try expectEqual(stats.inFlightFrames, 0)
+            try expectEqual(stats.inFlightBytes, 0)
+            try expectEqual(sendErrors.value, 1)
+            try expectEqual(idrRequests.value, 1)
+            pipeline.stop()
+        }
+
+        // 2. UDP multi-fragment frame: completed ONLY once ALL fragments succeed;
+        //    partial failure (2 succeed + 1 fails) counts failed and NEVER completed.
+        do {
+            let sendQ = DispatchQueue(label: "test.media.udp.frag.send")
+            let cbQ = DispatchQueue(label: "test.media.udp.frag.cb")
+            let sink = MockMediaTransportSink()
+            let idrRequests = AtomicCounter()
+            let sendErrors = AtomicCounter()
+            let pipeline = LumeMediaSendPipeline(
+                transport: .udp,
+                tileID: 13,
+                streamID: 101,
+                transportSink: sink,
+                sendQueue: sendQ,
+                callbackQueue: cbQ,
+                onNeedKeyFrame: { idrRequests.increment() },
+                onSendError: { _ in sendErrors.increment() }
+            )
+            pipeline.setPaused(false)
+
+            // 3000 B Annex-B -> 3 UDP datagrams: 1244 + 1244 + 644 = 3132 bytes.
+            let frameWireBytes = 3000 + 3 * LumeAUFraming.headerBytes
+            let q1 = pipeline.enqueue(makeSampleAU(payloadBytes: 3000, isKeyFrame: true, tsUS: 10))
+            try expectEqual(q1, .queued(seq: 1, wireBytes: frameWireBytes, packetCount: 3))
+            sendQ.sync {}
+            try expectEqual(sink.packetCount, 3)
+
+            // Complete fragment 2 out-of-order (644 B) -> frame NOT complete yet.
+            sink.complete(at: 2, error: nil)
+            var s = pipeline.snapshotStats()
+            try expectEqual(s.framesCompleted, 0)
+            try expectEqual(s.bytesCompleted, 0)
+            try expectEqual(s.keyFramesCompleted, 0)
+            try expectEqual(s.inFlightFrames, 1)
+            try expectEqual(s.inFlightBytes, frameWireBytes - (600 + LumeAUFraming.headerBytes))
+
+            // Duplicate callback on fragment 2 must be ignored safely.
+            sink.complete(at: 2, error: nil)
+            s = pipeline.snapshotStats()
+            try expectEqual(s.framesCompleted, 0)
+            try expectEqual(s.inFlightFrames, 1)
+            try expectEqual(s.inFlightBytes, frameWireBytes - (600 + LumeAUFraming.headerBytes))
+
+            // Complete fragment 0 -> still 1 fragment left, NOT complete yet.
+            sink.complete(at: 0, error: nil)
+            s = pipeline.snapshotStats()
+            try expectEqual(s.framesCompleted, 0)
+            try expectEqual(s.bytesCompleted, 0)
+            try expectEqual(s.inFlightFrames, 1)
+            try expectEqual(s.inFlightBytes, 1200 + LumeAUFraming.headerBytes)
+
+            // Complete final fragment 1 -> NOW counts as completed.
+            sink.complete(at: 1, error: nil)
+            s = pipeline.snapshotStats()
+            try expectEqual(s.framesCompleted, 1)
+            try expectEqual(s.bytesCompleted, UInt64(frameWireBytes))
+            try expectEqual(s.keyFramesCompleted, 1)
+            try expectEqual(s.framesFailed, 0)
+            try expectEqual(s.inFlightFrames, 0)
+            try expectEqual(s.inFlightBytes, 0)
+
+            // Second 3-fragment UDP frame: frag 0 succeeds, frag 1 FAILS, frag 2 succeeds -> MUST count failed, NOT completed.
+            let q2 = pipeline.enqueue(makeSampleAU(payloadBytes: 3000, isKeyFrame: true, tsUS: 20))
+            try expectEqual(q2, .queued(seq: 2, wireBytes: frameWireBytes, packetCount: 3))
+            sendQ.sync {}
+            try expectEqual(sink.packetCount, 6)
+
+            sink.complete(at: 3, error: nil)
+            sink.complete(at: 4, error: MockSendError.enobufs)
+            // Even before fragment 5 finishes, failure already armed awaitingKeyFrame -> non-IDR must be rejected.
+            let pWhileFailing = pipeline.enqueue(makeSampleAU(payloadBytes: 200, isKeyFrame: false, tsUS: 25))
+            try expectEqual(pWhileFailing, .droppedAwaitingKeyFrame(wireBytes: 200 + LumeAUFraming.headerBytes))
+
+            sink.complete(at: 5, error: nil)
+            cbQ.sync {}
+
+            s = pipeline.snapshotStats()
+            try expectEqual(s.framesQueued, 2)
+            try expectEqual(s.framesCompleted, 1, "Partially failed UDP frame must NEVER increment completed")
+            try expectEqual(s.bytesCompleted, UInt64(frameWireBytes))
+            try expectEqual(s.keyFramesCompleted, 1)
+            try expectEqual(s.framesFailed, 1)
+            try expectEqual(s.bytesFailed, UInt64(frameWireBytes))
+            try expectEqual(s.framesDropped, 1)
+            try expectEqual(s.inFlightFrames, 0)
+            try expectEqual(s.inFlightBytes, 0)
+            try expectEqual(sendErrors.value, 1)
+            try expectEqual(idrRequests.value, 1)
+            pipeline.stop()
+        }
+    }
+
+    private static func testMediaPipelineOverflowRecoveryIDR() throws {
+        let sendQ = DispatchQueue(label: "test.media.recovery.send")
+        let cbQ = DispatchQueue(label: "test.media.recovery.cb")
+        let sink = MockMediaTransportSink()
+        let idrRequests = AtomicCounter()
+        let limits = LumeMediaSendPipeline.Limits(maxInFlightFrames: 2, maxInFlightBytes: 64 * 1024)
+        let pipeline = LumeMediaSendPipeline(
+            transport: .tcp,
+            tileID: 14,
+            streamID: 202,
+            limits: limits,
+            transportSink: sink,
+            sendQueue: sendQ,
+            callbackQueue: cbQ,
+            onNeedKeyFrame: { idrRequests.increment() }
+        )
+        pipeline.setPaused(false)
+
+        let pWire = LumeAUFraming.headerBytes + 300
+        let idrWire = LumeAUFraming.headerBytes + 800
+
+        // Fill capacity with frame 1 (IDR) and frame 2 (P); both stall.
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 800, isKeyFrame: true, tsUS: 1)),
+                        .queued(seq: 1, wireBytes: idrWire, packetCount: 1))
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 300, isKeyFrame: false, tsUS: 2)),
+                        .queued(seq: 2, wireBytes: pWire, packetCount: 1))
+        sendQ.sync {}
+        try expectEqual(sink.packetCount, 2)
+
+        // Frame 3 (P) overflows -> dropped whole, triggers 1st IDR request.
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 300, isKeyFrame: false, tsUS: 3)),
+                        .droppedBackpressure(wireBytes: pWire))
+        cbQ.sync {}
+        try expectEqual(idrRequests.value, 1)
+
+        // Frame 4 (P) while still stalled -> dropped without spamming IDR requests.
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 300, isKeyFrame: false, tsUS: 4)),
+                        .droppedAwaitingKeyFrame(wireBytes: pWire))
+        cbQ.sync {}
+        try expectEqual(idrRequests.value, 1)
+
+        // Frame 5 (IDR emitted while link is STILL stalled) -> dropped whole; clears idrRequested
+        // so the pipeline will immediately ask for a fresh IDR once in-flight drains.
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 800, isKeyFrame: true, tsUS: 5)),
+                        .droppedBackpressure(wireBytes: idrWire))
+        cbQ.sync {}
+        try expectEqual(idrRequests.value, 1)
+
+        // Link recovers: stalled frames 1 & 2 complete -> must immediately request a fresh IDR!
+        sink.complete(at: 0, error: nil)
+        sink.complete(at: 1, error: nil)
+        cbQ.sync {}
+        try expectEqual(idrRequests.value, 2, "Draining after a dropped IDR must immediately request a fresh IDR")
+
+        // Stale P-frame arriving before encoder produces the new IDR MUST be rejected (not decodable).
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 300, isKeyFrame: false, tsUS: 6)),
+                        .droppedAwaitingKeyFrame(wireBytes: pWire))
+        sendQ.sync {}
+        try expectEqual(sink.packetCount, 2, "Undecodable P-frame after overflow must never be transmitted")
+
+        // Fresh IDR arrives -> admitted as seq 3 (contiguous, decodable).
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 800, isKeyFrame: true, tsUS: 7)),
+                        .queued(seq: 3, wireBytes: idrWire, packetCount: 1))
+        sendQ.sync {}
+        try expectEqual(sink.packetCount, 3)
+        let recoveryHdr = try LumeAUFraming.decodeHeader(sink.packetData(at: 2))
+        try expectEqual(recoveryHdr.isKeyFrame, true, "First frame accepted after overflow MUST be an IDR keyframe")
+        try expectEqual(recoveryHdr.seq, 3)
+
+        // Subsequent P-frame now flows normally.
+        try expectEqual(pipeline.enqueue(makeSampleAU(payloadBytes: 300, isKeyFrame: false, tsUS: 8)),
+                        .queued(seq: 4, wireBytes: pWire, packetCount: 1))
+        sendQ.sync {}
+        try expectEqual(sink.packetCount, 4)
+        sink.complete(at: 2, error: nil)
+        sink.complete(at: 3, error: nil)
+
+        let stats = pipeline.snapshotStats()
+        try expectEqual(stats.framesQueued, 4)
+        try expectEqual(stats.framesCompleted, 4)
+        try expectEqual(stats.keyFramesCompleted, 2)
+        try expectEqual(stats.framesDropped, 4)
+        try expectEqual(stats.framesFailed, 0)
+        try expectEqual(stats.inFlightFrames, 0)
+        try expectEqual(stats.inFlightBytes, 0)
+        pipeline.stop()
+    }
+
+    private static func testMediaPipelineHiddenAndStopUnderStall() throws {
+        // 1. Stalled completion callbacks: `hidden` (`setPaused(true)`) and `stop()` return promptly
+        //    and late callbacks after `stop()` are cleanly ignored.
+        do {
+            let sendQ = DispatchQueue(label: "test.media.stall.send")
+            let cbQ = DispatchQueue(label: "test.media.stall.cb")
+            let sink = MockMediaTransportSink()
+            let lateErrors = AtomicCounter()
+            let lateIDRs = AtomicCounter()
+            let limits = LumeMediaSendPipeline.Limits(maxInFlightFrames: 2, maxInFlightBytes: 64 * 1024)
+            let pipeline = LumeMediaSendPipeline(
+                transport: .tcp,
+                tileID: 15,
+                streamID: 303,
+                limits: limits,
+                transportSink: sink,
+                sendQueue: sendQ,
+                callbackQueue: cbQ,
+                onNeedKeyFrame: { lateIDRs.increment() },
+                onSendError: { _ in lateErrors.increment() }
+            )
+            pipeline.setPaused(false)
+
+            for i in 0..<32 {
+                _ = pipeline.enqueue(makeSampleAU(payloadBytes: 400, isKeyFrame: i == 0, tsUS: UInt64(i)))
+            }
+            sendQ.sync {}
+            try expectEqual(sink.packetCount, 2)
+
+            let pauseStart = DispatchTime.now().uptimeNanoseconds
+            pipeline.setPaused(true)
+            let pauseElapsedMS = Double(DispatchTime.now().uptimeNanoseconds &- pauseStart) / 1_000_000.0
+            try expect(pauseElapsedMS < 100.0, "setPaused(true) must complete promptly under stalled sends (\(pauseElapsedMS) ms)")
+
+            // Strict 0 bps while hidden.
+            for i in 0..<10 {
+                try expectEqual(
+                    pipeline.enqueue(makeSampleAU(payloadBytes: 400, isKeyFrame: true, tsUS: UInt64(100 + i))),
+                    .ignoredInactive
+                )
+            }
+            sendQ.sync {}
+            try expectEqual(sink.packetCount, 2)
+
+            let stopStart = DispatchTime.now().uptimeNanoseconds
+            pipeline.stop()
+            let stopElapsedMS = Double(DispatchTime.now().uptimeNanoseconds &- stopStart) / 1_000_000.0
+            try expect(stopElapsedMS < 100.0, "stop() must complete promptly under stalled sends (\(stopElapsedMS) ms)")
+            try expectEqual(sink.cancelCount, 1)
+
+            var stats = pipeline.snapshotStats()
+            try expectEqual(stats.framesCompleted, 0)
+            try expectEqual(stats.inFlightFrames, 0)
+            try expectEqual(stats.inFlightBytes, 0)
+
+            // Late callbacks firing after `stop()` must never mutate stats or emit errors.
+            let idrsBeforeLate = lateIDRs.value
+            sink.complete(at: 0, error: nil)
+            sink.complete(at: 1, error: MockSendError.cancelled)
+            cbQ.sync {}
+
+            stats = pipeline.snapshotStats()
+            try expectEqual(stats.framesCompleted, 0)
+            try expectEqual(stats.framesFailed, 0)
+            try expectEqual(stats.inFlightFrames, 0)
+            try expectEqual(stats.inFlightBytes, 0)
+            try expectEqual(lateErrors.value, 0)
+            try expectEqual(lateIDRs.value, idrsBeforeLate)
+        }
+
+        // 2. Blocked `sendQueue` inside `sendPacket`: `setPaused(true)` and `stop()` still return
+        //    immediately without waiting on `sendQueue`, and drop not-yet-dispatched frames.
+        do {
+            let sendQ = DispatchQueue(label: "test.media.blocked.send")
+            let cbQ = DispatchQueue(label: "test.media.blocked.cb")
+            let entered = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let sink = MockMediaTransportSink(
+                blockFirstSendEntered: entered,
+                blockFirstSendRelease: release
+            )
+            let limits = LumeMediaSendPipeline.Limits(maxInFlightFrames: 3, maxInFlightBytes: 64 * 1024)
+            let pipeline = LumeMediaSendPipeline(
+                transport: .tcp,
+                tileID: 16,
+                streamID: 404,
+                limits: limits,
+                transportSink: sink,
+                sendQueue: sendQ,
+                callbackQueue: cbQ
+            )
+            pipeline.setPaused(false)
+
+            // Frame 1 enters sendPacket and blocks sendQ; Frame 2 waits in dispatchQueue.
+            _ = pipeline.enqueue(makeSampleAU(payloadBytes: 400, isKeyFrame: true, tsUS: 1))
+            let waited = entered.wait(timeout: .now() + .seconds(2))
+            try expectEqual(waited, .success, "First frame should enter mock sink promptly")
+            _ = pipeline.enqueue(makeSampleAU(payloadBytes: 400, isKeyFrame: false, tsUS: 2))
+            try expectEqual(pipeline.snapshotStats().inFlightFrames, 2)
+
+            // `hidden` must return immediately without waiting on blocked sendQ, dropping Frame 2.
+            let pauseStart = DispatchTime.now().uptimeNanoseconds
+            pipeline.setPaused(true)
+            let pauseElapsedMS = Double(DispatchTime.now().uptimeNanoseconds &- pauseStart) / 1_000_000.0
+            try expect(pauseElapsedMS < 100.0, "setPaused(true) blocked on sendQueue (\(pauseElapsedMS) ms)")
+            try expectEqual(pipeline.snapshotStats().inFlightFrames, 1, "Not-yet-dispatched Frame 2 must be dropped immediately on hidden")
+            try expectEqual(pipeline.snapshotStats().framesDropped, 1)
+
+            // `stop()` must also return immediately without waiting on blocked sendQ.
+            let stopStart = DispatchTime.now().uptimeNanoseconds
+            pipeline.stop()
+            let stopElapsedMS = Double(DispatchTime.now().uptimeNanoseconds &- stopStart) / 1_000_000.0
+            try expect(stopElapsedMS < 100.0, "stop() blocked on sendQueue (\(stopElapsedMS) ms)")
+            try expectEqual(sink.cancelCount, 1)
+            try expectEqual(pipeline.snapshotStats().inFlightFrames, 0)
+            try expectEqual(pipeline.snapshotStats().inFlightBytes, 0)
+
+            // Unblock sendQ and confirm Frame 2 was NEVER handed to `sendPacket`.
+            release.signal()
+            sendQ.sync {}
+            cbQ.sync {}
+            try expectEqual(sink.packetCount, 1, "Frame 2 cancelled on hidden/stop must never touch transport")
         }
     }
 }

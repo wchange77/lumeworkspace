@@ -715,7 +715,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         licenseButton.text = "Loading license..."
         val queued = runOnDocuments {
             val loaded = try {
-                "LumeBox 0.4.0  ·  GPL-3.0-only\n\n" +
+                "LumeBox 0.4.1  ·  GPL-3.0-only\n\n" +
                     assets.open("LICENSE").bufferedReader().use { it.readText() } + "\n\n" +
                     assets.open("THIRD_PARTY_NOTICES.md").bufferedReader().use { it.readText() }
             } catch (_: Exception) {
@@ -728,7 +728,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 licenseButton.isEnabled = true
                 licenseButton.text = "About and license"
                 presentLicenseDialog(
-                    loaded ?: "LumeBox 0.4.0  ·  GPL-3.0-only\n\nCould not read license files.",
+                    loaded ?: "LumeBox 0.4.1  ·  GPL-3.0-only\n\nCould not read license files.",
                 )
             }
         }

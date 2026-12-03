@@ -205,7 +205,6 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         client.connect(LocalSocketAddress(File(state, "bus.sock.admin").path, LocalSocketAddress.Namespace.FILESYSTEM))
         client.soTimeout = 1000
         client.outputStream.write((JSONObject().put("action", action).toString() + "\n").toByteArray(Charsets.UTF_8))
-        client.outputStream.flush()
         val line = ByteArrayOutputStream()
         val input = client.inputStream.buffered()
         while (line.size() < 65_536) {

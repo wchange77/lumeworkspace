@@ -14,6 +14,7 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.time.Instant
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
@@ -27,6 +28,7 @@ internal data class HubStatus(
     val tiles: List<HubTile> = emptyList(),
     val pairing: Pairing? = null,
     val ready: Boolean = false,
+    val failed: Boolean = false,
 )
 
 internal class HubSession(context: Context, private val statusChanged: (HubStatus) -> Unit) {
@@ -38,19 +40,44 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     @Volatile private var daemon: Process? = null
     private var poll: ScheduledFuture<*>? = null
     private var pairing: Pairing? = null
+    private var pairingBusy = false
     private var tiles = emptyList<HubTile>()
     private var ready = false
     private var port = 0
     private var canRestart = false
 
-    fun start() = executor.execute {
-        if (poll != null || executor.isShutdown) return@execute
-        canRestart = true
-        statusChanged(HubStatus("Starting Hub"))
-        if (daemon?.isAlive == true || launch()) {
-            poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
-        } else {
-            statusChanged(HubStatus("Hub could not start"))
+    fun start(onComplete: () -> Unit = {}) = startOrRetry(onComplete)
+
+    fun retry(onComplete: () -> Unit = {}) = startOrRetry(onComplete)
+
+    private fun startOrRetry(onComplete: () -> Unit) = post(onRejected = onComplete) {
+        try {
+            if (poll != null || executor.isShutdown) return@post
+            canRestart = true
+            pairing = null
+            pairingBusy = false
+            tiles = emptyList()
+            ready = false
+            statusChanged(HubStatus("Starting Hub"))
+            if (daemon?.isAlive == true || launch()) {
+                poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
+            } else {
+                statusChanged(HubStatus("Hub could not start", failed = true))
+            }
+        } finally {
+            onComplete()
+        }
+    }
+
+    private fun post(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        if (executor.isShutdown) {
+            onRejected?.invoke()
+            return
+        }
+        try {
+            executor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected?.invoke()
         }
     }
 
@@ -68,34 +95,48 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }
     }
 
-    fun openPairing() = executor.execute {
-        if (!ready) return@execute
+    fun openPairing(onComplete: () -> Unit = {}) = post(onRejected = onComplete) {
         try {
+            if (!ready || pairingBusy) return@post
+            pairingBusy = true
             val info = request("pair").getJSONObject("pair")
             val code = info.getString("code")
             val pin = info.getString("hub_pin")
-            val addresses = info.optJSONArray("addresses")
-            val address = lanAddress() ?: addresses?.optString(0)?.takeIf { it.isNotBlank() }
-            val uri = address?.let {
-                Uri.Builder().scheme("lume").authority("pair")
-                    .appendQueryParameter("address", it)
-                    .appendQueryParameter("code", code)
-                    .appendQueryParameter("hub_pin", pin).build()
+            val hubPairingUri = info.optString("pairing_uri")
+            val addressesJson = info.optJSONArray("addresses")
+            val candidates = buildList {
+                addAll(lanAddresses())
+                if (addressesJson != null) {
+                    for (index in 0 until addressesJson.length()) {
+                        addressesJson.optString(index).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
             }
-            pairing = Pairing(code, uri, Instant.parse(info.getString("expires_at")))
+            val uri = buildPairingUri(hubPairingUri, code, pin, candidates)?.let(Uri::parse)
+            val expires = parsePairingExpiry(info.getString("expires_at"))
+                ?: throw IOException("Invalid pairing expiry")
+            pairing = Pairing(code, uri, expires)
             refresh()
         } catch (_: Exception) {
             statusChanged(HubStatus("Pairing is unavailable", tiles, pairing, ready))
+        } finally {
+            pairingBusy = false
+            onComplete()
         }
     }
 
-    fun closePairing() = executor.execute {
+    fun closePairing(onComplete: () -> Unit = {}) = post(onRejected = onComplete) {
         try {
+            if (pairingBusy) return@post
+            pairingBusy = true
             request("close")
             pairing = null
             refresh()
         } catch (_: Exception) {
             statusChanged(HubStatus("Could not close pairing", tiles, pairing, ready))
+        } finally {
+            pairingBusy = false
+            onComplete()
         }
     }
 
@@ -115,7 +156,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             }
             poll?.cancel(false)
             poll = null
-            statusChanged(HubStatus("Hub stopped"))
+            statusChanged(HubStatus("Hub stopped", failed = true))
             return
         }
         try {
@@ -138,10 +179,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
 
     // Android can restrict interface enumeration by the bundled native process.
     @Suppress("DEPRECATION")
-    private fun lanAddress(): String? {
-        if (port !in 1..65535) return null
-        val manager = connectivity ?: return null
-        val address = manager.allNetworks.asSequence().filter { network ->
+    private fun lanAddresses(): List<String> {
+        if (port !in 1..65535) return emptyList()
+        val manager = connectivity ?: return emptyList()
+        return manager.allNetworks.asSequence().filter { network ->
             val capabilities = manager.getNetworkCapabilities(network)
             capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
                 capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
@@ -149,9 +190,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             manager.getLinkProperties(network)?.linkAddresses.orEmpty().asSequence()
         }.map { it.address }.filter {
             !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isMulticastAddress
-        }.sortedBy { it !is Inet4Address }.firstOrNull() ?: return null
-        val host = address.hostAddress?.substringBefore('%') ?: return null
-        return if (address is Inet4Address) "$host:$port" else "[$host]:$port"
+        }.sortedBy { it !is Inet4Address }.mapNotNull { address ->
+            val host = address.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+            if (address is Inet4Address) "$host:$port" else "[$host]:$port"
+        }.distinct().take(MAX_PAIRING_URI_ADDRESSES).toList()
     }
 
     private fun request(action: String): JSONObject = LocalSocket().use { client ->
@@ -177,22 +219,21 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         throw IOException("Invalid Hub owner response")
     }
 
-    fun stop() {
-        executor.execute {
-            poll?.cancel(false)
-            poll = null
-            daemon?.let {
-                it.destroy()
-                if (!it.waitFor(1, TimeUnit.SECONDS)) {
-                    it.destroyForcibly()
-                    it.waitFor(1, TimeUnit.SECONDS)
-                }
-                if (!it.isAlive) daemon = null
+    fun stop() = post {
+        poll?.cancel(false)
+        poll = null
+        daemon?.let {
+            it.destroy()
+            if (!it.waitFor(1, TimeUnit.SECONDS)) {
+                it.destroyForcibly()
+                it.waitFor(1, TimeUnit.SECONDS)
             }
-            pairing = null
-            tiles = emptyList()
-            ready = false
+            if (!it.isAlive) daemon = null
         }
+        pairing = null
+        pairingBusy = false
+        tiles = emptyList()
+        ready = false
     }
 
     fun close() {

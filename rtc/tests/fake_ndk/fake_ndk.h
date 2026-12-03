@@ -47,6 +47,8 @@ typedef struct FakeNdkStats {
     uint64_t codec_creates;
     uint64_t codec_flushes;
     uint64_t codec_errors;         /* codec entered its error state (e.g. size beyond max-width/height) */
+    uint64_t configure_calls;
+    uint64_t configure_low_latency_calls;
 } FakeNdkStats;
 
 typedef struct FakeAhbInfo {
@@ -58,6 +60,10 @@ typedef struct FakeAhbInfo {
 void fake_ndk_reset(void); /* frees every fake object; call between tests */
 void fake_ndk_get_stats(FakeNdkStats* out);
 void fake_ndk_set_codec_name(const char* name);
+/* Codec name returned for the second and later AMediaCodec instances. */
+void fake_ndk_set_retry_codec_name(const char* name);
+/* Reject AMediaCodec_configure whenever the format carries "low-latency". */
+void fake_ndk_set_reject_low_latency(bool on);
 void fake_ndk_set_decode_us(uint32_t us);
 void fake_ndk_inject(FakeNdkFault f, int count);
 void fake_ndk_clear_faults(void);

@@ -11,6 +11,10 @@
 #include <media/NdkMediaError.h>
 #include <media/NdkMediaFormat.h>
 
+#define LUME_RTC_FAKE_NDK 1
+/* Test-only hook in backend_mediacodec.c: resets process-global capability cache. */
+void lume_mediacodec_reset_test_state(void);
+
 typedef struct ANativeWindow ANativeWindow;
 typedef struct AMediaCodec AMediaCodec;
 typedef struct AMediaCrypto AMediaCrypto;

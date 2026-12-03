@@ -48,15 +48,16 @@
  * reader can never hold more decoder buffers than the pipeline can use. */
 #define MC_MAX_IMAGES ((int32_t)LUME_FRAME_POOL_MAX_IN_FLIGHT + 1)
 #define MC_INPUT_TIMEOUT_US 4000 /* put_au waits at most this long for an input buffer */
-/* Right after start or flush, RK3566 OMX (Android 11) takes 7-12 ms to hand
- * out the first input buffer and stalls 25-50 ms around the 8th; a 4 ms miss
- * there drops the IRAP and costs another key-frame round trip. Wait longer
- * during that warm-up only. */
-#define MC_WARMUP_INPUTS 32
-#define MC_WARMUP_INPUT_TIMEOUT_US 50000
 
 /* Whether the decoder accepts the "low-latency" key, per codec type (h264, h265). */
 static atomic_int g_low_latency[2];
+
+#ifdef LUME_RTC_FAKE_NDK
+void lume_mediacodec_reset_test_state(void) {
+    atomic_store(&g_low_latency[0], 0);
+    atomic_store(&g_low_latency[1], 0);
+}
+#endif
 #define MC_OUTPUT_SLICE_US 5000  /* one dequeueOutputBuffer wait inside get_frame */
 #define MC_MAX_INPUT_BYTES (2 * 1024 * 1024)
 /* Default adaptive-playback ceiling: the focus tier (ADR-001 A3). Lets a tile
@@ -74,7 +75,6 @@ typedef struct McDec {
     LumeDecOpts opts;
     AMediaCodec* codec;
     bool started;
-    int warmup_inputs; /* put_au calls left in the post-start warm-up */
     AImageReader* reader;
     ANativeWindow* window;
     AImageReader_ImageListener listener; /* must outlive the reader */
@@ -165,6 +165,29 @@ static int open_reader(McDec* d) {
     return 0;
 }
 
+static int create_hw_decoder(const char* mime, AMediaCodec** out) {
+    AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
+    if (codec == NULL) {
+        return -ENODEV;
+    }
+    char* name = NULL;
+    if (AMediaCodec_getName(codec, &name) != AMEDIA_OK || name == NULL) {
+        AMediaCodec_delete(codec);
+        return -ENODEV;
+    }
+    bool software = is_software_codec(name);
+    if (software) {
+        fprintf(stderr, "lume-decode: mediacodec: %s is a software decoder; refusing (hardware only)\n", name);
+    }
+    AMediaCodec_releaseName(codec, name);
+    if (software) {
+        AMediaCodec_delete(codec);
+        return -ENODEV;
+    }
+    *out = codec;
+    return 0;
+}
+
 int lume_mediacodec_activate(void* p) {
     McDec* d = p;
     const LumeDecOpts* o = &d->opts;
@@ -176,22 +199,6 @@ int lume_mediacodec_activate(void* p) {
     }
     int rc = -ENODEV;
     const char* mime = o->codec == LUME_CODEC_H265 ? "video/hevc" : "video/avc";
-    d->codec = AMediaCodec_createDecoderByType(mime);
-    if (d->codec == NULL) {
-        goto fail;
-    }
-    char* name = NULL;
-    if (AMediaCodec_getName(d->codec, &name) != AMEDIA_OK || name == NULL) {
-        goto fail;
-    }
-    bool software = is_software_codec(name);
-    if (software) {
-        fprintf(stderr, "lume-decode: mediacodec: %s is a software decoder; refusing (hardware only)\n", name);
-    }
-    AMediaCodec_releaseName(d->codec, name);
-    if (software) {
-        goto fail;
-    }
 
     /* Some vendor OMX decoders (RK3566, Android 11: OMX.rk.video_decoder.avc)
      * reject the low-latency config index, and ACodec then fails configure for
@@ -203,7 +210,7 @@ int lume_mediacodec_activate(void* p) {
     int ll_known = atomic_load(&g_low_latency[ll_slot]); /* 0 unknown, 1 supported, -1 unsupported */
     media_status_t st = AMEDIA_ERROR_UNKNOWN;
     for (int low_latency = ll_known >= 0; low_latency >= 0 && st != AMEDIA_OK; low_latency--) {
-        if (d->codec == NULL && (d->codec = AMediaCodec_createDecoderByType(mime)) == NULL) {
+        if (d->codec == NULL && (rc = create_hw_decoder(mime, &d->codec)) != 0) {
             goto fail;
         }
         AMediaFormat* fmt = AMediaFormat_new();
@@ -242,7 +249,6 @@ int lume_mediacodec_activate(void* p) {
         goto fail;
     }
     d->started = true;
-    d->warmup_inputs = MC_WARMUP_INPUTS;
     return 0;
 
 fail:
@@ -253,7 +259,6 @@ fail:
 int lume_mediacodec_recover(void* p, bool flush) {
     McDec* d = p;
     if (flush && d->codec != NULL) {
-            d->warmup_inputs = MC_WARMUP_INPUTS;
         return AMediaCodec_flush(d->codec) == AMEDIA_OK ? 0 : -EIO;
     }
     lume_mediacodec_suspend(d); /* no codec to flush: reopen it */
@@ -299,11 +304,7 @@ static int mc_open(const LumeDecOpts* o, void** out) {
 
 static int mc_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) {
     McDec* d = p;
-    ssize_t idx = AMediaCodec_dequeueInputBuffer(d->codec, d->warmup_inputs > 0 ? MC_WARMUP_INPUT_TIMEOUT_US
-                                                                             : MC_INPUT_TIMEOUT_US);
-    if (d->warmup_inputs > 0) {
-        d->warmup_inputs--;
-    }
+    ssize_t idx = AMediaCodec_dequeueInputBuffer(d->codec, MC_INPUT_TIMEOUT_US);
     if (idx < 0) {
         return idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER ? -EAGAIN : -EIO;
     }

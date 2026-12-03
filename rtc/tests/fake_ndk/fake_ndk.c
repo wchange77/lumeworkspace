@@ -55,6 +55,7 @@ struct AImageReader {
 struct AMediaFormat {
     char mime[32];
     int32_t width, height, max_width, max_height;
+    bool low_latency;
 };
 
 typedef struct FakeIn {
@@ -71,6 +72,7 @@ typedef struct FakeOut {
 
 struct AMediaCodec {
     uint32_t codec; /* LUME_CODEC_* */
+    char name[64];
     bool configured, started, format_sent, error;
     AImageReader* reader;
     int32_t width, height, max_width, max_height;
@@ -84,6 +86,9 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static FakeNdkStats g_st;
 static char g_name[64] = "c2.example.video.decoder";
+static char g_retry_name[64];
+static bool g_name_used;
+static bool g_reject_low_latency;
 static uint32_t g_decode_us;
 static int g_faults[FAKE_FAULT_COUNT];
 static AHardwareBuffer* g_all;
@@ -158,6 +163,9 @@ void fake_ndk_reset(void) {
     memset(&g_st, 0, sizeof g_st);
     memset(g_faults, 0, sizeof g_faults);
     strcpy(g_name, "c2.example.video.decoder");
+    g_retry_name[0] = '\0';
+    g_name_used = false;
+    g_reject_low_latency = false;
     g_decode_us = 0;
     memset(g_hold, 0, sizeof g_hold);
     memset(g_held, 0, sizeof g_held);
@@ -165,6 +173,7 @@ void fake_ndk_reset(void) {
     g_stride_zero = false;
     g_stream_w = g_stream_h = 0;
     pthread_mutex_unlock(&g_mu);
+    lume_mediacodec_reset_test_state();
 }
 
 void fake_ndk_get_stats(FakeNdkStats* out) {
@@ -177,6 +186,25 @@ void fake_ndk_set_codec_name(const char* name) {
     pthread_mutex_lock(&g_mu);
     strncpy(g_name, name, sizeof g_name - 1);
     g_name[sizeof g_name - 1] = '\0';
+    g_retry_name[0] = '\0';
+    g_name_used = false;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_retry_codec_name(const char* name) {
+    pthread_mutex_lock(&g_mu);
+    if (name == NULL) {
+        g_retry_name[0] = '\0';
+    } else {
+        strncpy(g_retry_name, name, sizeof g_retry_name - 1);
+        g_retry_name[sizeof g_retry_name - 1] = '\0';
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+void fake_ndk_set_reject_low_latency(bool on) {
+    pthread_mutex_lock(&g_mu);
+    g_reject_low_latency = on;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -315,6 +343,8 @@ void AMediaFormat_setInt32(AMediaFormat* f, const char* name, int32_t value) {
         f->max_width = value;
     } else if (strcmp(name, "max-height") == 0) {
         f->max_height = value;
+    } else if (strcmp(name, "low-latency") == 0) {
+        f->low_latency = true;
     }
 }
 
@@ -453,6 +483,10 @@ AMediaCodec* AMediaCodec_createDecoderByType(const char* mime) {
         c->in[i].buf = malloc(FAKE_IN_CAP);
     }
     pthread_mutex_lock(&g_mu);
+    const char* nm = (g_name_used && g_retry_name[0] != '\0') ? g_retry_name : g_name;
+    strncpy(c->name, nm, sizeof c->name - 1);
+    c->name[sizeof c->name - 1] = '\0';
+    g_name_used = true;
     g_st.codecs_live++;
     g_st.codec_creates++;
     pthread_mutex_unlock(&g_mu);
@@ -471,10 +505,7 @@ media_status_t AMediaCodec_delete(AMediaCodec* c) {
 }
 
 media_status_t AMediaCodec_getName(AMediaCodec* c, char** out_name) {
-    (void)c;
-    pthread_mutex_lock(&g_mu);
-    *out_name = strdup(g_name);
-    pthread_mutex_unlock(&g_mu);
+    *out_name = strdup(c->name);
     return *out_name != NULL ? AMEDIA_OK : AMEDIA_ERROR_UNKNOWN;
 }
 
@@ -491,7 +522,11 @@ media_status_t AMediaCodec_configure(AMediaCodec* c, const AMediaFormat* f, ANat
         return AMEDIA_ERROR_INVALID_PARAMETER;
     }
     pthread_mutex_lock(&g_mu);
-    if (take_fault(FAKE_FAULT_CONFIGURE)) {
+    g_st.configure_calls++;
+    if (f->low_latency) {
+        g_st.configure_low_latency_calls++;
+    }
+    if ((g_reject_low_latency && f->low_latency) || take_fault(FAKE_FAULT_CONFIGURE)) {
         pthread_mutex_unlock(&g_mu);
         return AMEDIA_ERROR_UNKNOWN;
     }

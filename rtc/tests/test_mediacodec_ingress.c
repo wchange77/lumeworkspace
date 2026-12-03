@@ -804,10 +804,161 @@ static void test_upward_resize(void) {
     rig_close(&r, "upward resize");
 }
 
+/* P1-1 (PR #32): configure rejecting "low-latency" retries once without the
+ * key, remembers per codec type, and still refuses software decoders on retry. */
+static void test_low_latency_fallback(void) {
+    fake_ndk_reset();
+    fake_ndk_set_reject_low_latency(true);
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    FakeNdkStats f = fake_stats();
+    CHECK(f.codec_creates == 2 && f.codecs_live == 1);
+    CHECK(f.configure_calls == 2 && f.configure_low_latency_calls == 1);
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    /* Re-opening the same codec type skips the unsupported low-latency key. */
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_HIDDEN);
+    lume_decode_ingress_set_visibility(r.s.in, LUME_TILE_FOCUS);
+    f = fake_stats();
+    CHECK(f.codec_creates == 3 && f.configure_calls == 3 && f.configure_low_latency_calls == 1);
+    rig_close(&r, "low-latency fallback h264");
+
+    /* H.265 has its own capability slot and probes independently. */
+    LumeFramePool* pool = NULL;
+    CHECK(lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+    Sender s;
+    memset(&s, 0, sizeof s);
+    pthread_mutex_init(&s.mu, NULL);
+    LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H265, 1280, 720, LUME_TILE_FOCUS);
+    CHECK(lume_decode_ingress_create(&cfg, pool, &s.in) == 0);
+    f = fake_stats();
+    CHECK(f.codec_creates == 5 && f.configure_calls == 5 && f.configure_low_latency_calls == 2);
+    lume_decode_ingress_stop(s.in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(s.in) == 0);
+    pthread_mutex_destroy(&s.mu);
+    check_no_leaks("low-latency fallback h265");
+}
+
+static void test_low_latency_retry_rejects_software_codec(void) {
+    static const char* const k_sw[] = {"c2.android.avc.decoder", "OMX.google.h264.decoder"};
+    for (size_t i = 0; i < sizeof k_sw / sizeof k_sw[0]; ++i) {
+        fake_ndk_reset();
+        fake_ndk_set_reject_low_latency(true);
+        fake_ndk_set_codec_name("OMX.vendor.video.decoder.avc");
+        fake_ndk_set_retry_codec_name(k_sw[i]);
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+        Sender s;
+        memset(&s, 0, sizeof s);
+        pthread_mutex_init(&s.mu, NULL);
+        LumeDecodeIngress* in = NULL;
+        LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS);
+        CHECK(lume_decode_ingress_create(&cfg, pool, &in) == -ENODEV && in == NULL);
+        FakeNdkStats f = fake_stats();
+        /* 2nd create returned software codec and was refused before configure. */
+        CHECK(f.codec_creates == 2 && f.codecs_live == 0 && f.readers_live == 0);
+        CHECK(f.configure_calls == 1 && f.configure_low_latency_calls == 1);
+        check_no_leaks("low-latency retry software refused");
+
+        /* Failed retry did not poison g_low_latency: a subsequent HW open retries cleanly. */
+        fake_ndk_set_codec_name("OMX.vendor.video.decoder.avc");
+        CHECK(lume_decode_ingress_create(&cfg, pool, &in) == 0 && in != NULL);
+        f = fake_stats();
+        CHECK(f.codec_creates == 4 && f.configure_calls == 3 && f.configure_low_latency_calls == 2);
+        lume_decode_ingress_stop(in);
+        lume_frame_pool_destroy(pool);
+        CHECK(lume_decode_ingress_destroy(in) == 0);
+        pthread_mutex_destroy(&s.mu);
+        check_no_leaks("low-latency retry recovery");
+    }
+}
+
+/* P1-2 (PR #32): warm-up input waits must not hold io_mu across put_au, so
+ * output_main can drain output buffers (no lock inversion) and hide/stop stay
+ * responsive during decoder warm-up. */
+typedef struct PushCall {
+    LumeDecodeIngress* in;
+    uint64_t seq;
+    int rc;
+} PushCall;
+
+static void* push_p_main(void* arg) {
+    PushCall* c = arg;
+    c->rc = lume_decode_ingress_push_au(c->in, c->seq, now_us(), g_p, g_p_len);
+    return NULL;
+}
+
+static void test_warmup_no_lock_inversion(void) {
+    /* Part A: 5 back-to-back AUs during warm-up with FAKE_OUT_BUFS=4 and 25 ms
+     * decode latency (> 4 ms paced output poll). The 5th push_au waits for
+     * output_main to drain a frame; holding io_mu would starve output_main. */
+    fake_ndk_reset();
+    fake_ndk_set_decode_us(25000);
+    LumeFramePool* pool = NULL;
+    CHECK(lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+    Sender s;
+    memset(&s, 0, sizeof s);
+    pthread_mutex_init(&s.mu, NULL);
+    s.seq = 1;
+    LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS);
+    CHECK(lume_decode_ingress_create_paced(&cfg, pool, NULL, NULL, &s.in) == 0);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(lume_decode_ingress_push_au(s.in, s.seq++, now_us(), i == 0 ? g_key : g_p,
+                                          i == 0 ? g_key_len : g_p_len) == 0);
+    }
+    LumeDecodeIngressStats st;
+    WAIT_FOR((lume_decode_ingress_get_stats(s.in, &st), st.frames_submitted == 5));
+    CHECK(st.qos.decode_errors == 0 && st.decoder_rejected == 0);
+    lume_decode_ingress_stop(s.in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(s.in) == 0);
+    pthread_mutex_destroy(&s.mu);
+    check_no_leaks("warmup no lock inversion");
+
+    /* Part B: hiding while a warm-up push_au is waiting interrupts it cleanly
+     * without stalling the full 50 ms warm-up window. */
+    fake_ndk_reset();
+    fake_ndk_set_decode_us(150000);
+    pool = NULL;
+    CHECK(lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+    memset(&s, 0, sizeof s);
+    pthread_mutex_init(&s.mu, NULL);
+    s.seq = 1;
+    cfg = config(&s, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS);
+    CHECK(lume_decode_ingress_create_paced(&cfg, pool, NULL, NULL, &s.in) == 0);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(lume_decode_ingress_push_au(s.in, s.seq++, now_us(), i == 0 ? g_key : g_p,
+                                          i == 0 ? g_key_len : g_p_len) == 0);
+    }
+    PushCall pc = {s.in, s.seq++, -999};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, push_p_main, &pc) == 0);
+    WAIT_FOR(fake_stats().dequeue_input_calls >= 5);
+    uint64_t t0 = now_us();
+    CHECK(lume_decode_ingress_change_visibility(s.in, LUME_TILE_HIDDEN) == 0);
+    uint64_t hide_us = now_us() - t0;
+    pthread_join(th, NULL);
+    CHECK(pc.rc == LUME_QOS_AU_HIDDEN);
+    CHECK(hide_us < 45000u);
+    lume_decode_ingress_stop(s.in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(s.in) == 0);
+    pthread_mutex_destroy(&s.mu);
+    check_no_leaks("warmup hide responsive");
+}
+
 int main(void) {
     build_aus();
     lume_decode_ingress_test_hook = toggle_hook;
     test_refusals();
+    test_low_latency_fallback();
+    test_low_latency_retry_rejects_software_codec();
+    test_warmup_no_lock_inversion();
     test_start_hidden();
     test_destroy_waits_for_release();
     test_rapid_toggle_no_stale_frame();

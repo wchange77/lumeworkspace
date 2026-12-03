@@ -1,0 +1,44 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "CFBundleDisplayName": {
+      "shouldTranslate": false
+    },
+    "CFBundleName": {
+      "shouldTranslate": false
+    },
+    "NSCameraUsageDescription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast uses the camera only to scan the pairing QR code shown on your box."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast 只用相机扫描盒子上显示的配对二维码。"
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast connects to your paired box on the local network to send your screen over TLS 1.3."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast 通过本地网络连接已配对的盒子，用 TLS 1.3 发送屏幕画面。"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

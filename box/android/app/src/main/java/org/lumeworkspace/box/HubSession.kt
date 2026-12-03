@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package org.lumeworkspace.box
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.system.Os
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.net.Inet4Address
+import java.time.Instant
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import org.json.JSONObject
+
+internal data class HubTile(val id: Int, val width: Int, val height: Int, val online: Boolean)
+
+internal data class Pairing(val code: String, val uri: Uri?, val expires: Instant)
+
+internal data class HubStatus(
+    val message: String,
+    val tiles: List<HubTile> = emptyList(),
+    val pairing: Pairing? = null,
+    val ready: Boolean = false,
+)
+
+internal class HubSession(context: Context, private val statusChanged: (HubStatus) -> Unit) {
+    private val executable = File(context.applicationInfo.nativeLibraryDir, "liblumehub.so")
+    private val state = context.getDir("hub", Context.MODE_PRIVATE)
+    private val socket = File(state, "bus.sock")
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val executor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var daemon: Process? = null
+    private var poll: ScheduledFuture<*>? = null
+    private var pairing: Pairing? = null
+    private var tiles = emptyList<HubTile>()
+    private var ready = false
+    private var port = 0
+    private var canRestart = false
+
+    fun start() = executor.execute {
+        if (poll != null || executor.isShutdown) return@execute
+        canRestart = true
+        statusChanged(HubStatus("Starting Hub"))
+        if (daemon?.isAlive == true || launch()) {
+            poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
+        } else {
+            statusChanged(HubStatus("Hub could not start"))
+        }
+    }
+
+    private fun launch(): Boolean {
+        try {
+            Os.chmod(state.path, 448) // 0700, required by the Hub's owner socket.
+            daemon = ProcessBuilder(
+                executable.path, "--socket", socket.path,
+                "--trust-store", File(state, "trust.json").path,
+                "--identity", File(state, "hub.key").path, "--listen", ":0",
+            ).redirectOutput(File("/dev/null")).redirectError(File("/dev/null")).start()
+            return true
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
+    fun openPairing() = executor.execute {
+        if (!ready) return@execute
+        try {
+            val info = request("pair").getJSONObject("pair")
+            val code = info.getString("code")
+            val pin = info.getString("hub_pin")
+            val addresses = info.optJSONArray("addresses")
+            val address = lanAddress() ?: addresses?.optString(0)?.takeIf { it.isNotBlank() }
+            val uri = address?.let {
+                Uri.Builder().scheme("lume").authority("pair")
+                    .appendQueryParameter("address", it)
+                    .appendQueryParameter("code", code)
+                    .appendQueryParameter("hub_pin", pin).build()
+            }
+            pairing = Pairing(code, uri, Instant.parse(info.getString("expires_at")))
+            refresh()
+        } catch (_: Exception) {
+            statusChanged(HubStatus("Pairing is unavailable", tiles, pairing, ready))
+        }
+    }
+
+    fun closePairing() = executor.execute {
+        try {
+            request("close")
+            pairing = null
+            refresh()
+        } catch (_: Exception) {
+            statusChanged(HubStatus("Could not close pairing", tiles, pairing, ready))
+        }
+    }
+
+    private fun refresh() {
+        pairing = pairing?.takeIf { it.expires.isAfter(Instant.now()) }
+        if (daemon?.isAlive != true) {
+            daemon = null
+            ready = false
+            pairing = null
+            tiles = emptyList()
+            if (canRestart) {
+                canRestart = false
+                if (launch()) {
+                    statusChanged(HubStatus("Restarting Hub"))
+                    return
+                }
+            }
+            poll?.cancel(false)
+            poll = null
+            statusChanged(HubStatus("Hub stopped"))
+            return
+        }
+        try {
+            val status = request("status").getJSONObject("status")
+            port = status.optString("listen_address").substringAfterLast(':').toIntOrNull() ?: 0
+            val entries = status.getJSONArray("tiles")
+            tiles = (0 until entries.length().coerceAtMost(64)).mapNotNull { index ->
+                val tile = entries.getJSONObject(index)
+                val id = tile.getLong("tile_id")
+                if (id !in 1L..Int.MAX_VALUE.toLong()) null
+                else HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), tile.getBoolean("online"))
+            }
+            ready = true
+            statusChanged(HubStatus("Hub running", tiles, pairing, true))
+        } catch (_: Exception) {
+            ready = false
+            statusChanged(HubStatus("Waiting for Hub", tiles, pairing))
+        }
+    }
+
+    // Android can restrict interface enumeration by the bundled native process.
+    @Suppress("DEPRECATION")
+    private fun lanAddress(): String? {
+        if (port !in 1..65535) return null
+        val manager = connectivity ?: return null
+        val address = manager.allNetworks.asSequence().filter { network ->
+            val capabilities = manager.getNetworkCapabilities(network)
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        }.flatMap { network ->
+            manager.getLinkProperties(network)?.linkAddresses.orEmpty().asSequence()
+        }.map { it.address }.filter {
+            !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isMulticastAddress
+        }.sortedBy { it !is Inet4Address }.firstOrNull() ?: return null
+        val host = address.hostAddress?.substringBefore('%') ?: return null
+        return if (address is Inet4Address) "$host:$port" else "[$host]:$port"
+    }
+
+    private fun request(action: String): JSONObject = LocalSocket().use { client ->
+        client.soTimeout = 1000
+        client.connect(LocalSocketAddress(File(state, "bus.sock.admin").path, LocalSocketAddress.Namespace.FILESYSTEM))
+        client.outputStream.write((JSONObject().put("action", action).toString() + "\n").toByteArray(Charsets.UTF_8))
+        val line = ByteArrayOutputStream()
+        val input = client.inputStream.buffered()
+        while (line.size() < 65_536) {
+            val ch = input.read()
+            if (ch == -1) {
+                break
+            }
+            if (ch == '\n'.code) {
+                val response = JSONObject(line.toString(Charsets.UTF_8.name()))
+                if (!response.getBoolean("ok")) {
+                    throw IOException("Hub rejected the owner request")
+                }
+                return@use response
+            }
+            line.write(ch)
+        }
+        throw IOException("Invalid Hub owner response")
+    }
+
+    fun stop() {
+        executor.execute {
+            poll?.cancel(false)
+            poll = null
+            daemon?.let {
+                it.destroy()
+                if (!it.waitFor(1, TimeUnit.SECONDS)) {
+                    it.destroyForcibly()
+                    it.waitFor(1, TimeUnit.SECONDS)
+                }
+                if (!it.isAlive) daemon = null
+            }
+            pairing = null
+            tiles = emptyList()
+            ready = false
+        }
+    }
+
+    fun close() {
+        stop()
+        executor.shutdown()
+        try {
+            executor.awaitTermination(3, TimeUnit.SECONDS)
+            daemon?.takeIf { it.isAlive }?.destroyForcibly()?.waitFor(200, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            daemon?.destroyForcibly()
+            Thread.currentThread().interrupt()
+        }
+    }
+}

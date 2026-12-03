@@ -7,7 +7,7 @@
 使用 Python 3.9+、Git 和 [upstream.json](upstream.json) 指定的 Xmake。`--work-dir` 指向数据盘上的专用构建目录。
 
 ```sh
-python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR"
+python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR" --version v0.3.0
 ```
 
 | 系统 | 构建工具与产物 |
@@ -18,7 +18,11 @@ python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR"
 
 macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeWorkspace Local Development`。重建和升级沿用同一身份与应用 ID `io.lumeworkspace.desktop`。`APPLE_DEVELOPER_ID` 可选用 Developer ID，`--adhoc-mac-test` 生成带 `adhoc-test` 后缀的 CI 验证镜像。后者只用于载入和启动检查。
 
-构建完成后自动解包、审计域名和品牌标记并运行包内程序。单独检查已有包时运行 `python3 desktop/scripts/smoke_desktop.py "$INSTALLER"`。产物默认写到构建目录的 `dist/`。
+两个写法 `--version 0.3.0` 和 `--version v0.3.0` 都会在程序、安装包和文件名中使用 `0.3.0`。打包脚本解包审计并运行包内程序，验收后把安装包和 `SHA256SUMS.txt` 写到 `dist/` 或 `--output` 指定的目录。清单按文件名排序，覆盖本次生成的全部安装包。
+
+加 `--bundle-hubbridge` 时用 Go 构建并随包附带 `lume-hubbridge`，文件名带 `-hubbridge`。普通包省略该程序。附带的程序需手动启动，并显式传入含 `"enabled": true` 的配置。[HubBridge 使用说明](hubbridge/README.md)
+
+单独验包用 `python3 desktop/scripts/smoke_desktop.py "$INSTALLER" --version v0.3.0`。脚本读取同目录的 `SHA256SUMS.txt`，也可用 `--checksums` 指定必验的清单。验带 HubBridge 的包时加 `--bundle-hubbridge`，脚本会运行包内的桥接程序并检查默认状态。
 
 ## 连接与输入
 
@@ -27,6 +31,8 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 - 配置根目录在 Windows 的 `%APPDATA%`，macOS 和 Linux 的默认根目录是 `~/.config`。临时文件与日志使用各系统的本地缓存目录。
 
 ## Windows 窗口与虚拟屏
+
+独立的 `lume-direct-win.exe` 支持无头自检、显示器枚举和 WGC 采集测速。[构建与真机验收](direct_win/README.md)
 
 ```powershell
 .\lumeworkspace.exe --list-windows

@@ -1,0 +1,11 @@
+{
+  "display": {
+    "panel_width": 1280,
+    "panel_height": 720,
+    "refresh_hz": 60,
+    "horizontal_fov_deg": 48,
+    "vertical_fov_deg": 38,
+    "stereo_layout": "sbs_full"
+  },
+  "eye_offsets_m": [[-0.03, 0, 0], [0.03, 0, 0]]
+}

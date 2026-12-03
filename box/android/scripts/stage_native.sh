@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+set -euo pipefail
+export LC_ALL=C
+
+android=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+repo=$(cd -- "$android/../.." && pwd)
+ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+box_so= rtc_so= hub_bin= apk=
+
+usage() {
+    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--apk]'
+}
+die() { echo "stage_native: $*" >&2; exit 1; }
+
+while (( $# )); do
+    case $1 in
+        --ndk|--box-so|--rtc-so|--lumehub-bin)
+            [[ ${2:-} != -* && -n ${2:-} ]] || die "missing value for $1"
+            case $1 in
+                --ndk) ndk=$2 ;;
+                --box-so) box_so=$2 ;;
+                --rtc-so) rtc_so=$2 ;;
+                --lumehub-bin) hub_bin=$2 ;;
+            esac
+            shift 2 ;;
+        --apk) apk=1; shift ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage >&2; die "unknown option $1" ;;
+    esac
+done
+
+ndk=${ndk:-${sdk:?set ANDROID_HOME or pass --ndk}/ndk/26.3.11579264}
+ndk=$(realpath -- "$ndk")
+host=linux-x86_64
+llvm="$ndk/toolchains/llvm/prebuilt/$host/bin"
+cc="$llvm/aarch64-linux-android28-clang"
+glslc="$ndk/shader-tools/$host/glslc"
+[[ -x $cc && -x $glslc ]] || die "Linux x86-64 NDK with API 28 clang and glslc required"
+export ANDROID_NDK_HOME="$ndk"
+
+work="$android/build/native"
+out="$android/app/build/generated/lumeNative/jniLibs/arm64-v8a"
+mkdir -p -- "$work/tmp" "$out"
+export TMPDIR="$work/tmp"
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$work/cargo-target"}
+CARGO_TARGET_DIR=$(realpath -m -- "$CARGO_TARGET_DIR")
+
+if [[ -n $apk ]]; then
+    gradle=${GRADLE:-gradle}
+    version=$("$gradle" -Djava.io.tmpdir="$TMPDIR" --version | awk '$1 == "Gradle" {print $2}') ||
+        die "could not run Gradle"
+    if [[ ! $version =~ ^8\.([0-9]+)(\.[0-9]+)?$ ]] || (( 10#${BASH_REMATCH[1]} < 7 )); then
+        die "the APK build requires Gradle 8.7 or later in the 8.x series"
+    fi
+    if [[ -z ${ANDROID_USER_HOME:-} ]]; then
+        export ANDROID_PREFS_ROOT=${ANDROID_PREFS_ROOT:-"$android/build/android-user"}
+        mkdir -p -- "$ANDROID_PREFS_ROOT"
+        export ANDROID_USER_HOME="${ANDROID_PREFS_ROOT%/}/.android"
+    fi
+fi
+
+if [[ -z $box_so ]]; then
+    cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc" \
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=. --remap-path-prefix=$cargo_home=/cargo" \
+        cargo build --locked --manifest-path "$repo/box/Cargo.toml" -p lume-box --release \
+            --target aarch64-linux-android --features native-vulkan
+    box_so="$CARGO_TARGET_DIR/aarch64-linux-android/release/liblume_box.so"
+fi
+if [[ -z $rtc_so ]]; then
+    cmake -S "$repo/rtc" -B "$work/rtc" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DLUME_RTC_BUILD_TESTS=OFF
+    cmake --build "$work/rtc" --target lume_rtc_android
+    rtc_so="$work/rtc/liblume_rtc.so"
+fi
+if [[ -z $hub_bin ]]; then
+    (cd -- "$repo/hub" && GOCACHE="$work/go-cache" GOTMPDIR="$TMPDIR" GOOS=android GOARCH=arm64 \
+        CGO_ENABLED=1 CC="$cc" go build -mod=readonly -trimpath -buildmode=pie \
+        -ldflags='-s -w -buildid=' -o "$work/lumehub" ./cmd/lumehub)
+    hub_bin="$work/lumehub"
+fi
+for input in "$box_so" "$rtc_so" "$hub_bin"; do
+    [[ -f $input ]] || die "missing native input"
+    header=$("$llvm/llvm-readelf" -h "$input")
+    [[ $header == *ELF64* && $header == *AArch64* && $header == *DYN* ]] || die "expected an Android ARM64 ELF"
+done
+segments=$("$llvm/llvm-readelf" -l "$hub_bin")
+[[ $segments == *'[Requesting program interpreter: /system/bin/linker64]'* ]] ||
+    die "lumehub must be an Android PIE executable"
+
+exports() {
+    "$llvm/llvm-readelf" --dyn-syms --wide "$1" |
+        awk '$1 ~ /^[0-9]+:$/ && ($5 == "GLOBAL" || $5 == "WEAK") && ($6 == "DEFAULT" || $6 == "PROTECTED") && $7 != "UND" {sub(/@.*/, "", $8); print $8}' |
+        sort -u
+}
+sed -nE 's/^[[:space:]]*int32_t (lume_box_[a-z_]+)\(.*/\1/p' "$repo/box/include/lume_box_android.h" |
+    sort -u > "$work/box-header.exports"
+exports "$box_so" > "$work/box.exports"
+diff -u "$work/box-header.exports" "$work/box.exports" || die "Box ABI exports differ from the public header"
+
+shaders="$repo/box/crates/render/shaders"
+names=(tile.vert tile.frag warp.vert warp.frag preview.frag video.frag)
+for shader in "${names[@]}"; do
+    source="$shaders/$shader"
+    [[ -f $source ]] || source="$android/jni/$shader"
+    "$glslc" --target-env=vulkan1.1 -O "$source" -o "$work/$shader.spv"
+done
+python3 - "$work" "${names[@]}" <<'PY'
+import pathlib
+import struct
+import sys
+
+work = pathlib.Path(sys.argv[1])
+with (work / "box_shaders.h").open("w", encoding="ascii") as output:
+    arrays = []
+    for shader in sys.argv[2:]:
+        code = (work / f"{shader}.spv").read_bytes()
+        name = shader.replace(".", "_")
+        arrays.append(name)
+        output.write(f"static const uint32_t {name}[] = {{\n")
+        for offset in range(0, len(code), 32):
+            words = struct.iter_unpack("<I", code[offset:offset + 32])
+            output.write("    " + ", ".join(f"0x{word:08x}" for (word,) in words) + ",\n")
+        output.write("};\n")
+    output.write("static const struct { const uint32_t* words; size_t bytes; } box_shaders[] = {\n")
+    for name in arrays:
+        output.write(f"    {{ {name}, sizeof {name} }},\n")
+    output.write("};\n")
+PY
+
+# Link by the APK's fixed filename, including when a supplied Box ELF has no SONAME.
+if [[ ! $box_so -ef "$work/liblume_box.so" ]]; then
+    install -m 0644 -- "$box_so" "$work/liblume_box.so"
+fi
+"$cc" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wpedantic -fvisibility=hidden \
+    -ffile-prefix-map="$repo"=. -I"$work" -I"$repo/box/include" -I"$repo/rtc/include" \
+    "$android/jni/lume_box_jni.c" "$android/jni/vulkan_window.c" "$android/jni/vulkan_scene.c" \
+    -L"$work" -llume_box -landroid -lvulkan -Wl,--no-undefined -Wl,-soname,liblume_box_jni.so \
+    -Wl,--version-script="$android/jni/liblume_box_jni.map" -o "$work/liblume_box_jni.so"
+java="$android/java/org/lumeworkspace/box/LumeBox.java"
+sed -nE 's/.*private static native [a-z]+ (native[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_LumeBox_\1/p' "$java" |
+    sort -u > "$work/jni-java.exports"
+exports "$work/liblume_box_jni.so" > "$work/jni.exports"
+diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ from LumeBox.java"
+
+install -m 0644 -- "$work/liblume_box.so" "$work/liblume_box_jni.so" "$out/"
+if [[ ! $rtc_so -ef "$out/liblume_rtc.so" ]]; then
+    install -m 0644 -- "$rtc_so" "$out/liblume_rtc.so"
+fi
+if [[ ! $hub_bin -ef "$out/liblumehub.so" ]]; then
+    install -m 0755 -- "$hub_bin" "$out/liblumehub.so"
+fi
+echo 'Staged Android arm64-v8a native files.'
+
+if [[ -n $apk ]]; then
+    "$gradle" --no-daemon --project-cache-dir "$android/build/gradle-cache" \
+        -Djava.io.tmpdir="$TMPDIR" -Pkotlin.compiler.execution.strategy=in-process -p "$android" :app:assembleDebug
+    install -m 0644 -- "$android/app/build/outputs/apk/debug/app-debug.apk" "$android/build/lumebox-android-arm64.apk"
+    echo 'Built box/android/build/lumebox-android-arm64.apk'
+fi

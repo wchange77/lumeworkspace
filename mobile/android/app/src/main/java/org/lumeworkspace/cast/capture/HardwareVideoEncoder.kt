@@ -33,6 +33,7 @@ class HardwareVideoEncoder(
     private val outputGate = VideoOutputGate()
     private val suppressedWhileHidden = AtomicLong(0L)
     private val droppedPreIdr = AtomicLong(0L)
+    private val droppedStaleGeneration = AtomicLong(0L)
     private val emittedIdrCount = AtomicLong(0L)
 
     @Volatile
@@ -43,7 +44,6 @@ class HardwareVideoEncoder(
 
     private var inputSurface: Surface? = null
     private var drainThread: Thread? = null
-    private val normalizer = AnnexBAccessUnitNormalizer(codec)
 
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
@@ -53,6 +53,7 @@ class HardwareVideoEncoder(
     fun isPaused(): Boolean = outputGate.isPaused()
     fun suppressedHiddenCount(): Long = suppressedWhileHidden.get()
     fun droppedPreIdrCount(): Long = droppedPreIdr.get()
+    fun droppedStaleGenerationCount(): Long = droppedStaleGeneration.get()
     fun emittedIdrCount(): Long = emittedIdrCount.get()
     fun encodedWidth(): Int = synchronized(lock) { currentWidth }
     fun encodedHeight(): Int = synchronized(lock) { currentHeight }
@@ -106,11 +107,11 @@ class HardwareVideoEncoder(
             currentHeight = alignedH
             currentFps = safeFps
             currentBitrateBps = safeBitrateBps
-            normalizer.reset()
-            outputGate.pause()
+            val encGen = outputGate.advanceGenerationForReconfigure()
+            val localNormalizer = AnnexBAccessUnitNormalizer(codec)
             running = true
 
-            drainThread = Thread({ drainLoop(mc) }, "lume-hw-enc-drain").apply {
+            drainThread = Thread({ drainLoop(mc, encGen, localNormalizer) }, "lume-hw-enc-drain").apply {
                 isDaemon = true
                 start()
             }
@@ -177,7 +178,7 @@ class HardwareVideoEncoder(
 
     private fun stopLocked() {
         running = false
-        outputGate.pause()
+        outputGate.advanceGenerationForReconfigure()
         val mc = mediaCodec
         mediaCodec = null
         val surface = inputSurface
@@ -208,10 +209,13 @@ class HardwareVideoEncoder(
             surface?.release()
         } catch (_: Exception) {
         }
-        normalizer.reset()
     }
 
-    private fun drainLoop(mc: MediaCodec) {
+    private fun drainLoop(
+        mc: MediaCodec,
+        encGen: Long,
+        localNormalizer: AnnexBAccessUnitNormalizer,
+    ) {
         val info = MediaCodec.BufferInfo()
         try {
             while (running && mediaCodec === mc) {
@@ -235,7 +239,7 @@ class HardwareVideoEncoder(
                             buf.get(raw)
                             val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isSync = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            normalized = normalizer.process(raw, isConfig, isSync)
+                            normalized = localNormalizer.process(raw, isConfig, isSync)
                         }
                     }
                     eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -244,10 +248,11 @@ class HardwareVideoEncoder(
                     mc.releaseOutputBuffer(outIndex, false)
                 }
 
-                if (normalized != null && running) {
-                    when (outputGate.evaluate(normalized.isKeyFrame)) {
+                if (normalized != null && running && mediaCodec === mc) {
+                    when (outputGate.evaluate(normalized.isKeyFrame, encGen)) {
                         FrameEmitDecision.DROP_HIDDEN -> suppressedWhileHidden.incrementAndGet()
                         FrameEmitDecision.DROP_AWAITING_IDR -> droppedPreIdr.incrementAndGet()
+                        FrameEmitDecision.DROP_STALE_GENERATION -> droppedStaleGeneration.incrementAndGet()
                         FrameEmitDecision.EMIT -> {
                             if (normalized.isKeyFrame) {
                                 emittedIdrCount.incrementAndGet()

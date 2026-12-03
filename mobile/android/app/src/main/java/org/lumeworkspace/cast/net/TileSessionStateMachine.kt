@@ -46,6 +46,7 @@ data class SessionSnapshot(
     val touchActive: Boolean,
     val idrRequestCount: Long,
     val closed: Boolean,
+    val touchInputAllowed: Boolean = true,
 )
 
 /**
@@ -77,6 +78,7 @@ class TileSessionStateMachine(
     private var viewport: MobileViewport = initialViewport
     private var geometryDirty: Boolean = false
     private var touchDownActive: Boolean = false
+    private var touchInputAllowed: Boolean = true
     private var idrRequestCount: Long = 0L
     private var closed: Boolean = false
 
@@ -90,6 +92,7 @@ class TileSessionStateMachine(
             touchActive = touchDownActive,
             idrRequestCount = idrRequestCount,
             closed = closed,
+            touchInputAllowed = touchInputAllowed,
         )
     }
 
@@ -132,30 +135,58 @@ class TileSessionStateMachine(
     }
 
     /**
-     * Handles a live orientation or resolution change in place without dropping the tile slot.
-     * Emits LUME_TOUCH_CANCEL if a finger drag is currently down, and marks geometry dirty for
-     * the next `source.ping` acknowledgment. Safe & idempotent after [close].
+     * Handles a live orientation, resolution, or single-app content-size change in place without
+     * dropping the tile slot. Emits LUME_TOUCH_CANCEL if a finger drag is currently down,
+     * updates view-only touch gating via [touchInputAllowed], and marks geometry dirty for the
+     * next `source.ping` acknowledgment whenever encoded size or viewport changed. Safe &
+     * idempotent after [close].
      */
     fun onLocalGeometryChanged(
         newEncodedSize: TileSize,
         newViewport: MobileViewport,
+        touchInputAllowed: Boolean = this.touchInputAllowed,
     ): List<SessionEffect> = synchronized(lock) {
-        if (closed || (newEncodedSize == encodedSize && newViewport == viewport)) {
+        if (closed) return emptyList()
+        val sizeChanged = newEncodedSize != encodedSize
+        val viewportChanged = newViewport != viewport
+        val touchAllowedChanged = touchInputAllowed != this.touchInputAllowed
+        if (!sizeChanged && !viewportChanged && !touchAllowedChanged) {
             return emptyList()
         }
         val effects = ArrayList<SessionEffect>(1)
-        val bridgeEv = touchBridge.setViewport(newViewport)
-        if (bridgeEv.action == TouchAction.CANCEL) {
-            touchDownActive = false
-            effects.add(SessionEffect.DispatchTouch(bridgeEv))
-        } else if (touchDownActive) {
-            touchDownActive = false
-            effects.add(SessionEffect.DispatchTouch(MobileTouchEvent(TouchAction.CANCEL)))
+        if (viewportChanged) {
+            val bridgeEv = touchBridge.setViewport(newViewport)
+            if (bridgeEv.action == TouchAction.CANCEL) {
+                touchDownActive = false
+                effects.add(SessionEffect.DispatchTouch(bridgeEv))
+            } else if (touchDownActive) {
+                touchDownActive = false
+                effects.add(SessionEffect.DispatchTouch(MobileTouchEvent(TouchAction.CANCEL)))
+            }
+        } else if (sizeChanged || (this.touchInputAllowed && !touchInputAllowed)) {
+            cancelActiveStrokeLocked()?.let { effects.add(SessionEffect.DispatchTouch(it)) }
         }
-        encodedSize = newEncodedSize
-        viewport = newViewport
-        geometryDirty = true
+        if (sizeChanged || viewportChanged) {
+            encodedSize = newEncodedSize
+            viewport = newViewport
+            geometryDirty = true
+        }
+        this.touchInputAllowed = touchInputAllowed
         effects
+    }
+
+    /**
+     * Enables or disables touch injection (e.g., partial single-app or hidden content view-only
+     * downgrade). Cancels any active touch stroke immediately when downgrading to view-only.
+     */
+    fun setTouchInputAllowed(allowed: Boolean): List<SessionEffect> = synchronized(lock) {
+        if (closed || allowed == touchInputAllowed) return emptyList()
+        touchInputAllowed = allowed
+        if (!allowed) {
+            val ev = cancelActiveStrokeLocked() ?: return emptyList()
+            return listOf(SessionEffect.DispatchTouch(ev))
+        }
+        emptyList()
     }
 
     /** Consumes any pending live size/viewport update to attach to a `source.ping` ack. */
@@ -171,6 +202,13 @@ class TileSessionStateMachine(
     /** Handles a pre-mapped `mobile.touch` event from the Hub's opted-in mobile touch mode. */
     fun onHubMobileTouch(event: MobileTouchEvent): List<SessionEffect> = synchronized(lock) {
         if (closed || event.action == TouchAction.NONE) return emptyList()
+        if (!touchInputAllowed) {
+            if (event.action == TouchAction.CANCEL) {
+                val ev = cancelActiveStrokeLocked() ?: return emptyList()
+                return listOf(SessionEffect.DispatchTouch(ev))
+            }
+            return emptyList()
+        }
         when (event.action) {
             TouchAction.DOWN -> touchDownActive = true
             TouchAction.UP, TouchAction.CANCEL -> touchDownActive = false
@@ -181,7 +219,7 @@ class TileSessionStateMachine(
 
     /** Handles a raw Contract 3 `input.event` by translating through `MobileTouchBridge` (JNI). */
     fun onRawInputEvent(ev: IncomingHubCommand.RawInputEvent): List<SessionEffect> = synchronized(lock) {
-        if (closed || videoPaused) return emptyList()
+        if (closed || videoPaused || !touchInputAllowed) return emptyList()
         val mapped = when (ev.kind) {
             "pointer_abs" -> touchBridge.onPointerAbs(ev.nx, ev.ny)
             "mouse_btn" -> touchBridge.onButton(ev.code, ev.down)

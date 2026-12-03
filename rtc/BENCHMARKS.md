@@ -55,19 +55,19 @@ TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/rtc-tsan --output-on-failure
 
 If a Linux sanitizer runtime reports an address-space mapping conflict, retry the affected command with `setarch "$(uname -m)" -R`. All 14 CTest targets passed with ASan/UBSan and with TSan, including the strict C11/C++17 header build. The deterministic corpora exercised 4,000 Annex-B splits, 65,536 header inputs, 2,048 receiver datagrams and 16,384 generated JNI handle values. MediaCodec fault injection covered flush, failed configure, reopen, exhausted recovery and renderer leases held across reset. The public audit passed. An API 28 arm64 build with NDK r26 linked only the five allowed Android system libraries.
 
-Device decode time, thermals and glass-to-glass latency remain pending.
+Device glass-to-glass latency remains pending. RK3566 decode results are below.
 
 ## Acceptance gates
 
 | Gate (target RK3566) | Target | Status | Evidence |
 | :--- | :--- | :--- | :--- |
-| Focus decode + handoff | ≤ 10 ms | Host pipeline overhead p99 0.14 ms (max 1.15 ms); RK3566 **pending** | `focus` scenario (`ready` = pool submit − AU arrival) |
+| Focus decode + handoff | ≤ 10 ms | **Fails on RK3566**: p50 13.8 / p99 24.7 ms (H.264), 13.5 / 23.9 ms (H.265). The RK OMX decoder rejects `low-latency` | RK3566 results below |
 | Focus glass-to-glass (LAN, 1080p60) | ≤ 35 ms | **pending**: needs sender + renderer + camera rig | budget in ADR-001 A3 |
-| 1 focus 1080p60 + 3 peripheral 720p15, ≥ 30 min | stable | Host 3 min soak passes all invariants; RK3566 30 min **pending** | `soak` scenario |
+| 1 focus 1080p60 + 3 peripheral 720p15, ≥ 30 min | stable | RK3566: 30 min passes, 0 decode errors, full frame rate on every tile, RSS 74760 → 75100 KB | RK3566 results below |
 | 0 software-decode fallback | 0 | Android: AOSP software codecs refused at open (`-ENODEV`). Linux: structural (no software decoder in the worker); `--gates` requires `rkmpp` | ADR-001 Android path, A1 |
 | No OOM / frame-pool leak | 0 | Host: 0 outstanding frames, 0 fd delta, flat worker RSS | invariant checks below |
 | 0 video while hidden | 0 | Host: 0 AUs reached a worker while its tile was hidden (Linux); 0 AUs decoded and 0 buffers held while hidden, even with the sender still sending (Android) | `hidden_zero_video`; `test_mediacodec_ingress` |
-| hidden → valid frame | ≤ 150 ms | Linux host max 66.7 ms over 19 cycles with 40 ms simulated IDR delay + 8 ms simulated decode (16.7 ms with no delay). Android host max 36.8 ms with 30 ms simulated IDR delay + 3 ms simulated decode | `resume` scenario; `test_mediacodec_ingress` |
+| hidden → valid frame | ≤ 150 ms | RK3566 H.264: avg 98 / max 114 ms (passes). RK3566 H.265: avg 186 / max 214 ms (**fails**; ~70 ms is codec reopen). Host: Linux max 66.7 ms, Android fake-NDK max 36.8 ms | RK3566 results below; `resume` scenario; `test_mediacodec_ingress` |
 
 ## Checks enforced on every run (CI included)
 
@@ -158,9 +158,41 @@ Manual run on macOS loopback: `tools/gen-test-streams.sh` 1080p60 output sent th
 | H.265, ≈19 Mbps | UDP | 240 / 240 | 8186 | 0 / 0 / 0 | same |
 | H.264 / H.265 | TCP | 240 / 240 each | 240 | 0 / 0 / 0 | same |
 
-## RK3566 results
+## RK3566 results (2026-12-03, Android 11)
 
-**Pending.** The box runs Android ARM64. Measuring the Android path on it needs adb access and an app (or test runner) that loads `liblume_rtc.so`, fed by `lume-au-send` ([android/README.md](android/README.md)). The procedure below applies to RK356x boards that run Linux with MPP:
+Board: RK3566 (`rk356x`), Android 11 (API 30), kernel 4.19, 4 GB, connected over adb USB. Decoders: `OMX.rk.video_decoder.avc` / `.hevc` (hardware; no software fallback seen). Build: NDK r29, API 28, Release. Streams: `tools/gen-test-streams.sh` 30 s (closed GOP).
+
+Harness: `tools/lume_rtc_devbench.c` (`lume-rtc-devbench` target, Android only). One feeder thread per tile pushes AUs from a file at the stream rate through `lume_rtc_tile_push_au` with a local `CLOCK_MONOTONIC` capture time; one thread consumes the newest frame of each tile every 1 ms and releases it right away. `ready` = pool submit − push; `push→consume` adds the consume poll. No network, no Vulkan import, no display.
+
+```sh
+cmake -S rtc -B build-android -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
+      -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-android --target lume-rtc-devbench
+adb push build-android/lume-rtc-devbench build-android/liblume_rtc.so streams/* /data/local/tmp/lume/
+adb shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench \
+    --focus focus_1080p60.h264 --periph periph_720p15.h264 --tiles 4 --seconds 1800'
+```
+
+| Scenario | Tiles | Focus fps | Focus `ready` p50 / p99 / max | Decode errors | Resume avg / max (over 150 ms) | RSS start → end |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| focus H.264, 30 s | 1 | 59.97 | 13.80 / 24.72 / 29.81 ms | 0 | — | 67448 → 67828 KB |
+| focus H.265, 30 s | 1 | 59.93 | 13.51 / 23.92 / 101.89 ms ¹ | 0 | — | 100416 → 101204 KB |
+| 1 focus + 3 periph H.264, 30 s | 4 | 59.97 (periph 14.99) | 12.71 / 23.17 / 36.40 ms | 0 | — | 74876 → 75484 KB |
+| 1 focus + 5 periph H.265, 30 s | 6 | 59.78 (periph 15.00) | 12.29 / 24.18 / 130.42 ms ¹ | 0 | — | 113240 → 115188 KB |
+| resume H.264, hide/show every 1 s, 60 s | 1 | — | 13.98 / 34.38 / 94.61 ms | 0 | 98.1 / 114.0 ms (0 of 29) | 67668 → 67968 KB |
+| resume H.265, hide/show every 1 s, 60 s | 1 | — | 14.43 / 100.00 / 177.80 ms | 1 | 185.5 / 213.5 ms (29 of 29) | 99860 → 100416 KB |
+| soak 1 focus + 3 periph H.264, 30 min | 4 | 59.98 (periph 15.00) | 12.95 / 22.96 / 39.06 ms | 0 | — | 74760 → 75100 KB, thermal ≤ 43 °C |
+| 1 focus + 3 periph, consumer at 60 Hz, 30 s | 4 | 47.22 ² | 13.08 / 23.53 / 31.88 ms | 0 | — | 74776 → 75252 KB |
+
+¹ The H.265 first frame after (re)start takes ~100–130 ms; steady state matches H.264.
+² With a 60 Hz consumer not locked to the source, decode jitter (p50 13 → p99 24 ms) makes about a fifth of focus frames supersede each other before they are consumed.
+
+Findings:
+- The RK OMX decoders reject the `low-latency` key and ACodec then fails configure; `backend_mediacodec.c` retries once without it. Without low-latency mode the decoder holds about one frame, so `ready` misses the 10 ms gate.
+- Codec reopen (create + configure + start) takes 68–94 ms, most of the resume time. H.264 stays inside 150 ms; H.265 does not. Keeping the codec configured while hidden is the obvious lever.
+- Right after start or flush the decoder takes 7–12 ms to hand out the first input buffer and stalls 25–50 ms around the 8th. The 4 ms input timeout dropped the IRAP and cost another key-frame round trip, so input waits up to 50 ms during the first 32 AUs.
+
+The Linux + MPP procedure (`tools/box-bench.sh`) still applies to RK356x boards that run Linux; it was not run.
 
 ```sh
 tools/gen-test-streams.sh streams 30

@@ -55,3 +55,24 @@ func TestPinnedTLSAcceptsClockSkewedSelfSignedIdentities(t *testing.T) {
 		t.Fatalf("peer identity rejected after TLS proof: %v", err)
 	}
 }
+
+func TestIdentityCertificateHasNonEmptySubjectAndIssuerDN(t *testing.T) {
+	id, err := NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(id.cert.Certificate) == 0 {
+		t.Fatal("missing certificate DER bytes")
+	}
+	cert, err := x509.ParseCertificate(id.cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse self-signed identity cert: %v", err)
+	}
+	// RFC 5280 §4.1.2.4 requires a non-empty Issuer DN; SunJSSE / Android reject empty SEQUENCE {}.
+	if cert.Subject.CommonName != "lumehub" || cert.Issuer.CommonName != "lumehub" {
+		t.Fatalf("unexpected DN subject=%q issuer=%q", cert.Subject.CommonName, cert.Issuer.CommonName)
+	}
+	if len(cert.RawIssuer) <= 2 || len(cert.RawSubject) <= 2 {
+		t.Fatalf("empty DER DN rawIssuer=%d rawSubject=%d", len(cert.RawIssuer), len(cert.RawSubject))
+	}
+}

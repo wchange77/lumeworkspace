@@ -16,6 +16,7 @@ type SetWindow = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 #[repr(C)]
 pub struct LumeBoxTileDraw {
     pub tile_id: u32,
+    pub flags: u32,
     pub image: u64,
     pub frame: *const LumeFrameDescriptor,
     pub vertices: *const Vertex,
@@ -165,6 +166,7 @@ impl VulkanBackend for CBackend {
                 });
                 LumeBoxTileDraw {
                     tile_id: tile.tile_id,
+                    flags: tile.flags,
                     image,
                     frame,
                     vertices: tile.mesh.vertices.as_ptr(),

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Curved spatial arc multi-tile layout, gaze/ray hit-testing, horizontal FOV
+//! Curved multi-tile layouts, gaze/ray hit-testing, FOV
 //! visibility classification, and Contract 3 (`TileControlBus`) QoS directive
 //! generation for LumeWorkspace.
 //!
@@ -9,12 +9,15 @@
 //! - Azimuth `theta = 0` is straight ahead `(0, y, -R)`; positive `theta` is to the left `(-X)`.
 
 pub mod tile_bus;
+mod workspace;
+pub use workspace::{TileAnchor, WorkspaceLayout, WorkspaceSettings};
 
 use core::fmt;
 use std::error::Error;
 use std::f32::consts::{PI, TAU};
 
 use lume_pose::{LumePoseSample, Quat, Vec3};
+use workspace::Workspace;
 
 /// Maximum concurrent tiles placed on the spatial arc.
 pub const MAX_TILES: usize = 6;
@@ -108,14 +111,14 @@ impl TileDescriptor {
     }
 }
 
-/// Spatial visibility classification driven by gaze hit-testing and horizontal FOV.
+/// Spatial visibility classification driven by gaze hit-testing and field of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileVisibility {
     /// Active primary tile targeted by user gaze (full-resolution 60 fps priority).
     Focus,
-    /// Online tile overlapping the user's horizontal FOV outside focus (720p15).
+    /// Online tile overlapping the user's field of view outside focus (720p15).
     Peripheral,
-    /// Tile outside the user's horizontal FOV or offline (0 bps paused stream).
+    /// Tile outside the user's field of view or offline (0 bps paused stream).
     Hidden,
 }
 
@@ -273,7 +276,7 @@ pub struct ArcLayoutConfig {
     pub default_tile_width_m: f32,
     /// Uniform physical tile height in meters (default 0.675 m -> 16:9 at 1.20 m width).
     pub tile_height_m: f32,
-    /// Minimum physical tile width in meters when preserving portrait aspect ratios.
+    /// Minimum slot width in meters. Narrow tiles keep their aspect within the slot.
     pub min_tile_width_m: f32,
     /// Maximum physical tile width in meters when preserving ultrawide aspect ratios.
     pub max_tile_width_m: f32,
@@ -283,9 +286,11 @@ pub struct ArcLayoutConfig {
     pub vertical_offset_m: f32,
     /// Horizontal optical field-of-view of the AR glasses in radians (default 46 deg).
     pub horizontal_fov_rad: f32,
+    /// Vertical field-of-view in radians. Defaults to a hemisphere when unspecified.
+    pub vertical_fov_rad: f32,
     /// Optional pre-warm angular margin added to each side of `horizontal_fov_rad / 2` (default 0).
     pub peripheral_margin_rad: f32,
-    /// When `true`, derives per-tile width from source aspect ratio clamped to `[min, max]`.
+    /// When `true`, fits each tile into the maximum width and height at its source aspect.
     pub preserve_aspect_ratio: bool,
 }
 
@@ -300,6 +305,7 @@ impl Default for ArcLayoutConfig {
             gap_rad: 0.07,
             vertical_offset_m: 0.0,
             horizontal_fov_rad: 46.0_f32.to_radians(),
+            vertical_fov_rad: PI,
             peripheral_margin_rad: 0.0,
             preserve_aspect_ratio: true,
         }
@@ -316,6 +322,8 @@ impl ArcLayoutConfig {
             && self.gap_rad >= 0.0
             && self.horizontal_fov_rad > 0.0
             && self.horizontal_fov_rad < TAU
+            && self.vertical_fov_rad > 0.0
+            && self.vertical_fov_rad <= PI
             && self.peripheral_margin_rad >= 0.0;
         let finite = self.radius_m.is_finite()
             && self.default_tile_width_m.is_finite()
@@ -373,6 +381,9 @@ pub struct TilePlacement {
     pub height_m: f32,
     pub radius_m: f32,
     pub vertical_offset_m: f32,
+    pub anchor: TileAnchor,
+    /// World orientation of the tile's cylinder coordinate frame.
+    pub world_from_layout: Quat,
     /// 3D center point on the cylinder surface facing the viewer.
     pub center_pos: Vec3,
     /// Tile orientation quaternion facing inward toward the viewer origin.
@@ -386,7 +397,8 @@ impl TilePlacement {
     pub fn point_at_uv(&self, nx: f32, ny: f32) -> Vec3 {
         let theta = self.center_yaw_rad + (0.5 - nx) * self.angular_width_rad;
         let y = self.vertical_offset_m + (0.5 - ny) * self.height_m;
-        Vec3::new(-self.radius_m * theta.sin(), y, -self.radius_m * theta.cos())
+        self.world_from_layout
+            .rotate_vec3(cylinder_point(self.radius_m, theta, y))
     }
 }
 
@@ -420,7 +432,55 @@ struct TileGeometry {
     angular_width_rad: f32,
     width_m: f32,
     height_m: f32,
+    radius_m: f32,
+    vertical_offset_m: f32,
+    anchor: TileAnchor,
+    world_from_layout: Quat,
     online: bool,
+}
+
+impl TileGeometry {
+    fn intersect(&self, ray: Ray) -> Option<(f32, Vec3, f32)> {
+        let layout_from_world = self.world_from_layout.conjugate();
+        let origin = layout_from_world.rotate_vec3(ray.origin);
+        let dir = layout_from_world.rotate_vec3(ray.direction.normalized()?);
+        let a = dir.x * dir.x + dir.z * dir.z;
+        if a < 1e-10 {
+            return None;
+        }
+        let half_b = origin.x * dir.x + origin.z * dir.z;
+        let c = origin.x * origin.x + origin.z * origin.z - self.radius_m * self.radius_m;
+        let disc = half_b * half_b - a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let root = disc.sqrt();
+        let distance = [(-half_b - root) / a, (-half_b + root) / a]
+            .into_iter()
+            .find(|&t| t > 1e-6)?;
+        let point = origin + dir * distance;
+        let yaw = wrap_angle_rad((-point.x).atan2(-point.z) - self.center_yaw_rad);
+        Some((distance, point, yaw))
+    }
+
+    fn hit(&self, ray: Ray) -> Option<GazeHit> {
+        let (distance_m, point, yaw) = self.intersect(ray)?;
+        let y = point.y - self.vertical_offset_m;
+        if yaw.abs() > self.angular_width_rad * 0.5 || y.abs() > self.height_m * 0.5 {
+            return None;
+        }
+        Some(GazeHit {
+            tile_id: self.tile_id,
+            distance_m,
+            world_point: self.world_from_layout.rotate_vec3(point),
+            nx: (0.5 - yaw / self.angular_width_rad).clamp(0.0, 1.0),
+            ny: (0.5 - y / self.height_m).clamp(0.0, 1.0),
+        })
+    }
+}
+
+fn cylinder_point(radius_m: f32, yaw: f32, y: f32) -> Vec3 {
+    Vec3::new(-radius_m * yaw.sin(), y, -radius_m * yaw.cos())
 }
 
 /// Pure-Rust spatial scene manager arranging up to [`MAX_TILES`] (6) screens on a curved arc.
@@ -429,7 +489,10 @@ pub struct SpatialScene {
     config: ArcLayoutConfig,
     qos_policy: QosPolicy,
     tiles: Vec<TileDescriptor>,
+    workspace: Workspace,
+    head_tiles: Vec<u32>,
     focused_tile_id: Option<u32>,
+    pending_focus: Option<(u32, u64)>,
     last_emitted_qos: Vec<(u32, TileQosDirective)>,
 }
 
@@ -440,7 +503,10 @@ impl SpatialScene {
             config,
             qos_policy,
             tiles: Vec::with_capacity(MAX_TILES),
+            workspace: Workspace::new(config.radius_m),
+            head_tiles: Vec::new(),
             focused_tile_id: None,
+            pending_focus: None,
             last_emitted_qos: Vec::with_capacity(MAX_TILES),
         })
     }
@@ -465,11 +531,39 @@ impl SpatialScene {
         self.focused_tile_id
     }
 
+    /// Changes packing and focus behavior. Distance and scale settle over 250 ms.
+    pub fn configure_workspace(&mut self, settings: WorkspaceSettings) -> Result<(), SceneError> {
+        self.workspace.configure(settings)?;
+        self.pending_focus = None;
+        Ok(())
+    }
+
+    /// Eases the world-locked layout toward the most recently evaluated head yaw.
+    pub fn recenter_workspace(&mut self) {
+        self.workspace.recenter();
+    }
+
+    /// Returns false for an unknown tile. The anchor survives metadata updates.
+    pub fn set_tile_anchor(&mut self, tile_id: u32, anchor: TileAnchor) -> bool {
+        if !self.tiles.iter().any(|tile| tile.tile_id == tile_id) {
+            return false;
+        }
+        if anchor == TileAnchor::World {
+            self.head_tiles.retain(|&id| id != tile_id);
+        } else if !self.head_tiles.contains(&tile_id) {
+            self.head_tiles.push(tile_id);
+        }
+        true
+    }
+
     /// Inserts a new tile or updates an existing tile with the same `tile_id` in place.
     ///
     /// Returns [`SceneError::MaxTilesExceeded`] when adding a 7th distinct tile.
     pub fn upsert_tile(&mut self, tile: TileDescriptor) -> Result<(), SceneError> {
         if let Some(existing) = self.tiles.iter_mut().find(|t| t.tile_id == tile.tile_id) {
+            if !tile.online && self.pending_focus.is_some_and(|(id, _)| id == tile.tile_id) {
+                self.pending_focus = None;
+            }
             *existing = tile;
             return Ok(());
         }
@@ -489,177 +583,191 @@ impl SpatialScene {
             if self.focused_tile_id == Some(tile_id) {
                 self.focused_tile_id = None;
             }
+            if self.pending_focus.is_some_and(|(id, _)| id == tile_id) {
+                self.pending_focus = None;
+            }
+            self.head_tiles.retain(|&id| id != tile_id);
             self.last_emitted_qos.retain(|(id, _)| *id != tile_id);
         }
         removed
     }
 
-    fn compute_tile_width_m(&self, tile: &TileDescriptor) -> f32 {
+    fn tile_dimensions(&self, tile: &TileDescriptor) -> (f32, f32, f32) {
+        let height = self.config.tile_height_m;
         if !self.config.preserve_aspect_ratio || tile.width == 0 || tile.height == 0 {
-            return self.config.default_tile_width_m;
+            return (
+                self.config.default_tile_width_m,
+                height,
+                self.config.default_tile_width_m,
+            );
         }
         let aspect = tile.width as f32 / tile.height as f32;
-        (self.config.tile_height_m * aspect)
-            .clamp(self.config.min_tile_width_m, self.config.max_tile_width_m)
+        let height = height.min(self.config.max_tile_width_m / aspect);
+        let width = height * aspect;
+        (width, height, width.max(self.config.min_tile_width_m))
     }
 
-    fn compute_geometries(&self) -> Vec<TileGeometry> {
+    fn compute_geometries(&self, head: Quat) -> Vec<TileGeometry> {
         if self.tiles.is_empty() {
             return Vec::new();
         }
-        let widths_m: Vec<f32> = self
-            .tiles
-            .iter()
-            .map(|t| self.compute_tile_width_m(t))
-            .collect();
-        let raw_ang_widths: Vec<f32> = widths_m
-            .iter()
-            .map(|w| w / self.config.radius_m)
-            .collect();
-
-        let gaps_total = self.config.gap_rad * (self.tiles.len().saturating_sub(1) as f32);
-        let tiles_total: f32 = raw_ang_widths.iter().sum();
-        let total_span = tiles_total + gaps_total;
-
-        // Guard against wrap-around overlap if caller configures huge widths on a tiny radius.
-        let max_span = TAU - 0.05;
-        let scale = if total_span > max_span && total_span > 0.0 {
-            max_span / total_span
+        let state = self.workspace.placement();
+        let world = Quat::from_axis_angle(Vec3::Y, state.yaw);
+        let dual =
+            self.workspace.settings.layout == WorkspaceLayout::DualRow && self.tiles.len() > 1;
+        let row_len = if dual {
+            self.tiles.len().div_ceil(2)
         } else {
-            1.0
+            self.tiles.len()
         };
-
-        let scaled_gap = self.config.gap_rad * scale;
-        let scaled_total = total_span * scale;
-        let mut cursor = scaled_total * 0.5;
-
+        let radius = state.distance_m;
+        let row_offset =
+            state.scale * (self.config.tile_height_m + radius * self.config.gap_rad) * 0.5;
         let mut geoms = Vec::with_capacity(self.tiles.len());
-        for (idx, tile) in self.tiles.iter().enumerate() {
-            let ang_w = raw_ang_widths[idx] * scale;
-            let center_yaw = cursor - ang_w * 0.5;
-            cursor -= ang_w + scaled_gap;
-            geoms.push(TileGeometry {
-                tile_id: tile.tile_id,
-                slot_index: idx,
-                center_yaw_rad: center_yaw,
-                angular_width_rad: ang_w,
-                width_m: widths_m[idx] * scale,
-                height_m: self.config.tile_height_m,
-                online: tile.online,
-            });
+        for (row, tiles) in self.tiles.chunks(row_len).enumerate() {
+            let y = self.config.vertical_offset_m
+                + if !dual {
+                    0.0
+                } else if row == 0 {
+                    row_offset
+                } else {
+                    -row_offset
+                };
+            let gap = self.config.gap_rad;
+            let span: f32 = tiles
+                .iter()
+                .map(|tile| self.tile_dimensions(tile).2)
+                .sum::<f32>()
+                * state.scale
+                / radius
+                + gap * (tiles.len() - 1) as f32;
+            let fit = ((TAU - 0.05) / span).min(1.0);
+            let scale = state.scale * fit;
+            let mut cursor = span * fit * 0.5;
+            for tile in tiles {
+                let (width, height, slot) = self.tile_dimensions(tile);
+                let slot_angle = slot * scale / radius;
+                let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id) {
+                    (TileAnchor::Head, head)
+                } else {
+                    (TileAnchor::World, world)
+                };
+                geoms.push(TileGeometry {
+                    tile_id: tile.tile_id,
+                    slot_index: geoms.len(),
+                    center_yaw_rad: cursor - slot_angle * 0.5,
+                    angular_width_rad: width * scale / radius,
+                    width_m: width * scale,
+                    height_m: height * scale,
+                    radius_m: radius,
+                    vertical_offset_m: y,
+                    anchor,
+                    world_from_layout,
+                    online: tile.online,
+                });
+                cursor -= slot_angle + gap * fit;
+            }
         }
         geoms
     }
 
-    fn intersect_cylinder(&self, ray: Ray) -> Option<(f32, Vec3, f32)> {
-        let dir = ray.direction.normalized()?;
-        let a = dir.x * dir.x + dir.z * dir.z;
-        if a < 1e-10 {
-            return None;
-        }
-        let half_b = ray.origin.x * dir.x + ray.origin.z * dir.z;
-        let c = ray.origin.x * ray.origin.x
-            + ray.origin.z * ray.origin.z
-            - self.config.radius_m * self.config.radius_m;
-        let disc = half_b * half_b - a * c;
-        if disc < 0.0 {
-            return None;
-        }
-        let sqrt_disc = disc.sqrt();
-        let t1 = (-half_b - sqrt_disc) / a;
-        let t2 = (-half_b + sqrt_disc) / a;
-        let t = if t1 > 1e-6 {
-            t1
-        } else if t2 > 1e-6 {
-            t2
-        } else {
-            return None;
-        };
-        let point = ray.origin + dir * t;
-        let hit_yaw = (-point.x).atan2(-point.z);
-        Some((t, point, hit_yaw))
-    }
-
-    fn raycast_with_geoms(&self, ray: Ray, geoms: &[TileGeometry]) -> Option<GazeHit> {
-        let (distance_m, point, hit_yaw) = self.intersect_cylinder(ray)?;
-        let dy = point.y - self.config.vertical_offset_m;
-        for g in geoms {
-            if !g.online {
-                continue;
-            }
-            let delta_yaw = wrap_angle_rad(hit_yaw - g.center_yaw_rad);
-            let half_w = g.angular_width_rad * 0.5;
-            let half_h = g.height_m * 0.5;
-            if delta_yaw.abs() <= half_w && dy.abs() <= half_h {
-                let nx = (0.5 - delta_yaw / g.angular_width_rad).clamp(0.0, 1.0);
-                let ny = (0.5 - dy / g.height_m).clamp(0.0, 1.0);
-                return Some(GazeHit {
-                    tile_id: g.tile_id,
-                    distance_m,
-                    world_point: point,
-                    nx,
-                    ny,
-                });
-            }
-        }
-        None
+    fn raycast_with_geoms(ray: Ray, geoms: &[TileGeometry]) -> Option<GazeHit> {
+        geoms
+            .iter()
+            .filter(|g| g.online)
+            .filter_map(|g| g.hit(ray).map(|hit| (g.anchor == TileAnchor::World, hit)))
+            // The head layer is composited over the world layer.
+            .min_by(|(a, hit_a), (b, hit_b)| {
+                a.cmp(b)
+                    .then_with(|| hit_a.distance_m.total_cmp(&hit_b.distance_m))
+            })
+            .map(|(_, hit)| hit)
     }
 
     /// Casts an arbitrary 3D ray against online curved tiles on the cylindrical arc.
     pub fn raycast(&self, ray: Ray) -> Option<GazeHit> {
-        let geoms = self.compute_geometries();
-        self.raycast_with_geoms(ray, &geoms)
+        Self::raycast_with_geoms(ray, &self.compute_geometries(self.workspace.head))
     }
 
     /// Casts the head gaze ray from `pose` against online curved tiles on the arc.
     pub fn gaze_hit(&self, pose: &LumePoseSample) -> Option<GazeHit> {
-        self.raycast(Ray::from_head_pose(pose))
+        Self::raycast_with_geoms(
+            Ray::from_head_pose(pose),
+            &self.compute_geometries(pose.orientation()),
+        )
     }
 
-    fn is_in_horizontal_fov(&self, geom: &TileGeometry, gaze_yaw_rad: f32) -> bool {
-        let half_fov = self.config.horizontal_fov_rad * 0.5 + self.config.peripheral_margin_rad;
-        let center_dist = wrap_angle_rad(geom.center_yaw_rad - gaze_yaw_rad).abs();
-        let nearest_edge_dist = (center_dist - geom.angular_width_rad * 0.5).max(0.0);
-        nearest_edge_dist <= half_fov
+    fn is_visible(&self, geom: &TileGeometry, ray: Ray) -> bool {
+        let forward = geom
+            .world_from_layout
+            .conjugate()
+            .rotate_vec3(ray.direction);
+        let yaw = (-forward.x).atan2(-forward.z);
+        let pitch = forward.y.atan2(forward.x.hypot(forward.z));
+        let half_hfov = self.config.horizontal_fov_rad * 0.5 + self.config.peripheral_margin_rad;
+        let half_vfov = self.config.vertical_fov_rad * 0.5 + self.config.peripheral_margin_rad;
+        let edge_yaw =
+            wrap_angle_rad(geom.center_yaw_rad - yaw).abs() - geom.angular_width_rad * 0.5;
+        let y = geom.vertical_offset_m;
+        let half_height = geom.height_m * 0.5;
+        edge_yaw <= half_hfov
+            && pitch + half_vfov >= (y - half_height).atan2(geom.radius_m)
+            && pitch - half_vfov <= (y + half_height).atan2(geom.radius_m)
     }
 
-    /// Evaluates tile geometry, gaze focus (with inter-tile gap stickiness), horizontal FOV
+    fn update_focus(
+        &mut self,
+        ray: Ray,
+        hit: Option<GazeHit>,
+        geoms: &[TileGeometry],
+    ) -> Option<u32> {
+        let current = geoms.iter().find(|g| {
+            Some(g.tile_id) == self.focused_tile_id && g.online && self.is_visible(g, ray)
+        });
+        let current_id = current.map(|g| g.tile_id);
+        let mut target = hit.map(|h| h.tile_id);
+        let snap = self.workspace.settings.snap_rad;
+        if (target.is_none() || (snap > 0.0 && target != current_id))
+            && current.is_some_and(|g| {
+                g.intersect(ray).is_some_and(|(_, point, yaw)| {
+                    yaw.abs() <= g.angular_width_rad * 0.5 + self.config.gap_rad * 0.6 + snap
+                        && (point.y - g.vertical_offset_m).abs()
+                            <= g.height_m * 0.65 + g.radius_m * snap
+                })
+            })
+        {
+            target = current_id;
+        }
+        let dwell = self.workspace.settings.dwell_ns;
+        if let Some(id) = target.filter(|_| target != current_id && dwell > 0) {
+            let now = self.workspace.now_ns;
+            let since = match self.pending_focus {
+                Some((pending_id, since)) if pending_id == id => since,
+                _ => {
+                    self.pending_focus = Some((id, now));
+                    now
+                }
+            };
+            if now.saturating_sub(since) < dwell {
+                return current_id;
+            }
+        }
+        self.pending_focus = None;
+        target
+    }
+
+    /// Evaluates tile geometry, gaze focus (with inter-tile gap stickiness), FOV
     /// visibility classification, and Contract 3 [`TileQosDirective`] outputs for `pose`.
     pub fn evaluate(&mut self, pose: &LumePoseSample) -> SceneEvaluation {
         let orientation = pose.orientation();
         let gaze_yaw_rad = orientation.yaw_rad();
         let gaze_pitch_rad = orientation.pitch_rad();
+        self.workspace.head = orientation;
+        self.workspace.now_ns = self.workspace.now_ns.max(pose.predicted_for_ns);
         let ray = Ray::from_head_pose(pose);
-        let geoms = self.compute_geometries();
-        let gaze_hit = self.raycast_with_geoms(ray, &geoms);
-
-        // Determine focus tile: direct hit wins immediately; otherwise preserve prior focus
-        // across the narrow inter-tile gap so quick glances do not thrash QoS tiers.
-        let new_focus = if let Some(hit) = gaze_hit {
-            Some(hit.tile_id)
-        } else if let Some(prev_id) = self.focused_tile_id {
-            let cyl_hit = self.intersect_cylinder(ray);
-            geoms.iter().find(|g| g.tile_id == prev_id && g.online).and_then(|g| {
-                let (_, pt, hit_yaw) = cyl_hit?;
-                let edge_yaw = (wrap_angle_rad(hit_yaw - g.center_yaw_rad).abs()
-                    - g.angular_width_rad * 0.5)
-                    .max(0.0);
-                let edge_y = ((pt.y - self.config.vertical_offset_m).abs() - g.height_m * 0.5)
-                    .max(0.0);
-                let yaw_margin = self.config.gap_rad * 0.6;
-                let y_margin = g.height_m * 0.15;
-                if edge_yaw <= yaw_margin
-                    && edge_y <= y_margin
-                    && self.is_in_horizontal_fov(g, gaze_yaw_rad)
-                {
-                    Some(prev_id)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let geoms = self.compute_geometries(orientation);
+        let gaze_hit = Self::raycast_with_geoms(ray, &geoms);
+        let new_focus = self.update_focus(ray, gaze_hit, &geoms);
         self.focused_tile_id = new_focus;
 
         let mut placements = Vec::with_capacity(geoms.len());
@@ -668,19 +776,20 @@ impl SpatialScene {
                 TileVisibility::Hidden
             } else if new_focus == Some(tile.tile_id) {
                 TileVisibility::Focus
-            } else if self.is_in_horizontal_fov(geom, gaze_yaw_rad) {
+            } else if self.is_visible(geom, ray) {
                 TileVisibility::Peripheral
             } else {
                 TileVisibility::Hidden
             };
 
             let qos = self.qos_policy.directive_for(tile, visibility);
-            let center_pos = Vec3::new(
-                -self.config.radius_m * geom.center_yaw_rad.sin(),
-                self.config.vertical_offset_m,
-                -self.config.radius_m * geom.center_yaw_rad.cos(),
-            );
-            let tile_orientation = Quat::from_axis_angle(Vec3::Y, geom.center_yaw_rad);
+            let center_pos = geom.world_from_layout.rotate_vec3(cylinder_point(
+                geom.radius_m,
+                geom.center_yaw_rad,
+                geom.vertical_offset_m,
+            ));
+            let tile_orientation =
+                geom.world_from_layout * Quat::from_axis_angle(Vec3::Y, geom.center_yaw_rad);
 
             placements.push(TilePlacement {
                 tile_id: tile.tile_id,
@@ -689,8 +798,10 @@ impl SpatialScene {
                 angular_width_rad: geom.angular_width_rad,
                 width_m: geom.width_m,
                 height_m: geom.height_m,
-                radius_m: self.config.radius_m,
-                vertical_offset_m: self.config.vertical_offset_m,
+                radius_m: geom.radius_m,
+                vertical_offset_m: geom.vertical_offset_m,
+                anchor: geom.anchor,
+                world_from_layout: geom.world_from_layout,
                 center_pos,
                 orientation: tile_orientation,
                 visibility,
@@ -763,7 +874,12 @@ mod tests {
         let mut scene = SpatialScene::default();
         for id in 1..=6u32 {
             scene
-                .upsert_tile(TileDescriptor::desktop(id, format!("Tile {id}"), 1920, 1080))
+                .upsert_tile(TileDescriptor::desktop(
+                    id,
+                    format!("Tile {id}"),
+                    1920,
+                    1080,
+                ))
                 .expect("up to 6 tiles must succeed");
         }
         // 7th distinct tile must be rejected cleanly.

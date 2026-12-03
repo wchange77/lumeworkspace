@@ -247,6 +247,44 @@ fn draw(
 }
 
 #[test]
+fn warp_uses_only_the_latest_completed_scene_and_drops_offline_history() {
+    let device = Rc::new(RefCell::new(Device::default()));
+    let (mut renderer, mut provider) = runtime(&device);
+    assert!(renderer.configure_warp(Default::default()));
+    draw(&mut renderer, &mut provider, 1).unwrap().unwrap();
+    draw(&mut renderer, &mut provider, 2).unwrap().unwrap();
+    assert!(renderer
+        .prepare_warp(3 * INTERVAL, &mut provider)
+        .unwrap()
+        .is_none());
+
+    device.borrow_mut().fences[1] = true;
+    let warp = renderer
+        .prepare_warp(3 * INTERVAL, &mut provider)
+        .unwrap()
+        .unwrap();
+    assert_eq!(warp.source_vsync_ns, 2 * INTERVAL);
+    assert_eq!(warp.eyes.len(), 2);
+    assert_eq!(warp.eyes[0].mesh.indices.len(), 6);
+    device.borrow_mut().fences[0] = true;
+    let warp = renderer
+        .prepare_warp(4 * INTERVAL, &mut provider)
+        .unwrap()
+        .unwrap();
+    assert_eq!(warp.source_vsync_ns, 2 * INTERVAL);
+
+    draw(&mut renderer, &mut provider, 3).unwrap().unwrap();
+    let mut offline = TileDescriptor::desktop(1, "Offline", 800, 480);
+    offline.online = false;
+    renderer.upsert_tile(offline).unwrap();
+    device.borrow_mut().fences[2] = true;
+    assert!(renderer
+        .prepare_warp(4 * INTERVAL, &mut provider)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn reuses_rotating_allocations_and_evicts_the_least_recently_used() {
     let device = Rc::new(RefCell::new(Device::default()));
     let (mut renderer, mut provider) = runtime(&device);

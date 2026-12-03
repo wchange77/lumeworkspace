@@ -102,6 +102,10 @@ impl StereoProjection {
         self.layout
     }
 
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
     pub fn views(&self, pose: &LumePoseSample) -> impl ExactSizeIterator<Item = EyeView> + '_ {
         let eyes = if self.layout == StereoLayout::Mono {
             1

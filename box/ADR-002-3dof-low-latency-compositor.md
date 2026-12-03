@@ -3,7 +3,7 @@
 - **Status**: Accepted (Android ARM64 primary, portable Vulkan compositor and control bus)
 - **Date**: 2026-12-02
 - **Owner**: Principal Spatial Systems, 3DoF & Low-Latency Compositor Architect
-- **Scope**: `box/crates/pose`, `box/crates/scene`, `box/crates/render`, `box/crates/glasses`
+- **Scope**: `box/crates/pose`, `box/crates/scene`, `box/crates/render`, `box/crates/glasses`, `box/crates/runtime`
 - **Contracts**: Implements Contract 2 (`PoseProvider`), consumes Contract 1 (`FrameIngress`) and reads and writes Contract 3 (`TileControlBus`) messages under Contract 4.
 
 ---
@@ -98,7 +98,7 @@ The driver returns a fence for all GPU reads. `VulkanCompositor` pins the import
 
 ### B2.4 Hardware acceptance
 
-The Android shell should target one curved-quad render pass with a view update immediately before GPU submission. Use platform presentation deadlines and bound queued presents, requesting the smallest supported swapchain depth. Rotational reprojection of the last completed output is a later fallback for missed deadlines. The display path, queue depth and M2P budget (≤ 15 ms, target ≤ 10 ms) require measurement on the glasses.
+The Android shell schedules curved-tile draws before the final display deadline and can reproject the last completed output at that deadline (B5). Use platform presentation deadlines and the smallest supported swapchain depth. The display path, queue depth and M2P budget (≤ 15 ms, target ≤ 10 ms) require measurement on the glasses.
 
 The headless replays check stationary yaw over 15 simulated minutes, pose prediction at 60/90/120 Hz, and four asynchronous video streams. Mock submission also checks geometry, Vulkan projection, import reuse and out-of-order fence retirement. Native USB, video decode, GPU import, display deadlines and photon timings require device tests.
 
@@ -142,6 +142,52 @@ Windows imports the shared DXGI handle with its producer's Win32 external-memory
 `TileUpdates` reads the authenticated `tile.watch` stream after the Hub acknowledges subscription. It enforces the v1 schema and 64 KiB line limit. The shell applies each `tile.upsert` through the compositor. A mobile rotation changes the existing tile's width and height. An offline update discards pending video and resets the frame sequence for reconnect.
 
 On the authenticated command connection, send `tile.qos` from the frame's changed directives before forwarding input for its focus. Derive a gaze ray from the late-latched pose or pass a pointer ray. A focused hit becomes a `pointer_abs` or `mouse_btn` event with normalized tile coordinates. A button release in the gap still goes to the online tile that retains focus, with both coordinates set to zero. The shell owns transport, response handling and resubscription.
+
+## Decision B5 — Render once and late-latch scanout
+
+| Approach | Trade-off |
+| :--- | :--- |
+| Direct tile pass to the swapchain | Reads each source once and saves intermediate storage. Head pose is fixed by the scene submission deadline. |
+| Redraw the complete scene at scanout | Uses the most recent geometry and pose but repeats tile work, changes the late-pass duration with tile count and extends imported-buffer lifetimes. |
+| Reproject a completed scene and composite a head layer | Adds two packed RGBA layers and a small scanout pass. The scanout pass is independent of source count and can run while a new scene is still in flight. |
+
+Use the third approach for ATW. The scene fence releases the external frame leases and makes its layer pair eligible for presentation. The runtime picks the newest completed pair by its source vsync, including when fences signal out of order. The final pose query targets the next scanout midpoint. Backward reprojection rotates each final eye ray by `inverse(render_pose) * final_scanout_pose`, projects into the source eye, and blackens pixels outside the original eye footprint. The head layer uses the optical map without the orientation delta. This is rotational 3DoF reprojection. Eye-origin parallax, moving content and newly exposed scene areas require a fresh scene draw.
+
+The external JSON profile stores an optional per-eye inverse Brown–Conrady map. Center and coefficients operate in normalized UV. For each coordinate use `2 * (uv - center)` before evaluating the radial and tangential polynomial, then scale by `0.5` and restore the center. The mesh uses one quad for identity or 64 × 64 cells per eye otherwise. Positive finite UV triangle areas are required. Per-fragment perspective division follows interpolation of the lens map, preserving the projection of a thin stroke under head rotation.
+
+### Vulkan pipeline layout
+
+Both passes use indexed triangle lists with `UINT16` indices, a single-sample color attachment, no culling and dynamic viewport and scissor. Set each viewport and scissor from the ABI and keep viewport height positive. Both SBS modes use half the packed image width per eye. Clamp warp sampling to a half texel inside the source eye to prevent sampling the other eye.
+
+| Pass | Vertex binding 0 | Push constants at offset 0 | Fragment descriptors in set 0 |
+| :--- | :--- | :--- | :--- |
+| `tile` | 20 bytes. Location 0 `R32G32B32_SFLOAT` at 0, location 1 `R32G32_SFLOAT` at 12 | 80 bytes in vertex and fragment. Column-major `clip_from_world` at 0 and style `vec4` at 64 | Binding 0 is one `COMBINED_IMAGE_SAMPLER` for the tile |
+| `warp` | 16 bytes. Locations 0 and 1 `R32G32_SFLOAT` at 0 and 8 | 80 bytes in fragment. Column-major reprojection matrix at 0 and packed eye UV rectangle at 64 | Bindings 0 and 1 are one `COMBINED_IMAGE_SAMPLER` each for world and head |
+
+For `LUME_BOX_SAMPLE_RGBA`, bind a regular sampled image view and sampler. For `LUME_BOX_SAMPLE_YCBCR`, create the combined descriptor with the conversion sampler immutable at binding 0. The view must use the same conversion. Keep separate pipeline layouts for distinct immutable sampler configurations. Budget pool descriptors using the device's `combinedImageSamplerDescriptorCount`. On Android external formats also key the conversion by the queried external format and its conversion parameters. [Vulkan descriptor sets](https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html) · [YCbCr conversion layout and pool sizing](https://docs.vulkan.org/guide/latest/extensions/VK_KHR_sampler_ycbcr_conversion.html)
+
+Tile fragments feather alpha inward across one pixel using UV derivatives and tint the narrow rim when focused. Use premultiplied alpha blending with `ONE` and `ONE_MINUS_SRC_ALPHA` for both RGB and alpha. Render the world and head in a common RGB color space into sampled RGBA targets, with an RGBA8 color attachment as the lab baseline. Clear world to black and head to transparent. Draw the head over the world in the warp shader with blending disabled for the final attachment.
+
+Transition the layers from color-attachment writes to shader reads with the corresponding Vulkan memory dependency. If scene and final draws use different queues, pass completion through a semaphore and transfer image ownership as needed. The host retains the latest completed pair and keeps any pair being sampled alive through its scanout read fence. It can keep a transparent sampled image at the head binding when there are no head tiles. Only reuse a render target after all of its reads have completed. The runtime clears the source on offline or removal, detach and quiesce. See the [shell callback sequence](README.md#vulkan-shader-and-final-scanout-integration).
+
+## Decision B6 — Workspace geometry and focus
+
+One cylinder per coordinate frame drives vertex placement and pointer intersection. The theater packs all tiles in one arc. The grid packs the upper and lower rows separately with a vertical gap. The packing preserves 16:9, portrait and ultrawide pixel aspect by fitting each tile's width and height together. A head-locked tile rotates with head yaw, pitch and roll and takes hit-test priority where it overlays a world tile.
+
+Distance, scale and world yaw use a 250 ms cubic ease that begins at the current placement and follows the shortest yaw arc. Workspace recenter moves the tiles into view. Contract 2 pose recenter continues to settle within one 60 Hz frame. Optional focus dwell waits for continuous gaze on a candidate. The angular snap margin holds focus for small edge crossings. Commands still use Contract 3 visibility and deduplicated QoS. A button release follows retained focus when the pointer leaves its tile, including when it has already crossed into a neighbor.
+
+## v0.2.0 replay and shader checks
+
+| Lab check | Result |
+| :--- | :--- |
+| Stereo pipeline creation | Vulkan 1.1 SPIR-V link and reflection, RGBA tile, immutable YCbCr tile and warp pipeline creation on software Vulkan |
+| Rotation and lens map | 25,165 comparisons against an analytic ray at 280–600°/s and 4–16 ms. Maximum 0.187 px and 0.00508° mapping error at 1920 px per eye. The unwarped reference reached 322.36 px. |
+| 60-minute synthetic wear | 216,001 display frames, 1,800,001 IMU samples and 1,200 phone rotations. Zero focus errors in steady gaze windows. Jitter and yaw drift below 0.00001° after stationary lock in this replay. |
+| Recenter | Pose acknowledgement at 2 ms and completion at 12 ms at 60 Hz. The 250 ms workspace ease had no same-frame jump and a 2.872° maximum frame-to-frame step for a roughly 29° move. |
+| Timing | 9.667 ms maximum estimated sensor-to-scanout-midpoint age at 60 Hz in replay. One host debug soak measured C ABI step p50 2.4 µs and p99 31.6 µs. |
+| Hub and ABI soak | 8 seeds × 1,024 ticks, 219 transient acknowledgements, 4 fatal acknowledgements, 1,213 interrupted writes, 10,834 pending fence polls and 2,401 tokens returned once. The mock reported 220 release errors after accounting for the returned token. |
+
+The analytic warp test measures projection error under the supplied poses and synthetic optics. Optical readability, physical sensor-to-photon latency and real Android image import remain hardware acceptance measurements.
 
 ## Consequences & Trade-Offs
 

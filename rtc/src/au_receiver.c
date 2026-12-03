@@ -5,7 +5,7 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1 /* SO_NOSIGPIPE */
 #endif
-#include "lume_au_receiver.h"
+#include "au_wire.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,202 +27,28 @@
 
 #include "lume_rtc_wire.h" /* LUME_CODEC_* */
 
-#define RX_SLOTS 3       /* UDP AUs in reassembly at once */
+#define RX_SLOTS 3       /* partial or complete UDP AUs held at once */
 #define RX_BATCH 64      /* datagrams per wake-up before polling again */
+#define RX_BATCH_US 2000u
 #define RX_RCVBUF (1024 * 1024)
 #define FRAG_WORDS (65536u / 64u) /* one bit per possible fragment */
-#define KEY_REQUEST_BYTES (LUME_AU_HEADER_BYTES + 8u)
 /* Another stream_id may take over only after the current one has been
  * silent this long (or on a new TCP connection): a stray packet cannot. */
 #define RX_STREAM_HOLD_US 500000u
 
-#ifdef MSG_NOSIGNAL
-#define SEND_FLAGS MSG_NOSIGNAL
+#ifdef LUME_AU_RECEIVER_TEST_HOOK
+/* Test-only seam (never defined in product builds): runs in on_fragment()
+ * right after the visibility check has let a fragment through. */
+void (*lume_au_receiver_test_hook)(LumeAuReceiver* rx, uint64_t seq);
+#define TEST_HOOK(rx, seq)                              \
+    do {                                                \
+        if (lume_au_receiver_test_hook != NULL) {       \
+            lume_au_receiver_test_hook((rx), (seq));    \
+        }                                               \
+    } while (0)
 #else
-#define SEND_FLAGS 0 /* macOS: SO_NOSIGPIPE on the socket instead */
+#define TEST_HOOK(rx, seq) ((void)0)
 #endif
-
-/* ---- wire helpers ------------------------------------------------------------- */
-
-static void put16(uint8_t* p, uint16_t v) {
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-static void put32(uint8_t* p, uint32_t v) {
-    put16(p, (uint16_t)(v >> 16));
-    put16(p + 2, (uint16_t)v);
-}
-
-static void put64(uint8_t* p, uint64_t v) {
-    put32(p, (uint32_t)(v >> 32));
-    put32(p + 4, (uint32_t)v);
-}
-
-static uint16_t get16(const uint8_t* p) {
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-static uint32_t get32(const uint8_t* p) {
-    return ((uint32_t)get16(p) << 16) | get16(p + 2);
-}
-
-static uint64_t get64(const uint8_t* p) {
-    return ((uint64_t)get32(p) << 32) | get32(p + 4);
-}
-
-void lume_au_header_encode(const LumeAuHeader* h, uint8_t o[LUME_AU_HEADER_BYTES]) {
-    put32(o, LUME_AU_MAGIC);
-    o[4] = LUME_AU_VERSION;
-    o[5] = h->type;
-    o[6] = h->codec;
-    o[7] = h->flags;
-    put32(o + 8, h->tile_id);
-    put32(o + 12, h->stream_id);
-    put64(o + 16, h->seq);
-    put64(o + 24, h->capture_ts_us);
-    put32(o + 32, h->au_len);
-    put16(o + 36, h->frag_index);
-    put16(o + 38, h->frag_count);
-    put16(o + 40, h->frag_size);
-    put16(o + 42, 0);
-}
-
-/* Fragments tile [0, au_len) exactly: no gaps, no overlaps. */
-static bool geometry_ok(const LumeAuHeader* h) {
-    if (h->au_len == 0 || h->frag_count == 0 || h->frag_index >= h->frag_count) {
-        return false;
-    }
-    if (h->frag_count == 1) {
-        return h->frag_size == 0;
-    }
-    if (h->frag_size == 0) {
-        return false;
-    }
-    uint64_t before_last = (uint64_t)(h->frag_count - 1u) * h->frag_size;
-    return before_last < h->au_len && h->au_len <= before_last + h->frag_size;
-}
-
-int lume_au_header_decode(const uint8_t* b, size_t len, LumeAuHeader* h) {
-    if (b == NULL || h == NULL || len < LUME_AU_HEADER_BYTES || get32(b) != LUME_AU_MAGIC ||
-        b[4] != LUME_AU_VERSION || get16(b + 42) != 0) {
-        return -EBADMSG;
-    }
-    memset(h, 0, sizeof *h);
-    h->type = b[5];
-    h->codec = b[6];
-    h->flags = b[7];
-    h->tile_id = get32(b + 8);
-    h->stream_id = get32(b + 12);
-    h->seq = get64(b + 16);
-    h->capture_ts_us = get64(b + 24);
-    h->au_len = get32(b + 32);
-    h->frag_index = get16(b + 36);
-    h->frag_count = get16(b + 38);
-    h->frag_size = get16(b + 40);
-    if ((h->flags & ~LUME_AU_FLAG_KEY) != 0) {
-        return -EBADMSG; /* reserved flag bits must be 0 */
-    }
-    if (h->type == LUME_AU_PKT_AU) {
-        bool codec_ok = h->codec == LUME_CODEC_H264 || h->codec == LUME_CODEC_H265;
-        return codec_ok && geometry_ok(h) ? 0 : -EBADMSG;
-    }
-    if (h->type == LUME_AU_PKT_KEY_REQUEST) {
-        bool ok = h->au_len == 8 && h->frag_count == 1 && h->frag_index == 0 && h->frag_size == 0;
-        return ok ? 0 : -EBADMSG;
-    }
-    return -EBADMSG;
-}
-
-uint32_t lume_au_fragment_len(const LumeAuHeader* h) {
-    if (h->frag_count <= 1) {
-        return h->au_len;
-    }
-    if (h->frag_index + 1u < h->frag_count) {
-        return h->frag_size;
-    }
-    return h->au_len - (uint32_t)(h->frag_count - 1u) * h->frag_size;
-}
-
-static int send_all(int fd, const uint8_t* p, size_t len) {
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, SEND_FLAGS);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-int lume_au_send(int fd, LumeAuTransport transport, const LumeAuHeader* hin, const uint8_t* au, size_t len,
-                 uint32_t frag_size) {
-    if (fd < 0 || hin == NULL || au == NULL || len == 0 || len > UINT32_MAX) {
-        return -EINVAL;
-    }
-    LumeAuHeader h = *hin;
-    h.type = LUME_AU_PKT_AU;
-    h.au_len = (uint32_t)len;
-    h.frag_index = 0;
-    uint8_t pkt[LUME_AU_MAX_DATAGRAM];
-    if (transport == LUME_AU_TRANSPORT_TCP) {
-        h.frag_count = 1;
-        h.frag_size = 0;
-        lume_au_header_encode(&h, pkt);
-        int rc = send_all(fd, pkt, LUME_AU_HEADER_BYTES);
-        return rc != 0 ? rc : send_all(fd, au, len);
-    }
-    if (transport != LUME_AU_TRANSPORT_UDP) {
-        return -EINVAL;
-    }
-    if (frag_size == 0) {
-        frag_size = LUME_AU_DEFAULT_FRAG;
-    }
-    if (frag_size > LUME_AU_MAX_DATAGRAM - LUME_AU_HEADER_BYTES) {
-        return -EINVAL;
-    }
-    size_t count = 1u + (len - 1u) / frag_size; /* len >= 1; no overflow near SIZE_MAX */
-    if (count > UINT16_MAX) {
-        return -EMSGSIZE;
-    }
-    h.frag_count = (uint16_t)count;
-    h.frag_size = count == 1 ? 0 : (uint16_t)frag_size;
-    for (size_t i = 0; i < count; ++i) {
-        h.frag_index = (uint16_t)i;
-        lume_au_header_encode(&h, pkt);
-        uint32_t n = lume_au_fragment_len(&h);
-        memcpy(pkt + LUME_AU_HEADER_BYTES, au + i * frag_size, n);
-        ssize_t sent;
-        do {
-            sent = send(fd, pkt, LUME_AU_HEADER_BYTES + n, SEND_FLAGS);
-        } while (sent < 0 && errno == EINTR);
-        if (sent < 0) {
-            return -errno;
-        }
-        if ((size_t)sent != LUME_AU_HEADER_BYTES + n) {
-            return -EIO;
-        }
-    }
-    return 0;
-}
-
-int lume_au_parse_key_request(const uint8_t* buf, size_t len, LumeAuKeyRequest* out) {
-    LumeAuHeader h;
-    if (out == NULL || len < KEY_REQUEST_BYTES || lume_au_header_decode(buf, len, &h) != 0 ||
-        h.type != LUME_AU_PKT_KEY_REQUEST) {
-        return -EBADMSG;
-    }
-    out->tile_id = h.tile_id;
-    out->stream_id = h.stream_id;
-    out->last_seq = h.seq;
-    out->reason = get32(buf + LUME_AU_HEADER_BYTES);
-    out->attempt = get32(buf + LUME_AU_HEADER_BYTES + 4);
-    return 0;
-}
 
 /* ---- receiver ------------------------------------------------------------------ */
 
@@ -233,6 +59,10 @@ typedef struct RxSlot {
     uint16_t frag_count;
     uint16_t frag_size;
     uint32_t got;
+    uint64_t capture_us;
+    uint64_t complete_us;
+    uint64_t due_us;
+    bool waited;
     uint8_t* buf; /* max_au bytes */
     uint64_t bits[FRAG_WORDS];
 } RxSlot;
@@ -249,12 +79,18 @@ struct LumeAuReceiver {
     pthread_t thread;
     bool running;
     atomic_bool quit;
+    atomic_int visibility;
+    /* Bumped by every hide, after visibility is stored: reassembly begun
+     * before it never completes after the wake. */
+    atomic_uint hide_gen;
     LumeAuSinkFn sink;
     void* sink_ctx;
 
     /* Receive thread only. */
-    struct sockaddr_storage peer; /* UDP: source of the latest accepted packet */
+    struct sockaddr_storage peer;
     socklen_t peer_len;
+    unsigned seen_hide_gen; /* hide_gen whose discard has been done */
+    bool resync;            /* hidden since the last AU: the next one starts a fresh floor */
     bool have_stream;
     uint32_t stream_id;
     uint64_t stream_last_us;  /* last packet of the current stream (0: may be replaced now) */
@@ -263,6 +99,7 @@ struct LumeAuReceiver {
     uint64_t last_sender_seq; /* its sender seq; echoed in key-frame requests */
     bool have_last;
     uint64_t last_seq; /* last delivered seq: dense, our own numbering */
+    uint64_t prev_capture_us, prev_complete_us;
     RxSlot slots[RX_SLOTS];
     uint8_t dgram[LUME_AU_MAX_DATAGRAM];
     uint8_t hdr[LUME_AU_HEADER_BYTES]; /* TCP message being read */
@@ -274,9 +111,9 @@ struct LumeAuReceiver {
 
     pthread_mutex_t mu; /* guards the stats and the pending request */
     LumeAuReceiverStats st;
+    LumeAuPacingStats pacing;
     bool req_pending;
     uint32_t req_reason, req_attempt;
-    uint64_t req_gen;
 };
 
 #define STAT_ADD(rx, field, n)          \
@@ -330,60 +167,185 @@ static void abandon_slots_below(LumeAuReceiver* rx, uint64_t seq, bool all) {
 
 /* false: another stream while the current one is live (a stray packet, or a
  * late one from before a restart). */
-static bool stream_accept(LumeAuReceiver* rx, const LumeAuHeader* h) {
-    uint64_t now = mono_us();
-    if (rx->have_stream && h->stream_id == rx->stream_id) {
-        rx->stream_last_us = now;
+static void reset_estimator(LumeAuReceiver* rx) {
+    rx->prev_capture_us = rx->prev_complete_us = 0;
+    pthread_mutex_lock(&rx->mu);
+    rx->pacing.interval_us = rx->pacing.jitter_us = rx->pacing.target_wait_us = 0;
+    pthread_mutex_unlock(&rx->mu);
+}
+
+static bool stream_accept(LumeAuReceiver* rx, const LumeAuHeader* h,
+                          const struct sockaddr_storage* from, socklen_t len, uint64_t now) {
+    bool same_peer = from == NULL || (len == rx->peer_len && memcmp(from, &rx->peer, len) == 0);
+    if (rx->have_stream && h->stream_id == rx->stream_id && same_peer) {
         return true;
     }
     if (rx->have_stream && now - rx->stream_last_us < RX_STREAM_HOLD_US) {
         return false;
     }
     abandon_slots_below(rx, 0, true);
+    reset_estimator(rx);
     rx->have_stream = true;
     rx->stream_id = h->stream_id;
     rx->stream_last_us = now;
     rx->stream_floor = h->seq;
     rx->have_stream_last = false;
+    rx->last_sender_seq = 0;
+    if (from != NULL) {
+        rx->peer = *from;
+        rx->peer_len = len;
+    }
     STAT_ADD(rx, streams, 1);
     return true;
 }
 
-static void deliver(LumeAuReceiver* rx, uint64_t sender_seq, const uint8_t* au, size_t len) {
+static uint64_t gap_budget(const LumeAuReceiver* rx) {
+    bool peripheral = atomic_load(&rx->visibility) == LUME_TILE_PERIPHERAL;
+    uint64_t floor = peripheral ? 8000u : 4000u;
+    uint64_t cap = peripheral ? 40000u : 20000u;
+    uint64_t target = floor + 2u * rx->pacing.jitter_us;
+    return target < cap ? target : cap;
+}
+
+static void record_pacing(LumeAuReceiver* rx, uint64_t capture_us, uint64_t complete_us, uint64_t now) {
+    pthread_mutex_lock(&rx->mu);
+    if (rx->prev_complete_us != 0 && complete_us > rx->prev_complete_us) {
+        uint64_t elapsed = complete_us - rx->prev_complete_us;
+        uint64_t* interval = &rx->pacing.interval_us;
+        *interval = *interval == 0 ? elapsed : *interval - *interval / 8u + elapsed / 8u;
+        if (rx->prev_capture_us != 0 && capture_us > rx->prev_capture_us) {
+            uint64_t sent = capture_us - rx->prev_capture_us;
+            uint64_t variation = sent > elapsed ? sent - elapsed : elapsed - sent;
+            if (sent <= 250000u && elapsed <= 250000u) {
+                uint64_t* jitter = &rx->pacing.jitter_us;
+                *jitter = (7u * *jitter + variation) / 8u;
+            }
+        }
+    }
+    rx->prev_capture_us = capture_us;
+    rx->prev_complete_us = complete_us;
+    rx->pacing.target_wait_us = rx->transport == LUME_AU_TRANSPORT_UDP ? gap_budget(rx) : 0;
+    if (now - complete_us > rx->pacing.wait_max_us) {
+        rx->pacing.wait_max_us = now - complete_us;
+    }
+    pthread_mutex_unlock(&rx->mu);
+}
+
+static void deliver(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* au, uint64_t complete_us) {
     /* Our own dense numbering, never the sender's: the decoder turns seq into
      * a nanosecond timestamp, so it must stay small whatever the sender does.
      * +1 for the next AU of the stream; +2 after a gap or a new stream, so the
      * ingress gates to the next IRAP. */
-    uint64_t seq = !rx->have_last ? 1u
-                   : rx->have_stream_last && sender_seq == rx->last_sender_seq + 1u ? rx->last_seq + 1u
-                                                                                     : rx->last_seq + 2u;
+    uint64_t sender_seq = h->seq;
+    bool consecutive = rx->have_stream_last && sender_seq - rx->last_sender_seq == 1u;
+    uint64_t seq = rx->have_last ? rx->last_seq + (consecutive ? 1u : 2u) : 1u;
     rx->have_last = true;
     rx->last_seq = seq;
     rx->have_stream_last = true;
     rx->last_sender_seq = sender_seq;
     abandon_slots_below(rx, sender_seq, false); /* overtaken: the ingress will see the gap */
-    int rc = rx->sink(rx->sink_ctx, seq, mono_us(), au, len);
+    record_pacing(rx, h->capture_ts_us, complete_us, mono_us());
+    int rc = rx->sink(rx->sink_ctx, seq, complete_us, au, h->au_len);
     pthread_mutex_lock(&rx->mu);
     rx->st.aus_delivered++;
     rx->st.aus_sink_refused += rc != 0;
     pthread_mutex_unlock(&rx->mu);
 }
 
-/* One valid fragment (UDP) or whole AU (TCP) for this tile, within max_au.
- * Returns true if it was used (stored or delivered). */
-static bool on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* p, uint32_t n) {
-    if (!stream_accept(rx, h)) {
+/* Drops everything in reassembly if a hide happened since the last call. */
+static void discard_paused_slots(LumeAuReceiver* rx) {
+    unsigned g = atomic_load(&rx->hide_gen);
+    if (g != rx->seen_hide_gen) {
+        rx->seen_hide_gen = g;
+        abandon_slots_below(rx, 0, true);
+        reset_estimator(rx);
+        rx->resync = true;
+    }
+}
+
+static void count_hidden(LumeAuReceiver* rx, uint64_t now) {
+    rx->stream_last_us = now;
+    pthread_mutex_lock(&rx->mu);
+    rx->pacing.packets_hidden++;
+    pthread_mutex_unlock(&rx->mu);
+}
+
+/* Deliver contiguous AUs immediately. A complete AU beyond a hole waits for
+ * the gap budget unless the bounded window is full. */
+static uint64_t drain_udp(LumeAuReceiver* rx, bool pressure) {
+    while (!atomic_load(&rx->quit)) {
+        discard_paused_slots(rx); /* every round: a hide + wake can land in the sink */
+        if (atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
+            abandon_slots_below(rx, 0, true); /* nothing pre-hide may wait for the wake */
+            break;
+        }
+        RxSlot* next = NULL;
+        uint64_t earliest = UINT64_MAX;
+        uint64_t budget = gap_budget(rx);
+        for (int i = 0; i < RX_SLOTS; ++i) {
+            RxSlot* s = &rx->slots[i];
+            if (s->used && s->got == s->frag_count) {
+                if (next == NULL || s->seq < next->seq) {
+                    next = s;
+                }
+                uint64_t tier_due = s->complete_us + budget;
+                uint64_t due = s->due_us < tier_due ? s->due_us : tier_due;
+                if (due < earliest) {
+                    earliest = due;
+                }
+            }
+        }
+        if (next == NULL) {
+            break;
+        }
+        bool gap = rx->have_stream_last ? next->seq - rx->last_sender_seq != 1u : next->seq != rx->stream_floor;
+        uint64_t now = mono_us();
+        if (gap && !pressure && now < earliest) {
+            return earliest;
+        }
+        pthread_mutex_lock(&rx->mu);
+        rx->pacing.expired_gaps += gap;
+        rx->pacing.reordered_aus += !gap && next->waited;
+        pthread_mutex_unlock(&rx->mu);
+        next->used = false;
+        LumeAuHeader h = {.seq = next->seq, .capture_ts_us = next->capture_us, .au_len = next->au_len};
+        deliver(rx, &h, next->buf, next->complete_us);
+        pressure = false; /* one AU freed enough space for the incoming one */
+    }
+    return UINT64_MAX;
+}
+
+/* One valid fragment (UDP) or whole AU (TCP) for this tile, within max_au. */
+static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* p, uint32_t n,
+                        const struct sockaddr_storage* from, socklen_t from_len) {
+    discard_paused_slots(rx);
+    unsigned gen = rx->seen_hide_gen; /* read before the visibility check below */
+    uint64_t now = mono_us();
+    if (!stream_accept(rx, h, from, from_len, now)) {
         STAT_ADD(rx, rejected_mismatch, 1);
-        return false;
+        return;
+    }
+    if (atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
+        count_hidden(rx, now);
+        return;
+    }
+    TEST_HOOK(rx, h->seq);
+    if (rx->resync) {
+        /* First AU after a wake: the ingress gates to the next IRAP anyway, so
+         * do not hold it for the gap budget against the pre-hide seqs. */
+        rx->resync = false;
+        rx->have_stream_last = false;
+        rx->stream_floor = h->seq;
     }
     /* Late: in sender seq space, within this stream. */
     if (h->seq < rx->stream_floor || (rx->have_stream_last && h->seq <= rx->last_sender_seq)) {
         STAT_ADD(rx, late_packets, 1);
-        return false;
+        return;
     }
-    if (h->frag_count == 1) {
-        deliver(rx, h->seq, p, n);
-        return true;
+    if (rx->transport == LUME_AU_TRANSPORT_TCP) {
+        rx->stream_last_us = now;
+        deliver(rx, h, p, now);
+        return;
     }
     RxSlot* s = NULL;
     for (int i = 0; i < RX_SLOTS && s == NULL; ++i) {
@@ -393,7 +355,7 @@ static bool on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
     }
     if (s != NULL && (s->au_len != h->au_len || s->frag_count != h->frag_count || s->frag_size != h->frag_size)) {
         STAT_ADD(rx, rejected_malformed, 1); /* disagrees with the AU's earlier fragments */
-        return false;
+        return;
     }
     if (s == NULL) {
         RxSlot* oldest = NULL;
@@ -405,33 +367,52 @@ static bool on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
             }
         }
         if (s == NULL) {
-            if (h->seq < oldest->seq) {
-                STAT_ADD(rx, late_packets, 1); /* older than everything in progress */
-                return false;
+            drain_udp(rx, true);
+            if (rx->seen_hide_gen != gen || atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
+                count_hidden(rx, now); /* a hide landed after the check above: pre-hide */
+                return;
             }
-            s = oldest; /* evict the oldest: most likely lost */
-            STAT_ADD(rx, aus_incomplete, 1);
+            if (rx->have_stream_last && h->seq <= rx->last_sender_seq) {
+                STAT_ADD(rx, late_packets, 1);
+                return;
+            }
+            for (int i = 0; i < RX_SLOTS && s == NULL; ++i) {
+                if (!rx->slots[i].used) {
+                    s = &rx->slots[i];
+                }
+            }
+            if (s == NULL && h->seq < oldest->seq) {
+                STAT_ADD(rx, late_packets, 1); /* older than everything in progress */
+                return;
+            }
+            if (s == NULL) {
+                s = oldest;
+                STAT_ADD(rx, aus_incomplete, 1);
+            }
         }
         s->used = true;
         s->seq = h->seq;
         s->au_len = h->au_len;
         s->frag_count = h->frag_count;
         s->frag_size = h->frag_size;
+        s->capture_us = h->capture_ts_us;
         s->got = 0;
         memset(s->bits, 0, ((h->frag_count + 63u) / 64u) * sizeof s->bits[0]);
     }
     uint64_t bit = 1ull << (h->frag_index % 64u);
     if (s->bits[h->frag_index / 64u] & bit) {
         STAT_ADD(rx, duplicate_packets, 1);
-        return false;
+        return;
     }
     s->bits[h->frag_index / 64u] |= bit;
     memcpy(s->buf + (size_t)h->frag_index * s->frag_size, p, n);
+    rx->stream_last_us = now;
     if (++s->got == s->frag_count) {
-        s->used = false;
-        deliver(rx, s->seq, s->buf, s->au_len);
+        s->complete_us = now;
+        s->due_us = now + gap_budget(rx);
+        s->waited = h->seq != (rx->have_stream_last ? rx->last_sender_seq + 1u : rx->stream_floor);
+        drain_udp(rx, false);
     }
-    return true;
 }
 
 /* Common checks after the header parsed. 0 = accept. */
@@ -452,8 +433,9 @@ static int check_au(LumeAuReceiver* rx, const LumeAuHeader* h) {
 }
 
 static void udp_read(LumeAuReceiver* rx) {
-    for (int i = 0; i < RX_BATCH && !atomic_load(&rx->quit); ++i) {
-        struct sockaddr_storage from;
+    uint64_t end = mono_us() + RX_BATCH_US;
+    for (int i = 0; i < RX_BATCH && !atomic_load(&rx->quit) && (i == 0 || mono_us() < end); ++i) {
+        struct sockaddr_storage from = {0};
         struct iovec iov = {rx->dgram, sizeof rx->dgram};
         struct msghdr m;
         memset(&m, 0, sizeof m);
@@ -488,10 +470,8 @@ static void udp_read(LumeAuReceiver* rx) {
             STAT_ADD(rx, rejected_malformed, 1);
             continue;
         }
-        bool used = on_fragment(rx, &h, rx->dgram + LUME_AU_HEADER_BYTES, (uint32_t)((size_t)n - LUME_AU_HEADER_BYTES));
-        if (used && m.msg_namelen > 0 && m.msg_namelen <= sizeof rx->peer) {
-            memcpy(&rx->peer, &from, m.msg_namelen); /* key-frame requests go to the live sender only */
-            rx->peer_len = m.msg_namelen;
+        if (m.msg_namelen > 0 && m.msg_namelen <= sizeof from) {
+            on_fragment(rx, &h, rx->dgram + LUME_AU_HEADER_BYTES, lume_au_fragment_len(&h), &from, m.msg_namelen);
         }
     }
 }
@@ -512,7 +492,9 @@ static void tcp_accept(LumeAuReceiver* rx) {
 #endif
     close_conn(rx); /* the newest sender wins ... */
     rx->conn = c;
-    rx->stream_last_us = 0; /* ... with its own stream_id, at once */
+    rx->have_stream = rx->have_stream_last = false;
+    rx->last_sender_seq = 0;
+    rx->stream_id = 0;
     STAT_ADD(rx, connections, 1);
 }
 
@@ -560,49 +542,37 @@ static void tcp_read(LumeAuReceiver* rx) {
         pthread_mutex_unlock(&rx->mu);
         rx->in_payload = false;
         rx->hdr_got = 0;
-        on_fragment(rx, &rx->cur, rx->tcp_buf, rx->cur.au_len);
+        on_fragment(rx, &rx->cur, rx->tcp_buf, rx->cur.au_len, NULL, 0);
         return; /* let the poll loop see stop and key requests between AUs */
     }
 }
 
 static void send_key_request(LumeAuReceiver* rx) {
     pthread_mutex_lock(&rx->mu);
-    bool pending = rx->req_pending;
-    uint32_t reason = rx->req_reason, attempt = rx->req_attempt;
-    uint64_t gen = rx->req_gen;
-    pthread_mutex_unlock(&rx->mu);
     bool udp = rx->transport == LUME_AU_TRANSPORT_UDP;
-    if (!pending || (udp ? rx->peer_len == 0 : rx->conn < 0)) {
+    if (!rx->req_pending || (udp ? rx->peer_len == 0 : rx->conn < 0)) {
+        pthread_mutex_unlock(&rx->mu);
         return; /* kept until a sender shows up */
     }
-    LumeAuHeader h;
-    memset(&h, 0, sizeof h);
-    h.type = LUME_AU_PKT_KEY_REQUEST;
-    h.tile_id = rx->tile_id;
-    h.stream_id = rx->stream_id;
-    h.seq = rx->last_sender_seq;
-    h.au_len = 8;
-    h.frag_count = 1;
+    LumeAuKeyRequest req = {rx->tile_id, rx->stream_id, rx->last_sender_seq, rx->req_reason, rx->req_attempt};
     uint8_t pkt[KEY_REQUEST_BYTES];
-    lume_au_header_encode(&h, pkt);
-    put32(pkt + LUME_AU_HEADER_BYTES, reason);
-    put32(pkt + LUME_AU_HEADER_BYTES + 4, attempt);
+    lume_au_key_request_encode(&req, pkt);
     ssize_t n = udp ? sendto(rx->fd, pkt, sizeof pkt, SEND_FLAGS, (const struct sockaddr*)&rx->peer, rx->peer_len)
                     : send(rx->conn, pkt, sizeof pkt, SEND_FLAGS);
+    rx->st.key_requests_sent += (size_t)n == sizeof pkt;
+    rx->req_pending = false; /* sent or dropped; QoS retries */
+    pthread_mutex_unlock(&rx->mu);
     if (!udp && n > 0 && (size_t)n != sizeof pkt) {
         close_conn(rx); /* a partial message would desynchronise the sender */
     }
-    pthread_mutex_lock(&rx->mu);
-    rx->st.key_requests_sent += (size_t)n == sizeof pkt;
-    if (rx->req_gen == gen) {
-        rx->req_pending = false; /* sent or dropped; the QoS controller retries on its own schedule */
-    }
-    pthread_mutex_unlock(&rx->mu);
 }
 
 static void* rx_main(void* arg) {
     LumeAuReceiver* rx = arg;
     while (!atomic_load(&rx->quit)) {
+        uint64_t due = rx->transport == LUME_AU_TRANSPORT_UDP ? drain_udp(rx, false) : UINT64_MAX;
+        uint64_t now = mono_us();
+        int wait_ms = due == UINT64_MAX ? -1 : due <= now ? 0 : (int)((due - now + 999u) / 1000u);
         struct pollfd p[3];
         memset(p, 0, sizeof p);
         nfds_t nfds = 2;
@@ -613,7 +583,7 @@ static void* rx_main(void* arg) {
             p[2] = (struct pollfd){conn, POLLIN, 0};
             nfds = 3;
         }
-        if (poll(p, nfds, -1) < 0) {
+        if (poll(p, nfds, wait_ms) < 0) {
             if (errno != EINTR) {
                 struct timespec nap = {0, 10000000L};
                 nanosleep(&nap, NULL);
@@ -684,7 +654,13 @@ int lume_au_receiver_create(const LumeAuReceiverConfig* cfg, LumeAuReceiver** ou
     rx->max_au = cfg->max_au != 0 ? cfg->max_au : LUME_AU_DEFAULT_MAX_AU;
     rx->fd = rx->conn = rx->wake[0] = rx->wake[1] = -1;
     atomic_init(&rx->quit, false);
-    pthread_mutex_init(&rx->mu, NULL);
+    atomic_init(&rx->visibility, LUME_TILE_FOCUS);
+    atomic_init(&rx->hide_gen, 0u);
+    int err = pthread_mutex_init(&rx->mu, NULL);
+    if (err != 0) {
+        free(rx);
+        return -err;
+    }
 
     int rc = -ENOMEM;
     bool udp = cfg->transport == LUME_AU_TRANSPORT_UDP;
@@ -778,13 +754,41 @@ void lume_au_receiver_request_idr(void* p, uint32_t tile_id, uint32_t reason, ui
         return;
     }
     pthread_mutex_lock(&rx->mu);
+    if (atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
+        pthread_mutex_unlock(&rx->mu);
+        return;
+    }
     rx->req_pending = true;
     rx->req_reason = reason;
     rx->req_attempt = attempt;
-    rx->req_gen++;
     rx->st.key_requests++;
     pthread_mutex_unlock(&rx->mu);
     wake(rx);
+}
+
+void lume_au_receiver_set_visibility(void* ctx, LumeTileVisibility v) {
+    LumeAuReceiver* rx = ctx;
+    if (rx == NULL || (v != LUME_TILE_HIDDEN && v != LUME_TILE_PERIPHERAL && v != LUME_TILE_FOCUS)) {
+        return;
+    }
+    pthread_mutex_lock(&rx->mu);
+    atomic_store(&rx->visibility, (int)v);
+    if (v == LUME_TILE_HIDDEN) {
+        rx->req_pending = false;
+        /* After the store above: whoever sees the new generation sees HIDDEN
+         * (or a later wake). */
+        atomic_fetch_add(&rx->hide_gen, 1u);
+    }
+    pthread_mutex_unlock(&rx->mu);
+    wake(rx);
+}
+
+void lume_au_receiver_get_pacing_stats(LumeAuReceiver* rx, LumeAuPacingStats* out) {
+    if (rx != NULL && out != NULL) {
+        pthread_mutex_lock(&rx->mu);
+        *out = rx->pacing;
+        pthread_mutex_unlock(&rx->mu);
+    }
 }
 
 void lume_au_receiver_get_stats(LumeAuReceiver* rx, LumeAuReceiverStats* out) {

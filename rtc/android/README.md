@@ -1,9 +1,9 @@
 # `rtc/android/`: `liblume_rtc.so` for the Android box
 
-`liblume_rtc.so` is what an Android app loads to decode a tile in hardware (ADR-001 revision 5). One `LumeRtcTile` combines three things:
+`liblume_rtc.so` decodes a tile in hardware (ADR-001 revision 6). One `LumeRtcTile` combines three things:
 - a Contract 1 frame pool (≤3 frames);
 - the AMediaCodec → AHardwareBuffer decode ingress;
-- optionally, the LAU1 network AU receiver.
+- optionally, a video transport such as the LAU1 network receiver.
 
 There are two ways in:
 
@@ -12,7 +12,15 @@ There are two ways in:
 | Box renderer (native, same process) | C ABI: [`include/lume_rtc_android.h`](../include/lume_rtc_android.h), `lume_rtc_tile_*` |
 | Java/Kotlin app shell | JNI: [`java/org/lumeworkspace/rtc/LumeRtc.java`](java/org/lumeworkspace/rtc/LumeRtc.java). Copy it into the app; the native side is [`src/lume_rtc_jni.c`](../src/lume_rtc_jni.c) |
 
-The library uses public NDK APIs only. It exports just `lume_rtc_tile_*` and the 9 `Java_org_lumeworkspace_rtc_LumeRtc_*` entry points (see [`liblume_rtc.map`](liblume_rtc.map)). It links only Android system libraries (`libmediandk`, `libnativewindow`, `libm`, `libdl`, `libc`).
+The library uses public NDK APIs only. It exports the tile and scheduler C functions and 9 JNI entry points. Its system dependencies are `libmediandk`, `libnativewindow`, `libm`, `libdl` and `libc`. [Symbol map](liblume_rtc.map)
+
+## Native multi-tile use
+
+Create an optional scheduler and attach tiles before starting them. Use `lume_tile_scheduler_set_visibility` for checked tier changes. It returns `-ENOSPC` when the desired tier is full. Stop releases admission. Destroy the tiles before destroying the scheduler. [Scheduler API](../include/lume_tile_scheduler.h)
+
+To supply a transport, call `lume_rtc_tile_create_with_transport` with `rx_transport` set to `LUME_AU_TRANSPORT_NONE`. The tile copies the callbacks and borrows their context until destroy. Pause delivery and upstream media when the visibility callback signals hidden. Keep the session available to send a fresh key frame on wake. [Transport API](../include/lume_video_transport.h)
+
+Hidden tiles release their codec and park output. The renderer can release older frames through their original tokens. A visible tile asks for an IRAP after recoverable decoder errors. If recovery is exhausted, AU input returns `-EIO` until the tile is hidden and woken or recreated.
 
 ## Build (NDK r26 or newer, `arm64-v8a`, API 28)
 
@@ -79,4 +87,4 @@ build/lume-au-send --file streams/focus_1080p60.h264 --port 5004 --tcp
 Notes:
 - **UDP:** `adb forward` only carries TCP. For UDP, create the tile with `TRANSPORT_UDP` and bind address `"0.0.0.0"`, then run `lume-au-send --host <box-ip> --port 5004`.
 - **Key frames:** the sender jumps to the next IRAP in the file whenever the box asks for a key frame. That happens at start, after a loss, and on hidden → visible.
-- **Watching it:** read the stats with `nativeGetStats`. `STAT_READY_P99_US` is decode + handoff on the box.
+- **Watching it.** Read the stats with `nativeGetStats`. For UDP, `STAT_READY_P99_US` includes any reorder wait as well as decode and handoff. Native callers can also read `lume_rtc_tile_get_pacing_stats`.

@@ -19,8 +19,16 @@ typedef enum FakeNdkFault {
     FAKE_FAULT_QUEUE_INPUT = 0,    /* AMediaCodec_queueInputBuffer fails */
     FAKE_FAULT_DEQUEUE_OUTPUT = 1, /* AMediaCodec_dequeueOutputBuffer returns an error */
     FAKE_FAULT_GET_HWBUF = 2,      /* AImage_getHardwareBuffer fails */
-    FAKE_FAULT_COUNT = 3
+    FAKE_FAULT_FLUSH,
+    FAKE_FAULT_CONFIGURE,
+    FAKE_FAULT_COUNT
 } FakeNdkFault;
+
+typedef enum FakeNdkCall {
+    FAKE_CALL_RELEASE,
+    FAKE_CALL_QUEUE,
+    FAKE_CALL_COUNT
+} FakeNdkCall;
 
 typedef struct FakeNdkStats {
     int64_t ahb_live;    /* buffers that still have references */
@@ -35,6 +43,9 @@ typedef struct FakeNdkStats {
     uint64_t frames_rendered;
     uint64_t corrupt_rendered;     /* decoded without a valid reference */
     uint64_t dequeue_output_calls; /* AMediaCodec_dequeueOutputBuffer */
+    uint64_t dequeue_input_calls;
+    uint64_t codec_creates;
+    uint64_t codec_flushes;
     uint64_t codec_errors;         /* codec entered its error state (e.g. size beyond max-width/height) */
 } FakeNdkStats;
 
@@ -50,16 +61,13 @@ void fake_ndk_set_codec_name(const char* name);
 void fake_ndk_set_decode_us(uint32_t us);
 void fake_ndk_inject(FakeNdkFault f, int count);
 void fake_ndk_clear_faults(void);
-/* AHardwareBuffer_release sleeps this long before dropping the reference, to
- * widen races between a release in progress and teardown. */
-void fake_ndk_set_release_delay_us(uint32_t us);
+/* Hold calls at the point where teardown must see them in flight. */
+void fake_ndk_hold(FakeNdkCall call, bool hold);
+bool fake_ndk_held(FakeNdkCall call);
 /* AImage_delete returns the image to its reader at once, then sleeps this long
  * before returning: widens the window between "the reader can hand out another
  * image" and whatever the caller does after the delete. */
 void fake_ndk_set_image_delete_delay_us(uint32_t us);
-/* AMediaCodec_queueInputBuffer sleeps this long before touching the codec:
- * keeps a push_au call in flight. */
-void fake_ndk_set_queue_delay_us(uint32_t us);
 /* AHardwareBuffer_describe reports stride 0, like opaque (AFBC) gralloc buffers. */
 void fake_ndk_set_stride_zero(bool on);
 /* Picture size of frames decoded from now on (an in-band resolution change).

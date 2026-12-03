@@ -7,9 +7,16 @@
 static const LumeQosActions k_none = {0, 0, false, false};
 
 static void request_idr(LumeTileQos* q, uint64_t now_us, LumeQosActions* act) {
-    q->idr_attempt++;
-    uint32_t wait_ms = q->idr_attempt < LUME_QOS_IDR_FAST_ATTEMPTS ? LUME_QOS_IDR_RETRY_MS : LUME_QOS_IDR_SLOW_RETRY_MS;
+    if (q->idr_attempt != UINT32_MAX) {
+        q->idr_attempt++;
+    }
+    uint32_t fast_ms = q->idr_min_interval_us != 0 ? LUME_QOS_IDR_PACED_RETRY_MS : LUME_QOS_IDR_RETRY_MS;
+    uint32_t wait_ms = q->idr_attempt < LUME_QOS_IDR_FAST_ATTEMPTS ? fast_ms : LUME_QOS_IDR_SLOW_RETRY_MS;
     q->idr_deadline_us = now_us + (uint64_t)wait_ms * 1000u;
+    q->idr_earliest_us = now_us + q->idr_min_interval_us;
+    if (q->idr_deadline_us < q->idr_earliest_us) {
+        q->idr_deadline_us = q->idr_earliest_us;
+    }
     q->st.idr_requests++;
     act->idr_reason = q->idr_reason;
     act->idr_attempt = q->idr_attempt;
@@ -22,9 +29,12 @@ static void close_gate(LumeTileQos* q, uint32_t reason, uint64_t now_us, LumeQos
         return;
     }
     q->gate = true;
-    if (q->idr_attempt == 0) {
+    if (q->idr_reason == 0) {
         q->idr_reason = reason;
-        request_idr(q, now_us, act);
+        q->idr_deadline_us = now_us > q->idr_earliest_us ? now_us : q->idr_earliest_us;
+        if (q->idr_min_interval_us == 0) {
+            request_idr(q, now_us, act);
+        }
     }
 }
 
@@ -35,16 +45,19 @@ static void enter_hidden(LumeTileQos* q, LumeQosActions* act) {
     }
     q->vis = LUME_TILE_HIDDEN;
     q->gate = true;
+    q->idr_reason = 0;
     q->idr_attempt = 0;
     q->min_out_seq = UINT64_MAX; /* nothing decoded before the pause may surface later */
     act->pause_pool = true;
 }
 
-LumeQosActions lume_tile_qos_init(LumeTileQos* q, LumeTileVisibility initial, uint64_t now_us) {
+LumeQosActions lume_tile_qos_init_paced(LumeTileQos* q, LumeTileVisibility initial, uint64_t now_us,
+                                       uint32_t min_interval_us) {
     LumeQosActions act = k_none;
     memset(q, 0, sizeof *q);
     q->vis = LUME_TILE_PERIPHERAL;
     q->gate = true;
+    q->idr_min_interval_us = min_interval_us;
     q->min_out_seq = UINT64_MAX;
     if (initial == LUME_TILE_HIDDEN) {
         enter_hidden(q, &act);
@@ -53,6 +66,10 @@ LumeQosActions lume_tile_qos_init(LumeTileQos* q, LumeTileVisibility initial, ui
         close_gate(q, LUME_QOS_IDR_START, now_us, &act); /* a fresh decoder needs an IDR */
     }
     return act;
+}
+
+LumeQosActions lume_tile_qos_init(LumeTileQos* q, LumeTileVisibility initial, uint64_t now_us) {
+    return lume_tile_qos_init_paced(q, initial, now_us, 0);
 }
 
 LumeQosActions lume_tile_qos_set_visibility(LumeTileQos* q, LumeTileVisibility v, uint64_t now_us) {
@@ -104,6 +121,7 @@ LumeQosAuVerdict lume_tile_qos_on_au(LumeTileQos* q, uint64_t seq, bool is_irap,
             return LUME_QOS_AU_GATED;
         }
         q->gate = false;
+        q->idr_reason = 0;
         q->idr_attempt = 0;
         q->min_out_seq = seq;
     }
@@ -148,12 +166,12 @@ void lume_tile_qos_frame_done(LumeTileQos* q, bool shown, uint64_t now_us) {
 }
 
 uint64_t lume_tile_qos_deadline_us(const LumeTileQos* q) {
-    return (q->gate && q->vis != LUME_TILE_HIDDEN && q->idr_attempt > 0) ? q->idr_deadline_us : UINT64_MAX;
+    return q->idr_reason != 0 ? q->idr_deadline_us : UINT64_MAX;
 }
 
 LumeQosActions lume_tile_qos_poll(LumeTileQos* q, uint64_t now_us) {
     LumeQosActions act = k_none;
-    if (now_us >= lume_tile_qos_deadline_us(q)) {
+    if (q->idr_reason != 0 && now_us >= q->idr_deadline_us) {
         request_idr(q, now_us, &act);
     }
     return act;

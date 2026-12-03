@@ -3,6 +3,10 @@
 {
   global:
     lume_rtc_tile_*;
+    lume_tile_scheduler_create;
+    lume_tile_scheduler_attach;
+    lume_tile_scheduler_set_visibility;
+    lume_tile_scheduler_destroy;
     Java_org_lumeworkspace_rtc_LumeRtc_*;
   local:
     *;

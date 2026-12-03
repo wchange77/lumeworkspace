@@ -76,7 +76,7 @@ typedef struct LumeDecodeIngressStats {
     uint64_t ready_max_us;
 } LumeDecodeIngressStats;
 
-/* Opens the decoder and starts the output thread. pool must outlive the
+/* Opens the decoder if visible and starts the output thread. pool must outlive the
  * ingress. Returns 0, -EINVAL, -ENOTSUP (backend not built in), -ENODEV (no
  * hardware decoder: there is no software fallback) or another -errno. */
 int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool* pool, LumeDecodeIngress** out);
@@ -89,7 +89,8 @@ int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool
  * at most LUME_DECODE_INGRESS_MAX_SEQ; capture_ts_us uses CLOCK_MONOTONIC.
  * Returns 0 when decoded, a positive LumeQosAuVerdict when refused by policy
  * (hidden, gated, stale), -EINVAL / -ERANGE for bad arguments, or -errno when
- * the decoder rejected it (the tile then gates to the next IDR). */
+ * the decoder rejected it (the tile then gates to the next IDR). -EAGAIN
+ * includes recovery in progress, and -EIO means recovery was exhausted. */
 int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au,
                                 size_t len);
 
@@ -98,10 +99,10 @@ void lume_decode_ingress_set_visibility(LumeDecodeIngress* in, LumeTileVisibilit
 
 void lume_decode_ingress_get_stats(LumeDecodeIngress* in, LumeDecodeIngressStats* out);
 
-/* Stops the output thread (idempotent): no frame is submitted after this. */
+/* Stops output and releases the codec (idempotent). Renderer leases stay valid. */
 void lume_decode_ingress_stop(LumeDecodeIngress* in);
 
-/* Stops, closes the decoder and frees. Returns -EBUSY (and frees nothing)
+/* Stops and frees the ingress. Returns -EBUSY with the ingress and reader intact
  * while frames are still in the pool: destroy or drain the pool first. */
 int lume_decode_ingress_destroy(LumeDecodeIngress* in);
 

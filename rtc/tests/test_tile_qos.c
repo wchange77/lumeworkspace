@@ -189,6 +189,27 @@ static void test_start_hidden_and_parse(void) {
     CHECK(!lume_tile_visibility_parse(NULL, &v));
 }
 
+static void test_paced_feedback(void) {
+    LumeTileQos q;
+    LumeQosActions a = lume_tile_qos_init_paced(&q, LUME_TILE_FOCUS, 0, 40 * MS);
+    CHECK(a.idr_reason == 0);
+    a = lume_tile_qos_poll(&q, 0);
+    CHECK(a.idr_reason == LUME_QOS_IDR_START && a.idr_attempt == 1);
+    CHECK(lume_tile_qos_poll(&q, 44 * MS).idr_reason == 0);
+    CHECK(lume_tile_qos_poll(&q, 45 * MS).idr_attempt == 2);
+    CHECK(au(&q, 1, 1, 46 * MS, &a) == LUME_QOS_AU_DECODE);
+    CHECK(au(&q, 3, 0, 47 * MS, &a) == LUME_QOS_AU_GATED && a.idr_reason == 0);
+    CHECK(lume_tile_qos_poll(&q, 84 * MS).idr_reason == 0);
+    a = lume_tile_qos_poll(&q, 85 * MS);
+    CHECK(a.idr_reason == LUME_QOS_IDR_GAP && a.idr_attempt == 1);
+    lume_tile_qos_set_visibility(&q, LUME_TILE_HIDDEN, 86 * MS);
+    CHECK(lume_tile_qos_poll(&q, 150 * MS).idr_reason == 0);
+    a = lume_tile_qos_set_visibility(&q, LUME_TILE_PERIPHERAL, 151 * MS);
+    CHECK(a.resume_pool && a.idr_reason == 0);
+    CHECK(au(&q, 4, 1, 152 * MS, &a) == LUME_QOS_AU_DECODE);
+    CHECK(lume_tile_qos_poll(&q, 153 * MS).idr_reason == 0); /* IRAP cancels unsent feedback */
+}
+
 int main(void) {
     test_start_gate_and_retries();
     test_gap_and_stale();
@@ -197,6 +218,7 @@ int main(void) {
     test_gap_on_irap();
     test_resume_counts_only_shown();
     test_start_hidden_and_parse();
+    test_paced_feedback();
     if (g_failures != 0) {
         fprintf(stderr, "test_tile_qos: %d check(s) failed\n", g_failures);
         return 1;

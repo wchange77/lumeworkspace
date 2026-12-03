@@ -28,6 +28,7 @@
 #include "lume_au_receiver.h"
 #include "lume_rtc_android.h"
 #include "lume_rtc_wire.h"
+#include "wait_for.h"
 
 static int g_failures;
 
@@ -37,15 +38,6 @@ static int g_failures;
             fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr); \
             g_failures++;                                                          \
         }                                                                          \
-    } while (0)
-
-#define WAIT_US 2000000u
-#define WAIT_FOR(cond)                                  \
-    do {                                                \
-        uint64_t end_ = now_us() + WAIT_US;             \
-        while (!(cond) && now_us() < end_) {            \
-            sleep_us(1000);                             \
-        }                                               \
     } while (0)
 
 #define TILE 7u
@@ -514,6 +506,11 @@ static void test_udp_seq_and_streams(void) {
 
     /* The sender restarts (new stream_id) once the old stream has gone quiet. */
     sleep_us(600000);
+    send_frag(live, 2, 4, 3000, 1200, 0);
+    WAIT_FOR(rx_stats(rx).streams == 2);
+    lume_au_receiver_request_idr(rx, TILE, LUME_QOS_IDR_GAP, 1);
+    CHECK(recv_key_request(live, false, LUME_QOS_IDR_GAP, &kr));
+    CHECK(kr.stream_id == 2 && kr.last_seq == 0); /* no complete AU from this stream yet */
     CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 2, 5, 600, true) == 0);
     CHECK(send_au(live, LUME_AU_TRANSPORT_UDP, 2, 6, 600, false) == 0);
     WAIT_FOR(rec_count(&rec) == 10);
@@ -550,7 +547,7 @@ static void test_tcp(void) {
     CHECK(fd >= 0);
     LumeAuKeyRequest kr;
     CHECK(recv_key_request(fd, true, LUME_QOS_IDR_START, &kr)); /* sent on connect */
-    CHECK(kr.tile_id == TILE && kr.attempt == 1);
+    CHECK(kr.tile_id == TILE && kr.attempt == 1 && kr.stream_id == 0 && kr.last_seq == 0);
     for (uint64_t s = 1; s <= 5; ++s) {
         CHECK(send_au(fd, LUME_AU_TRANSPORT_TCP, 10, s, s == 1 ? 3000 : 700, s == 1) == 0);
     }
@@ -670,6 +667,12 @@ static LumeRtcTileStats tile_stats(LumeRtcTile* t) {
     return s;
 }
 
+static LumeAuPacingStats tile_pacing(LumeRtcTile* t) {
+    LumeAuPacingStats s;
+    lume_rtc_tile_get_pacing_stats(t, &s);
+    return s;
+}
+
 static void test_udp_into_tile(void) {
     fake_ndk_reset();
     Observer obs;
@@ -705,6 +708,7 @@ static void test_udp_into_tile(void) {
 
     /* The decoder asked for an IDR at start; it reaches the sender with its first packet. */
     uint32_t stream = 0xC0FFEEu;
+    WAIT_FOR(tile_stats(t).rx.key_requests == 1);
     CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, stream, 1, 5000, true) == 0);
     CHECK(recv_key_request(fd, false, LUME_QOS_IDR_START, &kr));
     CHECK(kr.tile_id == TILE);
@@ -721,21 +725,20 @@ static void test_udp_into_tile(void) {
     CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, stream, 13, 5000, true) == 0);
     CHECK(show_until(t, 13, &sh, NULL));
 
-    /* Hidden: AUs keep arriving but are not decoded. */
+    /* Hidden: unsolicited media is discarded before reassembly. */
     lume_rtc_tile_set_visibility(t, LUME_TILE_HIDDEN);
     FakeNdkStats f0, f1;
     fake_ndk_get_stats(&f0);
     st = tile_stats(t);
-    uint64_t delivered = st.rx.aus_delivered, refused = st.rx.aus_sink_refused;
+    uint64_t delivered = st.rx.aus_delivered;
     for (uint64_t s = 14; s <= 20; ++s) {
         CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, stream, s, 1500, false) == 0);
     }
-    WAIT_FOR(tile_stats(t).rx.aus_delivered == delivered + 7);
+    WAIT_FOR(tile_pacing(t).packets_hidden == 14);
     fake_ndk_get_stats(&f1);
     st = tile_stats(t);
-    CHECK(st.rx.aus_delivered == delivered + 7);
+    CHECK(st.rx.aus_delivered == delivered);
     CHECK(f1.inputs_decoded == f0.inputs_decoded); /* 0 decode work while hidden */
-    CHECK(st.ingress.qos.aus_hidden == 7 && st.rx.aus_sink_refused == refused + 7);
     LumeFrameDescriptor d;
     LumeFrameToken tok;
     CHECK(lume_rtc_tile_consume_latest_ahb(t, &d, &tok) == 0); /* paused pool: nothing */
@@ -745,7 +748,7 @@ static void test_udp_into_tile(void) {
     CHECK(recv_key_request(fd, false, LUME_QOS_IDR_RESUME, &kr));
     CHECK(send_au(fd, LUME_AU_TRANSPORT_UDP, stream, 21, 5000, true) == 0);
     LumeFrameToken held = LUME_FRAME_TOKEN_INVALID;
-    CHECK(show_until(t, 21, &sh, &held));
+    CHECK(show_until(t, 15, &sh, &held)); /* the receiver represents the hidden interval by one gap */
     CHECK(sh.bad == 0 && sh.frames >= 3);
 
     st = tile_stats(t);
@@ -815,20 +818,19 @@ static void test_tile_destroy_waits_for_release(void) {
     lume_rtc_tile_stop(t);
     CHECK(lume_rtc_tile_start(t) == -EINVAL); /* no restart after stop */
 
-    fake_ndk_set_release_delay_us(150000); /* the renderer's release is slow */
+    fake_ndk_hold(FAKE_CALL_RELEASE, true);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, tile_releaser, &x) == 0);
-    sleep_us(30000);
+    WAIT_FOR(fake_ndk_held(FAKE_CALL_RELEASE));
     CHECK(tile_stats(t).pool.consumed == 0); /* the pool already let go of it ... */
-    int busy = 0, rc;
-    uint64_t end = now_us() + WAIT_US;
-    while ((rc = lume_rtc_tile_destroy(t)) == -EBUSY && now_us() < end) {
-        busy++; /* ... but the release is still inside the backend */
-        sleep_us(5000);
-    }
+    int rc = lume_rtc_tile_destroy(t);
+    CHECK(rc == -EBUSY); /* ... but the release is still inside the backend */
+    fake_ndk_hold(FAKE_CALL_RELEASE, false);
     pthread_join(th, NULL);
-    fake_ndk_set_release_delay_us(0);
-    CHECK(rc == 0 && busy >= 1 && x.rc == 0);
+    CHECK(x.rc == 0);
+    if (rc == -EBUSY) {
+        CHECK(lume_rtc_tile_destroy(t) == 0);
+    }
     FakeNdkStats f;
     fake_ndk_get_stats(&f);
     CHECK(f.images_live == 0 && f.ahb_live == 0);

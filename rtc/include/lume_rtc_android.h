@@ -4,8 +4,7 @@
  *
  * One LumeRtcTile = a Contract 1 frame pool (<= 3 frames) + the hardware
  * decode ingress (AMediaCodec -> AHardwareBuffer, lume_decode_ingress.h)
- * + optionally a network AU receiver (lume_au_receiver.h) that feeds it and
- * sends key-frame requests back to the sender.
+ * + optionally a video transport that feeds it and sends key-frame requests.
  *
  * Two callers:
  * - the box renderer, in-process, through this C ABI;
@@ -33,7 +32,9 @@
 #include "lume_au_receiver.h"
 #include "lume_decode_ingress.h"
 #include "lume_frame_ingress.h"
+#include "lume_rtc_wire.h" /* LUME_CODEC_H264 / LUME_CODEC_H265 for cfg.codec */
 #include "lume_tile_qos.h"
+#include "lume_video_transport.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -77,14 +78,19 @@ typedef struct LumeRtcTileStats {
  * Returns 0, -EINVAL, -EADDRINUSE or another -errno. */
 LUME_RTC_EXPORT int lume_rtc_tile_create(const LumeRtcTileConfig* cfg, LumeRtcTile** out);
 
-/* Opens the hardware decoder, then starts the receiver; other threads see
- * the decoder only once both run. Returns 0, -EALREADY, -EINVAL (after stop),
+/* Attach a transport adapter to the same ingress used by the built-in
+ * receiver. cfg.rx_transport must be LUME_AU_TRANSPORT_NONE. */
+LUME_RTC_EXPORT int lume_rtc_tile_create_with_transport(const LumeRtcTileConfig* cfg,
+                                                       const LumeVideoTransport* transport, LumeRtcTile** out);
+
+/* Opens the hardware decoder if visible, then starts the transport. Returns
+ * 0, -EALREADY, -EINVAL (after stop),
  * -ENODEV (no hardware decoder; there is no software fallback) or -errno.
  * A tile is started at most once. */
 LUME_RTC_EXPORT int lume_rtc_tile_start(LumeRtcTile* t);
 
 /* One Annex-B AU (lume_decode_ingress_push_au). -EINVAL before start or after
- * stop; -EBUSY when a receiver feeds the tile. */
+ * stop; -EBUSY when a transport feeds the tile. */
 LUME_RTC_EXPORT int lume_rtc_tile_push_au(LumeRtcTile* t, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au, size_t len);
 
 /* Contract 3 tile.qos visibility; before start it sets the initial one. */
@@ -101,12 +107,15 @@ LUME_RTC_EXPORT int lume_rtc_tile_release_frame(LumeRtcTile* t, LumeFrameToken t
 
 LUME_RTC_EXPORT void lume_rtc_tile_get_stats(LumeRtcTile* t, LumeRtcTileStats* out);
 
-/* Stops the receiver and the decoder's output thread (idempotent). */
+/* Built-in receiver pacing metrics. Zero for a tile using another AU source. */
+LUME_RTC_EXPORT void lume_rtc_tile_get_pacing_stats(LumeRtcTile* t, LumeAuPacingStats* out);
+
+/* Stops the transport and decoder (idempotent). Existing frames remain valid. */
 LUME_RTC_EXPORT void lume_rtc_tile_stop(LumeRtcTile* t);
 
-/* Stops and frees everything. -EBUSY (nothing freed) while the renderer still
- * holds a frame or is still inside lume_rtc_tile_release_frame: let it finish,
- * then call again. NULL is a no-op. */
+/* Stops and frees the tile. While a frame or its release callback is in flight,
+ * -EBUSY leaves the tile and its reader valid for release and retry.
+ * NULL is a no-op. */
 LUME_RTC_EXPORT int lume_rtc_tile_destroy(LumeRtcTile* t);
 
 #ifdef __cplusplus

@@ -2,6 +2,7 @@
 
 #include "lume_annexb.h"
 
+#include <limits.h>
 #include <stdlib.h>
 
 typedef struct NalInfo {
@@ -15,7 +16,7 @@ typedef struct NalInfo {
  * i and sets *sc to the start code's first byte (a leading zero of a 4-byte
  * code included); returns len and sets *sc = len when there is none. */
 static size_t next_nal(const uint8_t* b, size_t len, size_t i, size_t* sc) {
-    while (i + 3 <= len) {
+    while (len - i >= 3) {
         if (b[i + 2] > 1) { /* no start code can begin at i, i+1 or i+2 */
             i += 3;
             continue;
@@ -38,7 +39,7 @@ static NalInfo classify(const uint8_t* p, size_t n, uint32_t codec) {
         }
         int t = (p[0] >> 1) & 0x3f;
         r.vcl = t < 32;
-        r.irap = t >= 16 && t <= 23;
+        r.irap = t >= 16 && t <= 21 && (p[0] & 0x80) == 0 && (p[1] & 7) != 0;
         r.first_slice = r.vcl && (p[2] & 0x80) != 0; /* first_slice_segment_in_pic_flag */
         r.au_prefix = (t >= 32 && t <= 35) || t == 39 || (t >= 41 && t <= 44) ||
                       (t >= 48 && t <= 55);
@@ -48,7 +49,7 @@ static NalInfo classify(const uint8_t* p, size_t n, uint32_t codec) {
         }
         int t = p[0] & 0x1f;
         r.vcl = t >= 1 && t <= 5;
-        r.irap = t == 5;
+        r.irap = t == 5 && (p[0] & 0x80) == 0 && (p[0] & 0x60) != 0;
         r.first_slice = r.vcl && (p[1] & 0x80) != 0; /* first_mb_in_slice == 0 */
         r.au_prefix = (t >= 6 && t <= 9) || (t >= 14 && t <= 18);
     }
@@ -56,8 +57,14 @@ static NalInfo classify(const uint8_t* p, size_t n, uint32_t codec) {
 }
 
 static bool push(LumeAu** v, size_t* cap, long* n, LumeAu au) {
+    if (*n == LONG_MAX) {
+        return false;
+    }
     if ((size_t)*n == *cap) {
         size_t nc = *cap ? *cap * 2 : 256;
+        if (nc <= *cap || nc > SIZE_MAX / sizeof **v) {
+            return false;
+        }
         LumeAu* nv = realloc(*v, nc * sizeof **v);
         if (nv == NULL) {
             return false;

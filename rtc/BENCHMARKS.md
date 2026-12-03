@@ -1,10 +1,61 @@
 # `rtc/` Benchmarks & Acceptance
 
-The status of each acceptance gate from the `rtc/` assignment, with what has been measured so far. Host numbers measure the overhead the architecture adds, not RK3566 decode time. They come from two harnesses:
-- **Linux worker path:** `lume-rtc-selftest` with the **null** backend (real worker processes, real IPC, real pools, no hardware decoder).
-- **Android path:** `test_mediacodec_ingress` (the real ingress and MediaCodec backend on a fake NDK with simulated decode time).
+Host runs measure transport, decode orchestration and frame handoff. The Linux harness uses real worker processes and IPC with a null decoder. The Android tests drive the real ingress and MediaCodec backend against a fake NDK.
 
-RK3566 numbers are pending until they have been measured on the box, which runs Android.
+## v0.2 transport and scheduler
+
+Measured on x86-64 Linux 6.8 with GCC 13.3. The loopback transport lab used a Debug build. The scheduler soak used RelWithDebInfo with ASan, UBSan and leak detection.
+
+### UDP impairment lab
+
+`test_network_lab` sends seeded packet drops at 0%, 5% and 10% configured rates over real UDP loopback. It sends 2,250-byte AUs in fragments of at most 900 payload bytes, reverses fragment order and injects duplicates. It also sends a complete AU about 2 ms ahead of its predecessor and verifies both appear in order. A missing predecessor expires without further socket traffic.
+
+Each rate runs 8 loss episodes, including two 200 ms media blackouts. Recovery runs from the first missing AU, or the end of the blackout, to a valid decoded frame. The sender responds to feedback with a modeled 2 ms key-frame turnaround. The 0% profile drops its first repair AU to exercise the retry. Values are nearest-rank percentiles. With 8 samples, p95 and p99 both select the largest sample.
+
+| Configured packet loss | Sampled random drops | Recovery p50 / p95 / p99 | Worst blackout recovery |
+| :--- | :---: | :---: | :---: |
+| 0% | 0 / 58 | 28.72 / 60.75 / 60.75 ms | 60.75 ms |
+| 5% | 5 / 67 | 28.77 / 59.90 / 59.90 ms | 59.90 ms |
+| 10% | 6 / 101 | 28.96 / 126.56 / 126.56 ms | 60.62 ms |
+
+All 24 episodes recovered inside 150 ms with zero corrupt frames. These are fixed-seed transport and decoder simulations. The recovery bound depends on delivery of a repair key frame within the retry budget.
+
+### Six-tile soak
+
+`test_tile_scheduler 180` drove one 1080p focus source at 60 fps and five 720p peripheral sources at 15 fps through the native transport adapter. Four sources lost an AU together, then four peripheral tiles hid and woke together, once per second. Fake decode took 2 ms and feedback to the next key frame took 10 ms of modeled sender/network time. The host sampled the frame pool every 0.5 ms.
+
+| Measurement | Samples | p50 / p95 / p99 | Max |
+| :--- | ---: | :---: | ---: |
+| Focus AU to consume, first steady second | 58 | 2.30 / 2.40 / 2.44 ms | 2.49 ms |
+| Focus AU to consume, with storms | 10,325 | 2.28 / 2.38 / 2.63 ms | 21.25 ms |
+| Gap or wake to first valid decoded frame | 1,432 | 23.23 / 38.64 / 39.47 ms | 40.40 ms |
+
+The run showed 22,437 frames. The closest pair of 1,438 feedback callbacks was 6.006 ms apart. Hidden tiles made zero codec input or output calls during the dormant checks. Teardown saw zero corrupt frames, zero live codecs, readers, images or hardware buffers, and matched hardware-buffer acquire/release counts. ASan, LeakSanitizer and UBSan reported zero errors. Two earlier 180-second runs during tuning had focus storm p99 of 2.63–2.69 ms and maximum recovery of 40.80–41.31 ms.
+
+### Reproduce
+
+From the repository root, with a C compiler, a C++17 compiler and JDK headers available:
+
+```sh
+cmake -S rtc -B build/rtc-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DLUME_RTC_WITH_RKMPP=OFF -DLUME_RTC_ENABLE_SANITIZERS=ON
+cmake --build build/rtc-asan
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+  ctest --test-dir build/rtc-asan --output-on-failure
+build/rtc-asan/test_network_lab
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+  build/rtc-asan/test_tile_scheduler 180
+
+cmake -S rtc -B build/rtc-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLUME_RTC_WITH_RKMPP=OFF \
+  -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+cmake --build build/rtc-tsan
+TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/rtc-tsan --output-on-failure
+```
+
+If a Linux sanitizer runtime reports an address-space mapping conflict, retry the affected command with `setarch "$(uname -m)" -R`. All 14 CTest targets passed with ASan/UBSan and with TSan, including the strict C11/C++17 header build. The deterministic corpora exercised 4,000 Annex-B splits, 65,536 header inputs, 2,048 receiver datagrams and 16,384 generated JNI handle values. MediaCodec fault injection covered flush, failed configure, reopen, exhausted recovery and renderer leases held across reset. The public audit passed. An API 28 arm64 build with NDK r26 linked only the five allowed Android system libraries.
+
+Device decode time, thermals and glass-to-glass latency remain pending.
 
 ## Acceptance gates
 
@@ -75,7 +126,7 @@ Focused regression tests in the same binary (PR #8 review):
 - **Teardown race:** `destroy()` returns `-EBUSY` while a slow release is still running, and succeeds after it.
 - **Rapid toggle:** a focus → hidden → focus toggle aimed between the visibility check and the pool submit leaves no pre-hidden frame in the pool.
 - **Resume counting:** a resume whose first frame meets a full pool is not counted until a frame is accepted.
-- **Codec stuck in error:** 32–39 `dequeueOutputBuffer` calls in 200 ms with the back-off (3,735 without it, in an ASan build), and at most 4 IDR requests.
+- **Codec stuck in error.** The current recovery test verifies one flush and two reopen attempts, followed by `-EIO` and a parked output thread. A hide and wake reactivates the tile.
 - **Opaque buffers:** frames that report stride 0 flow with stride = width.
 - **Size change:** 720p → 1080p switches without a codec error.
 - **Saturated release (PR #8 P2):** the renderer holds all 3 frames and releases one on its own thread while the decoder keeps producing. 0 decode errors and 0 IDR requests. With the old release order there is 1 spurious decode error, 1 IDR request and a lost frame.
@@ -90,7 +141,7 @@ Focused regression tests in the same binary (PR #8 review):
 - **Key-frame requests:** each one reaches the sender, including the one made before any sender connected.
 - **Full path:** UDP → `LumeRtcTile` → ingress → fake MediaCodec delivers 20 AUs and 12 frames, with 0 corrupt frames and 0 decode work while hidden. The start, gap and resume key-frame requests all reach the sender.
 - **Sequencing:** sender `seq` jumps to 2^55 and to `UINT64_MAX` are delivered as small, dense numbers, and the wrap to 0 is dropped as late. A stray stream from another socket neither mutes the live one nor receives its key-frame requests. A restarted sender takes over after the old stream goes quiet.
-- **Teardown race (PR #16 P0-1):** while a renderer release is held 150 ms inside the backend, `lume_rtc_tile_destroy` keeps returning `-EBUSY`. It succeeds once the release is done, with no leak.
+- **Teardown race (PR #16 P0-1).** A test latch holds a renderer release inside the backend. `lume_rtc_tile_destroy` returns `-EBUSY` and succeeds after the latch is released.
 
 `test_rtc_jni` uses a fake `JNIEnv` with a JDK's `<jni.h>`. It checks:
 - forged, stale and destroyed handles get `-EINVAL`;

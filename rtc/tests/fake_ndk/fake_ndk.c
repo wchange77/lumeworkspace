@@ -28,7 +28,7 @@ struct AHardwareBuffer {
     uint64_t seq;
     bool corrupt;
     uint32_t width, height, stride;
-    struct AHardwareBuffer* next_all; /* registry: freed only by fake_ndk_reset() */
+    struct AHardwareBuffer* next_all; /* live buffers */
 };
 
 struct ANativeWindow {
@@ -87,9 +87,9 @@ static char g_name[64] = "c2.example.video.decoder";
 static uint32_t g_decode_us;
 static int g_faults[FAKE_FAULT_COUNT];
 static AHardwareBuffer* g_all;
-static uint32_t g_release_delay_us;
+static bool g_hold[FAKE_CALL_COUNT];
+static unsigned g_held[FAKE_CALL_COUNT];
 static uint32_t g_delete_delay_us;
-static uint32_t g_queue_delay_us;
 static bool g_stride_zero;
 static int32_t g_stream_w, g_stream_h; /* 0 = the configured size */
 
@@ -131,7 +131,13 @@ static void ahb_unref_locked(AHardwareBuffer* b) {
         return;
     }
     if (--b->refs == 0) {
+        AHardwareBuffer** link = &g_all;
+        while (*link != b) {
+            link = &(*link)->next_all;
+        }
+        *link = b->next_all;
         g_st.ahb_live--;
+        free(b);
     }
 }
 
@@ -153,9 +159,9 @@ void fake_ndk_reset(void) {
     memset(g_faults, 0, sizeof g_faults);
     strcpy(g_name, "c2.example.video.decoder");
     g_decode_us = 0;
-    g_release_delay_us = 0;
+    memset(g_hold, 0, sizeof g_hold);
+    memset(g_held, 0, sizeof g_held);
     g_delete_delay_us = 0;
-    g_queue_delay_us = 0;
     g_stride_zero = false;
     g_stream_w = g_stream_h = 0;
     pthread_mutex_unlock(&g_mu);
@@ -192,21 +198,32 @@ void fake_ndk_clear_faults(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
-void fake_ndk_set_release_delay_us(uint32_t us) {
+void fake_ndk_hold(FakeNdkCall call, bool hold) {
     pthread_mutex_lock(&g_mu);
-    g_release_delay_us = us;
+    g_hold[call] = hold;
+    pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
+}
+
+bool fake_ndk_held(FakeNdkCall call) {
+    pthread_mutex_lock(&g_mu);
+    bool held = g_held[call] != 0;
+    pthread_mutex_unlock(&g_mu);
+    return held;
+}
+
+/* g_mu held. */
+static void hold_call(FakeNdkCall call) {
+    g_held[call]++;
+    while (g_hold[call]) {
+        pthread_cond_wait(&g_cv, &g_mu);
+    }
+    g_held[call]--;
 }
 
 void fake_ndk_set_image_delete_delay_us(uint32_t us) {
     pthread_mutex_lock(&g_mu);
     g_delete_delay_us = us;
-    pthread_mutex_unlock(&g_mu);
-}
-
-void fake_ndk_set_queue_delay_us(uint32_t us) {
-    pthread_mutex_lock(&g_mu);
-    g_queue_delay_us = us;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -254,13 +271,7 @@ void AHardwareBuffer_acquire(AHardwareBuffer* b) {
 
 void AHardwareBuffer_release(AHardwareBuffer* b) {
     pthread_mutex_lock(&g_mu);
-    uint32_t delay = g_release_delay_us;
-    pthread_mutex_unlock(&g_mu);
-    if (delay != 0) {
-        struct timespec ts = {(time_t)(delay / 1000000u), (long)(delay % 1000000u) * 1000L};
-        nanosleep(&ts, NULL);
-    }
-    pthread_mutex_lock(&g_mu);
+    hold_call(FAKE_CALL_RELEASE);
     g_st.ahb_release_calls++;
     ahb_unref_locked(b);
     pthread_mutex_unlock(&g_mu);
@@ -443,6 +454,7 @@ AMediaCodec* AMediaCodec_createDecoderByType(const char* mime) {
     }
     pthread_mutex_lock(&g_mu);
     g_st.codecs_live++;
+    g_st.codec_creates++;
     pthread_mutex_unlock(&g_mu);
     return c;
 }
@@ -479,6 +491,10 @@ media_status_t AMediaCodec_configure(AMediaCodec* c, const AMediaFormat* f, ANat
         return AMEDIA_ERROR_INVALID_PARAMETER;
     }
     pthread_mutex_lock(&g_mu);
+    if (take_fault(FAKE_FAULT_CONFIGURE)) {
+        pthread_mutex_unlock(&g_mu);
+        return AMEDIA_ERROR_UNKNOWN;
+    }
     c->reader = surface->reader;
     c->width = f->width;
     c->height = f->height;
@@ -516,7 +532,13 @@ media_status_t AMediaCodec_stop(AMediaCodec* c) {
 
 media_status_t AMediaCodec_flush(AMediaCodec* c) {
     pthread_mutex_lock(&g_mu);
+    g_st.codec_flushes++;
+    if (take_fault(FAKE_FAULT_FLUSH)) {
+        pthread_mutex_unlock(&g_mu);
+        return AMEDIA_ERROR_INVALID_OPERATION;
+    }
     clear_buffers_locked(c);
+    c->error = false;
     pthread_mutex_unlock(&g_mu);
     return AMEDIA_OK;
 }
@@ -532,6 +554,7 @@ static int outputs_used(const AMediaCodec* c) {
 ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec* c, int64_t timeout_us) {
     uint64_t deadline = now_us() + (uint64_t)(timeout_us > 0 ? timeout_us : 0);
     pthread_mutex_lock(&g_mu);
+    g_st.dequeue_input_calls++;
     for (;;) {
         if (!c->started) {
             pthread_mutex_unlock(&g_mu);
@@ -566,13 +589,7 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec* c, size_t idx, off_t of
                                             uint32_t flags) {
     (void)flags;
     pthread_mutex_lock(&g_mu);
-    uint32_t delay = g_queue_delay_us;
-    pthread_mutex_unlock(&g_mu);
-    if (delay != 0) {
-        struct timespec ts = {(time_t)(delay / 1000000u), (long)(delay % 1000000u) * 1000L};
-        nanosleep(&ts, NULL);
-    }
-    pthread_mutex_lock(&g_mu);
+    hold_call(FAKE_CALL_QUEUE);
     if (idx >= FAKE_IN_BUFS || !c->in[idx].dequeued || offset < 0 || (size_t)offset + size > FAKE_IN_CAP) {
         g_st.bad_calls++;
         pthread_mutex_unlock(&g_mu);

@@ -43,26 +43,24 @@
  *   attempt (u32); its seq is the sender's seq of the last AU delivered.
  *
  * UDP: one fragment per datagram, at most LUME_AU_MAX_DATAGRAM bytes. Requests
- * go to the source address of the latest packet that was used (not of
- * rejected ones). TCP: one connection at a time (a new one replaces the old);
+ * go to the endpoint of the accepted stream. TCP: one connection at a time;
  * a malformed or oversize header closes the connection, since the stream
  * cannot be resynchronised.
  *
- * Sequencing: AUs are delivered in completion order. Lateness is judged on
- * the sender's seq within the stream: an AU at or below the last delivered
- * one, or below the stream's first, is dropped (late / out of order); an AU
- * overtaken by a newer complete one is abandoned. The sink never sees the
+ * Sequencing: UDP holds a complete future AU briefly to allow a missing
+ * predecessor to arrive. The three-slot window expires at its adaptive
+ * deadline or under pressure. After that, late AUs are refused. The sink uses
  * sender's numbers: delivered seqs are the receiver's own, dense from 1
  * (+1 for the next AU of the stream, +2 after any gap or a new stream, so
  * the ingress gates to the next IRAP). A sender seq that jumps or wraps
  * therefore cannot push the decoder's timestamps out of range.
  *
- * Streams: another stream_id takes over only once the current one has been
+ * Streams: another stream_id or UDP endpoint takes over once the current one has been
  * silent for 500 ms, or at once on a new TCP connection. A stray packet
  * cannot interrupt a live stream; it is counted as rejected_mismatch.
  *
  * Timestamps: the sink gets this device's CLOCK_MONOTONIC time at which the
- * AU completed, so the ingress's "ready" figure is decode + handoff on the box.
+ * AU completed. The ingress's ready figure includes any time held for reordering.
  */
 
 #ifndef LUME_AU_RECEIVER_H
@@ -70,6 +68,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "lume_video_transport.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -145,7 +145,7 @@ typedef struct LumeAuReceiver LumeAuReceiver;
 /* Gets each complete AU; normally lume_decode_ingress_push_au() with ctx = the
  * ingress (lume_rtc_android.h wires it). Returns 0 when decoded, > 0 refused
  * by policy, < 0 decoder error (counted, not acted on: the ingress gates). */
-typedef int (*LumeAuSinkFn)(void* ctx, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au, size_t len);
+typedef LumeVideoAuSinkFn LumeAuSinkFn;
 
 typedef struct LumeAuReceiverConfig {
     LumeAuTransport transport; /* UDP or TCP */
@@ -173,6 +173,16 @@ typedef struct LumeAuReceiverStats {
     uint64_t key_requests_sent;  /* reached the socket (one per request; the latest wins) */
 } LumeAuReceiverStats;
 
+typedef struct LumeAuPacingStats {
+    uint64_t interval_us;       /* EWMA of local AU completion intervals */
+    uint64_t jitter_us;         /* EWMA of absolute variation in transit time */
+    uint64_t target_wait_us;    /* current UDP gap hold budget */
+    uint64_t wait_max_us;       /* longest measured completed AU hold */
+    uint64_t reordered_aus;     /* future AUs released after their predecessor arrived */
+    uint64_t expired_gaps;      /* gap skips after timer or window pressure */
+    uint64_t packets_hidden;    /* unsolicited media discarded while paused */
+} LumeAuPacingStats;
+
 /* Opens and binds the socket (so the port is known before start). Returns 0,
  * -EINVAL, -EADDRINUSE or another -errno. */
 int lume_au_receiver_create(const LumeAuReceiverConfig* cfg, LumeAuReceiver** out);
@@ -192,6 +202,11 @@ int lume_au_receiver_start(LumeAuReceiver* rx, LumeAuSinkFn sink, void* sink_ctx
 void lume_au_receiver_request_idr(void* rx, uint32_t tile_id, uint32_t reason, uint32_t attempt);
 
 void lume_au_receiver_get_stats(LumeAuReceiver* rx, LumeAuReceiverStats* out);
+void lume_au_receiver_get_pacing_stats(LumeAuReceiver* rx, LumeAuPacingStats* out);
+
+/* LumeVideoTransport.set_visibility. Hidden clears reassembly and feedback
+ * and discards unsolicited media while the socket stays available. */
+void lume_au_receiver_set_visibility(void* rx, LumeTileVisibility v);
 
 /* Stops the receive thread (idempotent): the sink is not called after this. */
 void lume_au_receiver_stop(LumeAuReceiver* rx);

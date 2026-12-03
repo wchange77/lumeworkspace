@@ -5,9 +5,9 @@ Tracks upstream [MiniRTC](https://github.com/kunkundi/minirtc) (`LGPL-3.0-only`)
 Android box (primary): in-process decode ingress, hardware codec via the public NDK, packaged as `liblume_rtc.so` ([android/](android/README.md))
 
 ```
-MiniRTC (export shim) ─push_au─▶ lume_decode_ingress ─▶ AMediaCodec ─▶ AImageReader ─▶ AHardwareBuffer
- or LAU1 receiver     ◀─IDR request─   (lume_tile_qos)                                       │
- (bring-up)                                              renderer ◀─ FrameIngress pool (≤3) ◀┘
+Video transport ── Annex-B AU ──▶ LumeRtcTile ──▶ AMediaCodec ──▶ AHardwareBuffer
+                ◀── key request ──    │ scheduler / QoS                   │
+                  renderer ◀───── FrameIngress pool (≤3) ◀───────────────┘
 ```
 
 Linux RK356x boards (optional): isolated RKMPP worker process per tile
@@ -31,6 +31,8 @@ MiniRTC (export shim) ──AU channel──▶ lume-decode-worker (1 per tile, 
 | :--- | :--- |
 | `include/lume_frame_ingress.h`, `src/frame_pool.c` | Contract 1 ABI + bounded per-tile pool (portable) |
 | `include/lume_tile_qos.h`, `src/tile_qos.c` | Per-tile QoS controller: Contract 3 visibility → pool pause/resume, IDR gate and retries, resume latency (portable) |
+| `include/lume_video_transport.h` | Transport adapter for AU delivery, visibility and key-frame feedback |
+| `include/lume_tile_scheduler.h` | Android native admission and shared key-frame pacing for up to six tiles |
 | `include/lume_decode_ingress.h`, `src/decode_ingress.c`, `src/backend_mediacodec.c` | Android: AUs in, `AHARDWAREBUFFER` frames into the pool; AMediaCodec + AImageReader backend (NDK, API 28+) |
 | `include/lume_rtc_android.h`, `src/rtc_android.c`, `src/lume_rtc_jni.c`, `android/` | Android: `liblume_rtc.so`, one tile = pool + ingress + optional receiver; C ABI for the renderer, JNI (`LumeRtc.java`) for the app |
 | `include/lume_au_receiver.h`, `src/au_receiver.c`, `tools/lume_au_send.c` | LAU1 bring-up transport (UDP/TCP): AU reassembly into `push_au`, key-frame requests back to the sender; file sender (portable) |
@@ -50,6 +52,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 On macOS this builds and tests the portable parts (pool, Annex-B, QoS) and the Android path against the fake NDK. On Linux it also builds the worker, the bridge, the IPC unit tests and the self-test. The self-test runs four tiles through real worker processes with the null backend. Its checks are listed in [BENCHMARKS.md](BENCHMARKS.md).
+
+The host Android tests include a seeded UDP impairment lab, parser and JNI corpora, and a six-tile soak. Run `build/test_tile_scheduler 180` for the extended soak. The benchmark report describes the sanitizer builds and gate results. [BENCHMARKS.md](BENCHMARKS.md)
 
 For the Android box, cross-compile with the NDK (API 28+). This builds `liblume_rtc.so`, which links only `libmediandk`, `libnativewindow` and libc; the commands and the Java side are in [android/README.md](android/README.md):
 

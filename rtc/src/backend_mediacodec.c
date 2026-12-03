@@ -61,8 +61,11 @@ typedef struct McImage {
 } McImage;
 
 typedef struct McDec {
+    LumeDecOpts opts;
     AMediaCodec* codec;
+    bool started;
     AImageReader* reader;
+    ANativeWindow* window;
     AImageReader_ImageListener listener; /* must outlive the reader */
     pthread_mutex_t mu;                  /* guards everything below */
     pthread_cond_t cv;                   /* CLOCK_MONOTONIC where supported */
@@ -103,23 +106,30 @@ static void on_image(void* ctx, AImageReader* reader) {
     pthread_mutex_unlock(&d->mu);
 }
 
+/* Only called with both codec input and output quiesced. The image reader
+ * stays alive for AImages that the renderer still owns. */
+void lume_mediacodec_suspend(void* p) {
+    McDec* d = p;
+    if (d->codec != NULL) {
+        if (d->started) {
+            AMediaCodec_stop(d->codec);
+        }
+        AMediaCodec_delete(d->codec);
+        d->codec = NULL;
+        d->started = false;
+    }
+    for (int i = 0; d->reader != NULL && i < MC_MAX_IMAGES; ++i) {
+        AImage* image = NULL;
+        if (AImageReader_acquireNextImage(d->reader, &image) != AMEDIA_OK || image == NULL) {
+            break;
+        }
+        AImage_delete(image);
+    }
+}
+
 static void mc_close(void* p) {
     McDec* d = p;
-    if (d == NULL) {
-        return;
-    }
-    if (d->codec != NULL) {
-        AMediaCodec_stop(d->codec);
-        AMediaCodec_delete(d->codec);
-    }
-    /* The owner releases every frame first; anything left is dropped here so
-     * no AHardwareBuffer reference outlives the backend. */
-    for (int i = 0; i < MC_MAX_IMAGES; ++i) {
-        if (d->images[i].used) {
-            AHardwareBuffer_release(d->images[i].ahb);
-            AImage_delete(d->images[i].img);
-        }
-    }
+    lume_mediacodec_suspend(d);
     if (d->reader != NULL) {
         AImageReader_delete(d->reader);
     }
@@ -128,39 +138,32 @@ static void mc_close(void* p) {
     free(d);
 }
 
-static int mc_open(const LumeDecOpts* o, void** out) {
-    if (o->width == 0 || o->height == 0 || o->width > INT32_MAX || o->height > INT32_MAX ||
-        o->max_width > INT32_MAX || o->max_height > INT32_MAX ||
-        (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265)) {
-        return -EINVAL;
-    }
-    McDec* d = calloc(1, sizeof *d);
-    if (d == NULL) {
-        return -ENOMEM;
-    }
-    pthread_mutex_init(&d->mu, NULL);
-    pthread_condattr_t ca;
-    pthread_condattr_init(&ca);
-#if !defined(__APPLE__) /* macOS (host tests only) has no pthread_condattr_setclock */
-    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); /* immune to wall-clock (NTP) jumps */
-#endif
-    pthread_cond_init(&d->cv, &ca);
-    pthread_condattr_destroy(&ca);
-
-    int rc = -ENODEV;
-    ANativeWindow* window = NULL;
+static int open_reader(McDec* d) {
+    const LumeDecOpts* o = &d->opts;
+    AImageReader* reader = NULL;
     if (AImageReader_newWithUsage((int32_t)o->width, (int32_t)o->height, AIMAGE_FORMAT_PRIVATE,
-                                  AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MC_MAX_IMAGES, &d->reader) != AMEDIA_OK) {
-        d->reader = NULL;
-        goto fail;
+                                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MC_MAX_IMAGES, &reader) != AMEDIA_OK) {
+        return -ENODEV;
     }
-    d->listener.context = d;
-    d->listener.onImageAvailable = on_image;
-    if (AImageReader_setImageListener(d->reader, &d->listener) != AMEDIA_OK ||
-        AImageReader_getWindow(d->reader, &window) != AMEDIA_OK) {
-        goto fail;
+    if (AImageReader_setImageListener(reader, &d->listener) != AMEDIA_OK ||
+        AImageReader_getWindow(reader, &d->window) != AMEDIA_OK) {
+        AImageReader_delete(reader);
+        return -ENODEV;
     }
+    d->reader = reader;
+    return 0;
+}
 
+int lume_mediacodec_activate(void* p) {
+    McDec* d = p;
+    const LumeDecOpts* o = &d->opts;
+    if (d->codec != NULL) {
+        return 0;
+    }
+    if (d->reader == NULL && open_reader(d) != 0) {
+        return -ENODEV;
+    }
+    int rc = -ENODEV;
     const char* mime = o->codec == LUME_CODEC_H265 ? "video/hevc" : "video/avc";
     d->codec = AMediaCodec_createDecoderByType(mime);
     if (d->codec == NULL) {
@@ -195,31 +198,77 @@ static int mc_open(const LumeDecOpts* o, void** out) {
     AMediaFormat_setInt32(fmt, "max-height", (int32_t)(max_h > o->height ? max_h : o->height));
     AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
     AMediaFormat_setInt32(fmt, "priority", 0);    /* realtime */
-    media_status_t st = AMediaCodec_configure(d->codec, fmt, window, NULL, 0);
+    media_status_t st = AMediaCodec_configure(d->codec, fmt, d->window, NULL, 0);
     AMediaFormat_delete(fmt);
     if (st != AMEDIA_OK || AMediaCodec_start(d->codec) != AMEDIA_OK) {
         rc = -EIO;
         goto fail;
     }
-    *out = d;
+    d->started = true;
     return 0;
 
 fail:
-    mc_close(d);
+    lume_mediacodec_suspend(d);
     return rc;
+}
+
+int lume_mediacodec_recover(void* p, bool flush) {
+    McDec* d = p;
+    if (flush && d->codec != NULL) {
+        return AMediaCodec_flush(d->codec) == AMEDIA_OK ? 0 : -EIO;
+    }
+    lume_mediacodec_suspend(d); /* no codec to flush: reopen it */
+    return lume_mediacodec_activate(d);
+}
+
+static int mc_open(const LumeDecOpts* o, void** out) {
+    if (o->width == 0 || o->height == 0 || o->width > INT32_MAX || o->height > INT32_MAX ||
+        o->max_width > INT32_MAX || o->max_height > INT32_MAX ||
+        (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265)) {
+        return -EINVAL;
+    }
+    McDec* d = calloc(1, sizeof *d);
+    if (d == NULL) {
+        return -ENOMEM;
+    }
+    int rc = pthread_mutex_init(&d->mu, NULL);
+    if (rc != 0) {
+        free(d);
+        return -rc;
+    }
+    pthread_condattr_t ca;
+    rc = pthread_condattr_init(&ca);
+    if (rc == 0) {
+#if !defined(__APPLE__) /* macOS host tests have no pthread_condattr_setclock */
+        rc = pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+#endif
+        if (rc == 0) {
+            rc = pthread_cond_init(&d->cv, &ca);
+        }
+        pthread_condattr_destroy(&ca);
+    }
+    if (rc != 0) {
+        pthread_mutex_destroy(&d->mu);
+        free(d);
+        return -rc;
+    }
+    d->opts = *o;
+    d->listener = (AImageReader_ImageListener){d, on_image};
+    *out = d;
+    return 0;
 }
 
 static int mc_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) {
     McDec* d = p;
     ssize_t idx = AMediaCodec_dequeueInputBuffer(d->codec, MC_INPUT_TIMEOUT_US);
     if (idx < 0) {
-        return -EAGAIN; /* decoder behind or in error: the AU is lost, caller gates to an IDR */
+        return idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER ? -EAGAIN : -EIO;
     }
     size_t cap = 0;
     uint8_t* buf = AMediaCodec_getInputBuffer(d->codec, (size_t)idx, &cap);
     if (buf == NULL || len > cap) {
-        AMediaCodec_queueInputBuffer(d->codec, (size_t)idx, 0, 0, seq, 0); /* hand the slot back empty */
-        return -EMSGSIZE;
+        media_status_t st = AMediaCodec_queueInputBuffer(d->codec, (size_t)idx, 0, 0, seq, 0);
+        return st == AMEDIA_OK && buf != NULL ? -EMSGSIZE : -EIO;
     }
     memcpy(buf, au, len);
     /* pts = seq: the surface timestamp (ns) carries it back to the frame. */
@@ -342,7 +391,8 @@ static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
         uint64_t slice = deadline - now < MC_OUTPUT_SLICE_US ? deadline - now : MC_OUTPUT_SLICE_US;
         ssize_t idx = AMediaCodec_dequeueOutputBuffer(d->codec, &info, (int64_t)slice);
         if (idx >= 0) {
-            bool render = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) == 0;
+            bool render = (info.flags & (AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM |
+                                         AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) == 0;
             pthread_mutex_lock(&d->mu);
             d->image_notified = false; /* reset before the render whose image we wait for */
             pthread_mutex_unlock(&d->mu);
@@ -358,9 +408,6 @@ static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
             idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
             continue; /* size changes arrive with the image itself */
         }
-        /* shortcut: no in-place codec reset; a codec stuck in error keeps
-         * reporting here and the owner recreates the ingress. Add
-         * stop/configure/start if field data shows recoverable errors. */
         return -EIO;
     }
 }

@@ -32,6 +32,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import org.lumeworkspace.cast.capture.CastPhase
 import org.lumeworkspace.cast.capture.CastRuntimeStatus
 import org.lumeworkspace.cast.capture.ScreenCastService
@@ -69,6 +70,7 @@ class MainActivity : Activity() {
     private var castPermissionDenied = false
     private var activeDialog: AlertDialog? = null
     private var pendingConfirmLink: String? = null
+    private var pairingInFlight = false
     private var deviceLine: String = ""
 
     private lateinit var root: ScrollView
@@ -119,7 +121,8 @@ class MainActivity : Activity() {
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
         } else {
-            savedInstanceState.getString(STATE_PENDING_LINK)?.let { link ->
+            // Kept in memory across a rotation only: the link carries the one-time code.
+            (lastNonConfigurationInstance as? String)?.let { link ->
                 setUriFieldProgrammatically(link)
                 applyPairingUri(link, confirm = true)
             }
@@ -139,8 +142,9 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_PAIRING_EXPANDED, pairingExpanded)
         outState.putBoolean(STATE_ADVANCED_EXPANDED, advancedExpanded)
-        pendingConfirmLink?.let { outState.putString(STATE_PENDING_LINK, it) }
     }
+
+    override fun onRetainNonConfigurationInstance(): Any? = pendingConfirmLink
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
@@ -576,8 +580,9 @@ class MainActivity : Activity() {
     }
 
     private fun confirmPairing(link: String, code: String, address: String) {
-        if (isDestroyed || isFinishing) return
+        if (isDestroyed || isFinishing || pairingInFlight) return
         pendingConfirmLink = link
+        var confirmed = false
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), 0)
@@ -602,17 +607,26 @@ class MainActivity : Activity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.confirm_title)
             .setView(body)
-            .setPositiveButton(R.string.confirm_pair) { _, _ -> startPairing() }
+            .setPositiveButton(R.string.confirm_pair) { _, _ ->
+                confirmed = true
+                startPairing()
+            }
             .setNegativeButton(R.string.cancel, null)
             .create()
         presentDialog(dialog) {
-            if (pendingConfirmLink == link) {
-                pendingConfirmLink = null
+            // A newer confirm dialog that replaced this one owns the pending link now.
+            if (activeDialog != null) return@presentDialog
+            pendingConfirmLink = null
+            if (!confirmed) {
+                // Cancelled: keep nothing from a link the user did not accept.
+                resetPairingFields()
+                clearPairingFeedback()
             }
         }
     }
 
     private fun startPairing() {
+        if (pairingInFlight) return
         val target = try {
             val label = currentLabel()
             val tileId = currentTileId()
@@ -651,6 +665,7 @@ class MainActivity : Activity() {
             return
         }
 
+        pairingInFlight = true
         pairButton.isEnabled = false
         pairButton.text = getString(R.string.pair_in_progress)
         setPairingFeedback(getString(R.string.pair_in_progress), isError = false)
@@ -661,8 +676,11 @@ class MainActivity : Activity() {
                 val identity = store.loadOrCreateIdentity()
                 failureMessage = R.string.pair_failed
                 val record = PairingClient().enroll(target, identity)
+                // The code is spent now; a failure from here on is this phone's storage.
+                failureMessage = R.string.pair_save_failed
                 store.savePairedHub(record)
                 runOnUiThread {
+                    pairingInFlight = false
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     // Wipe one-time pairing code and stale endpoint inputs immediately after enrollment.
                     resetPairingFields()
@@ -674,6 +692,7 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
+                    pairingInFlight = false
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     pairButton.isEnabled = true
                     pairButton.text = getString(R.string.pair_button)
@@ -723,8 +742,8 @@ class MainActivity : Activity() {
         try {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         } catch (_: ActivityNotFoundException) {
-            touchStateView.text = getString(R.string.touch_settings_unavailable)
-            touchStateView.setTextColor(Palette.TEXT_ERROR)
+            // The touch state line is rewritten on every cast status update, so use a toast.
+            Toast.makeText(this, R.string.touch_settings_unavailable, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -940,6 +959,8 @@ class MainActivity : Activity() {
     /** Prefilled fields hide their hint, so each field keeps a visible label above it. */
     private fun addLabeledField(parent: LinearLayout, input: EditText) {
         input.id = View.generateViewId()
+        // Pairing fields hold the one-time code; keep them out of the saved-state Bundle.
+        input.isSaveEnabled = false
         val label = infoLabel(input.hint?.toString().orEmpty(), color = Palette.TEXT_SECONDARY, sizeSp = 13f).apply {
             labelFor = input.id
             setPadding(0, dp(10), 0, 0)
@@ -1183,7 +1204,6 @@ class MainActivity : Activity() {
         private const val REQ_NOTIFICATIONS = 1002
         private const val STATE_PAIRING_EXPANDED = "pairing_expanded"
         private const val STATE_ADVANCED_EXPANDED = "advanced_expanded"
-        private const val STATE_PENDING_LINK = "pending_confirm_link"
         private const val ACCESSIBILITY_RECHECK_MS = 800L
         private const val DEFAULT_HUB_PORT = "8443"
     }

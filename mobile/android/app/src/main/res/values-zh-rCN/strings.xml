@@ -63,6 +63,7 @@
     <string name="invalid_port">请输入 1 到 65535 之间的盒子端口。</string>
     <string name="invalid_tile">画面编号必须是整数。</string>
     <string name="invalid_media_port">诊断端口必须在 1 到 65535 之间。</string>
+    <string name="pair_save_failed">盒子已经接受这台手机，但手机没能保存配对。请在盒子上重新显示配对码，再配对一次。</string>
     <string name="pair_failed">配对没有成功。请确认配对码没有过期，且手机和盒子在同一网络。</string>
     <string name="technical_detail">详情：%1$s</string>
     <string name="confirm_title">要配对这台盒子吗？</string>

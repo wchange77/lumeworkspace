@@ -51,6 +51,15 @@ typedef struct LumeBoxImuSample {
     uint64_t timestamp_ns;
 } LumeBoxImuSample;
 
+enum { LUME_BOX_LAYOUT_THEATER_ARC = 0, LUME_BOX_LAYOUT_DUAL_ROW = 1 };
+typedef struct LumeBoxWorkspace {
+    uint32_t layout;
+    float distance_m;            /* 0.25 to 16. */
+    float scale;                 /* 0.25 to 3. */
+    float snap_rad;              /* 0 to 0.25. */
+    uint64_t dwell_ns;           /* 0 to 2 seconds. */
+} LumeBoxWorkspace;
+
 typedef struct LumeBoxFrameSource {
     LumeFramePool* pool;
     LumePoolStatus (*consume_latest)(LumeFramePool*, LumeFrameDescriptor*, LumeFrameToken*);
@@ -80,6 +89,7 @@ typedef struct LumeBoxEyeView {
 
 typedef struct LumeBoxTileDraw {
     uint32_t tile_id;
+    uint32_t flags;
     uint64_t image;                  /* 0 when there is no fresh frame. */
     const LumeFrameDescriptor* frame; /* Borrowed. The runtime retires it. */
     const LumeBoxVertex* vertices;
@@ -98,6 +108,40 @@ typedef struct LumeBoxDraw {
 } LumeBoxDraw;
 
 enum { LUME_BOX_SAMPLE_RGBA = 0, LUME_BOX_SAMPLE_YCBCR = 1 };
+enum { LUME_BOX_TILE_FOCUSED = 1, LUME_BOX_TILE_HEAD_LOCKED = 2 };
+
+typedef struct LumeBoxTilePush {
+    float clip_from_world[4][4]; /* clip_from_eye * eye_from_world, column-major */
+    float style[4];             /* style[0] is 1 for focus, otherwise 0 */
+} LumeBoxTilePush;
+
+typedef struct LumeBoxWarpVertex {
+    float display_ndc[2];
+    float optical_uv[2];
+} LumeBoxWarpVertex;
+
+typedef struct LumeBoxWarpPush {
+    float render_clip_from_final_ndc[4][4];
+    float source_rect[4];      /* Packed-image UV origin and extent. */
+} LumeBoxWarpPush;
+
+typedef struct LumeBoxWarpEye {
+    uint32_t viewport[4];
+    const LumeBoxWarpVertex* vertices;
+    uint32_t vertex_count;
+    const uint16_t* indices;
+    uint32_t index_count;
+    LumeBoxWarpPush push;
+} LumeBoxWarpEye;
+
+typedef struct LumeBoxWarpDraw {
+    uint64_t source_vsync_ns;
+    uint64_t display_vsync_ns;
+    const LumeBoxWarpEye* eyes;
+    uint32_t eye_count;
+} LumeBoxWarpDraw;
+
+typedef int32_t (*LumeBoxPresentWarp)(void*, const LumeBoxWarpDraw*);
 
 /* The host owns Vulkan dispatch, surfaces, its renderer, and this context.
  * Arrays and descriptors are borrowed only during the callback.
@@ -137,10 +181,18 @@ int32_t lume_box_push_imu(LumeBoxHandle, LumeBoxImuSample);
 int32_t lume_box_set_frame_source(LumeBoxHandle, uint32_t tile_id, const LumeBoxFrameSource*);
 int32_t lume_box_set_local_tile(LumeBoxHandle, uint32_t tile_id, uint32_t width,
                                 uint32_t height, uint32_t online);
+int32_t lume_box_configure_workspace(LumeBoxHandle, LumeBoxWorkspace);
+int32_t lume_box_recenter_workspace(LumeBoxHandle);
+int32_t lume_box_set_tile_anchor(LumeBoxHandle, uint32_t tile_id, uint32_t head_locked);
 /* Obtain the window through the platform's native Surface bridge. */
 int32_t lume_box_attach_window(LumeBoxHandle, ANativeWindow*);
 int32_t lume_box_detach_window(LumeBoxHandle);
 int32_t lume_box_step(LumeBoxHandle, uint64_t now_ns, uint64_t display_vsync_ns);
+/* Optional final pass. The callback borrows the draw data and samples the
+ * completed world/head layers identified by source_vsync_ns. It returns 0 on
+ * success. The host retains those images through the final GPU read fence.
+ */
+int32_t lume_box_present_warp(LumeBoxHandle, uint64_t display_vsync_ns, LumeBoxPresentWarp, void*);
 int32_t lume_box_gaze_button(LumeBoxHandle, uint32_t code, uint32_t down);
 int32_t lume_box_get_stats(LumeBoxHandle, LumeBoxStats* out);
 

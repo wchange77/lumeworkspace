@@ -24,12 +24,10 @@ inline bool IsPrivilegedSid(PSID sid) {
   return trusted_installer && EqualSid(sid, trusted_installer.get());
 }
 
-inline bool AllowsOnlyPrivilegedWriters(PSID owner, PACL dacl) {
-  // An owner can change the DACL. A null DACL grants everyone full access.
-  if (!IsPrivilegedSid(owner) || !dacl || !IsValidAcl(dacl)) return false;
-  constexpr DWORD writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-      FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC |
-      WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED;
+template <class IsAllowed>
+inline bool AllowsOnly(PACL dacl, DWORD rights, IsAllowed is_allowed) {
+  // A null DACL grants everyone full access.
+  if (!dacl || !IsValidAcl(dacl)) return false;
   for (DWORD i = 0; i < dacl->AceCount; ++i) {
     void* entry = nullptr;
     if (!GetAce(dacl, i, &entry)) return false;
@@ -39,11 +37,19 @@ inline bool AllowsOnlyPrivilegedWriters(PSID owner, PACL dacl) {
     if (header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
     if (header.AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
     auto* allow = static_cast<ACCESS_ALLOWED_ACE*>(entry);
-    if ((allow->Mask & writes) && !IsPrivilegedSid(&allow->SidStart)) {
+    if ((allow->Mask & rights) && !is_allowed(&allow->SidStart)) {
       return false;
     }
   }
   return true;
+}
+
+inline bool AllowsOnlyPrivilegedWriters(PSID owner, PACL dacl) {
+  // An owner can change the DACL.
+  constexpr DWORD writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+      FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC |
+      WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED;
+  return IsPrivilegedSid(owner) && AllowsOnly(dacl, writes, IsPrivilegedSid);
 }
 
 inline bool IsProtectedPath(const wchar_t* path) {

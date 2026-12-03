@@ -139,8 +139,26 @@ impl HubClient {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static INTERRUPTED_WRITES: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 fn write_command(writer: &mut impl Write, pending: &[u8]) -> io::Result<usize> {
-    match writer.write(pending) {
+    #[cfg(test)]
+    let result = INTERRUPTED_WRITES.with(|fault| {
+        let (remaining, injected) = fault.get();
+        if remaining == 0 {
+            writer.write(pending)
+        } else {
+            fault.set((remaining - 1, injected + 1));
+            Err(io::Error::from(ErrorKind::Interrupted))
+        }
+    });
+    #[cfg(not(test))]
+    let result = writer.write(pending);
+    match result {
         Ok(0) => Err(io::Error::from(ErrorKind::WriteZero)),
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
             Ok(0)

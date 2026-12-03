@@ -75,7 +75,8 @@ class DesktopLayersTest(unittest.TestCase):
 
     def test_payload_audit_detects_driver_files_and_directories(self):
         for name in ("USBMMIDD.inf", "vendor-usbMmidD64.dll", "USBMMIDD-v3",
-                     "DeviceInstaller.exe", "DEVICEINSTALLER64.EXE"):
+                     "DeviceInstaller.exe", "DEVICEINSTALLER64.EXE",
+                     "MttVDD.dll", "vendor-MTTVDD-arm64.inf", "MTTVDD"):
             with self.subTest(name=name), TemporaryDirectory() as directory:
                 root = Path(directory)
                 target = root / name

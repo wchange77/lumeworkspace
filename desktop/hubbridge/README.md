@@ -11,7 +11,7 @@ go build -o lume-desktop-bridge .
 go test -race -count=3 ./...
 ```
 
-The test suite runs the Hub bus server in-process with temporary Ed25519 identities. A test capture process records the applied commands and exits after releasing held input.
+The test suite runs the Hub bus server in-process with temporary Ed25519 identities. It restarts Hub six times with a key held at each disconnect, checks that each new backend starts paused and requests an IDR on focus, and verifies that every child exits after releasing input.
 
 Use an `.exe` suffix for the output on Windows. Run Hub and prepare its owner-only local socket or named pipe. Choose a private directory for the persistent desktop identity. Run these commands with `KEY_FILE` and `HUB_SOCKET` pointing to that setup.
 
@@ -51,4 +51,10 @@ The bridge sends one UTF-8 JSON object per line on the backend's stdin and waits
 | `input.event` | Apply the unmodified [Contract 3](../../docs/CONTRACTS.md#contract-3--tilecontrolbus-hub--renderer--desktopmobile-sources) event to this tile only. Scope held keys and buttons to this bridge session. |
 | `source.reset` | Release every key and button held by this bridge session. |
 
-The first request is a hidden `tile.qos` with zero caps and `"request_idr":false`. Confirm the native session is ready and paused before acknowledging it. Hub then attaches the tile and sends its saved policy. The bridge forwards input only while the tile is focused. On EOF, loss of the native session or pipe failure, the backend releases held input and stops this tile's video. A replacement bridge process starts paused under the same tile ID and receives the saved QoS from Hub. Input is never replayed.
+The first request is a hidden `tile.qos` with zero caps and `"request_idr":false`. Confirm the native session is ready and paused before acknowledging it. Hub then attaches the tile and sends its saved policy. The bridge forwards input only while the tile is focused. On EOF, loss of the native session or pipe failure, the backend releases held input and stops this tile's video.
+
+After disconnection the bridge reaps the previous backend and launches a fresh paused backend under the same tile ID. Hub sends the current policy again. Input belongs to a single attachment. The bridge chooses a random retry delay between half and all of a ceiling that starts at 200 ms and doubles up to 4 seconds. At least five seconds with an applied Hub policy resets the ceiling. Stopping the bridge cancels the wait and closes the backend.
+
+## Local QoS statistics
+
+Run with `--config bridge.json --stats` to stream JSON snapshots on stdout. Each includes the tile ID, online state, latest applied visibility and caps, cumulative attempts, sessions, disconnects, reaped backends, accepted and rejected QoS commands, IDR requests and the scheduled retry delay in milliseconds. Counters start when the bridge process starts. Local backend readiness is excluded from the QoS counts. Offline snapshots report hidden and zero caps. A slow reader receives the latest pending snapshot and cumulative counters. Backend and retry diagnostics go to stderr.

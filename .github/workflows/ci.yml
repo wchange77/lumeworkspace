@@ -175,3 +175,17 @@ jobs:
           cmake -S . -B build -DCMAKE_C_STANDARD=11 -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake --build build
           ctest --test-dir build --output-on-failure
+
+  cross-abi-interop:
+    name: Cross-Subsystem C11/C++17 ABI Interop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test tools/interop with ASan/UBSan
+        working-directory: tools/interop
+        run: |
+          cmake -S . -B build -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build
+          ctest --test-dir build --output-on-failure -V

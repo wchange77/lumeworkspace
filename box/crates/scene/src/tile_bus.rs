@@ -133,8 +133,8 @@ pub enum PointerAction {
     Button { code: u32, down: bool },
 }
 
-/// Writes a pointer or gaze hit for the focused tile. On a miss, a button
-/// release still reaches an online tile that retains focus.
+/// Writes a pointer or gaze hit for the focused tile. A button release still
+/// reaches the online focused tile when the ray leaves its bounds.
 pub fn write_pointer(
     writer: &mut impl Write,
     scene: &SpatialScene,
@@ -152,7 +152,7 @@ pub fn write_pointer(
         {
             (hit.nx, hit.ny)
         }
-        (None, PointerAction::Button { down: false, .. })
+        (_, PointerAction::Button { down: false, .. })
             if scene
                 .tiles()
                 .iter()

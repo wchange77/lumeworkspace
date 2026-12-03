@@ -8,6 +8,10 @@ pub mod ffi;
 mod hub;
 mod source;
 
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "../tests/support/fault_soak.rs"]
+mod fault_soak;
+
 #[cfg(unix)]
 pub use hub::HubClient;
 pub use source::{ConsumeLatest, LumeBoxFrameSource, LumeFramePool, LumeFrameToken, ReleaseFrame};
@@ -17,11 +21,16 @@ use std::rc::Rc;
 
 use lume_glasses::{Glasses, GlassesProfile};
 use lume_pose::{PoseError, PoseProvider, Vec3};
-use lume_render::vulkan::{RenderError, StereoProjection, VulkanBackend, VulkanCompositor};
+use lume_render::vulkan::{
+    RenderError, StereoProjection, VulkanBackend, VulkanCompositor, WarpFrame,
+};
 use lume_render::FramePacer;
 #[cfg(unix)]
 use lume_scene::Ray;
-use lume_scene::{ArcLayoutConfig, QosPolicy, SceneError, SpatialScene, TileDescriptor, MAX_TILES};
+use lume_scene::{
+    ArcLayoutConfig, QosPolicy, SceneError, SpatialScene, TileAnchor, TileDescriptor,
+    WorkspaceSettings, MAX_TILES,
+};
 
 use source::{FrameSource, TokenCounts};
 
@@ -83,14 +92,19 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
             FramePacer::new(interval, (interval / 2).min(4_500_000)).ok_or(RuntimeError::Config)?;
         let layout = ArcLayoutConfig {
             horizontal_fov_rad: glasses.profile().horizontal_fov_deg.to_radians(),
+            vertical_fov_rad: glasses.profile().vertical_fov_deg.to_radians(),
             ..ArcLayoutConfig::default()
         };
         let scene =
             SpatialScene::new(layout, QosPolicy::arm64_box()).map_err(RuntimeError::Scene)?;
+        let mut renderer = VulkanCompositor::new(scene, pacer, projection, backend);
+        if !renderer.configure_warp(profile.distortion) {
+            return Err(RuntimeError::Config);
+        }
         Ok(Self {
             #[cfg(unix)]
             hub: None,
-            renderer: VulkanCompositor::new(scene, pacer, projection, backend),
+            renderer,
             glasses,
             sources: BTreeMap::new(),
             token_counts: Rc::default(),
@@ -108,8 +122,38 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
         self.renderer.scene()
     }
 
+    pub fn configure_workspace(&mut self, settings: WorkspaceSettings) -> Result<(), SceneError> {
+        self.renderer.configure_workspace(settings)
+    }
+
+    pub fn recenter_workspace(&mut self) {
+        self.renderer.recenter_workspace();
+    }
+
+    pub fn set_tile_anchor(&mut self, tile_id: u32, anchor: TileAnchor) -> bool {
+        self.renderer.set_tile_anchor(tile_id, anchor)
+    }
+
     pub fn upsert_tile(&mut self, tile: TileDescriptor) -> Result<(), SceneError> {
         self.renderer.upsert_tile(tile)
+    }
+
+    pub fn prepare_warp(
+        &mut self,
+        display_vsync_ns: u64,
+    ) -> Result<Option<WarpFrame<'_>>, RuntimeError<B::Error>> {
+        let prior_failures = self.token_counts.failed.get();
+        let result = self
+            .renderer
+            .prepare_warp(display_vsync_ns, self.glasses.pose_provider())
+            .map_err(|error| match error {
+                RenderError::Pose(error) => RuntimeError::Pose(error),
+                RenderError::Backend { source, .. } => RuntimeError::Render(source),
+            });
+        if result.is_ok() && self.token_counts.failed.get() != prior_failures {
+            return Err(RuntimeError::FrameSource);
+        }
+        result
     }
 
     #[cfg(unix)]

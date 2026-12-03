@@ -91,6 +91,16 @@ class BringupCheckTest(unittest.TestCase):
                                      "invalid Windows service name")
             query.assert_not_called()
 
+    def test_service_query_passes_name_as_an_argument(self):
+        name = "Local-Example_01"
+        with patch("bringup_check.local_query", return_value="4,2") as query:
+            self.assertTrue(windows_service_status({"windows_service_name": name}).startswith("ready"))
+        command = query.call_args.args[0][-1]
+        self.assertIn("-Name $Name", command)
+        self.assertIn("-ArgumentList $env:LUME_BRINGUP_SERVICE_NAME", command)
+        self.assertNotIn(name, command)
+        self.assertEqual(query.call_args.kwargs["env"]["LUME_BRINGUP_SERVICE_NAME"], name)
+
     def test_known_folder_uses_typed_win32_functions_and_releases_memory(self):
         guid_type = ctypes.c_ubyte * 16
         folder = ctypes.create_unicode_buffer("Profile")

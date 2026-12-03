@@ -37,6 +37,60 @@ pub struct DisplayProfile {
 pub struct GlassesProfile {
     pub display: DisplayProfile,
     pub eye_offsets_m: [[f32; 3]; 2],
+    #[serde(default)]
+    pub distortion: [LensDistortion; 2],
+}
+
+/// Inverse optical lookup from display UV to undistorted eye UV.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LensDistortion {
+    pub center: [f32; 2],
+    pub radial: [f32; 3],
+    pub tangential: [f32; 2],
+}
+
+impl Default for LensDistortion {
+    fn default() -> Self {
+        Self {
+            center: [0.5; 2],
+            radial: [0.0; 3],
+            tangential: [0.0; 2],
+        }
+    }
+}
+
+impl LensDistortion {
+    pub fn is_identity(self) -> bool {
+        self.radial == [0.0; 3] && self.tangential == [0.0; 2]
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.center.iter().all(|c| (0.0..=1.0).contains(c))
+            && self
+                .radial
+                .into_iter()
+                .chain(self.tangential)
+                .all(f32::is_finite)
+    }
+
+    /// Evaluates the radial and tangential polynomial in centered UV units.
+    pub fn source_uv(self, uv: [f32; 2]) -> [f32; 2] {
+        if self.is_identity() {
+            return uv;
+        }
+        let [cx, cy] = self.center;
+        let x = 2.0 * (uv[0] - cx);
+        let y = 2.0 * (uv[1] - cy);
+        let r2 = x * x + y * y;
+        let [k1, k2, k3] = self.radial;
+        let [p1, p2] = self.tangential;
+        let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+        [
+            cx + 0.5 * (x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)),
+            cy + 0.5 * (y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y),
+        ]
+    }
 }
 
 impl GlassesProfile {
@@ -55,6 +109,7 @@ impl GlassesProfile {
                 .iter()
                 .flatten()
                 .all(|v| v.is_finite())
+            || !profile.distortion.into_iter().all(LensDistortion::is_valid)
         {
             return Err(invalid_profile("invalid glasses geometry"));
         }

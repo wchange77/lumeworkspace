@@ -20,10 +20,13 @@ data class PairedHubRecord(
     val tileId: Long,
     val label: String,
     val mediaHost: String = hubHost,
-    val mediaPort: Int = PairingTarget.DEFAULT_MEDIA_PORT,
-    val mediaTransport: MediaTransportKind = MediaTransportKind.TCP,
+    val mediaPort: Int = hubPort,
+    val mediaTransport: MediaTransportKind = MediaTransportKind.HUB_TLS,
     val pairedAtMs: Long = System.currentTimeMillis(),
 ) {
+    val usesProtectedHubMedia: Boolean
+        get() = mediaTransport.isProtectedHubTunnel
+
     init {
         PairingTarget.validateHost(hubHost)
         PairingTarget.validateHost(mediaHost)
@@ -33,10 +36,15 @@ data class PairedHubRecord(
         require(PairingTarget.isValidSha256HexPin(deviceId)) { "Invalid device id" }
         require(tileId in 1L..0xFFFF_FFFFL) { "Invalid tile id: $tileId" }
         PairingTarget.validateLabel(label)
+        if (!usesProtectedHubMedia) {
+            require(PairingTarget.isLoopbackHost(mediaHost)) {
+                "Plaintext LAU1 diagnostic override is restricted to loopback hosts; use Hub TLS on LAN"
+            }
+        }
     }
 
     override fun toString(): String =
-        "PairedHubRecord(hubHost=$hubHost, hubPort=$hubPort, hubPin=${hubPin.take(12)}..., deviceId=${deviceId.take(12)}..., tileId=$tileId)"
+        "PairedHubRecord(hubHost=$hubHost, hubPort=$hubPort, hubPin=${hubPin.take(12)}..., deviceId=${deviceId.take(12)}..., tileId=$tileId, mediaTransport=${mediaTransport.wireName})"
 }
 
 /**
@@ -82,20 +90,48 @@ class PairedHubStore(
         val text = hubRecordFile.readText(StandardCharsets.UTF_8)
         val obj = JSONObject(text)
         val version = obj.optInt("version", 0)
-        if (version != STORE_VERSION) {
+        if (version != STORE_VERSION && version != LEGACY_STORE_VERSION) {
             throw IOException("Unsupported paired hub store version: $version")
         }
+        val hubHost = obj.getString("hub_host")
+        val hubPort = obj.getInt("hub_port")
+        val hubPin = PairingTarget.normalizePin(obj.getString("hub_pin"))
+        val deviceId = PairingTarget.normalizePin(obj.getString("device_id"))
+        val tileId = obj.getLong("tile_id")
+        val label = obj.getString("label")
+        val pairedAtMs = obj.optLong("paired_at_ms", 0L)
+
+        // Legacy v1 records defaulted to plaintext media_transport="tcp" on hub_host:5004;
+        // migrate them safely to the protected Hub TLS 1.3 media tunnel (zero plaintext LAN).
+        if (version == LEGACY_STORE_VERSION) {
+            return PairedHubRecord(
+                hubHost = hubHost,
+                hubPort = hubPort,
+                hubPin = hubPin,
+                deviceId = deviceId,
+                tileId = tileId,
+                label = label,
+                mediaHost = hubHost,
+                mediaPort = hubPort,
+                mediaTransport = MediaTransportKind.HUB_TLS,
+                pairedAtMs = pairedAtMs,
+            )
+        }
+
+        val transport = MediaTransportKind.parse(obj.optString("media_transport", MediaTransportKind.HUB_TLS.wireName))
+        val mediaHost = if (transport.isProtectedHubTunnel) hubHost else obj.optString("media_host", PairingTarget.LOOPBACK_HOST)
+        val mediaPort = if (transport.isProtectedHubTunnel) hubPort else obj.getInt("media_port")
         return PairedHubRecord(
-            hubHost = obj.getString("hub_host"),
-            hubPort = obj.getInt("hub_port"),
-            hubPin = PairingTarget.normalizePin(obj.getString("hub_pin")),
-            deviceId = PairingTarget.normalizePin(obj.getString("device_id")),
-            tileId = obj.getLong("tile_id"),
-            label = obj.getString("label"),
-            mediaHost = obj.optString("media_host", obj.getString("hub_host")),
-            mediaPort = obj.optInt("media_port", PairingTarget.DEFAULT_MEDIA_PORT),
-            mediaTransport = MediaTransportKind.parse(obj.optString("media_transport", "tcp")),
-            pairedAtMs = obj.optLong("paired_at_ms", 0L),
+            hubHost = hubHost,
+            hubPort = hubPort,
+            hubPin = hubPin,
+            deviceId = deviceId,
+            tileId = tileId,
+            label = label,
+            mediaHost = mediaHost,
+            mediaPort = mediaPort,
+            mediaTransport = transport,
+            pairedAtMs = pairedAtMs,
         )
     }
 
@@ -170,7 +206,8 @@ class PairedHubStore(
     }
 
     companion object {
-        private const val STORE_VERSION = 1
+        private const val LEGACY_STORE_VERSION = 1
+        private const val STORE_VERSION = 2
         private val storeLock = Any()
     }
 }

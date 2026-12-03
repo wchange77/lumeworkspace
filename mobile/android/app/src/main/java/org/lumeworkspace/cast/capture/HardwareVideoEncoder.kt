@@ -156,6 +156,11 @@ class HardwareVideoEncoder(
         }
     }
 
+    /** Arms pre-IDR output gating so inter-frames are dropped until the next IDR arrives. */
+    fun requireKeyFrame() {
+        outputGate.requireKeyFrame()
+    }
+
     fun requestImmediateIdr() {
         outputGate.requireKeyFrame()
         synchronized(lock) {

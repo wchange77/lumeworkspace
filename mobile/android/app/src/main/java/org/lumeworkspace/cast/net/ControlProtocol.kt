@@ -77,6 +77,7 @@ data class HubAck(
 object ControlProtocol {
     const val PROTOCOL_VERSION = 1
     const val SOURCE_UPGRADE_PROTOCOL = "lume-source-v1"
+    const val MEDIA_UPGRADE_PROTOCOL = "lume-media-v1"
 
     // Generously accommodates a 64 KiB UTF-8 clipboard payload with JSON escaping + envelope
     // while strictly bounding memory against hostile frames; decoded clipboard remains <= 64 KiB.

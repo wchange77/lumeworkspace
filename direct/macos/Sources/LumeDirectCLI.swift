@@ -152,6 +152,27 @@ struct LumeDirectMacOSCLI {
         return (sb, surf)
     }
 
+    private static func makeIOSurfaceSampleBuffer(
+        width: Int,
+        height: Int,
+        frameStatus: SCFrameStatus?,
+        ptsSeconds: Double
+    ) throws -> (CMSampleBuffer, IOSurfaceRef) {
+        try autoreleasepool {
+            let (sb, surfOpt) = try makeSampleBuffer(
+                width: width,
+                height: height,
+                iosurfaceBacked: true,
+                frameStatus: frameStatus,
+                ptsSeconds: ptsSeconds
+            )
+            guard let surf = surfOpt else {
+                throw LumeDirectMacError.captureUnavailable("IOSurface-backed sample buffer missing IOSurfaceRef")
+            }
+            return (sb, surf)
+        }
+    }
+
     private static func expect(_ cond: Bool, _ msg: String) throws {
         if !cond {
             throw LumeDirectMacError.invalidArgument("assertion failed: \(msg)")
@@ -174,23 +195,24 @@ struct LumeDirectMacOSCLI {
         try expect(upsert.contains("\"width\":1920"), "upsert missing width")
 
         // 2. Non-complete ScreenCaptureKit frame (.idle) must be skipped cleanly.
-        let (idleSb, idleSurf) = try makeSampleBuffer(
-            width: 1920, height: 1080, iosurfaceBacked: true, frameStatus: .idle, ptsSeconds: 1.0
+        let (idleSb, idleSurf) = try makeIOSurfaceSampleBuffer(
+            width: 1920, height: 1080, frameStatus: .idle, ptsSeconds: 1.0
         )
-        let idleBefore = CFGetRetainCount(idleSurf!)
+        let idleBefore = withExtendedLifetime(idleSb) { CFGetRetainCount(idleSurf) }
         let idleOutcome = try bridge.submitSampleBuffer(idleSb)
         try expect(idleOutcome == .skippedNonComplete, "idle frame must return .skippedNonComplete")
-        try expect(CFGetRetainCount(idleSurf!) == idleBefore, "skipped frame must not leak IOSurface retain")
+        let idleAfter = withExtendedLifetime(idleSb) { CFGetRetainCount(idleSurf) }
+        try expect(idleAfter == idleBefore, "skipped frame must not leak IOSurface retain (expected \(idleBefore), got \(idleAfter))")
 
         // 3. Complete IOSurface-backed CMSampleBuffer -> 1:1 retain/release accounting.
-        let (sb1, surf1Opt) = try makeSampleBuffer(
-            width: 1920, height: 1080, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 2.5
+        let (sb1, surf1) = try makeIOSurfaceSampleBuffer(
+            width: 1920, height: 1080, frameStatus: .complete, ptsSeconds: 2.5
         )
-        let surf1 = surf1Opt!
-        let baseRetain = CFGetRetainCount(surf1)
+        let baseRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
         let out1 = try bridge.submitSampleBuffer(sb1)
         try expect(out1 == .submitted(seq: 1), "first frame seq must be 1")
-        try expect(CFGetRetainCount(surf1) == baseRetain + 1, "pool must retain IOSurfaceRef by +1")
+        let retainedSubmit = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
+        try expect(retainedSubmit == baseRetain + 1, "pool must retain IOSurfaceRef by +1 (expected \(baseRetain + 1), got \(retainedSubmit))")
 
         let consumed = try bridge.consumeLatest()
         try expect(consumed != nil, "consumeLatest must return submitted frame")
@@ -203,31 +225,32 @@ struct LumeDirectMacOSCLI {
         try expect(desc.native_handle == expectedPtr, "native_handle must carry exact IOSurfaceRef pointer")
 
         try bridge.releaseFrame(consumed!.token)
-        try expect(CFGetRetainCount(surf1) == baseRetain, "releaseFrame must restore IOSurfaceRef retain count 1:1")
+        let retainedRelease = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
+        try expect(retainedRelease == baseRetain, "releaseFrame must restore IOSurfaceRef retain count 1:1 (expected \(baseRetain), got \(retainedRelease))")
 
         // 4. Dynamic display/window resize automatically triggers reconfigure & drains stale frames.
-        let (sbResize, surfResizeOpt) = try makeSampleBuffer(
-            width: 1280, height: 720, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 3.0
+        let (sbResize, surfResize) = try makeIOSurfaceSampleBuffer(
+            width: 1280, height: 720, frameStatus: .complete, ptsSeconds: 3.0
         )
-        let surfResize = surfResizeOpt!
-        let resizeBase = CFGetRetainCount(surfResize)
+        let resizeBase = withExtendedLifetime(sbResize) { CFGetRetainCount(surfResize) }
         let outResize = try bridge.submitSampleBuffer(sbResize)
         try expect(outResize == .submitted(seq: 2), "resized frame seq must advance monotonically")
         let consumedResize = try bridge.consumeLatest()
         try expect(consumedResize?.descriptor.width == 1280 && consumedResize?.descriptor.height == 720, "reconfigured size mismatch")
         try bridge.releaseFrame(consumedResize!.token)
-        try expect(CFGetRetainCount(surfResize) == resizeBase, "resized surface retain must return 1:1")
+        let resizeAfter = withExtendedLifetime(sbResize) { CFGetRetainCount(surfResize) }
+        try expect(resizeAfter == resizeBase, "resized surface retain must return 1:1 (expected \(resizeBase), got \(resizeAfter))")
 
         // 5. Hidden visibility pauses pool and rejects submissions cleanly without leaking retains.
         try bridge.setVisibility(.hidden)
-        let (sbPaused, surfPausedOpt) = try makeSampleBuffer(
-            width: 1280, height: 720, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 4.0
+        let (sbPaused, surfPaused) = try makeIOSurfaceSampleBuffer(
+            width: 1280, height: 720, frameStatus: .complete, ptsSeconds: 4.0
         )
-        let surfPaused = surfPausedOpt!
-        let pausedBase = CFGetRetainCount(surfPaused)
+        let pausedBase = withExtendedLifetime(sbPaused) { CFGetRetainCount(surfPaused) }
         let pausedOutcome = try bridge.submitSampleBuffer(sbPaused)
         try expect(pausedOutcome == .paused, "hidden tile must return .paused")
-        try expect(CFGetRetainCount(surfPaused) == pausedBase, "paused rejection must not leak retain")
+        let pausedAfter = withExtendedLifetime(sbPaused) { CFGetRetainCount(surfPaused) }
+        try expect(pausedAfter == pausedBase, "paused rejection must not leak retain (expected \(pausedBase), got \(pausedAfter))")
         try bridge.setVisibility(.focus)
 
         // 6. Non-IOSurface CVPixelBuffer must fail closed.
@@ -243,25 +266,27 @@ struct LumeDirectMacOSCLI {
         try expect(rejectedCpu, "non-IOSurface CVPixelBuffer must be rejected")
 
         // 7. Pending frame overwrite (supersede) releases superseded IOSurfaceRef immediately.
-        let (sbOld, surfOldOpt) = try makeSampleBuffer(
-            width: 1280, height: 720, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 6.0
+        let (sbOld, surfOld) = try makeIOSurfaceSampleBuffer(
+            width: 1280, height: 720, frameStatus: .complete, ptsSeconds: 6.0
         )
-        let (sbNew, surfNewOpt) = try makeSampleBuffer(
-            width: 1280, height: 720, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 6.1
+        let (sbNew, surfNew) = try makeIOSurfaceSampleBuffer(
+            width: 1280, height: 720, frameStatus: .complete, ptsSeconds: 6.1
         )
-        let surfOld = surfOldOpt!
-        let surfNew = surfNewOpt!
-        let oldBase = CFGetRetainCount(surfOld)
-        let newBase = CFGetRetainCount(surfNew)
+        let oldBase = withExtendedLifetime(sbOld) { CFGetRetainCount(surfOld) }
+        let newBase = withExtendedLifetime(sbNew) { CFGetRetainCount(surfNew) }
         _ = try bridge.submitSampleBuffer(sbOld)
-        try expect(CFGetRetainCount(surfOld) == oldBase + 1, "pending frame must be retained")
+        let oldPending = withExtendedLifetime(sbOld) { CFGetRetainCount(surfOld) }
+        try expect(oldPending == oldBase + 1, "pending frame must be retained (expected \(oldBase + 1), got \(oldPending))")
         _ = try bridge.submitSampleBuffer(sbNew)
-        try expect(CFGetRetainCount(surfOld) == oldBase, "superseded pending frame must release immediately")
-        try expect(CFGetRetainCount(surfNew) == newBase + 1, "newest frame must be retained")
+        let oldSuperseded = withExtendedLifetime(sbOld) { CFGetRetainCount(surfOld) }
+        try expect(oldSuperseded == oldBase, "superseded pending frame must release immediately (expected \(oldBase), got \(oldSuperseded))")
+        let newPending = withExtendedLifetime(sbNew) { CFGetRetainCount(surfNew) }
+        try expect(newPending == newBase + 1, "newest frame must be retained (expected \(newBase + 1), got \(newPending))")
         let consumedNew = try bridge.consumeLatest()
         try expect(consumedNew?.descriptor.capture_ts_us == 6_100_000, "consumeLatest must yield newest frame")
         try bridge.releaseFrame(consumedNew!.token)
-        try expect(CFGetRetainCount(surfNew) == newBase, "newest frame retain must return 1:1")
+        let newAfter = withExtendedLifetime(sbNew) { CFGetRetainCount(surfNew) }
+        try expect(newAfter == newBase, "newest frame retain must return 1:1 (expected \(newBase), got \(newAfter))")
 
         // 8. Pool stats accounting & post-close fail-closed safety.
         let st = try bridge.stats()
@@ -343,11 +368,10 @@ struct LumeDirectMacOSCLI {
     private static func runSyntheticCaptureSelfTests() async throws {
         // 9. >= 1 valid frame and no terminal error -> exit 0.
         do {
-            let (sb1, surf1Opt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 10.0
+            let (sb1, surf1) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .complete, ptsSeconds: 10.0
             )
-            let surf1 = surf1Opt!
-            let baseRetain = CFGetRetainCount(surf1)
+            let baseRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
             var producerTask: Task<Void, Never>?
 
             let result = try await runSyntheticScenario(
@@ -374,7 +398,8 @@ struct LumeDirectMacOSCLI {
             try expect(stdoutLines[0].contains("submitted=2") && (stdoutLines[0].contains("consumed=1") || stdoutLines[0].contains("consumed=2")) && stdoutLines[0].contains("released=2") && stdoutLines[0].contains("errors=0"),
                        "valid capture summary missing expected counts: \(stdoutLines[0])")
             try expect(stderrLines.isEmpty, "valid capture without errors must not write to stderr")
-            try expect(CFGetRetainCount(surf1) == baseRetain, "valid capture must restore IOSurface retain count 1:1")
+            let afterRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
+            try expect(afterRetain == baseRetain, "valid capture must restore IOSurface retain count 1:1 (expected \(baseRetain), got \(afterRetain))")
             try expectBridgeClosed(result.bridge, "valid capture")
         }
 
@@ -397,18 +422,18 @@ struct LumeDirectMacOSCLI {
 
         // 10b. 0 valid frames (only incomplete skips) -> non-zero exit preserving skip count.
         do {
-            let (idleSb, idleSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .idle, ptsSeconds: 11.0
+            let (idleSb, idleSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .idle, ptsSeconds: 11.0
             )
-            let (blankSb, blankSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .blank, ptsSeconds: 11.1
+            let (blankSb, blankSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .blank, ptsSeconds: 11.1
             )
-            let (suspSb, suspSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .suspended, ptsSeconds: 11.2
+            let (suspSb, suspSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .suspended, ptsSeconds: 11.2
             )
-            let idleBase = CFGetRetainCount(idleSurfOpt!)
-            let blankBase = CFGetRetainCount(blankSurfOpt!)
-            let suspBase = CFGetRetainCount(suspSurfOpt!)
+            let idleBase = withExtendedLifetime(idleSb) { CFGetRetainCount(idleSurf) }
+            let blankBase = withExtendedLifetime(blankSb) { CFGetRetainCount(blankSurf) }
+            let suspBase = withExtendedLifetime(suspSb) { CFGetRetainCount(suspSurf) }
 
             let result = try await runSyntheticScenario(
                 label: "Synthetic SkipsOnly",
@@ -422,8 +447,11 @@ struct LumeDirectMacOSCLI {
             let errLine = result.transcript.first { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }?.line ?? ""
             try expect(errLine.contains("no consumable frames") && errLine.contains("submitted=0") && errLine.contains("consumed=0") && errLine.contains("skipped=3"),
                        "skips-only error must preserve reason and counts: \(errLine)")
-            try expect(CFGetRetainCount(idleSurfOpt!) == idleBase && CFGetRetainCount(blankSurfOpt!) == blankBase && CFGetRetainCount(suspSurfOpt!) == suspBase,
-                       "skips-only capture must not leak IOSurface retains")
+            let idleAfter = withExtendedLifetime(idleSb) { CFGetRetainCount(idleSurf) }
+            let blankAfter = withExtendedLifetime(blankSb) { CFGetRetainCount(blankSurf) }
+            let suspAfter = withExtendedLifetime(suspSb) { CFGetRetainCount(suspSurf) }
+            try expect(idleAfter == idleBase && blankAfter == blankBase && suspAfter == suspBase,
+                       "skips-only capture must not leak IOSurface retains (expected [\((idleBase, blankBase, suspBase))], got [\((idleAfter, blankAfter, suspAfter))])")
             try expectBridgeClosed(result.bridge, "skips-only capture")
         }
 
@@ -451,11 +479,10 @@ struct LumeDirectMacOSCLI {
 
         // 11a. >= 1 frame consumed followed by terminal stream error -> non-zero exit early with reason & counts.
         do {
-            let (sb1, surf1Opt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 13.0
+            let (sb1, surf1) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .complete, ptsSeconds: 13.0
             )
-            let surf1 = surf1Opt!
-            let baseRetain = CFGetRetainCount(surf1)
+            let baseRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
             var stopTask: Task<Void, Never>?
             let startedAt = Date()
 
@@ -490,20 +517,20 @@ struct LumeDirectMacOSCLI {
             let errLine = result.transcript[errorIdx!].line
             try expect(errLine.contains("display removed") && errLine.contains("submitted=1") && errLine.contains("consumed=1") && errLine.contains("released=1"),
                        "terminal error must preserve reason and frame counts: \(errLine)")
-            try expect(CFGetRetainCount(surf1) == baseRetain, "terminal error capture must restore IOSurface retain count 1:1")
+            let afterRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
+            try expect(afterRetain == baseRetain, "terminal error capture must restore IOSurface retain count 1:1 (expected \(baseRetain), got \(afterRetain))")
             try expectBridgeClosed(result.bridge, "terminal error after frame")
         }
 
         // 11b. Recoverable sample error after terminal error must not overwrite terminal error.
         do {
-            let (sb1, surf1Opt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 14.0
+            let (sb1, surf1) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .complete, ptsSeconds: 14.0
             )
             let (cpuSb, _) = try makeSampleBuffer(
                 width: 640, height: 360, iosurfaceBacked: false, frameStatus: .complete, ptsSeconds: 14.1
             )
-            let surf1 = surf1Opt!
-            let baseRetain = CFGetRetainCount(surf1)
+            let baseRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
 
             let result = try await runSyntheticScenario(
                 label: "Synthetic TerminalPreserved",
@@ -517,7 +544,8 @@ struct LumeDirectMacOSCLI {
             let errLine = result.transcript.first { $0.stream == "stderr" && $0.line.hasPrefix("ERROR: capture failed:") }?.line ?? ""
             try expect(errLine.contains("window closed") && errLine.contains("submitted=1") && errLine.contains("consumed=1") && errLine.contains("sampleErrors=1"),
                        "terminal error must not be overwritten by later sample error: \(errLine)")
-            try expect(CFGetRetainCount(surf1) == baseRetain, "terminal+sample error capture must restore IOSurface retain count 1:1")
+            let afterRetain = withExtendedLifetime(sb1) { CFGetRetainCount(surf1) }
+            try expect(afterRetain == baseRetain, "terminal+sample error capture must restore IOSurface retain count 1:1 (expected \(baseRetain), got \(afterRetain))")
             try expectBridgeClosed(result.bridge, "terminal error preserved")
         }
 
@@ -538,27 +566,27 @@ struct LumeDirectMacOSCLI {
 
         // 12a. Recoverable incomplete-frame skips alongside valid frames -> exit 0.
         do {
-            let (idleSb, idleSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .idle, ptsSeconds: 15.0
+            let (idleSb, idleSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .idle, ptsSeconds: 15.0
             )
-            let (blankSb, blankSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .blank, ptsSeconds: 15.1
+            let (blankSb, blankSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .blank, ptsSeconds: 15.1
             )
-            let (valid1, validSurf1Opt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 15.2
+            let (valid1, validSurf1) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .complete, ptsSeconds: 15.2
             )
-            let (suspSb, suspSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .suspended, ptsSeconds: 15.3
+            let (suspSb, suspSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .suspended, ptsSeconds: 15.3
             )
-            let (valid2, validSurf2Opt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 15.4
+            let (valid2, validSurf2) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .complete, ptsSeconds: 15.4
             )
             let bases = [
-                CFGetRetainCount(idleSurfOpt!),
-                CFGetRetainCount(blankSurfOpt!),
-                CFGetRetainCount(validSurf1Opt!),
-                CFGetRetainCount(suspSurfOpt!),
-                CFGetRetainCount(validSurf2Opt!),
+                withExtendedLifetime(idleSb) { CFGetRetainCount(idleSurf) },
+                withExtendedLifetime(blankSb) { CFGetRetainCount(blankSurf) },
+                withExtendedLifetime(valid1) { CFGetRetainCount(validSurf1) },
+                withExtendedLifetime(suspSb) { CFGetRetainCount(suspSurf) },
+                withExtendedLifetime(valid2) { CFGetRetainCount(validSurf2) },
             ]
 
             let result = try await runSyntheticScenario(
@@ -578,13 +606,13 @@ struct LumeDirectMacOSCLI {
             try expect(result.transcript.filter { $0.stream == "stderr" }.isEmpty,
                        "skips+valid capture must not emit stderr")
             let after = [
-                CFGetRetainCount(idleSurfOpt!),
-                CFGetRetainCount(blankSurfOpt!),
-                CFGetRetainCount(validSurf1Opt!),
-                CFGetRetainCount(suspSurfOpt!),
-                CFGetRetainCount(validSurf2Opt!),
+                withExtendedLifetime(idleSb) { CFGetRetainCount(idleSurf) },
+                withExtendedLifetime(blankSb) { CFGetRetainCount(blankSurf) },
+                withExtendedLifetime(valid1) { CFGetRetainCount(validSurf1) },
+                withExtendedLifetime(suspSb) { CFGetRetainCount(suspSurf) },
+                withExtendedLifetime(valid2) { CFGetRetainCount(validSurf2) },
             ]
-            try expect(after == bases, "skips+valid capture must restore all IOSurface retain counts 1:1")
+            try expect(after == bases, "skips+valid capture must restore all IOSurface retain counts 1:1 (expected \(bases), got \(after))")
             try expectBridgeClosed(result.bridge, "skips+valid capture")
         }
 
@@ -593,11 +621,10 @@ struct LumeDirectMacOSCLI {
             let (cpuSb, _) = try makeSampleBuffer(
                 width: 640, height: 360, iosurfaceBacked: false, frameStatus: .complete, ptsSeconds: 16.0
             )
-            let (validSb, validSurfOpt) = try makeSampleBuffer(
-                width: 640, height: 360, iosurfaceBacked: true, frameStatus: .complete, ptsSeconds: 16.1
+            let (validSb, validSurf) = try makeIOSurfaceSampleBuffer(
+                width: 640, height: 360, frameStatus: .complete, ptsSeconds: 16.1
             )
-            let validSurf = validSurfOpt!
-            let baseRetain = CFGetRetainCount(validSurf)
+            let baseRetain = withExtendedLifetime(validSb) { CFGetRetainCount(validSurf) }
 
             let result = try await runSyntheticScenario(
                 label: "Synthetic RecoverableSampleError",
@@ -613,7 +640,8 @@ struct LumeDirectMacOSCLI {
                        "recoverable sample error summary mismatch: \(summaryLine)")
             try expect(stderrLines.contains { $0.contains("lastSampleError:") } && !stderrLines.contains { $0.hasPrefix("ERROR:") },
                        "recoverable sample error should log diagnostic without failing CLI")
-            try expect(CFGetRetainCount(validSurf) == baseRetain, "recoverable sample error capture must restore IOSurface retain count 1:1")
+            let afterRetain = withExtendedLifetime(validSb) { CFGetRetainCount(validSurf) }
+            try expect(afterRetain == baseRetain, "recoverable sample error capture must restore IOSurface retain count 1:1 (expected \(baseRetain), got \(afterRetain))")
             try expectBridgeClosed(result.bridge, "recoverable sample error")
         }
     }

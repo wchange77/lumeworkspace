@@ -198,6 +198,7 @@ jobs:
       box_android: ${{ steps.filter.outputs.box_android }}
       mobile_android: ${{ steps.filter.outputs.mobile_android }}
       ios_cast: ${{ steps.filter.outputs.ios_cast }}
+      direct_macos: ${{ steps.filter.outputs.direct_macos }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -270,6 +271,7 @@ jobs:
               box_android = True
               mobile_android = True
               ios_cast = True
+              direct_macos = True
           else:
               box_android = any_match(
                   changed,
@@ -286,11 +288,17 @@ jobs:
                   prefixes=("ios/LumeCast/",),
                   exact=("hub/SOURCE_PROTOCOL.md", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
               )
+              direct_macos = any_match(
+                  changed,
+                  prefixes=("direct/",),
+                  exact=("rtc/include/lume_frame_ingress.h", "rtc/src/frame_pool.c", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
 
           results = {
               "box_android": "true" if box_android else "false",
               "mobile_android": "true" if mobile_android else "false",
               "ios_cast": "true" if ios_cast else "false",
+              "direct_macos": "true" if direct_macos else "false",
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
               for key, val in results.items():
@@ -496,3 +504,50 @@ jobs:
       - name: Run LumeCast iOS Core Swift unit tests
         shell: bash
         run: bash ios/LumeCast/scripts/build_ios.sh --test
+
+  direct-macos-host-tests:
+    name: macOS Direct-Plug Bridge Host Tests (Swift + C11 — no TCC required)
+    needs: changes
+    if: needs.changes.outputs.direct_macos == 'true'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select stable Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer_dir="$(python3 - <<'PY'
+          import plistlib
+          import re
+          from pathlib import Path
+
+          installations = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              developer = app / "Contents/Developer"
+              info = app / "Contents/Info.plist"
+              if not developer.is_dir() or not info.is_file() or "beta" in app.name.lower():
+                  continue
+              with info.open("rb") as stream:
+                  version = plistlib.load(stream).get("CFBundleShortVersionString", "")
+              match = re.match(r"\d+(?:\.\d+)*", version)
+              if match:
+                  numbers = tuple(map(int, match.group().split(".")))
+                  if numbers[0] >= 26:
+                      installations.append((numbers, developer))
+          if not installations:
+              raise SystemExit("No stable Xcode 26 or newer is installed")
+          print(max(installations)[1])
+          PY
+          )"
+          sudo xcode-select --switch "$developer_dir"
+          xcodebuild -version
+          swiftc --version
+
+      - name: Build and self-test lume-direct-macos
+        shell: bash
+        run: bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"

@@ -77,9 +77,18 @@ if [[ -z $rtc_so ]]; then
     rtc_so="$work/rtc/liblume_rtc.so"
 fi
 if [[ -z $hub_bin ]]; then
+    hub_ver=${RELEASE_VERSION:-}
+    if [[ -z $hub_ver ]]; then
+        hub_ver=$(awk '/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"[^"]+"/ { sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit }' "$android/app/build.gradle.kts")
+    fi
+    hub_ldflags='-s -w -buildid='
+    if [[ -n $hub_ver ]]; then
+        [[ $hub_ver =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || die "invalid RELEASE_VERSION: $hub_ver"
+        hub_ldflags+=" -X main.version=$hub_ver"
+    fi
     (cd -- "$repo/hub" && GOCACHE="$work/go-cache" GOTMPDIR="$TMPDIR" GOOS=android GOARCH=arm64 \
         CGO_ENABLED=1 CC="$cc" go build -mod=readonly -trimpath -buildmode=pie \
-        -ldflags='-s -w -buildid=' -o "$work/lumehub" ./cmd/lumehub)
+        -ldflags="$hub_ldflags" -o "$work/lumehub" ./cmd/lumehub)
     hub_bin="$work/lumehub"
 fi
 for input in "$box_so" "$rtc_so" "$hub_bin"; do

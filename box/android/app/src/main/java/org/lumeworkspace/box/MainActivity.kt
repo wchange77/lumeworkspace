@@ -40,6 +40,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var renderer: RenderHost
     private lateinit var hub: HubSession
     private lateinit var surfaceView: SurfaceView
+    private lateinit var stereoOverlay: StereoOverlayFrame
     private lateinit var overlayColumn: LinearLayout
     private lateinit var hubText: TextView
     private lateinit var pairingText: TextView
@@ -47,6 +48,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var tilesText: TextView
     private lateinit var renderText: TextView
     private lateinit var profileText: TextView
+    private lateinit var displayModeButton: Button
     private lateinit var resetProfileButton: Button
     private lateinit var retryHubButton: Button
     private lateinit var pairingButton: Button
@@ -61,17 +63,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var visible = false
     private var localVideo = false
     private var dualRow = false
+    private var displayMode = BoxDisplayMode.STEREO_SBS
+    private var surfaceWidth = 0
+    private var surfaceHeight = 0
+    private var surfaceRefreshHz = 60f
     private var externalProfileActive = false
+    private var externalProfileLoading = false
+    private var externalProfileJson: String? = null
     private var pairingInFlight = false
     private var hubRetryInFlight = false
     private var licenseLoading = false
     private var pairingTickerRunning = false
     private var pairingRequestSeq = 0L
     private var hubRetrySeq = 0L
+    private var profileRequestSeq = 0L
     private var hubStatus = HubStatus("Starting Hub")
     private var receivers = emptyMap<Int, Int>()
     private var licenseDialog: AlertDialog? = null
-    @Volatile private var cachedPreviewProfile: String? = null
     @Volatile private var cachedLicenseNotice: String? = null
 
     private val pairingTicker = object : Runnable {
@@ -107,6 +115,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
+        displayMode = BoxDisplayMode.fromPref(
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_DISPLAY_MODE, null),
+        )
         surfaceView = SurfaceView(this)
         val root = FrameLayout(this).apply {
             setBackgroundColor(Palette.CANVAS_BG)
@@ -127,11 +138,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         }
+        val initialProfile = buildCurrentDisplayProfile()
+        stereoOverlay.stereoMode = initialProfile.overlayMode
+        setProfileStatus(initialProfile.summary, isError = false)
+        @Suppress("DEPRECATION")
+        val initialRotation = windowManager.defaultDisplay.rotation
+        renderer.setInitialProfile(initialProfile.json, initialRotation)
         surfaceView.holder.addCallback(this)
         setContentView(root)
         root.requestApplyInsets()
         immerse()
-        loadPreviewProfileAsync(applyToRenderer = true)
     }
 
     override fun onStart() {
@@ -165,6 +181,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         clearPairingFeedback()
         pairingRequestSeq++
         hubRetrySeq++
+        profileRequestSeq++
+        externalProfileLoading = false
+        displayModeButton.isEnabled = true
+        resetProfileButton.isEnabled = true
         pairingInFlight = false
         hubRetryInFlight = false
         renderer.pause()
@@ -207,7 +227,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Suppress("DEPRECATION")
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val display = windowManager.defaultDisplay
-        renderer.setSurface(holder.surface, display.refreshRate, display.rotation)
+        surfaceWidth = width
+        surfaceHeight = height
+        surfaceRefreshHz = display.refreshRate
+        if (externalProfileLoading) {
+            // Preserve an in-flight document-picker load returning through onActivityResult -> surfaceChanged.
+            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, null)
+            return
+        }
+        profileRequestSeq++
+        displayModeButton.isEnabled = true
+        resetProfileButton.isEnabled = true
+        if (!externalProfileActive) {
+            val builtIn = resolveBuiltInProfile(displayMode, width, height, display.refreshRate)
+            stereoOverlay.stereoMode = builtIn.overlayMode
+            setProfileStatus(builtIn.summary, isError = false)
+            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, builtIn.json)
+        } else {
+            val external = externalProfileJson
+            stereoOverlay.stereoMode = detectOverlayStereoMode(external.orEmpty(), width, height)
+            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, external)
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -308,15 +348,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (view.isInLayout) view.post { updateOverlayGeometry(view) } else updateOverlayGeometry(view)
             }
         }
-        root.addView(overlayFrame, FrameLayout.LayoutParams(-1, -1))
+        stereoOverlay = StereoOverlayFrame(this).apply {
+            addView(overlayFrame, FrameLayout.LayoutParams(-1, -1))
+        }
+        root.addView(stereoOverlay, FrameLayout.LayoutParams(-1, -1))
 
         content.addView(label("LumeBox", 20, bold = true))
 
         content.addView(sectionHeader("Display & Profile", withDivider = false))
         renderText = label("Preparing display", color = Palette.TEXT_SECONDARY)
-        profileText = label("Loading preview profile...", color = Palette.TEXT_SECONDARY)
+        profileText = label("Preparing display mode...", color = Palette.TEXT_SECONDARY)
         content.addView(renderText)
         content.addView(profileText)
+        displayModeButton = button(displayMode.buttonLabel) { toggleDisplayMode() }
+        content.addView(
+            displayModeButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(4)
+            },
+        )
         resetProfileButton = button("Reset profile") { resetProfile() }
         content.addView(buttonRow(button("Open profile") { chooseProfile() }, resetProfileButton))
 
@@ -583,64 +637,53 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         profileText.text = message
     }
 
-    private fun loadPreviewProfileAsync(applyToRenderer: Boolean, onLoaded: ((String?) -> Unit)? = null) {
-        val cached = cachedPreviewProfile
-        if (cached != null) {
-            if (applyToRenderer) renderer.setInitialProfile(cached)
-            onLoaded?.invoke(cached)
-            return
-        }
-        val queued = runOnDocuments {
-            val loaded = try {
-                assets.open("preview.json").bufferedReader().use { it.readText() }
-            } catch (_: Exception) {
-                null
-            }
-            if (loaded != null) {
-                cachedPreviewProfile = loaded
-                if (applyToRenderer) renderer.setInitialProfile(loaded)
-            }
+    private fun buildDisplayProfile(mode: BoxDisplayMode): BuiltInDisplayProfile {
+        val w = if (surfaceWidth > 0) surfaceWidth else resources.displayMetrics.widthPixels
+        val h = if (surfaceHeight > 0) surfaceHeight else resources.displayMetrics.heightPixels
+        return resolveBuiltInProfile(mode, w, h, surfaceRefreshHz)
+    }
+
+    private fun buildCurrentDisplayProfile(): BuiltInDisplayProfile = buildDisplayProfile(displayMode)
+
+    private fun toggleDisplayMode() {
+        if (!displayModeButton.isEnabled) return
+        applyBuiltInDisplayMode(displayMode.toggled(), commitDisplayMode = true)
+    }
+
+    private fun applyBuiltInDisplayMode(targetMode: BoxDisplayMode, commitDisplayMode: Boolean) {
+        val builtIn = buildDisplayProfile(targetMode)
+        externalProfileLoading = false
+        val seq = ++profileRequestSeq
+        displayModeButton.isEnabled = false
+        resetProfileButton.isEnabled = false
+        setProfileStatus("Applying ${builtIn.summary}...", isError = false, muted = true)
+        renderer.useProfile(builtIn.json) { ok ->
             runOnUiThread {
-                if (isDestroyed || isFinishing) return@runOnUiThread
-                if (applyToRenderer) {
-                    if (loaded != null) {
-                        if (!externalProfileActive) {
-                            setProfileStatus("Generic preview profile", isError = false)
-                        }
-                    } else {
-                        setProfileStatus("Could not load preview profile", isError = true)
+                if (isDestroyed || isFinishing || seq != profileRequestSeq) return@runOnUiThread
+                displayModeButton.isEnabled = true
+                resetProfileButton.isEnabled = true
+                if (ok) {
+                    if (commitDisplayMode) {
+                        displayMode = targetMode
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                            .putString(PREF_DISPLAY_MODE, targetMode.prefValue)
+                            .apply()
+                        displayModeButton.text = targetMode.buttonLabel
                     }
+                    externalProfileActive = false
+                    externalProfileJson = null
+                    stereoOverlay.stereoMode = builtIn.overlayMode
+                    setProfileStatus(builtIn.summary, isError = false)
+                } else {
+                    setProfileStatus("Could not apply display mode", isError = true)
                 }
-                onLoaded?.invoke(loaded)
             }
         }
-        if (!queued) onLoaded?.invoke(null)
     }
 
     private fun resetProfile() {
         if (!resetProfileButton.isEnabled) return
-        resetProfileButton.isEnabled = false
-        setProfileStatus("Resetting profile...", isError = false, muted = true)
-        loadPreviewProfileAsync(applyToRenderer = false) { loaded ->
-            if (isDestroyed || isFinishing) return@loadPreviewProfileAsync
-            if (loaded == null) {
-                resetProfileButton.isEnabled = true
-                setProfileStatus("Could not load preview profile", isError = true)
-                return@loadPreviewProfileAsync
-            }
-            renderer.useProfile(loaded) { ok ->
-                runOnUiThread {
-                    if (isDestroyed || isFinishing) return@runOnUiThread
-                    resetProfileButton.isEnabled = true
-                    if (ok) {
-                        externalProfileActive = false
-                        setProfileStatus("Generic preview profile", isError = false)
-                    } else {
-                        setProfileStatus("Could not reset preview profile", isError = true)
-                    }
-                }
-            }
-        }
+        applyBuiltInDisplayMode(displayMode, commitDisplayMode = false)
     }
 
     @Suppress("DEPRECATION")
@@ -665,7 +708,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
         if (requestCode != PICK_PROFILE || resultCode != RESULT_OK || uri == null) return
-        runOnDocuments {
+        val seq = ++profileRequestSeq
+        externalProfileLoading = true
+        val queued = runOnDocuments {
             val json = try {
                 contentResolver.openInputStream(uri)?.use { input ->
                     val bytes = ByteArray(4097)
@@ -680,26 +725,35 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             } catch (_: Exception) {
                 null
             }
-            if (json == null) {
-                runOnUiThread {
-                    if (!isDestroyed && !isFinishing) {
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing && seq == profileRequestSeq) {
+                    if (json == null) {
+                        externalProfileLoading = false
                         setProfileStatus("Choose a UTF-8 JSON profile up to 4 KiB", isError = true)
-                    }
-                }
-            } else {
-                renderer.useProfile(json) { ok ->
-                    runOnUiThread {
-                        if (!isDestroyed && !isFinishing) {
-                            if (ok) {
-                                externalProfileActive = true
-                                setProfileStatus("External profile loaded", isError = false)
-                            } else {
-                                setProfileStatus("Invalid GlassesProfile", isError = true)
+                    } else {
+                        renderer.useProfile(json) { ok ->
+                            runOnUiThread {
+                                if (!isDestroyed && !isFinishing && seq == profileRequestSeq) {
+                                    externalProfileLoading = false
+                                    if (ok) {
+                                        externalProfileActive = true
+                                        externalProfileJson = json
+                                        val w = if (surfaceWidth > 0) surfaceWidth else resources.displayMetrics.widthPixels
+                                        val h = if (surfaceHeight > 0) surfaceHeight else resources.displayMetrics.heightPixels
+                                        stereoOverlay.stereoMode = detectOverlayStereoMode(json, w, h)
+                                        setProfileStatus("External profile loaded", isError = false)
+                                    } else {
+                                        setProfileStatus("Invalid GlassesProfile", isError = true)
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+        if (!queued) {
+            externalProfileLoading = false
         }
     }
 
@@ -972,5 +1026,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val PICK_PROFILE = 1
         private const val PAIRING_TICK_MS = 1000L
         private const val FEEDBACK_CLEAR_MS = 4000L
+        private const val PREFS_NAME = "lumebox_prefs"
+        private const val PREF_DISPLAY_MODE = "display_stereo_mode"
     }
 }

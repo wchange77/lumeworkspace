@@ -15,14 +15,24 @@ import kotlin.math.sqrt
 internal class ImuFeed(
     private val manager: SensorManager,
     private val handler: Handler,
+    private val onMountingReset: () -> Unit = {},
     private val sample: (Float, Float, Float, Float, Float, Float, Long) -> Unit,
 ) : SensorEventListener {
-    var rotation = Surface.ROTATION_0
+    var rotation: Int = Surface.ROTATION_0
+        set(value) {
+            if (field != value) {
+                field = value
+                mounting.reset()
+                gravity.fill(0f)
+                previousTime = 0L
+            }
+        }
     private var gyro: Sensor? = null
     private val gravity = floatArrayOf(0f, 0f, 0f)
     private val matrix = FloatArray(9)
     private val previous = FloatArray(4)
     private val quaternion = FloatArray(4)
+    private val mounting = MountingAlignment()
     private var previousTime = 0L
     private var clockDelta = 0L
 
@@ -44,9 +54,14 @@ internal class ImuFeed(
         if (manager.isDynamicSensorDiscoverySupported) manager.unregisterDynamicSensorCallback(dynamic)
     }
 
+    fun recenterTilt() {
+        mounting.requestRecenter()
+    }
+
     private fun selectSensors() {
         manager.unregisterListener(this)
         gravity.fill(0f)
+        mounting.reset()
         previousTime = 0
         val external = manager.getDynamicSensorList(Sensor.TYPE_GYROSCOPE).firstOrNull()
             ?.takeIf { manager.registerListener(this, it, 5_000, handler) }
@@ -107,9 +122,173 @@ internal class ImuFeed(
 
     private fun send(x: Float, y: Float, z: Float, timestamp: Long) {
         val (ax, ay, az) = gravity
-        toHeadAxes(rotation, gyro?.isDynamicSensor == true, x, y, z, ax, ay, az) { gx, gy, gz, hx, hy, hz ->
-            sample(gx, gy, gz, hx, hy, hz, timestamp)
+        val external = gyro?.isDynamicSensor == true
+        toHeadAxes(rotation, external, x, y, z, ax, ay, az) { gx, gy, gz, hx, hy, hz ->
+            mounting.align(external, gx, gy, gz, hx, hy, hz, timestamp, onMountingReset) {
+                    agx, agy, agz, ahx, ahy, ahz ->
+                sample(agx, agy, agz, ahx, ahy, ahz, timestamp)
+            }
         }
+    }
+}
+
+/**
+ * Calibrates non-upright resting postures (e.g., an AR box lying flat on a desk where
+ * internal accelerometer gravity is along +Z instead of +Y, or reclined seating after
+ * Recenter) so the 3D workspace stays leveled straight ahead instead of pitching -90 deg
+ * toward the floor. Automatically clears back to identity when the device is held upright.
+ */
+internal class MountingAlignment {
+    private var qw = 1f
+    private var qx = 0f
+    private var qy = 0f
+    private var qz = 0f
+    private var calibrated = false
+    private var forceRecenter = false
+    private var hasUprightSince = false
+    private var uprightSinceNs = 0L
+
+    fun reset() {
+        setIdentity()
+        calibrated = false
+        forceRecenter = false
+        hasUprightSince = false
+        uprightSinceNs = 0L
+    }
+
+    fun requestRecenter() {
+        forceRecenter = true
+        hasUprightSince = false
+        uprightSinceNs = 0L
+    }
+
+    val isIdentity: Boolean
+        get() = qw == 1f && qx == 0f && qy == 0f && qz == 0f
+
+    fun align(
+        external: Boolean,
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        timestampNs: Long,
+        onBasisReset: () -> Unit,
+        out: (Float, Float, Float, Float, Float, Float) -> Unit,
+    ) {
+        if (external) {
+            out(gx, gy, gz, ax, ay, az)
+            return
+        }
+        val mag = sqrt(ax * ax + ay * ay + az * az)
+        if (mag in 7.8f..11.8f) {
+            val inv = 1f / mag
+            val ux = ax * inv
+            val uy = ay * inv
+            val uz = az * inv
+            if (forceRecenter) {
+                forceRecenter = false
+                calibrated = true
+                hasUprightSince = false
+                uprightSinceNs = 0L
+                if (uy >= RECENTER_IDENTITY_UY) setIdentity() else setShortestArcToUp(ux, uy, uz)
+            } else if (!calibrated) {
+                calibrated = true
+                if (uy < AUTO_CALIBRATE_UY) setShortestArcToUp(ux, uy, uz) else setIdentity()
+            } else if (!isIdentity) {
+                // Strictly tighter than RECENTER_IDENTITY_UY so manual Recenter at tilted/reclined
+                // angles is never auto-cancelled until the device is held genuinely upright.
+                if (uy > UPRIGHT_RESTORE_UY) {
+                    if (!hasUprightSince || timestampNs < uprightSinceNs) {
+                        hasUprightSince = true
+                        uprightSinceNs = timestampNs
+                    } else if (timestampNs - uprightSinceNs >= UPRIGHT_RESTORE_NS) {
+                        setIdentity()
+                        hasUprightSince = false
+                        uprightSinceNs = 0L
+                        onBasisReset()
+                    }
+                } else {
+                    hasUprightSince = false
+                    uprightSinceNs = 0L
+                }
+            }
+        } else {
+            hasUprightSince = false
+            uprightSinceNs = 0L
+        }
+        if (isIdentity) {
+            out(gx, gy, gz, ax, ay, az)
+            return
+        }
+        val rgx = rotateX(gx, gy, gz)
+        val rgy = rotateY(gx, gy, gz)
+        val rgz = rotateZ(gx, gy, gz)
+        val rax = rotateX(ax, ay, az)
+        val ray = rotateY(ax, ay, az)
+        val raz = rotateZ(ax, ay, az)
+        out(rgx, rgy, rgz, rax, ray, raz)
+    }
+
+    private fun setIdentity() {
+        qw = 1f
+        qx = 0f
+        qy = 0f
+        qz = 0f
+    }
+
+    private fun setShortestArcToUp(ux: Float, uy: Float, uz: Float) {
+        if (uy > 0.99999f) {
+            setIdentity()
+            return
+        }
+        if (uy < -0.99999f) {
+            qw = 0f
+            qx = 1f
+            qy = 0f
+            qz = 0f
+            return
+        }
+        // Shortest-arc quaternion from unit u to +Y=(0,1,0): cross(u, +Y) = (-uz, 0, ux), w = 1 + uy.
+        val w = 1f + uy
+        val x = -uz
+        val y = 0f
+        val z = ux
+        val norm = sqrt(w * w + x * x + y * y + z * z)
+        if (norm > 1e-6f) {
+            val inv = 1f / norm
+            qw = w * inv
+            qx = x * inv
+            qy = y * inv
+            qz = z * inv
+        } else {
+            setIdentity()
+        }
+    }
+
+    private fun rotateX(vx: Float, vy: Float, vz: Float): Float {
+        val tx = 2f * (qy * vz - qz * vy)
+        val ty = 2f * (qz * vx - qx * vz)
+        val tz = 2f * (qx * vy - qy * vx)
+        return vx + qw * tx + (qy * tz - qz * ty)
+    }
+
+    private fun rotateY(vx: Float, vy: Float, vz: Float): Float {
+        val tx = 2f * (qy * vz - qz * vy)
+        val ty = 2f * (qz * vx - qx * vz)
+        val tz = 2f * (qx * vy - qy * vx)
+        return vy + qw * ty + (qz * tx - qx * tz)
+    }
+
+    private fun rotateZ(vx: Float, vy: Float, vz: Float): Float {
+        val tx = 2f * (qy * vz - qz * vy)
+        val ty = 2f * (qz * vx - qx * vz)
+        val tz = 2f * (qx * vy - qy * vx)
+        return vz + qw * tz + (qx * ty - qy * tx)
+    }
+
+    companion object {
+        private const val AUTO_CALIBRATE_UY = 0.70f
+        private const val RECENTER_IDENTITY_UY = 0.96f
+        private const val UPRIGHT_RESTORE_UY = 0.97f
+        private const val UPRIGHT_RESTORE_NS = 400_000_000L
     }
 }
 

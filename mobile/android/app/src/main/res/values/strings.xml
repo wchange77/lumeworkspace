@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <string name="app_name">LumeCast</string>
+    <string name="accessibility_service_label">LumeCast Touch Control (Opt-in)</string>
+    <string name="accessibility_service_description">Optional touch and Back/Home/Recents gesture injection for paired LumeWorkspace Hubs. Disable for view-only screen casting.</string>
+</resources>

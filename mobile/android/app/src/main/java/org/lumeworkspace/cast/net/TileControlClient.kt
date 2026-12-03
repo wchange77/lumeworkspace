@@ -40,6 +40,8 @@ interface TileControlCallbacks {
  * - Zero-trust pinned Ed25519 TLS 1.3 mTLS (no plaintext fallback).
  * - Heartbeat read timeout (`IDLE_TIMEOUT_MS`) so severed links trigger local LUME_TOUCH_CANCEL.
  * - Live in-place width/height/rotation updates via `source.ping` ack without dropping tile slot.
+ * - Race-free [close] that always emits & dispatches LUME_TOUCH_CANCEL before releasing native
+ *   state, while keeping concurrent main-thread geometry/focus callbacks crash-free.
  */
 class TileControlClient(
     private val hub: PairedHubRecord,
@@ -67,7 +69,7 @@ class TileControlClient(
     /**
      * Reports a live rotation or resolution change from Android DisplayManager / capture.
      * Immediately emits LUME_TOUCH_CANCEL if a finger drag is active and schedules the
-     * updated size + mobile_viewport on the next `source.ping` ack.
+     * updated size + mobile_viewport on the next `source.ping` ack. Safe after [close].
      */
     fun updateGeometry(newEncodedSize: TileSize, newViewport: MobileViewport) {
         val effects = stateMachine.onLocalGeometryChanged(newEncodedSize, newViewport)
@@ -78,7 +80,7 @@ class TileControlClient(
         }
     }
 
-    /** Triggers local focus-loss / screen-off safety cancellation. */
+    /** Triggers local focus-loss / screen-off safety cancellation. Safe after [close]. */
     fun notifyLocalFocusLoss() {
         val effects = stateMachine.onFocusLossOrReset()
         for (effect in effects) {
@@ -98,6 +100,10 @@ class TileControlClient(
         var disconnectReason = "closed"
         var socket: SSLSocket? = null
         try {
+            if (stopped.get()) {
+                disconnectReason = "stopped"
+                return
+            }
             socket = tls.connect(
                 host = hub.hubHost,
                 port = hub.hubPort,
@@ -148,19 +154,25 @@ class TileControlClient(
                 socket?.close()
             } catch (_: Exception) {
             }
-            val teardownEffects = stateMachine.onDisconnect()
+            // Idempotent: dispatches PauseVideoEncoder + LUME_TOUCH_CANCEL if not already emitted by close().
+            val teardownEffects = stateMachine.closeAndCollectTeardown()
             applyEffects(teardownEffects)
             callbacks.onDisconnected(disconnectReason)
         }
     }
 
+    /**
+     * Stops the active session and guarantees LUME_TOUCH_CANCEL + encoder pause are emitted and
+     * dispatched before releasing the native touch bridge handle. Safe to call from any thread.
+     */
     override fun close() {
         stopped.set(true)
         try {
             activeSocket?.close()
         } catch (_: Exception) {
         }
-        stateMachine.close()
+        val teardownEffects = stateMachine.closeAndCollectTeardown()
+        applyEffects(teardownEffects)
     }
 
     private fun performSourceUpgrade(input: BufferedInputStream, output: OutputStream) {

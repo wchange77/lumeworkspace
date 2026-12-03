@@ -6,11 +6,16 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import javax.net.ssl.SSLException
 
 /**
  * Zero-trust enrollment client over TLS 1.3 mTLS with Ed25519 certificate pinning.
  * Matches hub/internal/control/client.go (`POST /v1/pair` -> HTTP 201, `GET /v1/ready` -> HTTP 204).
  * Zero plaintext fallback; refuses redirects and untrusted Hub certificates.
+ *
+ * When a pairing URI carries multiple candidate addresses (1..8), tries each address in order
+ * on transport/connection failure while failing closed immediately on TLS pin mismatch or
+ * explicit Hub denial (HTTP 4xx).
  */
 class PairingClient(
     private val connectTimeoutMs: Int = PinnedTlsFactory.DEFAULT_CONNECT_TIMEOUT_MS,
@@ -25,9 +30,34 @@ class PairingClient(
             put("kind", ControlProtocol.KIND_ANDROID)
         }
         val bodyBytes = payloadObj.toString().toByteArray(StandardCharsets.UTF_8)
-        val hostHeader = formatHostHeader(target.host, target.port)
 
-        tls.connect(target.host, target.port, connectTimeoutMs, readTimeoutMs).use { socket ->
+        var lastNetworkError: IOException? = null
+        for (endpoint in target.endpoints) {
+            try {
+                return enrollEndpoint(tls, target, endpoint, identity, bodyBytes)
+            } catch (e: SSLException) {
+                // Fail closed immediately on untrusted certificate / TLS 1.3 handshake error.
+                throw e
+            } catch (e: PairingDeniedException) {
+                // Hub explicitly rejected the code or returned mismatched confirmation; do not retry.
+                throw e
+            } catch (e: IOException) {
+                lastNetworkError = e
+            }
+        }
+        throw lastNetworkError ?: IOException("No reachable Hub candidate addresses")
+    }
+
+    @Throws(IOException::class)
+    private fun enrollEndpoint(
+        tls: PinnedTlsFactory,
+        target: PairingTarget,
+        endpoint: HubEndpoint,
+        identity: Ed25519Identity,
+        bodyBytes: ByteArray,
+    ): PairedHubRecord {
+        val hostHeader = formatHostHeader(endpoint.host, endpoint.port)
+        tls.connect(endpoint.host, endpoint.port, connectTimeoutMs, readTimeoutMs).use { socket ->
             val out = socket.outputStream
             val req = buildString {
                 append("POST /v1/pair HTTP/1.1\r\n")
@@ -43,24 +73,24 @@ class PairingClient(
 
             val response = readHttpResponse(BufferedInputStream(socket.inputStream), MAX_PAIR_RESPONSE_BYTES)
             if (response.statusCode != 201) {
-                throw IOException("Pairing rejected by Hub (HTTP ${response.statusCode})")
+                throw PairingDeniedException("Pairing rejected by Hub (HTTP ${response.statusCode})")
             }
 
             val ack = JSONObject(String(response.body, StandardCharsets.UTF_8))
             val returnedDeviceId = PairingTarget.normalizePin(ack.getString("device_id"))
             val returnedHubPin = PairingTarget.normalizePin(ack.getString("hub_pin"))
             if (returnedHubPin != target.hubPin || returnedDeviceId != identity.deviceId) {
-                throw IOException("Pairing confirmation mismatch: refusing untrusted Hub response")
+                throw PairingDeniedException("Pairing confirmation mismatch: refusing untrusted Hub response")
             }
 
             return PairedHubRecord(
-                hubHost = target.host,
-                hubPort = target.port,
+                hubHost = endpoint.host,
+                hubPort = endpoint.port,
                 hubPin = target.hubPin,
                 deviceId = identity.deviceId,
                 tileId = target.tileId,
                 label = target.label,
-                mediaHost = target.host,
+                mediaHost = endpoint.host,
                 mediaPort = target.mediaPort,
                 mediaTransport = target.mediaTransport,
             )
@@ -85,6 +115,8 @@ class PairingClient(
             return response.statusCode == 204
         }
     }
+
+    class PairingDeniedException(message: String) : IOException(message)
 
     internal data class HttpResponse(
         val statusCode: Int,
@@ -174,7 +206,6 @@ class PairingClient(
                 val chunkLen = sizeLine.toIntOrNull(16)
                     ?: throw IOException("Malformed chunked transfer encoding")
                 if (chunkLen == 0) {
-                    // Drain trailing CRLF / empty trailer.
                     while (readAsciiLine(input, 256).isNotEmpty()) {
                         // skip trailers
                     }

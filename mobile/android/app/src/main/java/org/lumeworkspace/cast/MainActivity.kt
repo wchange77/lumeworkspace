@@ -12,7 +12,9 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
@@ -35,7 +37,7 @@ import java.util.concurrent.Executors
 
 /**
  * Minimal zero-dependency Android UI for LumeCast:
- * - Zero-trust pairing via lume://pair?... URI or manual 6-digit code + host/port + Ed25519 pin.
+ * - Zero-trust pairing via Hub `lume://pair?...` multi-address URI or manual 6-digit code + host/port + Ed25519 pin.
  * - Opt-in Accessibility touch injection toggle (falls back cleanly to view-only when disabled).
  * - Hardware MediaProjection + MediaCodec H.264 (or opt-in H.265) screen casting.
  */
@@ -43,6 +45,9 @@ class MainActivity : Activity() {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private lateinit var store: PairedHubStore
+
+    private var parsedUriTarget: PairingTarget? = null
+    private var populatingFromUri = false
 
     private lateinit var deviceIdView: TextView
     private lateinit var pairedStatusView: TextView
@@ -55,6 +60,7 @@ class MainActivity : Activity() {
     private lateinit var pinInput: EditText
     private lateinit var codeInput: EditText
     private lateinit var labelInput: EditText
+    private lateinit var tileIdInput: EditText
     private lateinit var mediaPortInput: EditText
     private lateinit var hevcCheckbox: CheckBox
     private lateinit var udpCheckbox: CheckBox
@@ -107,11 +113,7 @@ class MainActivity : Activity() {
                     putExtra(ScreenCastService.EXTRA_RESULT_DATA, data)
                     putExtra(ScreenCastService.EXTRA_CODEC, codec.name)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
+                startForegroundService(serviceIntent)
             } else {
                 castStatusView.text = "Cast status: MediaProjection permission denied"
             }
@@ -139,7 +141,7 @@ class MainActivity : Activity() {
         container.addView(castStatusView)
 
         container.addView(sectionTitle("1. Zero-Trust Pairing (TLS 1.3 + Ed25519 Pin)"))
-        uriInput = styledInput("lume://pair?host=...&port=...&pin=...&code=...", InputType.TYPE_CLASS_TEXT)
+        uriInput = styledInput("lume://pair?addr=...&code=...&pin=...", InputType.TYPE_CLASS_TEXT)
         container.addView(uriInput)
         container.addView(
             actionButton("Parse lume://pair URI") {
@@ -156,6 +158,9 @@ class MainActivity : Activity() {
         labelInput = styledInput("Device label", InputType.TYPE_CLASS_TEXT).apply {
             setText(Build.MODEL ?: PairingTarget.DEFAULT_LABEL)
         }
+        tileIdInput = styledInput("Tile ID (nonzero, default 1)", InputType.TYPE_CLASS_NUMBER).apply {
+            setText(PairingTarget.DEFAULT_TILE_ID.toString())
+        }
         mediaPortInput = styledInput("LAU1 media port (default 5004)", InputType.TYPE_CLASS_NUMBER).apply {
             setText(PairingTarget.DEFAULT_MEDIA_PORT.toString())
         }
@@ -168,11 +173,27 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#DCE3EC"))
         }
 
+        // Editing manual endpoint/pin/code fields switches out of multi-address URI mode cleanly.
+        val clearParsedUriWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!populatingFromUri) {
+                    parsedUriTarget = null
+                }
+            }
+        }
+        hostInput.addTextChangedListener(clearParsedUriWatcher)
+        portInput.addTextChangedListener(clearParsedUriWatcher)
+        pinInput.addTextChangedListener(clearParsedUriWatcher)
+        codeInput.addTextChangedListener(clearParsedUriWatcher)
+
         container.addView(hostInput)
         container.addView(portInput)
         container.addView(pinInput)
         container.addView(codeInput)
         container.addView(labelInput)
+        container.addView(tileIdInput)
         container.addView(mediaPortInput)
         container.addView(udpCheckbox)
         container.addView(hevcCheckbox)
@@ -215,36 +236,65 @@ class MainActivity : Activity() {
 
     private fun applyPairingUri(raw: String) {
         try {
-            val target = PairingTarget.parseUri(raw)
-            hostInput.setText(target.host)
-            portInput.setText(target.port.toString())
-            pinInput.setText(target.hubPin)
-            codeInput.setText(target.code)
-            labelInput.setText(target.label)
-            mediaPortInput.setText(target.mediaPort.toString())
-            udpCheckbox.isChecked = target.mediaTransport == MediaTransportKind.UDP
-            pairedStatusView.text = "Parsed lume://pair target (${target.host}:${target.port}, pin ${target.hubPin.take(12)}...)"
+            val target = PairingTarget.parseUri(
+                rawUri = raw.trim(),
+                label = currentLabel(),
+                tileId = currentTileId(),
+                mediaPort = currentMediaPort(),
+                mediaTransport = currentMediaTransport(),
+            )
+            populatingFromUri = true
+            try {
+                hostInput.setText(target.host)
+                portInput.setText(target.port.toString())
+                pinInput.setText(target.hubPin)
+                codeInput.setText(target.code)
+            } finally {
+                populatingFromUri = false
+            }
+            parsedUriTarget = target
+            val count = target.addresses.size
+            val suffix = if (count > 1) " (+${count - 1} fallback)" else ""
+            pairedStatusView.text =
+                "Parsed lume://pair ($count addr: ${target.host}:${target.port}$suffix · pin ${target.hubPin.take(12)}...)"
         } catch (e: Exception) {
+            parsedUriTarget = null
             pairedStatusView.text = "Invalid pairing URI: ${e.message ?: "rejected"}"
         }
     }
 
     private fun startPairing() {
         val target = try {
+            val label = currentLabel()
+            val tileId = currentTileId()
+            val mediaPort = currentMediaPort()
+            val mediaTransport = currentMediaTransport()
+            val activeUriTarget = parsedUriTarget
             val rawUri = uriInput.text.toString().trim()
-            if (rawUri.isNotEmpty() && hostInput.text.isNullOrBlank()) {
-                PairingTarget.parseUri(rawUri)
-            } else {
-                PairingTarget.fromManual(
+            when {
+                activeUriTarget != null -> activeUriTarget.copy(
+                    label = label,
+                    tileId = tileId,
+                    mediaPort = mediaPort,
+                    mediaTransport = mediaTransport,
+                )
+                rawUri.isNotEmpty() && hostInput.text.isNullOrBlank() -> PairingTarget.parseUri(
+                    rawUri = rawUri,
+                    label = label,
+                    tileId = tileId,
+                    mediaPort = mediaPort,
+                    mediaTransport = mediaTransport,
+                )
+                else -> PairingTarget.fromManual(
                     host = hostInput.text.toString(),
                     port = portInput.text.toString().trim().toIntOrNull()
                         ?: throw IllegalArgumentException("Invalid Hub port"),
                     hubPin = pinInput.text.toString(),
                     code = codeInput.text.toString(),
-                    label = labelInput.text.toString(),
-                    mediaPort = mediaPortInput.text.toString().trim().toIntOrNull()
-                        ?: PairingTarget.DEFAULT_MEDIA_PORT,
-                    mediaTransport = if (udpCheckbox.isChecked) MediaTransportKind.UDP else MediaTransportKind.TCP,
+                    label = label,
+                    tileId = tileId,
+                    mediaPort = mediaPort,
+                    mediaTransport = mediaTransport,
                 )
             }
         } catch (e: Exception) {
@@ -253,13 +303,14 @@ class MainActivity : Activity() {
         }
 
         pairButton.isEnabled = false
-        pairedStatusView.text = "Pairing over TLS 1.3 mTLS..."
+        pairedStatusView.text = "Pairing over TLS 1.3 mTLS (${target.addresses.size} candidate address(es))..."
         ioExecutor.execute {
             try {
                 val identity = store.loadOrCreateIdentity()
                 val record = PairingClient().enroll(target, identity)
                 store.savePairedHub(record)
                 runOnUiThread {
+                    parsedUriTarget = null
                     codeInput.setText("") // Wipe one-time code from UI immediately after enrollment.
                     uriInput.setText("")
                     pairButton.isEnabled = true
@@ -273,6 +324,18 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    private fun currentLabel(): String =
+        labelInput.text.toString().trim().ifEmpty { Build.MODEL ?: PairingTarget.DEFAULT_LABEL }
+
+    private fun currentTileId(): Long =
+        tileIdInput.text.toString().trim().toLongOrNull() ?: PairingTarget.DEFAULT_TILE_ID
+
+    private fun currentMediaPort(): Int =
+        mediaPortInput.text.toString().trim().toIntOrNull() ?: PairingTarget.DEFAULT_MEDIA_PORT
+
+    private fun currentMediaTransport(): MediaTransportKind =
+        if (udpCheckbox.isChecked) MediaTransportKind.UDP else MediaTransportKind.TCP
 
     private fun forgetPairedHub() {
         stopScreenCapture()
@@ -346,9 +409,7 @@ class MainActivity : Activity() {
     }
 
     private fun requestNotificationsPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
         }
     }

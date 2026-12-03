@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <style name="Theme.LumeCast" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#111418</item>
+    </style>
+</resources>

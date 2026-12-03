@@ -501,6 +501,7 @@ class ProtectedMediaTunnelTest {
                 ),
                 retryLog,
             )
+            // MediaSessionController must request IDR before firing onTunnelConnected so observers never race.
             assertTrue("Expected IDR request on tunnel connect", idrRequests.get() >= 1)
 
             // 4. Stale pre-IDR P-frame MUST be dropped; first transmitted frame MUST be IDR, then P-frame passes.

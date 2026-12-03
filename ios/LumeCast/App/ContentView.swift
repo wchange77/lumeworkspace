@@ -337,6 +337,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var focusedField: Field?
+    @State private var showAdvancedStreamOptions = false
 
     private var shouldPollTelemetry: Bool {
         scenePhase == .active && viewModel.pairedConfig != nil
@@ -406,6 +407,13 @@ struct ContentView: View {
                 OnChangeCompatModifier(value: viewModel.inputMode) { _ in
                     focusedField = nil
                     viewModel.errorMessage = nil
+                }
+            )
+            .modifier(
+                OnChangeCompatModifier(value: showAdvancedStreamOptions) { expanded in
+                    if !expanded {
+                        focusedField = nil
+                    }
                 }
             )
             .task(id: shouldPollTelemetry) {
@@ -565,29 +573,31 @@ struct ContentView: View {
     }
 
     private var streamOptionsSection: some View {
-        Section("Media & Encoder Options") {
-            TextField("Device Label", text: $viewModel.deviceLabel)
-                .textInputAutocapitalization(.words)
-                .submitLabel(.done)
-                .focused($focusedField, equals: .deviceLabel)
-            Picker("Media Path", selection: $viewModel.mediaTransportMode) {
-                ForEach(LumeMediaTransportMode.allCases, id: \.self) { mode in
-                    Text(mode.displayName).tag(mode)
+        Section {
+            DisclosureGroup("Advanced Stream Options", isExpanded: $showAdvancedStreamOptions) {
+                TextField("Device Label", text: $viewModel.deviceLabel)
+                    .textInputAutocapitalization(.words)
+                    .submitLabel(.done)
+                    .focused($focusedField, equals: .deviceLabel)
+                Picker("Media Path", selection: $viewModel.mediaTransportMode) {
+                    ForEach(LumeMediaTransportMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
                 }
-            }
-            if viewModel.mediaTransportMode != .hubTLS {
-                portInputRow
-            }
-            Picker("Video Codec", selection: $viewModel.codec) {
-                ForEach(LumePreferredCodec.allCases, id: \.self) { item in
-                    Text(item.displayName).tag(item)
+                if viewModel.mediaTransportMode != .hubTLS {
+                    portInputRow
                 }
+                Picker("Video Codec", selection: $viewModel.codec) {
+                    ForEach(LumePreferredCodec.allCases, id: \.self) { item in
+                        Text(item.displayName).tag(item)
+                    }
+                }
+                Button("Save Stream Settings") {
+                    focusedField = nil
+                    viewModel.saveStreamPreferences()
+                }
+                .disabled(!viewModel.canSaveStreamPreferences)
             }
-            Button("Save Stream Settings") {
-                focusedField = nil
-                viewModel.saveStreamPreferences()
-            }
-            .disabled(!viewModel.canSaveStreamPreferences)
         }
     }
 

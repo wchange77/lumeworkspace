@@ -44,10 +44,11 @@ type OwnerResponse struct {
 }
 
 type PairInfo struct {
-	Code      string    `json:"code"`
-	HubPin    string    `json:"hub_pin"`
-	ExpiresAt time.Time `json:"expires_at"`
-	Addresses []string  `json:"addresses"`
+	Code       string    `json:"code"`
+	HubPin     string    `json:"hub_pin"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Addresses  []string  `json:"addresses"`
+	PairingURI string    `json:"pairing_uri"`
 }
 
 type OwnerStatus struct {
@@ -86,9 +87,21 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		}
 		var win pairing.Window
 		win, err = g.pairs.OpenFor(ttl)
-		if err == nil {
-			resp.Pair = &PairInfo{win.Code, g.hub.Pin(), win.ExpiresAt, lanAddresses(listen, interfaceIPs())}
+		if err != nil {
+			break
 		}
+		p := &PairInfo{Code: win.Code, HubPin: g.hub.Pin(), ExpiresAt: win.ExpiresAt, Addresses: lanAddresses(listen, interfaceIPs())}
+		candidates := p.Addresses
+		if len(candidates) == 0 && listen != nil && listen.IP.IsLoopback() {
+			// A loopback listener is useful for local testing, but isn't a LAN address.
+			candidates = []string{listen.String()}
+		}
+		if len(candidates) > 0 {
+			p.PairingURI, err = (pairing.PairingURI{
+				Code: p.Code, Pin: p.HubPin, Addresses: candidates[:min(len(candidates), pairing.MaxURIAddresses)],
+			}).Encode()
+		}
+		resp.Pair = p
 	case "status":
 		tiles, hid := g.bus.OperatorStatus()
 		resp.Status = &OwnerStatus{Tiles: tiles, PhysicalHID: hid}
@@ -209,7 +222,7 @@ func lanAddresses(listen *net.TCPAddr, ips map[netip.Addr]string) []string {
 	ip = ip.Unmap()
 	if !ip.IsUnspecified() {
 		if ip.IsGlobalUnicast() {
-			out = append(out, listen.String())
+			out = append(out, net.JoinHostPort(ip.String(), strconv.Itoa(listen.Port)))
 		}
 		return out
 	}

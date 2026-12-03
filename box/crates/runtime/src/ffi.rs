@@ -103,7 +103,7 @@ thread_local! {
     static RUNTIMES: RefCell<BTreeMap<LumeBoxHandle, Runtime>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-fn ffi_status(operation: impl FnOnce() -> i32) -> i32 {
+pub(crate) fn ffi_status(operation: impl FnOnce() -> i32) -> i32 {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(status) => status,
         Err(payload) => {
@@ -163,15 +163,25 @@ unsafe fn bytes_text(bytes: LumeBoxBytes) -> Result<String, i32> {
     Ok(text.to_owned())
 }
 
-unsafe fn create(config: LumeBoxConfig, gpu: LumeBoxGpu) -> Result<LumeBoxHandle, i32> {
+unsafe fn create(
+    config: LumeBoxConfig,
+    gpu: LumeBoxGpu,
+    json: Option<LumeBoxBytes>,
+) -> Result<LumeBoxHandle, i32> {
     if config.abi_version != LUME_BOX_ABI_VERSION {
         return Err(LUME_BOX_INVALID_ARGUMENT);
     }
     let backend = CBackend::new(gpu).ok_or(LUME_BOX_INVALID_ARGUMENT)?;
-    let profile_path = unsafe { bytes_text(config.profile_path) }?;
-    let profile = File::open(profile_path)
-        .and_then(GlassesProfile::read_json)
-        .map_err(|_| LUME_BOX_INVALID_ARGUMENT)?;
+    let profile = if let Some(json) = json {
+        if config.profile_path.len != 0 || json.data.is_null() || !(1..=4096).contains(&json.len) {
+            return Err(LUME_BOX_INVALID_ARGUMENT);
+        }
+        GlassesProfile::read_json(unsafe { slice::from_raw_parts(json.data, json.len) })
+    } else {
+        let profile_path = unsafe { bytes_text(config.profile_path) }?;
+        File::open(profile_path).and_then(GlassesProfile::read_json)
+    }
+    .map_err(|_| LUME_BOX_INVALID_ARGUMENT)?;
     let provider = HeadTracker::new(config.imu_rate_hz).map_err(|_| LUME_BOX_INVALID_ARGUMENT)?;
     let runtime = Runtime::new(profile, provider, backend).map_err(error_status)?;
     #[cfg(unix)]
@@ -231,6 +241,30 @@ pub unsafe extern "C" fn lume_box_create(
     gpu: *const LumeBoxGpu,
     out: *mut LumeBoxHandle,
 ) -> i32 {
+    unsafe { create_ffi(config, gpu, out, None) }
+}
+
+/// Loads a UTF-8 JSON profile directly. `config.profile_path` must be empty.
+///
+/// # Safety
+/// The pointers and JSON bytes must be valid through the call. The GPU context
+/// and callbacks remain valid until destroy.
+#[no_mangle]
+pub unsafe extern "C" fn lume_box_create_json(
+    config: *const LumeBoxConfig,
+    json: LumeBoxBytes,
+    gpu: *const LumeBoxGpu,
+    out: *mut LumeBoxHandle,
+) -> i32 {
+    unsafe { create_ffi(config, gpu, out, Some(json)) }
+}
+
+unsafe fn create_ffi(
+    config: *const LumeBoxConfig,
+    gpu: *const LumeBoxGpu,
+    out: *mut LumeBoxHandle,
+    json: Option<LumeBoxBytes>,
+) -> i32 {
     ffi_status(|| {
         if out.is_null() || !out.is_aligned() {
             return LUME_BOX_INVALID_ARGUMENT;
@@ -239,7 +273,7 @@ pub unsafe extern "C" fn lume_box_create(
         if config.is_null() || !config.is_aligned() || gpu.is_null() || !gpu.is_aligned() {
             return LUME_BOX_INVALID_ARGUMENT;
         }
-        match unsafe { create(config.read(), gpu.read()) } {
+        match unsafe { create(config.read(), gpu.read(), json) } {
             Ok(handle) => {
                 unsafe { out.write(handle) };
                 LUME_BOX_OK
@@ -346,6 +380,22 @@ pub extern "C" fn lume_box_set_local_tile(
         } else {
             LUME_BOX_INVALID_ARGUMENT
         }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn lume_box_remove_local_tile(handle: LumeBoxHandle, tile_id: u32) -> i32 {
+    with_runtime(handle, |runtime| {
+        #[cfg(unix)]
+        if runtime.hub.is_some() {
+            return LUME_BOX_BUSY;
+        }
+        if tile_id == 0 {
+            return LUME_BOX_INVALID_ARGUMENT;
+        }
+        let result = unsafe { runtime.set_frame_source(tile_id, None) };
+        runtime.renderer.remove_tile(tile_id);
+        result.map_or_else(error_status, |()| LUME_BOX_OK)
     })
 }
 
@@ -573,6 +623,85 @@ mod tests {
     #[test]
     fn panic_is_returned_as_an_abi_status() {
         assert_eq!(ffi_status(|| panic!("synthetic panic")), LUME_BOX_PANIC);
+    }
+
+    #[test]
+    fn inline_profile_and_local_tile_lifecycle() {
+        unsafe extern "C" fn import(
+            _: *mut c_void,
+            _: *const lume_render::LumeFrameDescriptor,
+            _: u32,
+            _: *mut u64,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn submit(_: *mut c_void, _: *const LumeBoxDraw, _: *mut u64) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn drop_resource(_: *mut c_void, _: u64) {}
+        unsafe extern "C" fn pending(_: *mut c_void, _: u64) -> i32 {
+            0
+        }
+        unsafe extern "C" fn idle(_: *mut c_void) {}
+        unsafe extern "C" fn window(_: *mut c_void, _: *mut c_void) -> i32 {
+            0
+        }
+
+        let empty = LumeBoxBytes {
+            data: std::ptr::null(),
+            len: 0,
+        };
+        let config = LumeBoxConfig {
+            abi_version: LUME_BOX_ABI_VERSION,
+            imu_rate_hz: 200,
+            profile_path: empty,
+            hub_path: empty,
+            hub_device_id: empty,
+            sign_context: std::ptr::null_mut(),
+            sign: None,
+        };
+        let gpu = LumeBoxGpu {
+            context: std::ptr::null_mut(),
+            allocation_id: None,
+            import_image: Some(import),
+            destroy_image: Some(drop_resource),
+            submit: Some(submit),
+            fence_status: Some(pending),
+            destroy_fence: Some(drop_resource),
+            wait_idle: Some(idle),
+            set_window: Some(window),
+        };
+        let mut handle = 7;
+        let oversized = LumeBoxBytes {
+            data: std::ptr::null(),
+            len: 4097,
+        };
+        assert_eq!(
+            unsafe { lume_box_create_json(&config, oversized, &gpu, &mut handle) },
+            LUME_BOX_INVALID_ARGUMENT
+        );
+        assert_eq!(handle, 0);
+        let json = br#"{"display":{"panel_width":800,"panel_height":480,"refresh_hz":60,"horizontal_fov_deg":50,"vertical_fov_deg":30,"stereo_layout":"sbs_full"},"eye_offsets_m":[[0,0,0],[0,0,0]]}"#;
+        let profile = LumeBoxBytes {
+            data: json.as_ptr(),
+            len: json.len(),
+        };
+        assert_eq!(
+            unsafe { lume_box_create_json(&config, profile, &gpu, &mut handle) },
+            LUME_BOX_OK
+        );
+        for id in 1..=8 {
+            assert_eq!(
+                lume_box_set_local_tile(handle, id, 800, 480, 1),
+                LUME_BOX_OK
+            );
+            assert_eq!(lume_box_remove_local_tile(handle, id), LUME_BOX_OK);
+        }
+        assert_eq!(lume_box_destroy(handle), LUME_BOX_OK);
+        assert_eq!(
+            lume_box_remove_local_tile(handle, 1),
+            LUME_BOX_INVALID_HANDLE
+        );
     }
 
     #[test]

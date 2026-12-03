@@ -1,0 +1,48 @@
+# LumeBox for Android
+
+LumeBox 0.3.0 runs on ARM64 Android 9 or later. The workspace uses Vulkan 1.1 and the existing Box stereo and warp shaders. Hardware video also needs MediaCodec and Vulkan Android hardware-buffer import. The Hub controls and license screen are available on devices without Vulkan.
+
+## Build the APK on Ubuntu 24.04
+
+Use JDK 17, Gradle 8.7, stable Rust, Go 1.22 or later, CMake, Ninja and Python 3. Set `ANDROID_HOME` to the Android SDK and place `sdkmanager`, `gradle` and the language tools on `PATH`. On a disposable GitHub Actions runner, use `actions/setup-java` for JDK 17 and `gradle/actions/setup-gradle` with `gradle-version: '8.7'`.
+
+From the repository root:
+
+```sh
+sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;26.3.11579264'
+rustup target add aarch64-linux-android
+bash ./tools/audit-public.sh
+bash box/android/scripts/stage_native.sh --apk
+```
+
+Upload `box/android/build/lumebox-android-arm64.apk` as the CI artifact. The APK uses the runner's debug signing key and supports sideloading with `adb install -r`. To reuse an existing debug signing key, set `ANDROID_USER_HOME` to the directory containing it.
+
+Omit `--apk` to stage just the four native files under `app/build/generated/lumeNative/jniLibs/arm64-v8a/`. Pass `--ndk DIR` to choose an NDK or supply `--box-so FILE`, `--rtc-so FILE` and `--lumehub-bin FILE` to reuse individual Android ARM64 builds. The script builds omitted inputs and always compiles the JNI host. It checks the Box C and JNI exports against the header and Java declarations. `liblumehub.so` is a PIE executable that Android extracts to its read-only native library directory. Gradle uses legacy JNI packaging for extraction and includes the GPL license and third-party notices.
+
+## Run the workspace
+
+1. Open LumeBox for a calibration-free stereo preview. Use **Open profile** to choose a UTF-8 `GlassesProfile` JSON file up to 4 KiB. The profile controls panel geometry, eye offsets and any supplied distortion. Use **Reset profile** to return to the preview. See the [profile schema](../README.md#runtime-display-profiles).
+2. Use **Layout** to switch between Theater Arc and Dual Row. **Recenter** brings the tiles back to your current direction. The app uses an Android dynamic gyro when the system exposes one and otherwise uses the built-in gyro or rotation vector. A device without motion sensors shows a fixed view. Host sensor integrations can feed generic timestamped samples through `LumeBox.pushImu`.
+3. Open pairing when ready to enroll a source. The panel shows the temporary pairing code and a `lume://pair` URI with the Hub's address and public key pin when a LAN address is available. It also shows the Hub's connected tiles. The app starts the Hub in the foreground and stops it on leaving the activity.
+4. For video bring-up, enable **Local video via ADB** to open an H.264 LAU1 loopback receiver for each connected Hub tile in the workspace, up to six. The panel shows each receiver's TCP port. Forward that port over USB and send a stream with the matching tile ID. The tile list comes from the Hub's owner socket. Video uses the [RTC bring-up transport](../../rtc/android/README.md#bring-up-with-a-real-stream) and its Contract 1 frame leases.
+
+```sh
+adb forward "tcp:$PORT" "tcp:$PORT"
+build/lume-au-send --file "$STREAM" --port "$PORT" --tile "$TILE_ID" --tcp
+```
+
+APK pairing enrolls sources in the Hub control plane. The loopback LAU1 receiver handles video bring-up independently of that connection.
+
+## Check without a device
+
+```sh
+cargo test --manifest-path box/Cargo.toml --all-features
+cargo check --manifest-path box/Cargo.toml --target aarch64-linux-android --features native-vulkan
+bash box/android/jni/tests/run.sh
+python3 ./tools/verify_contracts.py
+bash ./tools/audit-public.sh
+```
+
+The C11 host test uses JDK 17 JNI headers, a fake window and the Rust host library. It checks generational handles, wrong-thread and stale access, and the Contract 1 `1/0/error` translation and frame return.
+
+Run `gradle -p box/android :app:testDebugUnitTest` to check the IMU axis mapping on the JVM.

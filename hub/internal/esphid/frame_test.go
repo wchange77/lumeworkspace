@@ -142,7 +142,7 @@ func TestFramesMatchCReference(t *testing.T) {
 	ref := exec.Command(binary)
 	ref.Stdin = strings.NewReader(commands.String())
 	got, err := ref.CombinedOutput()
-	if err != nil || string(got) != expected.String() {
+	if err != nil || strings.ReplaceAll(string(got), "\r\n", "\n") != expected.String() {
 		t.Fatalf("Go and C differ: %v\nC:\n%sGo:\n%s", err, got, expected.String())
 	}
 }

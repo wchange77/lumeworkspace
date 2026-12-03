@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -45,7 +46,8 @@ func (c *Client) Enroll(ctx context.Context, address string, req Enrollment) err
 	if err != nil {
 		return err
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+address+"/v1/pair", bytes.NewReader(body))
+	target := url.URL{Scheme: "https", Host: address, Path: "/v1/pair"}
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -97,7 +99,8 @@ func (c *Client) request(ctx context.Context, ep failover.Endpoint, upgrade bool
 	if upgrade {
 		route, want = "/v1/source", http.StatusSwitchingProtocols
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+ep.Address+route, nil)
+	target := url.URL{Scheme: "https", Host: ep.Address, Path: route}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -177,6 +180,8 @@ func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile b
 			active, _ := bus.RunAdapter(linkCtx, conn, reader, tile, a)
 			cancel()
 			a.ClosePath()
+			// The watcher reads plan and writes selected/planned. Join it before
+			// updating retry state or choosing the next route.
 			<-done
 			promote, fallback = failover.Endpoint{}, failover.Endpoint{}
 			if planned && active {

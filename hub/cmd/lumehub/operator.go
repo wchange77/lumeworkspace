@@ -142,6 +142,9 @@ func operatorCommand(ctx context.Context, cmd string, args []string, out, errOut
 		} else {
 			fmt.Fprintln(&human, "LAN addresses:", strings.Join(p.Addresses, ", "))
 		}
+		if p.PairingURI != "" {
+			fmt.Fprintln(&human, "Pairing URI:", p.PairingURI)
+		}
 		result = p
 	case "status":
 		if resp.Status == nil {

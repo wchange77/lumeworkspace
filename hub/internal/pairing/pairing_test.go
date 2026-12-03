@@ -7,9 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 )
 
 type fakeClock struct {
@@ -243,12 +246,15 @@ func TestTrustStorePersistencePermissionsAndRevocation(t *testing.T) {
 		t.Fatalf("expected ErrDeviceExists on duplicate ID, got %v", err)
 	}
 
-	// Verify 0600 permissions on persisted file.
+	// Check the Windows DACL or Unix ownership and mode, not a synthetic Windows FileMode.
+	if err := localperm.File(path); err != nil {
+		t.Fatalf("trust store is not private: %v", err)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("Stat trust store: %v", err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
+	if mode := info.Mode().Perm(); runtime.GOOS != "windows" && mode != 0o600 {
 		t.Fatalf("expected trust store file mode 0600, got %04o", mode)
 	}
 

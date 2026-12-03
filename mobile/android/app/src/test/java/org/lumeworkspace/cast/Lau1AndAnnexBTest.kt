@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lumeworkspace.cast.capture.AnnexBAccessUnitNormalizer
 import org.lumeworkspace.cast.capture.FrameEmitDecision
+import org.lumeworkspace.cast.capture.HardwareVideoEncoder
 import org.lumeworkspace.cast.capture.Lau1Framer
 import org.lumeworkspace.cast.capture.Lau1KeyRequest
 import org.lumeworkspace.cast.capture.Lau1TransportSender
@@ -196,28 +197,92 @@ class Lau1AndAnnexBTest {
     }
 
     @Test
-    fun videoOutputGateDropsHiddenStalePreIdrAndExcessFpsFrames() {
+    fun videoOutputGateDropsHiddenAndStalePreIdrWithoutDroppingPFrames() {
         val gate = VideoOutputGate()
         assertTrue(gate.isPaused())
-        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = true, nowNs = 1_000_000L))
+        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = true))
+        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = false))
 
         // Resuming gates output until the first IDR arrives so stale P-frames are never emitted.
-        gate.resume(targetFps = 15, requestImmediateIdr = true)
-        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false, nowNs = 10_000_000L))
-        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true, nowNs = 20_000_000L))
+        gate.resume(requestImmediateIdr = true)
+        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true))
 
-        // At 15 fps (~66.7ms nominal, 60ms paced threshold), a P-frame 16ms later is paced out.
-        assertEquals(FrameEmitDecision.DROP_FPS_PACING, gate.evaluate(isKeyFrame = false, nowNs = 36_000_000L))
-        // Keyframes are never dropped by FPS pacing.
-        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true, nowNs = 40_000_000L))
-        // After >= 60ms, next P-frame emits cleanly.
-        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = false, nowNs = 110_000_000L))
+        // Post-IDR P-frames MUST all emit intact (FPS capping is pre-encode via KEY_MAX_FPS_TO_ENCODER)
+        // so H.264/H.265 inter-frame reference chains are never broken on peripheral tiles.
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = false))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = false))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = false))
+
+        // Explicit keyframe request re-arms pre-IDR gating until the new sync frame arrives.
+        gate.requireKeyFrame()
+        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = false))
 
         // Returning to hidden immediately pauses and re-arms IDR gating.
         gate.pause()
-        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = true, nowNs = 200_000_000L))
-        gate.resume(targetFps = 60, requestImmediateIdr = false)
-        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false, nowNs = 220_000_000L))
-        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true, nowNs = 230_000_000L))
+        assertEquals(FrameEmitDecision.DROP_HIDDEN, gate.evaluate(isKeyFrame = true))
+        gate.resume(requestImmediateIdr = false)
+        assertEquals(FrameEmitDecision.DROP_AWAITING_IDR, gate.evaluate(isKeyFrame = false))
+        assertEquals(FrameEmitDecision.EMIT, gate.evaluate(isKeyFrame = true))
+    }
+
+    @Test
+    fun hardwareEncoderReconfigureDetectsSizeAndFpsChangesCleanly() {
+        assertEquals(1, HardwareVideoEncoder.clampFps(0))
+        assertEquals(15, HardwareVideoEncoder.clampFps(15))
+        assertEquals(120, HardwareVideoEncoder.clampFps(240))
+
+        val (fullW, fullH) = HardwareVideoEncoder.computeScaledDimensions(1080, 2400, maxWidth = 0)
+        // No change (focus 60fps @ full resolution).
+        assertFalse(
+            HardwareVideoEncoder.needsEncoderReconfigure(
+                encodedWidth = fullW,
+                encodedHeight = fullH,
+                encodedFps = 60,
+                logicalWidth = 1080,
+                logicalHeight = 2400,
+                maxWidth = 1920,
+                targetFps = 60,
+            ),
+        )
+        // FPS-only change (focus 60fps -> peripheral 15fps) MUST trigger pre-encode reconfigure.
+        assertTrue(
+            HardwareVideoEncoder.needsEncoderReconfigure(
+                encodedWidth = fullW,
+                encodedHeight = fullH,
+                encodedFps = 60,
+                logicalWidth = 1080,
+                logicalHeight = 2400,
+                maxWidth = 1920,
+                targetFps = 15,
+            ),
+        )
+        // Width downscale change (1080 -> maxWidth 720) MUST trigger reconfigure.
+        assertTrue(
+            HardwareVideoEncoder.needsEncoderReconfigure(
+                encodedWidth = fullW,
+                encodedHeight = fullH,
+                encodedFps = 60,
+                logicalWidth = 1080,
+                logicalHeight = 2400,
+                maxWidth = 720,
+                targetFps = 60,
+            ),
+        )
+        // Out-of-range FPS clamped to already-configured 120fps MUST NOT spuriously reconfigure.
+        assertFalse(
+            HardwareVideoEncoder.needsEncoderReconfigure(
+                encodedWidth = fullW,
+                encodedHeight = fullH,
+                encodedFps = 120,
+                logicalWidth = 1080,
+                logicalHeight = 2400,
+                maxWidth = 1920,
+                targetFps = 144,
+            ),
+        )
     }
 }

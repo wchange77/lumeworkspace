@@ -17,6 +17,9 @@ import java.util.concurrent.atomic.AtomicLong
  * - `hidden` -> 0 bps video packets (via [VideoOutputGate]).
  * - `hidden -> visible` / reconfigure -> gates output until the first IDR keyframe arrives so
  *   stale P-frames are never transmitted.
+ * - `target_fps` -> enforced pre-encode via `MediaFormat.KEY_MAX_FPS_TO_ENCODER` (API 29+) so
+ *   GraphicBufferSource drops excess input frames before encoding and never breaks H.264/H.265
+ *   inter-frame reference chains.
  * - Releases hardware MediaCodec output buffers BEFORE invoking [onEncodedAccessUnit] so slow
  *   network writes never starve the codec or race with teardown.
  */
@@ -30,7 +33,6 @@ class HardwareVideoEncoder(
     private val outputGate = VideoOutputGate()
     private val suppressedWhileHidden = AtomicLong(0L)
     private val droppedPreIdr = AtomicLong(0L)
-    private val droppedFpsPacing = AtomicLong(0L)
     private val emittedIdrCount = AtomicLong(0L)
 
     @Volatile
@@ -51,10 +53,10 @@ class HardwareVideoEncoder(
     fun isPaused(): Boolean = outputGate.isPaused()
     fun suppressedHiddenCount(): Long = suppressedWhileHidden.get()
     fun droppedPreIdrCount(): Long = droppedPreIdr.get()
-    fun droppedFpsPacingCount(): Long = droppedFpsPacing.get()
     fun emittedIdrCount(): Long = emittedIdrCount.get()
     fun encodedWidth(): Int = synchronized(lock) { currentWidth }
     fun encodedHeight(): Int = synchronized(lock) { currentHeight }
+    fun encodedFps(): Int = synchronized(lock) { currentFps }
 
     /**
      * Starts or reconfigures the hardware encoder and returns the new input [Surface] for
@@ -72,7 +74,7 @@ class HardwareVideoEncoder(
 
         val alignedW = alignDimension(width)
         val alignedH = alignDimension(height)
-        val safeFps = fps.coerceIn(1, 120)
+        val safeFps = clampFps(fps)
         val safeBitrateBps = (bitrateKbps.coerceIn(250, 50_000)) * 1000
 
         val encoderName = selectHardwareEncoderName(codec.mimeType)
@@ -86,6 +88,8 @@ class HardwareVideoEncoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, safeBitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+            // Pre-encode Surface input frame-rate cap (API 29+, fully supported on minSdk = 33).
+            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, safeFps.toFloat())
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_I_FRAME_INTERVAL_SEC)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -125,9 +129,8 @@ class HardwareVideoEncoder(
         outputGate.pause()
     }
 
-    /** Applies Contract 3 visible QoS parameters, gates output until first IDR, and requests sync frame. */
+    /** Applies Contract 3 visible QoS bitrate, gates output until first IDR, and requests sync frame. */
     fun resumeAndApplyQoS(
-        targetFps: Int,
         maxBitrateKbps: Int,
         requestImmediateIdr: Boolean,
     ) {
@@ -145,9 +148,8 @@ class HardwareVideoEncoder(
                 } catch (_: IllegalStateException) {
                 }
             }
-            currentFps = targetFps.coerceIn(1, 120)
         }
-        outputGate.resume(targetFps, requestImmediateIdr = requestImmediateIdr || wasPaused)
+        outputGate.resume(requestImmediateIdr = requestImmediateIdr || wasPaused)
         if (requestImmediateIdr || wasPaused) {
             requestImmediateIdr()
         }
@@ -243,16 +245,15 @@ class HardwareVideoEncoder(
                 }
 
                 if (normalized != null && running) {
-                    val nowNs = SystemClock.elapsedRealtimeNanos()
-                    when (outputGate.evaluate(normalized.isKeyFrame, nowNs)) {
+                    when (outputGate.evaluate(normalized.isKeyFrame)) {
                         FrameEmitDecision.DROP_HIDDEN -> suppressedWhileHidden.incrementAndGet()
                         FrameEmitDecision.DROP_AWAITING_IDR -> droppedPreIdr.incrementAndGet()
-                        FrameEmitDecision.DROP_FPS_PACING -> droppedFpsPacing.incrementAndGet()
                         FrameEmitDecision.EMIT -> {
                             if (normalized.isKeyFrame) {
                                 emittedIdrCount.incrementAndGet()
                             }
-                            onEncodedAccessUnit(normalized.bytes, normalized.isKeyFrame, nowNs / 1_000L)
+                            val captureTsUs = SystemClock.elapsedRealtimeNanos() / 1_000L
+                            onEncodedAccessUnit(normalized.bytes, normalized.isKeyFrame, captureTsUs)
                         }
                     }
                 }
@@ -269,10 +270,14 @@ class HardwareVideoEncoder(
     companion object {
         const val DEFAULT_FPS = 60
         const val DEFAULT_BITRATE_KBPS = 6_000
+        private const val MIN_FPS = 1
+        private const val MAX_FPS = 120
         private const val DEFAULT_I_FRAME_INTERVAL_SEC = 2
         private const val REPEAT_FRAME_AFTER_US = 100_000L
         private const val DEQUEUE_TIMEOUT_US = 15_000L
         private const val STOP_JOIN_TIMEOUT_MS = 1_500L
+
+        fun clampFps(fps: Int): Int = fps.coerceIn(MIN_FPS, MAX_FPS)
 
         fun alignDimension(size: Int): Int {
             val clamped = size.coerceIn(64, 4096)
@@ -287,6 +292,22 @@ class HardwareVideoEncoder(
             val encW = alignDimension(targetW)
             val encH = alignDimension((safeH * scale).toInt())
             return encW to encH
+        }
+
+        fun needsEncoderReconfigure(
+            encodedWidth: Int,
+            encodedHeight: Int,
+            encodedFps: Int,
+            logicalWidth: Int,
+            logicalHeight: Int,
+            maxWidth: Int,
+            targetFps: Int,
+        ): Boolean {
+            if (clampFps(targetFps) != encodedFps) {
+                return true
+            }
+            val (wantW, wantH) = computeScaledDimensions(logicalWidth, logicalHeight, maxWidth)
+            return wantW != encodedWidth || wantH != encodedHeight
         }
 
         private fun selectHardwareEncoderName(mimeType: String): String? {

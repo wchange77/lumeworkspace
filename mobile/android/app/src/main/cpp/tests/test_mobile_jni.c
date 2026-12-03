@@ -7,13 +7,22 @@
 
 #include <jni.h>
 
-#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "lume_mobile_touch.h"
+
+/* Non-strippable assertion macro so Release/RelWithDebInfo (-DNDEBUG) runs all checks under -Werror. */
+#define CHECK(expr)                                                                  \
+    do {                                                                             \
+        if (!(expr)) {                                                               \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);          \
+            abort();                                                                 \
+        }                                                                            \
+    } while (0)
 
 /* Declarations for the JNI entry points compiled alongside this test. */
 JNIEXPORT jlong JNICALL Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
@@ -57,7 +66,7 @@ static void JNICALL fake_set_double_region(JNIEnv* env,
 {
     (void)env;
     FakeArray* fa = (FakeArray*)array;
-    assert(fa != NULL && start >= 0 && len >= 0 && start + len <= fa->length);
+    CHECK(fa != NULL && start >= 0 && len >= 0 && start + len <= fa->length);
     memcpy(((jdouble*)fa->data) + start, buf, (size_t)len * sizeof(jdouble));
 }
 
@@ -69,7 +78,7 @@ static void JNICALL fake_get_byte_region(JNIEnv* env,
 {
     (void)env;
     const FakeArray* fa = (const FakeArray*)array;
-    assert(fa != NULL && start >= 0 && len >= 0 && start + len <= fa->length);
+    CHECK(fa != NULL && start >= 0 && len >= 0 && start + len <= fa->length);
     memcpy(buf, ((const jbyte*)fa->data) + start, (size_t)len);
 }
 
@@ -88,7 +97,7 @@ static void JNICALL fake_release_byte_elements(JNIEnv* env, jbyteArray array, jb
     (void)env;
     (void)array;
     (void)elems;
-    assert(mode == JNI_ABORT);
+    CHECK(mode == JNI_ABORT);
 }
 
 static bool near(double a, double b)
@@ -118,37 +127,37 @@ static void test_handle_lifecycle_and_forged_handles(JNIEnv* env)
     FakeArray ev_arr = { 5, ev_buf };
 
     /* Invalid viewport arguments fail closed with handle == 0. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
                env, NULL, 0, 2400, 0, 0.0, 0.0, 1.0, 1.0) == 0);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
                env, NULL, 1080, 2400, 45, 0.0, 0.0, 1.0, 1.0) == 0);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
                env, NULL, 1080, 2400, 0, 0.8, 0.0, 0.2, 1.0) == 0);
 
     jlong h1 = Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
         env, NULL, 1080, 2400, 0, 0.0, 0.0, 1.0, 1.0);
-    assert(h1 != 0);
+    CHECK(h1 != 0);
 
     /* Destroy succeeds once, then stale handle is rejected even after slot reuse. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h1) ==
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h1) ==
            LUME_MOBILE_OK);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h1) ==
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h1) ==
            LUME_MOBILE_ERR_INVALID_ARG);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCancel(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCancel(
                env, NULL, h1, (jdoubleArray)&ev_arr) == LUME_MOBILE_ERR_INVALID_ARG);
 
     jlong h2 = Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
         env, NULL, 1080, 2400, 90, 0.0, 0.0, 1.0, 1.0);
-    assert(h2 != 0 && h2 != h1);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCancel(
+    CHECK(h2 != 0 && h2 != h1);
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCancel(
                env, NULL, h1, (jdoubleArray)&ev_arr) == LUME_MOBILE_ERR_INVALID_ARG);
 
     /* Forged handles (0, out-of-range slot, zero generation) are rejected. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, 0) ==
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, 0) ==
            LUME_MOBILE_ERR_INVALID_ARG);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, 0x0000000100000099LL) ==
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, 0x0000000100000099LL) ==
            LUME_MOBILE_ERR_INVALID_ARG);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h2) ==
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h2) ==
            LUME_MOBILE_OK);
 }
 
@@ -162,55 +171,55 @@ static void test_rotations_drag_back_scroll_and_cancel(JNIEnv* env)
     const double exp_x[4] = { 0.0, 1079.0, 1079.0, 0.0 };
     const double exp_y[4] = { 0.0, 0.0, 2399.0, 2399.0 };
     for (int i = 0; i < 4; ++i) {
-        assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeMapPoint(
+        CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeMapPoint(
                    env, NULL, 1080, 2400, rots[i], 0.0, 0.0, 1.0, 1.0,
                    0.0, 0.0, (jdoubleArray)&pt_arr) == LUME_MOBILE_OK);
-        assert(near(pt_buf[0], exp_x[i]) && near(pt_buf[1], exp_y[i]));
+        CHECK(near(pt_buf[0], exp_x[i]) && near(pt_buf[1], exp_y[i]));
     }
 
     /* Pillarboxed active video [0.25, 0.75] x [0, 1] rotated 90 deg (matches hub mobile_e2e_test). */
     jlong h = Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCreate(
         env, NULL, 1001, 2001, 90, 0.25, 0.0, 0.75, 1.0);
-    assert(h != 0);
+    CHECK(h != 0);
 
     jdouble ev[5] = {0};
     FakeArray ev_arr = { 5, ev };
 
     /* Hover in left pillarbox clamps to u=0; with rot 90 -> px=750, py=0 at ny=0.25. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnPointerAbs(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnPointerAbs(
                env, NULL, h, 0.1, 0.25, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_NONE);
+    CHECK((int)ev[0] == LUME_TOUCH_NONE);
 
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnButton(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnButton(
                env, NULL, h, 0, JNI_TRUE, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_DOWN && near(ev[1], 750.0) && near(ev[2], 0.0));
+    CHECK((int)ev[0] == LUME_TOUCH_DOWN && near(ev[1], 750.0) && near(ev[2], 0.0));
 
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnPointerAbs(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnPointerAbs(
                env, NULL, h, 0.5, 0.5, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_MOVE && near(ev[1], 500.0) && near(ev[2], 1000.0));
+    CHECK((int)ev[0] == LUME_TOUCH_MOVE && near(ev[1], 500.0) && near(ev[2], 1000.0));
 
     /* Scroll clamps to 12.0. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnWheel(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnWheel(
                env, NULL, h, 99.0, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_SCROLL && near(ev[3], LUME_MOBILE_SCROLL_CLAMP));
+    CHECK((int)ev[0] == LUME_TOUCH_SCROLL && near(ev[3], LUME_MOBILE_SCROLL_CLAMP));
 
     /* Right click down -> BACK. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnButton(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeOnButton(
                env, NULL, h, 1, JNI_TRUE, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_SYS_ACTION && (int)ev[4] == LUME_SYS_BACK);
+    CHECK((int)ev[0] == LUME_TOUCH_SYS_ACTION && (int)ev[4] == LUME_SYS_BACK);
 
     /* Mid-drag rotation emits mandatory LUME_TOUCH_CANCEL. */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeSetViewport(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeSetViewport(
                env, NULL, h, 1001, 2001, 180, 0.25, 0.0, 0.75, 1.0,
                (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_CANCEL && near(ev[1], 500.0) && near(ev[2], 1000.0));
+    CHECK((int)ev[0] == LUME_TOUCH_CANCEL && near(ev[1], 500.0) && near(ev[2], 1000.0));
 
     /* Subsequent cancel is idempotent (NONE). */
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCancel(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeCancel(
                env, NULL, h, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_NONE);
+    CHECK((int)ev[0] == LUME_TOUCH_NONE);
 
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h) ==
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDestroy(env, NULL, h) ==
            LUME_MOBILE_OK);
 }
 
@@ -224,13 +233,13 @@ static void test_clipboard_and_wire_decode(JNIEnv* env)
     FakeArray max_arr = { (jsize)LUME_MOBILE_MAX_CLIPBOARD_BYTES, max_clip };
     FakeArray over_arr = { (jsize)(LUME_MOBILE_MAX_CLIPBOARD_BYTES + 1u), max_clip };
 
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
                env, NULL, (jbyteArray)&small_arr, JNI_TRUE) == LUME_MOBILE_OK);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
                env, NULL, (jbyteArray)&max_arr, JNI_FALSE) == LUME_MOBILE_OK);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
                env, NULL, (jbyteArray)&empty_arr, JNI_FALSE) == LUME_MOBILE_ERR_INVALID_ARG);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeValidateClipboard(
                env, NULL, (jbyteArray)&over_arr, JNI_FALSE) == LUME_MOBILE_ERR_OUT_OF_RANGE);
 
     /* Valid 40-byte Hub mobile.touch wire frame (TouchDown at 500, 1000). */
@@ -244,13 +253,13 @@ static void test_clipboard_and_wire_decode(JNIEnv* env)
     jdouble ev[5] = {0};
     FakeArray ev_arr = { 5, ev };
 
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
                env, NULL, (jbyteArray)&wire_arr, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_DOWN && near(ev[1], 500.0) && near(ev[2], 1000.0));
+    CHECK((int)ev[0] == LUME_TOUCH_DOWN && near(ev[1], 500.0) && near(ev[2], 1000.0));
 
     /* Non-zero padding must fail closed. */
     wire[4] = 1;
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
                env, NULL, (jbyteArray)&wire_arr, (jdoubleArray)&ev_arr) == LUME_MOBILE_ERR_INVALID_ARG);
     wire[4] = 0;
 
@@ -258,15 +267,15 @@ static void test_clipboard_and_wire_decode(JNIEnv* env)
     memset(wire, 0, sizeof(wire));
     put_le32(wire + 0, (uint32_t)LUME_TOUCH_SYS_ACTION);
     put_le32(wire + 32, (uint32_t)LUME_SYS_BACK);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
                env, NULL, (jbyteArray)&wire_arr, (jdoubleArray)&ev_arr) == LUME_MOBILE_OK);
-    assert((int)ev[0] == LUME_TOUCH_SYS_ACTION && (int)ev[4] == LUME_SYS_BACK);
+    CHECK((int)ev[0] == LUME_TOUCH_SYS_ACTION && (int)ev[4] == LUME_SYS_BACK);
 
     /* Out-of-bounds scroll must fail closed. */
     memset(wire, 0, sizeof(wire));
     put_le32(wire + 0, (uint32_t)LUME_TOUCH_SCROLL);
     put_le_f64(wire + 24, 13.0);
-    assert(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
+    CHECK(Java_org_lumeworkspace_cast_MobileTouchBridge_nativeDecodeWireEvent(
                env, NULL, (jbyteArray)&wire_arr, (jdoubleArray)&ev_arr) == LUME_MOBILE_ERR_OUT_OF_RANGE);
 }
 

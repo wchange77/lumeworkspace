@@ -15,7 +15,10 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -123,16 +126,34 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#111418"))
+            isFillViewport = true
         }
+        val pad = dp(18)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = dp(18)
             setPadding(pad, pad, pad, pad)
+        }
+        // Handle Android 15 (targetSdk 35) forced edge-to-edge insets cleanly (status bar, cutout, nav bar, IME).
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or
+                    WindowInsets.Type.displayCutout() or
+                    WindowInsets.Type.ime(),
+            )
+            container.setPadding(
+                pad + bars.left,
+                pad + bars.top,
+                pad + bars.right,
+                pad + bars.bottom,
+            )
+            insets
         }
 
         container.addView(sectionTitle("LumeCast Android"))
         deviceIdView = infoLabel("Device identity: initializing...")
-        pairedStatusView = infoLabel("Hub pairing: unpaired")
+        pairedStatusView = infoLabel("Hub pairing: unpaired").apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         accessibilityStatusView = infoLabel("Input control: checking...")
         castStatusView = infoLabel("Cast status: Idle")
         container.addView(deviceIdView)
@@ -140,8 +161,13 @@ class MainActivity : Activity() {
         container.addView(accessibilityStatusView)
         container.addView(castStatusView)
 
+        val uriTextType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_URI or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        val rawTextType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+
         container.addView(sectionTitle("1. Zero-Trust Pairing (TLS 1.3 + Ed25519 Pin)"))
-        uriInput = styledInput("lume://pair?addr=...&code=...&pin=...", InputType.TYPE_CLASS_TEXT)
+        uriInput = styledInput("lume://pair?addr=...&code=...&pin=...", uriTextType, EditorInfo.IME_ACTION_DONE)
         container.addView(uriInput)
         container.addView(
             actionButton("Parse lume://pair URI") {
@@ -149,28 +175,30 @@ class MainActivity : Activity() {
             },
         )
 
-        hostInput = styledInput("Hub host / IP", InputType.TYPE_CLASS_TEXT)
-        portInput = styledInput("Hub TLS port (e.g. 8443)", InputType.TYPE_CLASS_NUMBER).apply {
+        hostInput = styledInput("Hub host / IP", uriTextType, EditorInfo.IME_ACTION_NEXT)
+        portInput = styledInput("Hub TLS port (e.g. 8443)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
             setText("8443")
         }
-        pinInput = styledInput("Pinned Hub Ed25519 SHA-256 fingerprint (64 hex)", InputType.TYPE_CLASS_TEXT)
-        codeInput = styledInput("6-digit one-time pairing code", InputType.TYPE_CLASS_NUMBER)
-        labelInput = styledInput("Device label", InputType.TYPE_CLASS_TEXT).apply {
+        pinInput = styledInput("Pinned Hub Ed25519 SHA-256 fingerprint (64 hex)", rawTextType, EditorInfo.IME_ACTION_NEXT)
+        codeInput = styledInput("6-digit one-time pairing code", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT)
+        labelInput = styledInput("Device label", InputType.TYPE_CLASS_TEXT, EditorInfo.IME_ACTION_NEXT).apply {
             setText(Build.MODEL ?: PairingTarget.DEFAULT_LABEL)
         }
-        tileIdInput = styledInput("Tile ID (nonzero, default 1)", InputType.TYPE_CLASS_NUMBER).apply {
+        tileIdInput = styledInput("Tile ID (nonzero, default 1)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
             setText(PairingTarget.DEFAULT_TILE_ID.toString())
         }
-        mediaPortInput = styledInput("LAU1 media port (default 5004)", InputType.TYPE_CLASS_NUMBER).apply {
+        mediaPortInput = styledInput("LAU1 media port (default 5004)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_DONE).apply {
             setText(PairingTarget.DEFAULT_MEDIA_PORT.toString())
         }
         udpCheckbox = CheckBox(this).apply {
             text = "Use UDP LAU1 transport (default: TCP)"
             setTextColor(Color.parseColor("#DCE3EC"))
+            minHeight = dp(48)
         }
         hevcCheckbox = CheckBox(this).apply {
             text = "Enable H.265 (HEVC) hardware encoder (default: H.264)"
             setTextColor(Color.parseColor("#DCE3EC"))
+            minHeight = dp(48)
         }
 
         // Editing manual endpoint/pin/code fields switches out of multi-address URI mode cleanly.
@@ -328,11 +356,17 @@ class MainActivity : Activity() {
     private fun currentLabel(): String =
         labelInput.text.toString().trim().ifEmpty { Build.MODEL ?: PairingTarget.DEFAULT_LABEL }
 
-    private fun currentTileId(): Long =
-        tileIdInput.text.toString().trim().toLongOrNull() ?: PairingTarget.DEFAULT_TILE_ID
+    private fun currentTileId(): Long {
+        val raw = tileIdInput.text.toString().trim()
+        if (raw.isEmpty()) return PairingTarget.DEFAULT_TILE_ID
+        return raw.toLongOrNull() ?: throw IllegalArgumentException("Invalid Tile ID")
+    }
 
-    private fun currentMediaPort(): Int =
-        mediaPortInput.text.toString().trim().toIntOrNull() ?: PairingTarget.DEFAULT_MEDIA_PORT
+    private fun currentMediaPort(): Int {
+        val raw = mediaPortInput.text.toString().trim()
+        if (raw.isEmpty()) return PairingTarget.DEFAULT_MEDIA_PORT
+        return raw.toIntOrNull() ?: throw IllegalArgumentException("Invalid LAU1 media port")
+    }
 
     private fun currentMediaTransport(): MediaTransportKind =
         if (udpCheckbox.isChecked) MediaTransportKind.UDP else MediaTransportKind.TCP
@@ -419,6 +453,7 @@ class MainActivity : Activity() {
         setTextColor(Color.parseColor("#8AB4F8"))
         textSize = 15f
         typeface = Typeface.DEFAULT_BOLD
+        isAccessibilityHeading = true
         setPadding(0, dp(14), 0, dp(6))
     }
 
@@ -429,10 +464,17 @@ class MainActivity : Activity() {
         setPadding(0, dp(3), 0, dp(3))
     }
 
-    private fun styledInput(hintText: String, type: Int): EditText = EditText(this).apply {
+    private fun styledInput(
+        hintText: String,
+        type: Int,
+        imeAction: Int = EditorInfo.IME_ACTION_NEXT,
+    ): EditText = EditText(this).apply {
         hint = hintText
         inputType = type
-        setHintTextColor(Color.parseColor("#7D8590"))
+        isSingleLine = true
+        imeOptions = imeAction
+        minHeight = dp(48)
+        setHintTextColor(Color.parseColor("#8B949E"))
         setTextColor(Color.parseColor("#F0F6FC"))
         setBackgroundColor(Color.parseColor("#1D232B"))
         val p = dp(10)

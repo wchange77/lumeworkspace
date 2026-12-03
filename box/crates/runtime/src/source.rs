@@ -85,6 +85,10 @@ struct Retirement {
 }
 
 unsafe extern "C" fn return_token(context: *mut c_void, _: u64) {
+    let _ = crate::ffi::ffi_status(|| unsafe { retire(context) });
+}
+
+unsafe fn retire(context: *mut c_void) -> i32 {
     // FrameLease owns exactly one invocation for this allocation.
     let retirement = unsafe { Box::from_raw(context.cast::<Retirement>()) };
     let status = unsafe { (retirement.release_frame)(retirement.pool, retirement.token) };
@@ -94,4 +98,5 @@ unsafe extern "C" fn return_token(context: *mut c_void, _: u64) {
         &retirement.counts.failed
     };
     counter.set(counter.get().saturating_add(1));
+    status
 }

@@ -48,6 +48,8 @@ Add an optional `"distortion": [{}, {}]` array in left-eye, right-eye order. Eac
 
 ## Android ARM64 bringup
 
+The [installable LumeBox Android app](android/README.md) builds and packages the Vulkan host, RTC decoder and Hub together. The following steps also support custom native shells.
+
 Set `ANDROID_NDK`, `CC` (the ARM64 Android API 28 Clang driver from the NDK), `BUILD` and `CARGO_TARGET_DIR` for your build environment. Run the following from the repository root with the `aarch64-linux-android` Rust target installed.
 
 ```sh

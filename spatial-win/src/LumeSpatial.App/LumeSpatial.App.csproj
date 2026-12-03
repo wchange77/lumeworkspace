@@ -1,0 +1,41 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\spatial.ico</ApplicationIcon>
+    <AssemblyName>LumeSpatial</AssemblyName>
+    <RootNamespace>LumeSpatial.App</RootNamespace>
+    <!-- 版本号唯一来源：程序里 Controller.Version、安装包文件名（installer\build.ps1）都读这里 -->
+    <Version>1.0.8</Version>
+    <Product>LumeSpatial</Product>
+    <Company>LumeWorkspace contributors</Company>
+    <Copyright>© 2026 LumeWorkspace contributors</Copyright>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LumeSpatial.Core\LumeSpatial.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\spatial.ico" />
+    <!-- WinForms 只用托盘图标；它的全局 using 会和 WPF 撞名 -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+    <Using Include="System.IO" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+  </ItemGroup>
+
+</Project>

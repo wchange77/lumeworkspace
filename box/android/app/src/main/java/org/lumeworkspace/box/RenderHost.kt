@@ -45,7 +45,11 @@ internal class RenderHost(
     private var preview = false
     private var receivers: PairedReceivers? = null
     private val stats = LongArray(LumeBox.PRESENTATION_FIELDS)
-    private val imu = ImuFeed(sensors, handler) { gx, gy, gz, ax, ay, az, time ->
+    private val imu = ImuFeed(
+        manager = sensors,
+        handler = handler,
+        onMountingReset = { safely { box?.recenter() } },
+    ) { gx, gy, gz, ax, ay, az, time ->
         val runtime = box
         if (runtime != null && time > lastImu && time <= System.nanoTime() &&
             gx.isFinite() && gy.isFinite() && gz.isFinite() &&
@@ -90,11 +94,19 @@ internal class RenderHost(
         }
     }
 
-    fun setSurface(value: Surface, refreshRate: Float, rotation: Int) = handler.post {
+    fun setSurface(
+        value: Surface,
+        refreshRate: Float,
+        rotation: Int,
+        profileJson: String? = null,
+    ) = handler.post {
         surface = value
         val hz = refreshRate.takeIf { it.isFinite() && it >= 20 } ?: 60f
         framePeriod = (1e9 / hz).roundToLong()
         imu.rotation = rotation
+        if (profileJson != null) {
+            profile = profileJson
+        }
         stopBox()
         startSurface()
     }
@@ -105,7 +117,8 @@ internal class RenderHost(
         stopBox()
     }
 
-    fun setInitialProfile(json: String) = handler.post {
+    fun setInitialProfile(json: String, initialRotation: Int) = handler.post {
+        imu.rotation = initialRotation
         if (profile != null) return@post
         profile = json
         startSurface()
@@ -132,7 +145,10 @@ internal class RenderHost(
         safely { box?.setLayout(layout) }
     }
 
-    fun recenter() = handler.post { safely { box?.recenter() } }
+    fun recenter() = handler.post {
+        imu.recenterTilt()
+        safely { box?.recenter() }
+    }
 
     fun setTiles(tiles: List<HubTile>) = handler.post {
         connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(6)
@@ -222,7 +238,7 @@ internal class RenderHost(
         media.update(if (video) connected else emptyList())
         val ports = media.ports
         val message = when {
-            connected.isEmpty() -> "Stereo preview"
+            connected.isEmpty() -> "Workspace preview"
             !hubAttached -> "Waiting for scene authentication"
             !video -> "Vulkan video import is unavailable"
             ports.size < connected.size -> "A hardware video receiver could not start"

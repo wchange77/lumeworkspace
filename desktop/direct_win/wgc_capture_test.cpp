@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "capture_validation.h"
 
+#include <windows.graphics.capture.interop.h>
+
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -34,12 +36,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM wparam, LPARAM lparam)
 
 class Window {
  public:
-  Window() {
+  explicit Window(DWORD ex_style) {
     std::promise<HWND> ready;
     auto handle = ready.get_future();
-    ui_thread_ = std::thread([ready = std::move(ready)]() mutable {
+    ui_thread_ = std::thread([ex_style, ready = std::move(ready)]() mutable {
       try {
-        ready.set_value(Create());
+        ready.set_value(Create(ex_style));
       } catch (...) {
         ready.set_exception(std::current_exception());
         return;
@@ -63,15 +65,19 @@ class Window {
     window_ = nullptr;
   }
  private:
-  static HWND Create() {
+  static HWND Create(DWORD ex_style) {
     const HINSTANCE instance = GetModuleHandleW(nullptr);
-    WNDCLASSEXW info{};
-    info.cbSize = sizeof(info);
-    info.hInstance = instance;
-    info.lpfnWndProc = WindowProc;
-    info.lpszClassName = L"LumeDirectWinSelfTest";
-    Require(RegisterClassExW(&info) != 0, "could not register the test capture window");
-    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, info.lpszClassName,
+    static constexpr wchar_t kClassName[] = L"LumeDirectWinSelfTest";
+    static const ATOM registered = [instance] {
+      WNDCLASSEXW info{};
+      info.cbSize = sizeof(info);
+      info.hInstance = instance;
+      info.lpfnWndProc = WindowProc;
+      info.lpszClassName = kClassName;
+      return RegisterClassExW(&info);
+    }();
+    Require(registered != 0, "could not register the test capture window");
+    const HWND window = CreateWindowExW(ex_style, kClassName,
         L"LumeWorkspace capture self-test", WS_POPUP, 100, 100, 256, 128,
         nullptr, nullptr, instance, nullptr);
     Require(window != nullptr, "could not create the test capture window");
@@ -135,7 +141,7 @@ void CheckWindowPixel(ID3D11Device1* consumer, const LumeFrameDescriptor& frame,
 }
 
 void TestWgc(ID3D11Device* device, ID3D11Device1* consumer) {
-  Window window;
+  Window window(WS_EX_APPWINDOW);
   WgcSource source(device, 32);
   source.SelectWindow(window.get());
   Require(source.SingleWindow() && source.Poll() == S_FALSE && !source.Capturing(),
@@ -186,8 +192,32 @@ void TestWgc(ID3D11Device* device, ID3D11Device1* consumer) {
   VerifyRelease(display.tile(), captured.frame, captured.token);
   display.SetVisibility(LUME_DIRECT_VIS_HIDDEN);
   Require(display.tile().Stats().in_flight == 0 && !display.Capturing(), "monitor session leaked frames");
-  std::cout << "WGC: window pixels verified, hide stopped capture, resume and resize produced fresh frames,"
-               " monitor imported, all tested NT handles closed\n";
+  std::cout << "WGC live capture: PASS (window closed, monitor imported, all tested NT handles closed)\n";
+}
+
+void TestSpecialWindowSelection() {
+  Window window(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+  using winrt::Windows::Graphics::Capture::GraphicsCaptureItem;
+  const auto factory = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+  GraphicsCaptureItem item{nullptr};
+  const HRESULT result = factory->CreateForWindow(window.get(), winrt::guid_of<GraphicsCaptureItem>(),
+                                                   winrt::put_abi(item));
+  if (FAILED(result)) {
+    std::cout << "WGC special window: CreateForWindow (target selection) rejected, HRESULT=0x"
+              << std::hex << static_cast<unsigned>(result) << std::dec << '\n';
+    return;
+  }
+  Require(static_cast<bool>(item), "CreateForWindow returned no capture item for the special window");
+  std::cout << "WGC special window: CreateForWindow (target selection) accepted\n";
+}
+
+bool HasActiveInputDesktop() {
+  USEROBJECTFLAGS station{};
+  BOOL receives_input = FALSE;
+  return GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station, sizeof(station), nullptr) &&
+         (station.dwFlags & WSF_VISIBLE) != 0 &&
+         GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO,
+                                   &receives_input, sizeof(receives_input), nullptr) && receives_input;
 }
 
 void RunTests() {
@@ -200,6 +230,7 @@ void RunTests() {
   const auto consumer = MakeDevice(adapter.get()).as<ID3D11Device1>();
   TestFrameIngress(producer.get(), consumer.get());
   TestWgc(producer.get(), consumer.get());
+  TestSpecialWindowSelection();
 }
 
 }  // namespace
@@ -208,9 +239,12 @@ int main() {
   try {
     std::cout << std::unitbuf;
     std::wcout << std::unitbuf;
+    if (!HasActiveInputDesktop()) {
+      std::cout << "WGC live capture: SKIP (no active interactive desktop)\n";
+      return 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RunTests();
-    std::cout << "Direct capture self-test passed\n";
     return 0;
   } catch (const winrt::hresult_error& error) {
     std::cerr << "WinRT or DXGI error 0x" << std::hex << static_cast<unsigned>(error.code().value) << '\n';

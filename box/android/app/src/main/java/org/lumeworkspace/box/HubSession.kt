@@ -102,14 +102,17 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             val info = request("pair").getJSONObject("pair")
             val code = info.getString("code")
             val pin = info.getString("hub_pin")
-            val addresses = info.optJSONArray("addresses")
-            val address = lanAddress() ?: addresses?.optString(0)?.takeIf { it.isNotBlank() }
-            val uri = address?.let {
-                Uri.Builder().scheme("lume").authority("pair")
-                    .appendQueryParameter("address", it)
-                    .appendQueryParameter("code", code)
-                    .appendQueryParameter("hub_pin", pin).build()
+            val hubPairingUri = info.optString("pairing_uri")
+            val addressesJson = info.optJSONArray("addresses")
+            val candidates = buildList {
+                addAll(lanAddresses())
+                if (addressesJson != null) {
+                    for (index in 0 until addressesJson.length()) {
+                        addressesJson.optString(index).takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
             }
+            val uri = buildPairingUri(hubPairingUri, code, pin, candidates)?.let(Uri::parse)
             val expires = parsePairingExpiry(info.getString("expires_at"))
                 ?: throw IOException("Invalid pairing expiry")
             pairing = Pairing(code, uri, expires)
@@ -176,10 +179,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
 
     // Android can restrict interface enumeration by the bundled native process.
     @Suppress("DEPRECATION")
-    private fun lanAddress(): String? {
-        if (port !in 1..65535) return null
-        val manager = connectivity ?: return null
-        val address = manager.allNetworks.asSequence().filter { network ->
+    private fun lanAddresses(): List<String> {
+        if (port !in 1..65535) return emptyList()
+        val manager = connectivity ?: return emptyList()
+        return manager.allNetworks.asSequence().filter { network ->
             val capabilities = manager.getNetworkCapabilities(network)
             capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
                 capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
@@ -187,9 +190,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             manager.getLinkProperties(network)?.linkAddresses.orEmpty().asSequence()
         }.map { it.address }.filter {
             !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isMulticastAddress
-        }.sortedBy { it !is Inet4Address }.firstOrNull() ?: return null
-        val host = address.hostAddress?.substringBefore('%') ?: return null
-        return if (address is Inet4Address) "$host:$port" else "[$host]:$port"
+        }.sortedBy { it !is Inet4Address }.mapNotNull { address ->
+            val host = address.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+            if (address is Inet4Address) "$host:$port" else "[$host]:$port"
+        }.distinct().take(MAX_PAIRING_URI_ADDRESSES).toList()
     }
 
     private fun request(action: String): JSONObject = LocalSocket().use { client ->

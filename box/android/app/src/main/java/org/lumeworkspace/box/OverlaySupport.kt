@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package org.lumeworkspace.box
 
+import java.net.URLEncoder
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -11,6 +12,37 @@ internal const val DEFAULT_PANEL_MAX_WIDTH_DP = 380
 internal const val DEFAULT_PANEL_WIDTH_FRACTION = 0.92f
 internal const val STACK_BUTTON_ROW_FONT_SCALE = 1.45f
 internal const val STACK_BUTTON_ROW_MIN_PANEL_DP = 320f
+internal const val MAX_PAIRING_URI_ADDRESSES = 8
+
+internal fun buildPairingUri(
+    hubPairingUri: String?,
+    code: String,
+    pin: String,
+    candidateAddresses: List<String>,
+): String? {
+    val canonical = hubPairingUri?.trim().orEmpty()
+    if (canonical.isNotEmpty()) return canonical
+    val trimmedCode = code.trim()
+    val normalizedPin = pin.trim().lowercase(Locale.US)
+    if (trimmedCode.isEmpty() || normalizedPin.isEmpty()) return null
+    val uniqueAddresses = linkedSetOf<String>()
+    for (raw in candidateAddresses) {
+        val addr = raw.trim()
+        if (addr.isNotEmpty()) {
+            uniqueAddresses.add(addr)
+            if (uniqueAddresses.size >= MAX_PAIRING_URI_ADDRESSES) break
+        }
+    }
+    if (uniqueAddresses.isEmpty()) return null
+    val utf8 = Charsets.UTF_8.name()
+    val parts = ArrayList<String>(uniqueAddresses.size + 2)
+    for (addr in uniqueAddresses) {
+        parts.add("addr=${URLEncoder.encode(addr, utf8)}")
+    }
+    parts.add("code=${URLEncoder.encode(trimmedCode, utf8)}")
+    parts.add("pin=${URLEncoder.encode(normalizedPin, utf8)}")
+    return "lume://pair?${parts.joinToString("&")}"
+}
 
 internal fun parsePairingExpiry(iso8601: String?): Instant? {
     val trimmed = iso8601?.trim().orEmpty()

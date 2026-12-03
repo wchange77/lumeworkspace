@@ -68,4 +68,48 @@ class OverlaySupportTest {
         assertTrue(shouldStackButtonRow(fontScale = 1.0f, panelWidthDp = 280f))
         assertTrue(shouldStackButtonRow(fontScale = Float.NaN, panelWidthDp = 380f))
     }
+
+    @Test fun buildPairingUriPrefersHubCanonicalPairingUri() {
+        val pin = "0123456789abcdef".repeat(4)
+        val hubUri = "lume://pair?addr=198.51.100.10%3A8443&code=123456&pin=$pin"
+        assertEquals(
+            hubUri,
+            buildPairingUri(
+                hubPairingUri = "  $hubUri  ",
+                code = "654321",
+                pin = "fedcba9876543210".repeat(4),
+                candidateAddresses = listOf("198.51.100.20:9443"),
+            ),
+        )
+    }
+
+    @Test fun buildPairingUriFallbackEncodesCanonicalAddrCodeAndPin() {
+        val upperPin = "0123456789ABCDEF".repeat(4)
+        val lowerPin = upperPin.lowercase()
+        val uri = buildPairingUri(
+            hubPairingUri = "   ",
+            code = "123456",
+            pin = upperPin,
+            candidateAddresses = listOf(
+                "198.51.100.1:8443",
+                "198.51.100.1:8443",
+                "[2001:db8::1]:9443",
+                "",
+            ),
+        )
+        assertEquals(
+            "lume://pair?addr=198.51.100.1%3A8443&addr=%5B2001%3Adb8%3A%3A1%5D%3A9443&code=123456&pin=$lowerPin",
+            uri,
+        )
+        assertNull(buildPairingUri(null, "123456", lowerPin, emptyList()))
+        assertNull(buildPairingUri("", "", lowerPin, listOf("198.51.100.1:8443")))
+    }
+
+    @Test fun buildPairingUriCapsFallbackAddressesToMaxEight() {
+        val pin = "a".repeat(64)
+        val ten = (1..10).map { "198.51.100.$it:8443" }
+        val uri = buildPairingUri(null, "654321", pin, ten)
+        val expectedAddrs = (1..8).joinToString("&") { "addr=198.51.100.$it%3A8443" }
+        assertEquals("lume://pair?$expectedAddrs&code=654321&pin=$pin", uri)
+    }
 }

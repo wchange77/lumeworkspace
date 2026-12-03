@@ -21,6 +21,13 @@
 #define GET_FRAME_MS 20 /* also the IDR retry timer granularity */
 #define RECOVERY_BACKOFF_US 5000u
 #define RECOVERY_ATTEMPTS 3u
+/* Right after start or flush, RK3566 OMX (Android 11) takes 7-12 ms to hand
+ * out the first input buffer and stalls 25-50 ms around the 8th; a 4 ms miss
+ * there drops the IRAP and costs another key-frame round trip. Retry -EAGAIN
+ * up to this budget during warm-up in <= 4 ms put_au slices while releasing
+ * io_mu so output_main keeps draining and hide/stop stay responsive. */
+#define WARMUP_INPUTS 32u
+#define WARMUP_TIMEOUT_US 50000u
 
 #ifdef LUME_DECODE_INGRESS_TEST_HOOK
 /* Test-only seam (never defined in product builds): runs in deliver() between
@@ -62,12 +69,17 @@ struct LumeDecodeIngress {
     pthread_t thread;
     bool thread_running;
     atomic_bool quit;
-    /* Lock order io_mu -> ctl_mu -> mu. Output marks itself busy under io_mu,
-     * then releases it so input can run concurrently. Only reset or hide
+    /* Lock order io_mu -> ctl_mu -> mu. Input and output each mark themselves
+     * busy under io_mu, then release it so they run concurrently without
+     * starving each other or stalling hide/stop. Only reset, hide, or stop
      * needs both sides quiescent. Release callbacks only take mu. */
     pthread_mutex_t io_mu;
     pthread_cond_t io_cv;
     bool output_busy;
+    bool input_busy;
+    unsigned input_waiters;
+    uint64_t io_epoch;
+    unsigned warmup_inputs;
     CodecState codec_state;
     unsigned recovery_attempts;
     uint64_t recover_at_us;
@@ -244,11 +256,19 @@ static LumeQosActions decode_error(LumeDecodeIngress* in, bool rejected, bool re
     return act;
 }
 
-/* Output thread, io_mu held and no codec calls in flight. */
+/* Output thread, io_mu held. Wait for any in-flight input before
+ * flushing, suspending, or reopening the codec. */
 static void recover_codec(LumeDecodeIngress* in) {
+    while (in->input_busy) {
+        pthread_cond_wait(&in->io_cv, &in->io_mu);
+    }
+    if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING) {
+        return;
+    }
     if (in->recovery_attempts == RECOVERY_ATTEMPTS) {
         lume_mediacodec_suspend(in->dec);
         in->codec_state = CODEC_FAILED;
+        in->warmup_inputs = 0;
         return;
     }
     uint64_t now = mono_us();
@@ -259,9 +279,11 @@ static void recover_codec(LumeDecodeIngress* in) {
         pthread_mutex_lock(&in->io_mu);
         return;
     }
+    in->io_epoch++;
     bool flush = in->recovery_attempts++ == 0;
     if (lume_mediacodec_recover(in->dec, flush) == 0) {
         in->codec_state = CODEC_RUNNING;
+        in->warmup_inputs = WARMUP_INPUTS;
     } else {
         in->recover_at_us = mono_us() + (RECOVERY_BACKOFF_US << in->recovery_attempts);
     }
@@ -355,10 +377,13 @@ static int create_ingress(const LumeDecodeIngressConfig* cfg, LumeFramePool* poo
         free(in);
         return rc;
     }
-    if (cfg->initial != LUME_TILE_HIDDEN && (rc = lume_mediacodec_activate(in->dec)) != 0) {
-        be->close(in->dec);
-        free(in);
-        return rc;
+    if (cfg->initial != LUME_TILE_HIDDEN) {
+        if ((rc = lume_mediacodec_activate(in->dec)) != 0) {
+            be->close(in->dec);
+            free(in);
+            return rc;
+        }
+        in->warmup_inputs = WARMUP_INPUTS;
     }
     if ((rc = pthread_mutex_init(&in->io_mu, NULL)) != 0) {
         goto fail_backend;
@@ -415,6 +440,13 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
         return -ERANGE; /* would overflow the decoder's nanosecond timestamps */
     }
     pthread_mutex_lock(&in->io_mu);
+    if (in->input_busy) {
+        in->input_waiters++;
+        while (in->input_busy && !atomic_load(&in->quit)) {
+            pthread_cond_wait(&in->io_cv, &in->io_mu);
+        }
+        in->input_waiters--;
+    }
     if (atomic_load(&in->quit) || in->codec_state != CODEC_RUNNING) {
         int rc = atomic_load(&in->quit) ? -EINVAL : in->codec_state == CODEC_FAILED ? -EIO : -EAGAIN;
         pthread_mutex_unlock(&in->io_mu);
@@ -435,12 +467,59 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
         apply_idr(in, act);
         return rc;
     }
-    rc = in->be->put_au(in->dec, au, len, seq);
-    if (rc != 0) {
-        act = decode_error(in, true, rc == -EIO);
-        if (rc == -EIO) {
-            rc = -EAGAIN; /* recovery pending, caller needs a fresh IRAP */
+    bool warming = in->warmup_inputs > 0;
+    if (warming) {
+        in->warmup_inputs--;
+    }
+    uint64_t deadline = warming ? mono_us() + WARMUP_TIMEOUT_US : 0;
+    uint64_t epoch = in->io_epoch;
+    for (;;) {
+        in->input_busy = true;
+        pthread_mutex_unlock(&in->io_mu);
+        rc = in->be->put_au(in->dec, au, len, seq);
+        pthread_mutex_lock(&in->io_mu);
+        in->input_busy = false;
+        bool quiesce = atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN ||
+                       in->codec_state != CODEC_RUNNING;
+        if (quiesce) {
+            pthread_cond_broadcast(&in->io_cv);
+            if (rc != 0) {
+                if (atomic_load(&in->quit)) {
+                    rc = -EINVAL;
+                } else if (in->qos.vis == LUME_TILE_HIDDEN) {
+                    rc = LUME_QOS_AU_HIDDEN;
+                } else if (in->codec_state == CODEC_FAILED) {
+                    rc = -EIO;
+                } else {
+                    rc = -EAGAIN;
+                }
+            }
+            break;
         }
+        if (in->io_epoch != epoch) {
+            /* A hide->wake cycle overlapped this put_au without suspending
+             * the codec; do not retry a pre-hide AU, but still recover on -EIO. */
+            if (rc == -EIO) {
+                act = decode_error(in, true, true);
+                rc = -EAGAIN;
+            } else if (rc != 0) {
+                rc = -EAGAIN;
+            }
+            break;
+        }
+        if (rc == -EAGAIN && warming && mono_us() < deadline) {
+            continue;
+        }
+        if (rc != 0) {
+            act = decode_error(in, true, rc == -EIO);
+            if (rc == -EIO) {
+                rc = -EAGAIN; /* recovery pending, caller needs a fresh IRAP */
+            }
+        }
+        break;
+    }
+    if (in->input_waiters > 0) {
+        pthread_cond_broadcast(&in->io_cv);
     }
     pthread_mutex_unlock(&in->io_mu);
     apply_idr(in, act);
@@ -463,6 +542,7 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
             pthread_mutex_unlock(&in->io_mu);
             return rc;
         }
+        in->warmup_inputs = WARMUP_INPUTS;
     }
     pthread_mutex_lock(&in->ctl_mu);
     pthread_mutex_lock(&in->mu);
@@ -471,10 +551,11 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
     apply_pool(in, act);
     pthread_mutex_unlock(&in->ctl_mu);
     if (act.pause_pool) {
+        in->io_epoch++;
         /* The wait drops io_mu: a concurrent wake may reopen the tile (or stop
          * may quit it) meanwhile. Only suspend a codec that is still hidden;
          * a woken tile keeps decoding on it. */
-        while (in->output_busy && in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
+        while ((in->output_busy || in->input_busy) && in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
         if (in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
@@ -482,6 +563,7 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
             in->codec_state = CODEC_RUNNING;
             in->recovery_attempts = 0;
             in->recovery_feedback = (LumeQosActions){0};
+            in->warmup_inputs = 0;
         }
     }
     pthread_cond_broadcast(&in->io_cv);
@@ -514,9 +596,12 @@ void lume_decode_ingress_stop(LumeDecodeIngress* in) {
     pthread_mutex_lock(&in->io_mu);
     atomic_store(&in->quit, true);
     pthread_cond_broadcast(&in->io_cv);
+    while (in->input_busy) {
+        pthread_cond_wait(&in->io_cv, &in->io_mu);
+    }
     pthread_mutex_unlock(&in->io_mu);
     pthread_join(in->thread, NULL);
-    /* Setting quit under io_mu has already quiesced and closed input. */
+    /* quit is set, output_main has exited, and no input call is in flight. */
     lume_mediacodec_suspend(in->dec);
     in->thread_running = false;
 }

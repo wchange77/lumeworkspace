@@ -76,6 +76,11 @@ if(ANDROID)
         -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
     set_property(TARGET lume_rtc_android APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
     target_compile_options(lume_rtc_android PRIVATE ${LUME_RTC_WARNINGS})
+
+    # On-device bench: push_au from files, consume on one thread (rtc/tools/lume_rtc_devbench.c).
+    add_executable(lume-rtc-devbench tools/lume_rtc_devbench.c)
+    target_link_libraries(lume-rtc-devbench PRIVATE lume_rtc_android Threads::Threads)
+    target_compile_options(lume-rtc-devbench PRIVATE ${LUME_RTC_WARNINGS})
 endif()
 
 set(LUME_RTC_LINUX OFF)

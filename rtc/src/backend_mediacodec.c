@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,16 @@
  * reader can never hold more decoder buffers than the pipeline can use. */
 #define MC_MAX_IMAGES ((int32_t)LUME_FRAME_POOL_MAX_IN_FLIGHT + 1)
 #define MC_INPUT_TIMEOUT_US 4000 /* put_au waits at most this long for an input buffer */
+
+/* Whether the decoder accepts the "low-latency" key, per codec type (h264, h265). */
+static atomic_int g_low_latency[2];
+
+#ifdef LUME_RTC_FAKE_NDK
+void lume_mediacodec_reset_test_state(void) {
+    atomic_store(&g_low_latency[0], 0);
+    atomic_store(&g_low_latency[1], 0);
+}
+#endif
 #define MC_OUTPUT_SLICE_US 5000  /* one dequeueOutputBuffer wait inside get_frame */
 #define MC_MAX_INPUT_BYTES (2 * 1024 * 1024)
 /* Default adaptive-playback ceiling: the focus tier (ADR-001 A3). Lets a tile
@@ -154,6 +165,29 @@ static int open_reader(McDec* d) {
     return 0;
 }
 
+static int create_hw_decoder(const char* mime, AMediaCodec** out) {
+    AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
+    if (codec == NULL) {
+        return -ENODEV;
+    }
+    char* name = NULL;
+    if (AMediaCodec_getName(codec, &name) != AMEDIA_OK || name == NULL) {
+        AMediaCodec_delete(codec);
+        return -ENODEV;
+    }
+    bool software = is_software_codec(name);
+    if (software) {
+        fprintf(stderr, "lume-decode: mediacodec: %s is a software decoder; refusing (hardware only)\n", name);
+    }
+    AMediaCodec_releaseName(codec, name);
+    if (software) {
+        AMediaCodec_delete(codec);
+        return -ENODEV;
+    }
+    *out = codec;
+    return 0;
+}
+
 int lume_mediacodec_activate(void* p) {
     McDec* d = p;
     const LumeDecOpts* o = &d->opts;
@@ -165,41 +199,51 @@ int lume_mediacodec_activate(void* p) {
     }
     int rc = -ENODEV;
     const char* mime = o->codec == LUME_CODEC_H265 ? "video/hevc" : "video/avc";
-    d->codec = AMediaCodec_createDecoderByType(mime);
-    if (d->codec == NULL) {
-        goto fail;
-    }
-    char* name = NULL;
-    if (AMediaCodec_getName(d->codec, &name) != AMEDIA_OK || name == NULL) {
-        goto fail;
-    }
-    bool software = is_software_codec(name);
-    if (software) {
-        fprintf(stderr, "lume-decode: mediacodec: %s is a software decoder; refusing (hardware only)\n", name);
-    }
-    AMediaCodec_releaseName(d->codec, name);
-    if (software) {
-        goto fail;
-    }
 
-    AMediaFormat* fmt = AMediaFormat_new();
-    if (fmt == NULL) {
-        rc = -ENOMEM;
-        goto fail;
+    /* Some vendor OMX decoders (RK3566, Android 11: OMX.rk.video_decoder.avc)
+     * reject the low-latency config index, and ACodec then fails configure for
+     * any value of the key. Until one configure has succeeded, a failure with
+     * the key is retried once on a fresh codec without it; the answer is then
+     * remembered per codec type for the rest of the process, so later
+     * configure failures surface as before. */
+    int ll_slot = o->codec == LUME_CODEC_H265 ? 1 : 0;
+    int ll_known = atomic_load(&g_low_latency[ll_slot]); /* 0 unknown, 1 supported, -1 unsupported */
+    media_status_t st = AMEDIA_ERROR_UNKNOWN;
+    for (int low_latency = ll_known >= 0; low_latency >= 0 && st != AMEDIA_OK; low_latency--) {
+        if (d->codec == NULL && (rc = create_hw_decoder(mime, &d->codec)) != 0) {
+            goto fail;
+        }
+        AMediaFormat* fmt = AMediaFormat_new();
+        if (fmt == NULL) {
+            rc = -ENOMEM;
+            goto fail;
+        }
+        AMediaFormat_setString(fmt, "mime", mime);
+        AMediaFormat_setInt32(fmt, "width", (int32_t)o->width);
+        AMediaFormat_setInt32(fmt, "height", (int32_t)o->height);
+        AMediaFormat_setInt32(fmt, "max-input-size", MC_MAX_INPUT_BYTES);
+        /* Adaptive playback: in-band size changes up to this ceiling need no reset. */
+        uint32_t max_w = o->max_width != 0 ? o->max_width : MC_DEFAULT_MAX_WIDTH;
+        uint32_t max_h = o->max_height != 0 ? o->max_height : MC_DEFAULT_MAX_HEIGHT;
+        AMediaFormat_setInt32(fmt, "max-width", (int32_t)(max_w > o->width ? max_w : o->width));
+        AMediaFormat_setInt32(fmt, "max-height", (int32_t)(max_h > o->height ? max_h : o->height));
+        if (low_latency) {
+            AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
+        }
+        AMediaFormat_setInt32(fmt, "priority", 0); /* realtime */
+        st = AMediaCodec_configure(d->codec, fmt, d->window, NULL, 0);
+        AMediaFormat_delete(fmt);
+        if (st != AMEDIA_OK && low_latency && ll_known == 0) {
+            fprintf(stderr, "lume-decode: mediacodec: configure with low-latency failed (%d); retrying without\n",
+                    (int)st);
+            AMediaCodec_delete(d->codec);
+            d->codec = NULL;
+        } else if (st != AMEDIA_OK) {
+            break;
+        } else if (ll_known == 0) {
+            atomic_store(&g_low_latency[ll_slot], low_latency ? 1 : -1);
+        }
     }
-    AMediaFormat_setString(fmt, "mime", mime);
-    AMediaFormat_setInt32(fmt, "width", (int32_t)o->width);
-    AMediaFormat_setInt32(fmt, "height", (int32_t)o->height);
-    AMediaFormat_setInt32(fmt, "max-input-size", MC_MAX_INPUT_BYTES);
-    /* Adaptive playback: in-band size changes up to this ceiling need no reset. */
-    uint32_t max_w = o->max_width != 0 ? o->max_width : MC_DEFAULT_MAX_WIDTH;
-    uint32_t max_h = o->max_height != 0 ? o->max_height : MC_DEFAULT_MAX_HEIGHT;
-    AMediaFormat_setInt32(fmt, "max-width", (int32_t)(max_w > o->width ? max_w : o->width));
-    AMediaFormat_setInt32(fmt, "max-height", (int32_t)(max_h > o->height ? max_h : o->height));
-    AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
-    AMediaFormat_setInt32(fmt, "priority", 0);    /* realtime */
-    media_status_t st = AMediaCodec_configure(d->codec, fmt, d->window, NULL, 0);
-    AMediaFormat_delete(fmt);
     if (st != AMEDIA_OK || AMediaCodec_start(d->codec) != AMEDIA_OK) {
         rc = -EIO;
         goto fail;

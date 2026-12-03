@@ -1,0 +1,1059 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "%llu frames · %llu key frames · %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$llu 帧 · 关键帧 %2$llu · %3$@"
+          }
+        }
+      }
+    },
+    "%llu queued · %llu dropped · %llu failed · %lld in flight": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排队 %1$llu · 丢弃 %2$llu · 失败 %3$llu · 发送中 %4$lld"
+          }
+        }
+      }
+    },
+    "6-digit pairing code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "6 位配对码"
+          }
+        }
+      }
+    },
+    "About and license": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关于与许可证"
+          }
+        }
+      }
+    },
+    "Address": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地址"
+          }
+        }
+      }
+    },
+    "Address and code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地址和配对码"
+          }
+        }
+      }
+    },
+    "Advanced options": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高级选项"
+          }
+        }
+      }
+    },
+    "Allow camera access for LumeCast in Settings, or paste the pairing link instead.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在“设置”中允许 LumeCast 使用相机，或改为粘贴配对链接。"
+          }
+        }
+      }
+    },
+    "Box TLS (default)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子 TLS（默认）"
+          }
+        }
+      }
+    },
+    "Box address": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子地址"
+          }
+        }
+      }
+    },
+    "Box address, such as lumebox.local:8443": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子地址，例如 lumebox.local:8443"
+          }
+        }
+      }
+    },
+    "Box fingerprint": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子指纹"
+          }
+        }
+      }
+    },
+    "Box fingerprint (64 hex characters)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子指纹（64 位十六进制）"
+          }
+        }
+      }
+    },
+    "Camera access is off": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相机权限已关闭"
+          }
+        }
+      }
+    },
+    "Camera viewfinder": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相机取景框"
+          }
+        }
+      }
+    },
+    "Cancel": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消"
+          }
+        }
+      }
+    },
+    "Cast to the box": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "投屏到盒子"
+          }
+        }
+      }
+    },
+    "Casting": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在投屏"
+          }
+        }
+      }
+    },
+    "Casting stopped because of an error": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "投屏因出错而停止"
+          }
+        }
+      }
+    },
+    "Check that the box shows this code:": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请核对盒子上显示的配对码："
+          }
+        }
+      }
+    },
+    "Check the box address (for example, lumebox.local:8443) and remove duplicates.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查盒子地址（例如 lumebox.local:8443），并删除重复项。"
+          }
+        }
+      }
+    },
+    "Connecting to the box…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在连接盒子…"
+          }
+        }
+      }
+    },
+    "Control from the box": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在盒子上操控"
+          }
+        }
+      }
+    },
+    "Could not open the Keychain. Unlock your iPhone and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法打开钥匙串。请解锁 iPhone 后重试。"
+          }
+        }
+      }
+    },
+    "Could not prepare this iPhone's pairing key. Unlock your iPhone and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法准备这台 iPhone 的配对密钥。请解锁 iPhone 后重试。"
+          }
+        }
+      }
+    },
+    "Could not reach the box. Check that it is on and on the same network.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连不上盒子。请确认盒子已开机，并与 iPhone 在同一网络。"
+          }
+        }
+      }
+    },
+    "Could not save the settings. Try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置没有保存成功，请重试。"
+          }
+        }
+      }
+    },
+    "Details: %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "详情：%@"
+          }
+        }
+      }
+    },
+    "Done": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成"
+          }
+        }
+      }
+    },
+    "Enter 1 to 8 box addresses, as host:port.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入 1 到 8 个盒子地址，格式为 主机:端口。"
+          }
+        }
+      }
+    },
+    "Enter a media port from 1 to 65535 before pairing.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对前请输入 1 到 65535 之间的媒体端口。"
+          }
+        }
+      }
+    },
+    "Enter a media port from 1 to 65535 before saving.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存前请输入 1 到 65535 之间的媒体端口。"
+          }
+        }
+      }
+    },
+    "Enter a port from 1 to 65535.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入 1 到 65535 之间的端口。"
+          }
+        }
+      }
+    },
+    "Enter the box address, the 6-digit code and the 64-character fingerprint to enable Pair.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "填好盒子地址、6 位配对码和 64 位指纹后即可配对。"
+          }
+        }
+      }
+    },
+    "Entry": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入方式"
+          }
+        }
+      }
+    },
+    "Forget": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忘记"
+          }
+        }
+      }
+    },
+    "Forget this box": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忘记这个盒子"
+          }
+        }
+      }
+    },
+    "Forget this box?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要忘记这个盒子吗？"
+          }
+        }
+      }
+    },
+    "Forgot the box and deleted this iPhone's pairing key.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已忘记盒子，并删除了这台 iPhone 的配对密钥。"
+          }
+        }
+      }
+    },
+    "H.264 (default)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "H.264（默认）"
+          }
+        }
+      }
+    },
+    "H.265 / HEVC": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "H.265 / HEVC"
+          }
+        }
+      }
+    },
+    "Have the pairing link as text?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有文字形式的配对链接？"
+          }
+        }
+      }
+    },
+    "If the code is different, cancel. The link did not come from your box.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果配对码不一致，请取消：这个链接不是来自你的盒子。"
+          }
+        }
+      }
+    },
+    "Link": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "链接"
+          }
+        }
+      }
+    },
+    "Loopback TCP (diagnostics)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回环 TCP（诊断）"
+          }
+        }
+      }
+    },
+    "Loopback UDP (diagnostics)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回环 UDP（诊断）"
+          }
+        }
+      }
+    },
+    "Loopback media port": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回环媒体端口"
+          }
+        }
+      }
+    },
+    "LumeCast": {
+      "shouldTranslate": false
+    },
+    "LumeCast for iOS %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast iOS 版 %@"
+          }
+        }
+      }
+    },
+    "LumeCast is part of LumeWorkspace and is licensed only under the GNU General Public License, version 3 (GPL-3.0-only). It comes with ABSOLUTELY NO WARRANTY. You may redistribute and modify it under the terms of that license.\n\nSee LICENSE and THIRD_PARTY_NOTICES.md in the LumeWorkspace repository for the full license text and third-party notices.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast 是 LumeWorkspace 的一部分，仅按 GNU 通用公共许可证第 3 版（GPL-3.0-only）授权，不提供任何担保。你可以按该许可证的条款再发布和修改它。\n\n完整许可证文本和第三方声明见 LumeWorkspace 仓库中的 LICENSE 与 THIRD_PARTY_NOTICES.md。"
+          }
+        }
+      }
+    },
+    "Manual entry and advanced options": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手动输入与高级选项"
+          }
+        }
+      }
+    },
+    "Name for this iPhone": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 的名称"
+          }
+        }
+      }
+    },
+    "No camera available": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有可用的相机"
+          }
+        }
+      }
+    },
+    "Not casting": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未在投屏"
+          }
+        }
+      }
+    },
+    "On the box, tap Show pairing code. Then scan the QR code.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在盒子上点「显示配对码」，再扫描二维码。"
+          }
+        }
+      }
+    },
+    "Open Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开设置"
+          }
+        }
+      }
+    },
+    "Open-source screen casting for LumeWorkspace.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开源的 LumeWorkspace 投屏应用。"
+          }
+        }
+      }
+    },
+    "Opens the iOS screen broadcast picker.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 iOS 屏幕直播选择器。"
+          }
+        }
+      }
+    },
+    "Pair": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对"
+          }
+        }
+      }
+    },
+    "Pair with a box": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对盒子"
+          }
+        }
+      }
+    },
+    "Pair with this box?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要配对这台盒子吗？"
+          }
+        }
+      }
+    },
+    "Paired box": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已配对的盒子"
+          }
+        }
+      }
+    },
+    "Paired. You can start casting now.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已配对，现在可以开始投屏。"
+          }
+        }
+      }
+    },
+    "Pairing and video use TLS 1.3 and check the box's pinned Ed25519 fingerprint; there is no unencrypted fallback. Video pauses at 0 bps while this screen is out of view on the box. The box cannot send taps or keystrokes to iOS; reverse control needs an ESP32 keyboard-and-mouse adapter linked on the box.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对和视频都使用 TLS 1.3，并核对盒子固定的 Ed25519 指纹，不会退回到不加密的连接。这块画面不在盒子视野内时，视频暂停在 0 bps。盒子无法向 iOS 发送点按或按键；要反向操控，需要在盒子上绑定 ESP32 键鼠适配器。"
+          }
+        }
+      }
+    },
+    "Pairing did not finish. Check the code and the network, then try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对没有完成。请检查配对码和网络后重试。"
+          }
+        }
+      }
+    },
+    "Pairing…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在配对…"
+          }
+        }
+      }
+    },
+    "Paste a lume://pair link to enable Pair.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "粘贴 lume://pair 链接后即可配对。"
+          }
+        }
+      }
+    },
+    "Paused while this screen is out of view": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这块画面不在视野内，已暂停"
+          }
+        }
+      }
+    },
+    "Point the camera at the QR code on the box.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把相机对准盒子上的二维码。"
+          }
+        }
+      }
+    },
+    "Queue": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "队列"
+          }
+        }
+      }
+    },
+    "Save": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存"
+          }
+        }
+      }
+    },
+    "Saved. Changes apply the next time you start casting.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存，下次开始投屏时生效。"
+          }
+        }
+      }
+    },
+    "Scan QR code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描二维码"
+          }
+        }
+      }
+    },
+    "Scan pairing code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描配对码"
+          }
+        }
+      }
+    },
+    "Screen number": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面编号"
+          }
+        }
+      }
+    },
+    "Security": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全"
+          }
+        }
+      }
+    },
+    "Sent": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已发送"
+          }
+        }
+      }
+    },
+    "Start casting": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开始投屏"
+          }
+        }
+      }
+    },
+    "Stop casting": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止投屏"
+          }
+        }
+      }
+    },
+    "Tap the button to stop casting.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按钮即可停止投屏。"
+          }
+        }
+      }
+    },
+    "Tap the button, choose LumeCast, then Start Broadcast.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按钮，选择 LumeCast，再点「开始直播」。"
+          }
+        }
+      }
+    },
+    "The 6-digit code is never saved. LumeCast keeps only the box's public fingerprint and this iPhone's key in the Keychain.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "6 位配对码不会被保存。LumeCast 只在钥匙串中保留盒子的公开指纹和这台 iPhone 的密钥。"
+          }
+        }
+      }
+    },
+    "The box address is not valid. Check the host and port.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子地址无效。请检查主机和端口。"
+          }
+        }
+      }
+    },
+    "The box can show your iPhone but cannot tap or type on it: iOS does not allow that.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子可以显示 iPhone 的画面，但不能替你点按或打字：iOS 不允许这样做。"
+          }
+        }
+      }
+    },
+    "The box declined pairing (HTTP %lld). Show a new pairing code on the box and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子拒绝了配对（HTTP %lld）。请在盒子上重新显示配对码后再试。"
+          }
+        }
+      }
+    },
+    "The box did not answer in time. Check that the iPhone and the box are on the same network.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子没有及时响应。请确认 iPhone 和盒子在同一网络。"
+          }
+        }
+      }
+    },
+    "The box fingerprint must be 64 hexadecimal characters.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子指纹必须是 64 位十六进制字符。"
+          }
+        }
+      }
+    },
+    "The box sent an unexpected reply. Update LumeCast and the box, then try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子返回了意外的响应。请更新 LumeCast 和盒子后重试。"
+          }
+        }
+      }
+    },
+    "The box's fingerprint did not match. Show a new pairing code on the box and scan again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子指纹不匹配。请在盒子上重新显示配对码后再扫一次。"
+          }
+        }
+      }
+    },
+    "The camera is in use by another app.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相机正被其他 App 使用。"
+          }
+        }
+      }
+    },
+    "The clipboard is empty. Copy a lume://pair link first.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪贴板是空的。请先复制 lume://pair 链接。"
+          }
+        }
+      }
+    },
+    "The code was refused or has expired. Show a new pairing code on the box and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对码被拒绝或已过期。请在盒子上重新显示配对码后再试。"
+          }
+        }
+      }
+    },
+    "The pairing code must be 6 digits. Check the code on the box.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对码必须是 6 位数字。请核对盒子上的配对码。"
+          }
+        }
+      }
+    },
+    "This QR code is not a LumeBox pairing code.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这不是 LumeBox 的配对二维码。"
+          }
+        }
+      }
+    },
+    "This device has no camera LumeCast can use. Paste the pairing link instead.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台设备没有 LumeCast 能用的相机，请改为粘贴配对链接。"
+          }
+        }
+      }
+    },
+    "This iPhone is already paired with a box. To pair with another box, forget this one first.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 已经配对了一台盒子。要配对另一台，请先忘记这台。"
+          }
+        }
+      }
+    },
+    "This iPhone's pairing key could not be read. Forget the box or reinstall LumeCast to reset it.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读不出这台 iPhone 的配对密钥。请忘记盒子或重装 LumeCast 来重置。"
+          }
+        }
+      }
+    },
+    "This is not a valid pairing link. Scan the code on the box again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这不是有效的配对链接。请重新扫描盒子上的二维码。"
+          }
+        }
+      }
+    },
+    "This removes the box's saved fingerprint and deletes this iPhone's pairing key. You will need to pair again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这会删除已保存的盒子指纹和这台 iPhone 的配对密钥，之后需要重新配对。"
+          }
+        }
+      }
+    },
+    "To control the iPhone from the box, connect an ESP32 keyboard-and-mouse adapter to the iPhone and link it to this screen on the box.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "想在盒子上操控 iPhone，请把 ESP32 键鼠适配器连到 iPhone，并在盒子上把它绑定到这块画面。"
+          }
+        }
+      }
+    },
+    "Video": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "视频"
+          }
+        }
+      }
+    },
+    "Video codec": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "视频编码"
+          }
+        }
+      }
+    },
+    "Video path": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "视频通道"
+          }
+        }
+      }
+    },
+    "You can also scan with the Camera app; it opens LumeCast. Either way, check that the 6 digits match the box before you pair.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "也可以用系统“相机”扫码，它会打开 LumeCast。无论哪种方式，配对前都要核对 6 位数字与盒子一致。"
+          }
+        }
+      }
+    },
+    "iPhone key": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 密钥"
+          }
+        }
+      }
+    },
+    "lume://pair link": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lume://pair 配对链接"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

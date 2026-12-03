@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <string name="accessibility_service_label">LumeCast 触控（可选）</string>
+    <string name="accessibility_service_description">可选：接收已配对 LumeBox 发来的触控和返回、主页、最近任务手势。不开启也能投屏观看。</string>
+
+    <string name="tagline">把手机画面投到 LumeBox。</string>
+    <string name="hub_not_paired">还没有配对盒子</string>
+    <string name="hub_paired">已配对盒子</string>
+
+    <string name="section_cast">投屏到盒子</string>
+    <string name="cast_start">开始投屏</string>
+    <string name="cast_stop">停止投屏</string>
+    <string name="cast_hevc">手机支持时优先使用 H.265（HEVC）</string>
+    <string name="cast_phase_idle">未在投屏</string>
+    <string name="cast_phase_connecting">正在连接盒子…</string>
+    <string name="cast_phase_opening_media">正在打开视频…</string>
+    <string name="cast_phase_streaming">正在投屏</string>
+    <string name="cast_phase_out_of_view">已连接。这块画面不在视野内，已暂停。</string>
+    <string name="cast_phase_screen_locked">手机已锁屏，投屏已暂停。</string>
+    <string name="cast_phase_app_hidden">共享的应用切到了后台，投屏已暂停。</string>
+    <string name="cast_phase_waiting_for_box">正在等待盒子接收视频…</string>
+    <string name="cast_phase_reconnecting">正在重新连接…</string>
+    <string name="cast_phase_stopped">已停止投屏。</string>
+    <string name="cast_phase_permission_denied">没有获得录屏许可。点「开始投屏」可以重试。</string>
+    <string name="cast_phase_not_paired">请先配对盒子再投屏。</string>
+    <string name="cast_phase_hub_rejected">盒子没有接受这台手机。请忘记这个盒子后重新配对。</string>
+    <string name="cast_phase_failed">投屏因出错而停止，请重试。</string>
+        <string name="cast_frames">帧 %1$d · 关键帧 %2$d</string>
+
+    <string name="section_touch">触控</string>
+    <string name="touch_on">已开启</string>
+    <string name="touch_off">未开启</string>
+    <string name="touch_view_only_partial">只共享单个应用时仅能观看</string>
+    <string name="touch_view_only_hidden">共享的应用隐藏时仅能观看</string>
+    <string name="touch_explain">不开启也能看手机画面。开启后可以用 AR 光标操控手机，不需要 Root。</string>
+    <string name="touch_open_settings">去无障碍设置开启</string>
+    <string name="touch_manage">无障碍设置</string>
+    <string name="touch_settings_unavailable">无法打开无障碍设置。</string>
+
+    <string name="section_pair">配对盒子</string>
+    <string name="pair_steps">在盒子上点「显示配对码」，再用这台手机的相机扫码。</string>
+    <string name="pair_paste">粘贴配对链接</string>
+    <string name="pair_button">配对</string>
+    <string name="pair_in_progress">正在配对…</string>
+    <string name="pair_another">配对另一台盒子</string>
+    <string name="pair_hide">收起配对</string>
+    <string name="advanced_show">手动输入与高级选项</string>
+    <string name="advanced_hide">收起手动输入与高级选项</string>
+    <string name="hint_uri">lume://pair 配对链接</string>
+    <string name="hint_host">盒子地址或 IP</string>
+    <string name="hint_port">盒子 TLS 端口，例如 8443</string>
+    <string name="hint_pin">盒子指纹（64 位十六进制）</string>
+    <string name="hint_code">6 位配对码</string>
+    <string name="hint_label">这台手机的名称</string>
+    <string name="hint_tile">画面编号（默认 1）</string>
+    <string name="hint_media_port">仅诊断用：ADB 回环 LAU1 端口（留空则走盒子 TLS）</string>
+    <string name="udp_diagnostic">诊断：UDP 回环（需要填上面的端口）</string>
+    <string name="clipboard_empty">剪贴板是空的。请先复制 lume://pair 链接。</string>
+    <string name="link_invalid">这不是有效的配对链接。</string>
+    <string name="link_ready">可以与 %1$s 配对。</string>
+    <string name="details_invalid">请检查配对信息。</string>
+    <string name="invalid_port">请输入 1 到 65535 之间的盒子端口。</string>
+    <string name="invalid_tile">画面编号必须是整数。</string>
+    <string name="invalid_media_port">诊断端口必须在 1 到 65535 之间。</string>
+    <string name="pair_failed">配对没有成功。请确认配对码没有过期，且手机和盒子在同一网络。</string>
+    <string name="technical_detail">详情：%1$s</string>
+    <string name="confirm_title">要配对这台盒子吗？</string>
+    <string name="confirm_message">请核对盒子上显示的配对码：</string>
+    <string name="confirm_address">盒子地址：%1$s</string>
+    <string name="confirm_pair">配对</string>
+    <string name="cancel">取消</string>
+
+    <string name="forget">忘记这个盒子</string>
+    <string name="forget_title">要忘记这个盒子吗？</string>
+    <string name="forget_message">这会停止投屏，并从这台手机删除盒子的已保存指纹。之后需要重新配对。</string>
+    <string name="forget_confirm">忘记</string>
+
+    <string name="device_id">设备 ID %1$s… · 触控桥 %2$s</string>
+    <string name="bridge_ready">就绪</string>
+    <string name="bridge_fallback">备用</string>
+    <string name="identity_unavailable">这台手机没能生成配对身份，暂时无法配对。</string>
+    <string name="paired_details">盒子 %1$s · 指纹 %2$s… · 画面 %3$d</string>
+    <string name="media_diagnostic">诊断 %1$s %2$s:%3$d</string>
+
+    <string name="section_about">关于</string>
+    <string name="about_button">关于与许可证</string>
+    <string name="about_title">关于 LumeCast</string>
+    <string name="about_message">LumeCast Android 版 %1$s\n许可证：GPL-3.0-only\n\n开源的 LumeWorkspace 投屏应用，可选触控。\n\n在本地网络上的配对和视频都使用 TLS 1.3，并固定校验盒子的 Ed25519 身份。\n\n%2$s</string>
+    <string name="close">关闭</string>
+
+    <string name="cast_notification_title">LumeCast 正在投屏</string>
+    <string name="cast_notification_text">手机画面正在投到已配对的盒子。</string>
+    <string name="cast_notification_stop">停止</string>
+    <string name="cast_notification_channel">投屏</string>
+</resources>

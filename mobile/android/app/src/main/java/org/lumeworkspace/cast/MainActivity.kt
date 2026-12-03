@@ -4,6 +4,7 @@ package org.lumeworkspace.cast
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.lumeworkspace.cast.capture.CastPhase
 import org.lumeworkspace.cast.capture.CastRuntimeStatus
 import org.lumeworkspace.cast.capture.ScreenCastService
 import org.lumeworkspace.cast.capture.TouchInputPolicy
@@ -47,9 +49,9 @@ import java.util.concurrent.Executors
 
 /**
  * Native zero-dependency Android UI for LumeCast:
- * - Task-first progressive disclosure: returning paired users land directly on Screen Cast and
- *   Touch Control; unpaired users paste a `lume://pair` URI with manual/diagnostic fields tucked
- *   under an expandable section.
+ * - Task-first: paired users land on Cast and Touch control; new users scan the box's QR code
+ *   with the system camera, which opens the `lume://pair` link here and asks them to confirm the
+ *   6-digit code. Pasting the link and manual or diagnostic fields stay under a collapsed section.
  * - Zero-trust TLS 1.3 + Ed25519 pinned pairing, opt-in Accessibility touch injection, and
  *   hardware MediaProjection + MediaCodec H.264/H.265 streaming.
  */
@@ -64,14 +66,21 @@ class MainActivity : Activity() {
     private var isPaired = false
     private var pairingExpanded = false
     private var advancedExpanded = false
-    private var castPermissionError: String? = null
+    private var castPermissionDenied = false
     private var activeDialog: AlertDialog? = null
+    private var pendingConfirmLink: String? = null
+    private var deviceLine: String = ""
 
-    private lateinit var deviceIdView: TextView
-    private lateinit var pairedStatusView: TextView
+    private lateinit var root: ScrollView
+    private lateinit var hubStatusView: TextView
+    private lateinit var pairedDetailsView: TextView
+    private lateinit var identityErrorView: TextView
     private lateinit var pairingFeedbackView: TextView
-    private lateinit var accessibilityStatusView: TextView
     private lateinit var castStatusView: TextView
+    private lateinit var castDetailView: TextView
+    private lateinit var touchStateView: TextView
+    private lateinit var touchExplainView: TextView
+    private lateinit var touchSettingsButton: Button
 
     private lateinit var castSection: LinearLayout
     private lateinit var pairingFormContainer: LinearLayout
@@ -95,6 +104,10 @@ class MainActivity : Activity() {
     private lateinit var startCastButton: Button
     private lateinit var stopCastButton: Button
 
+    // The Accessibility service connects a moment after the user returns from Settings.
+    // shortcut: one delayed re-check; switch to a service-connected callback if it proves flaky.
+    private val accessibilityRecheck = Runnable { refreshAccessibilityState() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
@@ -103,7 +116,14 @@ class MainActivity : Activity() {
         }
         store = PairedHubStore(File(filesDir, "lume_cast"), AndroidKeyStoreEnvelope())
         buildUi()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        } else {
+            savedInstanceState.getString(STATE_PENDING_LINK)?.let { link ->
+                setUriFieldProgrammatically(link)
+                applyPairingUri(link, confirm = true)
+            }
+        }
         refreshLocalIdentityAndState()
         ScreenCastService.setStatusListener { status ->
             runOnUiThread {
@@ -119,6 +139,7 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_PAIRING_EXPANDED, pairingExpanded)
         outState.putBoolean(STATE_ADVANCED_EXPANDED, advancedExpanded)
+        pendingConfirmLink?.let { outState.putString(STATE_PENDING_LINK, it) }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -130,8 +151,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        refreshAccessibilityState()
         renderCastStatus(ScreenCastService.currentStatus())
+        root.removeCallbacks(accessibilityRecheck)
+        root.postDelayed(accessibilityRecheck, ACCESSIBILITY_RECHECK_MS)
+    }
+
+    override fun onPause() {
+        root.removeCallbacks(accessibilityRecheck)
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -147,7 +174,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION) {
             if (resultCode == RESULT_OK && data != null) {
-                castPermissionError = null
+                castPermissionDenied = false
                 val codec = if (hevcCheckbox.isChecked) VideoCodec.H265 else VideoCodec.H264
                 val serviceIntent = Intent(this, ScreenCastService::class.java).apply {
                     action = ScreenCastService.ACTION_START
@@ -157,14 +184,14 @@ class MainActivity : Activity() {
                 }
                 startForegroundService(serviceIntent)
             } else {
-                castPermissionError = "Screen capture permission was not granted."
-                setCastFeedback(castPermissionError!!, isError = true)
+                castPermissionDenied = true
+                renderCastStatus(ScreenCastService.currentStatus())
             }
         }
     }
 
     private fun buildUi() {
-        val root = ScrollView(this).apply {
+        root = ScrollView(this).apply {
             setBackgroundColor(Palette.CANVAS_BG)
             isFillViewport = true
         }
@@ -173,25 +200,21 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
         }
-        // Handle Android 15 (targetSdk 35) edge-to-edge insets cleanly (status bar, cutout, nav bar, IME).
-        root.setOnApplyWindowInsetsListener { _, insets ->
+        // Android 15 (targetSdk 35) is edge-to-edge: pad the scroll view itself (status bar, cutout,
+        // nav bar, IME) so scrolled content is clipped below the status bar instead of under it.
+        root.setOnApplyWindowInsetsListener { view, insets ->
             val bars = insets.getInsets(
                 WindowInsets.Type.systemBars() or
                     WindowInsets.Type.displayCutout() or
                     WindowInsets.Type.ime(),
             )
-            container.setPadding(
-                pad + bars.left,
-                pad + bars.top,
-                pad + bars.right,
-                pad + bars.bottom,
-            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
 
         container.addView(
             TextView(this).apply {
-                text = "LumeCast"
+                text = getString(R.string.app_name)
                 textSize = 24f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Palette.TEXT_PRIMARY)
@@ -200,50 +223,60 @@ class MainActivity : Activity() {
         )
         container.addView(
             TextView(this).apply {
-                text = "Screen casting and optional touch control for LumeWorkspace"
-                textSize = 13f
+                text = getString(R.string.tagline)
+                textSize = 14f
                 setTextColor(Palette.TEXT_SECONDARY)
                 setPadding(0, dp(2), 0, dp(14))
             },
         )
 
-        // Single clean status surface (no nested cards).
-        val statusSurface = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = roundedRect(Palette.SURFACE, Palette.SURFACE_BORDER, 1, 14)
-        }
-        pairedStatusView = infoLabel("Hub: Not paired").apply {
+        // Persistent state: is this phone paired, and with what.
+        val statusSurface = surface()
+        hubStatusView = infoLabel(getString(R.string.hub_not_paired), sizeSp = 16f).apply {
+            typeface = Typeface.DEFAULT_BOLD
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        castStatusView = infoLabel("Cast: Idle").apply {
+        pairedDetailsView = infoLabel("", color = Palette.TEXT_SECONDARY, sizeSp = 12f).apply {
             fontFeatureSettings = "tnum"
+            visibility = View.GONE
         }
-        accessibilityStatusView = infoLabel("Touch control: Checking...")
-        deviceIdView = infoLabel("Device ID: Initializing...", color = Palette.TEXT_SECONDARY, sizeSp = 12f).apply {
-            fontFeatureSettings = "tnum"
+        // Without an identity the phone can neither pair nor cast: say so where the user looks first.
+        identityErrorView = infoLabel("", color = Palette.TEXT_ERROR, sizeSp = 13f).apply {
+            visibility = View.GONE
         }
-        statusSurface.addView(pairedStatusView)
-        statusSurface.addView(castStatusView)
-        statusSurface.addView(accessibilityStatusView)
-        statusSurface.addView(deviceIdView)
+        statusSurface.addView(hubStatusView)
+        statusSurface.addView(pairedDetailsView)
+        statusSurface.addView(identityErrorView)
         container.addView(statusSurface)
 
-        // Section 1: Screen Cast & Touch Control (shown directly at top when paired or active).
+        // Section 1: cast and touch control (shown first once paired or while casting).
         castSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        castSection.addView(sectionHeader("Screen Cast"))
-        startCastButton = actionButton("Start Screen Cast", style = ButtonStyle.PRIMARY) { requestScreenCapture() }.apply {
+        castSection.addView(sectionHeader(getString(R.string.section_cast)))
+        castStatusView = infoLabel(getString(R.string.cast_phase_idle), sizeSp = 15f).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        castDetailView = infoLabel("", color = Palette.TEXT_SECONDARY, sizeSp = 12f).apply {
+            fontFeatureSettings = "tnum"
+            visibility = View.GONE
+        }
+        castSection.addView(castStatusView)
+        castSection.addView(castDetailView)
+        startCastButton = actionButton(getString(R.string.cast_start), style = ButtonStyle.PRIMARY) {
+            requestScreenCapture()
+        }.apply {
             isEnabled = false
         }
-        stopCastButton = actionButton("Stop Screen Cast", style = ButtonStyle.SECONDARY) { stopScreenCapture() }.apply {
+        stopCastButton = actionButton(getString(R.string.cast_stop), style = ButtonStyle.SECONDARY) {
+            stopScreenCapture()
+        }.apply {
             isEnabled = false
         }
         castSection.addView(buttonPair(startCastButton, stopCastButton))
         hevcCheckbox = CheckBox(this).apply {
-            text = "Prefer H.265 (HEVC) hardware encoder (default: H.264)"
+            text = getString(R.string.cast_hevc)
             setTextColor(Palette.TEXT_PRIMARY)
             minHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
@@ -254,25 +287,12 @@ class MainActivity : Activity() {
             }
         }
         castSection.addView(hevcCheckbox)
-        castSection.addView(
-            actionButton("Open Accessibility Settings", style = ButtonStyle.SECONDARY) {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            },
-        )
-        castSection.addView(
-            infoLabel(
-                "Touch control is optional. Leave Accessibility off for view-only casting, or enable LumeCast Accessibility for remote touch without root.",
-                color = Palette.TEXT_SECONDARY,
-                sizeSp = 12f,
-            ).apply {
-                setPadding(0, dp(6), 0, 0)
-            },
-        )
+        castSection.addView(buildTouchCard())
         container.addView(castSection)
 
-        // Section 2: Hub Pairing (front-and-center when unpaired; collapsible when already paired).
-        container.addView(sectionHeader("Hub Pairing"))
-        togglePairingButton = actionButton("Pair Another Hub", style = ButtonStyle.SECONDARY) {
+        // Section 2: pairing (front and center when unpaired; collapsible once paired).
+        container.addView(sectionHeader(getString(R.string.section_pair)))
+        togglePairingButton = actionButton(getString(R.string.pair_another), style = ButtonStyle.SECONDARY) {
             pairingExpanded = !pairingExpanded
             if (!pairingExpanded) {
                 clearPairingFeedback()
@@ -286,39 +306,21 @@ class MainActivity : Activity() {
         pairingFormContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
+        pairingFormContainer.addView(infoLabel(getString(R.string.pair_steps), sizeSp = 15f))
+        pairingFormContainer.addView(
+            actionButton(getString(R.string.pair_paste), style = ButtonStyle.SECONDARY) {
+                pastePairingUriFromClipboard()
+            },
+        )
 
-        val uriTextType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_URI or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        val rawTextType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-
-        uriInput = styledInput("Paste lume://pair?addr=...&code=...&pin=...", uriTextType, EditorInfo.IME_ACTION_DONE)
-        uriInput.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (!populatingFromUri) {
-                    parsedUriTarget = null
-                    manualEdited = false
-                }
-            }
-        })
-        pairingFormContainer.addView(uriInput)
-
-        val pasteButton = actionButton("Paste Pairing Link", style = ButtonStyle.SECONDARY) {
-            pastePairingUriFromClipboard()
-        }
-        pairButton = actionButton("Pair with Hub", style = ButtonStyle.PRIMARY) { startPairing() }
-        pairingFormContainer.addView(buttonPair(pasteButton, pairButton))
-
-        pairingFeedbackView = infoLabel("", color = Palette.TEXT_SECONDARY, sizeSp = 13f).apply {
+        pairingFeedbackView = infoLabel("", color = Palette.TEXT_SECONDARY, sizeSp = 14f).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = View.GONE
             setPadding(0, dp(8), 0, dp(2))
         }
         pairingFormContainer.addView(pairingFeedbackView)
 
-        toggleAdvancedButton = actionButton("Manual Entry & Advanced Options", style = ButtonStyle.SECONDARY) {
+        toggleAdvancedButton = actionButton(getString(R.string.advanced_show), style = ButtonStyle.SECONDARY) {
             advancedExpanded = !advancedExpanded
             syncSectionVisibility()
         }
@@ -329,25 +331,41 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
 
-        hostInput = styledInput("Hub host / IP", uriTextType, EditorInfo.IME_ACTION_NEXT)
-        portInput = styledInput("Hub TLS port (e.g. 8443)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
-            setText("8443")
+        val uriTextType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_URI or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        val rawTextType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+
+        uriInput = styledInput(getString(R.string.hint_uri), uriTextType, EditorInfo.IME_ACTION_NEXT)
+        uriInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!populatingFromUri) {
+                    parsedUriTarget = null
+                    manualEdited = false
+                }
+            }
+        })
+        hostInput = styledInput(getString(R.string.hint_host), uriTextType, EditorInfo.IME_ACTION_NEXT)
+        portInput = styledInput(getString(R.string.hint_port), InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
+            setText(DEFAULT_HUB_PORT)
         }
-        pinInput = styledInput("Hub Ed25519 SHA-256 fingerprint (64 hex)", rawTextType, EditorInfo.IME_ACTION_NEXT)
-        codeInput = styledInput("6-digit one-time pairing code", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT)
-        labelInput = styledInput("Device label", InputType.TYPE_CLASS_TEXT, EditorInfo.IME_ACTION_NEXT).apply {
+        pinInput = styledInput(getString(R.string.hint_pin), rawTextType, EditorInfo.IME_ACTION_NEXT)
+        codeInput = styledInput(getString(R.string.hint_code), InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT)
+        labelInput = styledInput(getString(R.string.hint_label), InputType.TYPE_CLASS_TEXT, EditorInfo.IME_ACTION_NEXT).apply {
             setText(Build.MODEL ?: PairingTarget.DEFAULT_LABEL)
         }
-        tileIdInput = styledInput("Tile ID (nonzero, default 1)", InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
+        tileIdInput = styledInput(getString(R.string.hint_tile), InputType.TYPE_CLASS_NUMBER, EditorInfo.IME_ACTION_NEXT).apply {
             setText(PairingTarget.DEFAULT_TILE_ID.toString())
         }
         mediaPortInput = styledInput(
-            "Diagnostic only: ADB loopback LAU1 port (blank = Hub TLS)",
+            getString(R.string.hint_media_port),
             InputType.TYPE_CLASS_NUMBER,
             EditorInfo.IME_ACTION_DONE,
         )
         udpCheckbox = CheckBox(this).apply {
-            text = "Diagnostic UDP loopback (requires port above)"
+            text = getString(R.string.udp_diagnostic)
             setTextColor(buttonTextColors())
             minHeight = dp(48)
             isEnabled = false
@@ -380,18 +398,17 @@ class MainActivity : Activity() {
         pinInput.addTextChangedListener(clearParsedUriWatcher)
         codeInput.addTextChangedListener(clearParsedUriWatcher)
 
-        advancedContainer.addView(hostInput)
-        advancedContainer.addView(portInput)
-        advancedContainer.addView(pinInput)
-        advancedContainer.addView(codeInput)
-        advancedContainer.addView(labelInput)
-        advancedContainer.addView(tileIdInput)
-        advancedContainer.addView(mediaPortInput)
+        pairButton = actionButton(getString(R.string.pair_button), style = ButtonStyle.PRIMARY) { startPairing() }
+
+        for (input in listOf(uriInput, hostInput, portInput, pinInput, codeInput, labelInput, tileIdInput, mediaPortInput)) {
+            addLabeledField(advancedContainer, input)
+        }
         advancedContainer.addView(udpCheckbox)
+        advancedContainer.addView(pairButton)
         pairingFormContainer.addView(advancedContainer)
         container.addView(pairingFormContainer)
 
-        forgetButton = actionButton("Forget Paired Hub", style = ButtonStyle.DANGER) {
+        forgetButton = actionButton(getString(R.string.forget), style = ButtonStyle.DANGER) {
             confirmForgetPairedHub()
         }.apply {
             visibility = View.GONE
@@ -399,9 +416,9 @@ class MainActivity : Activity() {
         container.addView(forgetButton)
 
         // Section 3: About & License
-        container.addView(sectionHeader("About"))
+        container.addView(sectionHeader(getString(R.string.section_about)))
         container.addView(
-            actionButton("About and GPL-3.0 License", style = ButtonStyle.SECONDARY) {
+            actionButton(getString(R.string.about_button), style = ButtonStyle.SECONDARY) {
                 showAboutDialog()
             },
         )
@@ -417,16 +434,59 @@ class MainActivity : Activity() {
         syncSectionVisibility()
     }
 
+    /** Touch control status: one line of state, two plain sentences, one way to change it. */
+    private fun buildTouchCard(): View {
+        val card = surface().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isScreenReaderFocusable = true
+        }
+        headerRow.addView(
+            TextView(this).apply {
+                text = getString(R.string.section_touch)
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Palette.TEXT_PRIMARY)
+                setPadding(0, 0, dp(12), 0)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        touchStateView = TextView(this).apply {
+            textSize = 15f
+            gravity = Gravity.END
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        headerRow.addView(touchStateView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(headerRow)
+        touchExplainView = infoLabel(getString(R.string.touch_explain), color = Palette.TEXT_SECONDARY, sizeSp = 14f).apply {
+            setPadding(0, dp(6), 0, 0)
+        }
+        card.addView(touchExplainView)
+        touchSettingsButton = actionButton(getString(R.string.touch_open_settings), style = ButtonStyle.SECONDARY) {
+            openAccessibilitySettings()
+        }
+        card.addView(touchSettingsButton)
+        return card
+    }
+
     private fun syncSectionVisibility() {
         val castVisible = isPaired || ScreenCastService.currentStatus().active
         castSection.visibility = if (castVisible) View.VISIBLE else View.GONE
         val showForm = !isPaired || pairingExpanded
         pairingFormContainer.visibility = if (showForm) View.VISIBLE else View.GONE
         togglePairingButton.visibility = if (isPaired) View.VISIBLE else View.GONE
-        togglePairingButton.text = if (pairingExpanded) "Hide Pairing Form" else "Pair Another Hub"
+        togglePairingButton.text = getString(if (pairingExpanded) R.string.pair_hide else R.string.pair_another)
         forgetButton.visibility = if (isPaired) View.VISIBLE else View.GONE
         advancedContainer.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
-        toggleAdvancedButton.text = if (advancedExpanded) "Hide Manual & Advanced Options" else "Manual Entry & Advanced Options"
+        toggleAdvancedButton.text = getString(if (advancedExpanded) R.string.advanced_hide else R.string.advanced_show)
     }
 
     private fun handleIncomingIntent(intent: Intent) {
@@ -434,7 +494,7 @@ class MainActivity : Activity() {
         if (data.startsWith("lume://pair", ignoreCase = true)) {
             pairingExpanded = true
             setUriFieldProgrammatically(data)
-            applyPairingUri(data)
+            applyPairingUri(data, confirm = true)
             syncSectionVisibility()
         }
     }
@@ -446,11 +506,11 @@ class MainActivity : Activity() {
                 ?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
         }.getOrDefault("")
         if (pasted.isEmpty()) {
-            setPairingFeedback("Clipboard is empty. Copy a lume://pair link from your Hub first.", isError = true)
+            setPairingFeedback(getString(R.string.clipboard_empty), isError = true)
             return
         }
         setUriFieldProgrammatically(pasted)
-        applyPairingUri(pasted)
+        applyPairingUri(pasted, confirm = true)
     }
 
     private fun setUriFieldProgrammatically(value: String) {
@@ -467,7 +527,7 @@ class MainActivity : Activity() {
         try {
             uriInput.setText("")
             hostInput.setText("")
-            portInput.setText("8443")
+            portInput.setText(DEFAULT_HUB_PORT)
             pinInput.setText("")
             codeInput.setText("")
         } finally {
@@ -477,37 +537,78 @@ class MainActivity : Activity() {
         manualEdited = false
     }
 
-    private fun applyPairingUri(raw: String) {
-        try {
+    /**
+     * Fills the form from a `lume://pair` link. With [confirm], asks the user to check the code
+     * against the box before pairing: a link can come from any app or web page, so the code
+     * shown on the box is what proves this is the right box.
+     */
+    private fun applyPairingUri(raw: String, confirm: Boolean) {
+        val target = try {
             val mediaPort = currentMediaPort()
-            val target = PairingTarget.parseUri(
+            PairingTarget.parseUri(
                 rawUri = raw.trim(),
                 label = currentLabel(),
                 tileId = currentTileId(),
                 mediaPort = mediaPort,
                 mediaTransport = currentMediaTransport(mediaPort),
             )
-            populatingFromUri = true
-            try {
-                hostInput.setText(target.host)
-                portInput.setText(target.port.toString())
-                pinInput.setText(target.hubPin)
-                codeInput.setText(target.code)
-            } finally {
-                populatingFromUri = false
-            }
-            parsedUriTarget = target
-            manualEdited = false
-            val count = target.addresses.size
-            val suffix = if (count > 1) " (+${count - 1} fallback)" else ""
-            setPairingFeedback(
-                "Ready to pair: ${target.host}:${target.port}$suffix · pin ${target.hubPin.take(12)}...",
-                isError = false,
-                isSuccess = true,
-            )
         } catch (e: Exception) {
             parsedUriTarget = null
-            setPairingFeedback("Invalid pairing link: ${e.message ?: "check format"}", isError = true)
+            setPairingFeedback(withDetail(getString(R.string.link_invalid), e), isError = true)
+            return
+        }
+        populatingFromUri = true
+        try {
+            hostInput.setText(target.host)
+            portInput.setText(target.port.toString())
+            pinInput.setText(target.hubPin)
+            codeInput.setText(target.code)
+        } finally {
+            populatingFromUri = false
+        }
+        parsedUriTarget = target
+        manualEdited = false
+        val address = "${target.host}:${target.port}"
+        setPairingFeedback(getString(R.string.link_ready, address), isError = false)
+        if (confirm) {
+            confirmPairing(raw, target.code, address)
+        }
+    }
+
+    private fun confirmPairing(link: String, code: String, address: String) {
+        if (isDestroyed || isFinishing) return
+        pendingConfirmLink = link
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(infoLabel(getString(R.string.confirm_message), sizeSp = 16f))
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = groupPairingCode(code)
+                    contentDescription = code.toCharArray().joinToString(" ")
+                    textSize = 36f
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    fontFeatureSettings = "tnum"
+                    setTextColor(Palette.TEXT_PRIMARY)
+                    setPadding(0, dp(8), 0, dp(8))
+                },
+            )
+            addView(
+                infoLabel(getString(R.string.confirm_address, address), color = Palette.TEXT_SECONDARY, sizeSp = 14f).apply {
+                    fontFeatureSettings = "tnum"
+                },
+            )
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.confirm_title)
+            .setView(body)
+            .setPositiveButton(R.string.confirm_pair) { _, _ -> startPairing() }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        presentDialog(dialog) {
+            if (pendingConfirmLink == link) {
+                pendingConfirmLink = null
+            }
         }
     }
 
@@ -536,7 +637,7 @@ class MainActivity : Activity() {
                 else -> PairingTarget.fromManual(
                     host = hostInput.text.toString(),
                     port = portInput.text.toString().trim().toIntOrNull()
-                        ?: throw IllegalArgumentException("Enter a valid Hub port"),
+                        ?: throw IllegalArgumentException(getString(R.string.invalid_port)),
                     hubPin = pinInput.text.toString(),
                     code = codeInput.text.toString(),
                     label = label,
@@ -546,16 +647,19 @@ class MainActivity : Activity() {
                 )
             }
         } catch (e: Exception) {
-            setPairingFeedback("Check pairing details: ${e.message ?: "invalid input"}", isError = true)
+            setPairingFeedback(withDetail(getString(R.string.details_invalid), e), isError = true)
             return
         }
 
         pairButton.isEnabled = false
-        pairButton.text = "Pairing..."
-        setPairingFeedback("Pairing over TLS 1.3 (${target.addresses.size} address(es))...", isError = false)
+        pairButton.text = getString(R.string.pair_in_progress)
+        setPairingFeedback(getString(R.string.pair_in_progress), isError = false)
         ioExecutor.execute {
+            // Name the right cause: a missing identity is not a network or code problem.
+            var failureMessage = R.string.identity_unavailable
             try {
                 val identity = store.loadOrCreateIdentity()
+                failureMessage = R.string.pair_failed
                 val record = PairingClient().enroll(target, identity)
                 store.savePairedHub(record)
                 runOnUiThread {
@@ -564,7 +668,7 @@ class MainActivity : Activity() {
                     resetPairingFields()
                     clearPairingFeedback()
                     pairButton.isEnabled = true
-                    pairButton.text = "Pair with Hub"
+                    pairButton.text = getString(R.string.pair_button)
                     pairingExpanded = false
                     renderPairedHub(record)
                 }
@@ -572,8 +676,8 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     pairButton.isEnabled = true
-                    pairButton.text = "Pair with Hub"
-                    setPairingFeedback("Pairing failed: ${e.message ?: e.javaClass.simpleName}", isError = true)
+                    pairButton.text = getString(R.string.pair_button)
+                    setPairingFeedback(withDetail(getString(failureMessage), e), isError = true)
                 }
             }
         }
@@ -582,10 +686,10 @@ class MainActivity : Activity() {
     private fun confirmForgetPairedHub() {
         if (isDestroyed || isFinishing) return
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Forget Paired Hub?")
-            .setMessage("This stops any active cast and removes the saved Hub pin from this phone.")
-            .setPositiveButton("Forget Hub") { _, _ -> forgetPairedHub() }
-            .setNegativeButton("Cancel", null)
+            .setTitle(R.string.forget_title)
+            .setMessage(R.string.forget_message)
+            .setPositiveButton(R.string.forget_confirm) { _, _ -> forgetPairedHub() }
+            .setNegativeButton(R.string.cancel, null)
             .create()
         presentDialog(dialog)
     }
@@ -596,27 +700,37 @@ class MainActivity : Activity() {
             packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0)).versionName
         }.getOrNull().orEmpty().ifBlank { "dev" }
         val dialog = AlertDialog.Builder(this)
-            .setTitle("About LumeCast")
-            .setMessage(
-                "LumeCast Android $versionName\n" +
-                    "License: GPL-3.0-only\n\n" +
-                    "Open-source screen casting and opt-in Accessibility touch control companion for LumeWorkspace.\n\n" +
-                    "All pairing and video transport over LAN use TLS 1.3 with pinned Ed25519 Hub identity.",
-            )
-            .setPositiveButton("Close", null)
+            .setTitle(R.string.about_title)
+            .setMessage(getString(R.string.about_message, versionName, deviceLine).trimEnd())
+            .setPositiveButton(R.string.close, null)
             .create()
         presentDialog(dialog)
     }
 
-    private fun presentDialog(dialog: AlertDialog) {
+    private fun presentDialog(dialog: AlertDialog, onDismiss: () -> Unit = {}) {
         activeDialog?.dismiss()
         dialog.setOnDismissListener {
             if (activeDialog === dialog) {
                 activeDialog = null
             }
+            onDismiss()
         }
         activeDialog = dialog
         dialog.show()
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            touchStateView.text = getString(R.string.touch_settings_unavailable)
+            touchStateView.setTextColor(Palette.TEXT_ERROR)
+        }
+    }
+
+    private fun withDetail(message: String, e: Exception): String {
+        val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+        return message + "\n" + getString(R.string.technical_detail, detail)
     }
 
     private fun currentLabel(): String =
@@ -625,14 +739,14 @@ class MainActivity : Activity() {
     private fun currentTileId(): Long {
         val raw = tileIdInput.text.toString().trim()
         if (raw.isEmpty()) return PairingTarget.DEFAULT_TILE_ID
-        return raw.toLongOrNull() ?: throw IllegalArgumentException("Invalid Tile ID")
+        return raw.toLongOrNull() ?: throw IllegalArgumentException(getString(R.string.invalid_tile))
     }
 
     private fun currentMediaPort(): Int? {
         val raw = mediaPortInput.text.toString().trim()
         if (raw.isEmpty()) return null
-        val port = raw.toIntOrNull() ?: throw IllegalArgumentException("Invalid diagnostic LAU1 port")
-        if (port !in 1..65535) throw IllegalArgumentException("Diagnostic LAU1 port must be 1..65535")
+        val port = raw.toIntOrNull()
+        if (port == null || port !in 1..65535) throw IllegalArgumentException(getString(R.string.invalid_media_port))
         return port
     }
 
@@ -650,18 +764,17 @@ class MainActivity : Activity() {
                 if (isDestroyed || isFinishing) return@runOnUiThread
                 isPaired = false
                 pairingExpanded = true
-                castPermissionError = null
+                castPermissionDenied = false
                 startCastButton.isEnabled = false
                 resetPairingFields()
                 clearPairingFeedback()
-                setPairedStatus("Hub: Not paired", isPairedState = false)
-                syncSectionVisibility()
+                renderUnpaired()
             }
         }
     }
 
     private fun requestScreenCapture() {
-        castPermissionError = null
+        castPermissionDenied = false
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
@@ -681,58 +794,64 @@ class MainActivity : Activity() {
 
     private fun refreshLocalIdentityAndState() {
         ioExecutor.execute {
+            var failure: String? = null
             val idText = try {
                 val id = store.loadOrCreateIdentity()
-                "Device ID: ${id.deviceId.take(16)}... · JNI ${if (MobileTouchBridge.isNativeLoaded()) "ready" else "fallback"}"
+                val bridge = getString(if (MobileTouchBridge.isNativeLoaded()) R.string.bridge_ready else R.string.bridge_fallback)
+                getString(R.string.device_id, id.deviceId.take(16), bridge)
             } catch (e: Exception) {
-                "Ed25519 unavailable: ${e.message ?: "requires Android 13+"}"
+                failure = withDetail(getString(R.string.identity_unavailable), e)
+                failure
             }
             val paired = runCatching { store.loadPairedHub() }.getOrNull()
             runOnUiThread {
                 if (isDestroyed || isFinishing) return@runOnUiThread
-                deviceIdView.text = idText
+                deviceLine = idText
+                identityErrorView.text = failure.orEmpty()
+                identityErrorView.visibility = if (failure == null) View.GONE else View.VISIBLE
                 if (paired != null) {
                     renderPairedHub(paired)
                 } else {
                     isPaired = false
                     startCastButton.isEnabled = false
-                    setPairedStatus("Hub: Not paired", isPairedState = false)
-                    syncSectionVisibility()
+                    renderUnpaired()
                 }
                 refreshAccessibilityState()
             }
         }
     }
 
+    private fun renderUnpaired() {
+        hubStatusView.text = getString(R.string.hub_not_paired)
+        hubStatusView.setTextColor(Palette.TEXT_PRIMARY)
+        pairedDetailsView.visibility = View.GONE
+        syncSectionVisibility()
+    }
+
     private fun renderPairedHub(record: PairedHubRecord) {
         isPaired = true
-        val mediaSummary = if (record.usesProtectedHubMedia) {
-            "Hub TLS"
-        } else {
-            "diag ${record.mediaTransport.wireName} ${record.mediaHost}:${record.mediaPort}"
-        }
-        setPairedStatus(
-            "Paired: ${record.hubHost}:${record.hubPort} · $mediaSummary · pin ${record.hubPin.take(12)}... · tile #${record.tileId}",
-            isPairedState = true,
+        hubStatusView.text = getString(R.string.hub_paired)
+        hubStatusView.setTextColor(Palette.TEXT_SUCCESS)
+        val details = getString(
+            R.string.paired_details,
+            "${record.hubHost}:${record.hubPort}",
+            record.hubPin.take(12),
+            record.tileId,
         )
+        // Video over the box's TLS is the norm; only a diagnostic override is worth a mention.
+        pairedDetailsView.text = if (record.usesProtectedHubMedia) {
+            details
+        } else {
+            details + " · " + getString(R.string.media_diagnostic, record.mediaTransport.wireName, record.mediaHost, record.mediaPort)
+        }
+        pairedDetailsView.visibility = View.VISIBLE
         startCastButton.isEnabled = true
         syncSectionVisibility()
     }
 
-    private fun setPairedStatus(message: String, isPairedState: Boolean) {
-        pairedStatusView.text = message
-        pairedStatusView.setTextColor(if (isPairedState) Palette.TEXT_SUCCESS else Palette.TEXT_PRIMARY)
-    }
-
-    private fun setPairingFeedback(message: String, isError: Boolean, isSuccess: Boolean = false) {
+    private fun setPairingFeedback(message: String, isError: Boolean) {
         pairingFeedbackView.text = message
-        pairingFeedbackView.setTextColor(
-            when {
-                isError -> Palette.TEXT_ERROR
-                isSuccess -> Palette.TEXT_SUCCESS
-                else -> Palette.TEXT_SECONDARY
-            },
-        )
+        pairingFeedbackView.setTextColor(if (isError) Palette.TEXT_ERROR else Palette.TEXT_PRIMARY)
         pairingFeedbackView.visibility = View.VISIBLE
     }
 
@@ -741,66 +860,100 @@ class MainActivity : Activity() {
         pairingFeedbackView.visibility = View.GONE
     }
 
-    private fun setCastFeedback(message: String, isError: Boolean) {
-        castStatusView.text = message
-        castStatusView.setTextColor(if (isError) Palette.TEXT_ERROR else Palette.TEXT_PRIMARY)
-    }
-
     private fun refreshAccessibilityState(status: CastRuntimeStatus = ScreenCastService.currentStatus()) {
+        val enabled = LumeAccessibilityService.isEnabled()
         val (message, color) = when {
-            !LumeAccessibilityService.isEnabled() ->
-                "Touch control: View-only (Accessibility off)" to Palette.TEXT_SECONDARY
+            !enabled -> getString(R.string.touch_off) to Palette.TEXT_SECONDARY
             status.active && status.touchPolicy == TouchInputPolicy.VIEW_ONLY_PARTIAL_CAPTURE ->
-                "Touch control: View-only (single-app capture)" to Palette.TEXT_WARNING
+                getString(R.string.touch_view_only_partial) to Palette.TEXT_WARNING
             status.active && status.touchPolicy == TouchInputPolicy.VIEW_ONLY_CONTENT_HIDDEN ->
-                "Touch control: View-only (captured app hidden)" to Palette.TEXT_WARNING
-            else ->
-                "Touch control: Enabled (Accessibility active)" to Palette.TEXT_SUCCESS
+                getString(R.string.touch_view_only_hidden) to Palette.TEXT_WARNING
+            else -> getString(R.string.touch_on) to Palette.TEXT_SUCCESS
         }
-        accessibilityStatusView.text = message
-        accessibilityStatusView.setTextColor(color)
+        touchStateView.text = message
+        touchStateView.setTextColor(color)
+        touchExplainView.visibility = if (enabled) View.GONE else View.VISIBLE
+        touchSettingsButton.text = getString(if (enabled) R.string.touch_manage else R.string.touch_open_settings)
     }
 
     private fun renderCastStatus(status: CastRuntimeStatus) {
         if (status.active) {
-            castPermissionError = null
+            castPermissionDenied = false
         }
-        val pendingPermissionError = castPermissionError
-        if (!status.active && pendingPermissionError != null) {
-            setCastFeedback(pendingPermissionError, isError = true)
-            stopCastButton.isEnabled = false
-            refreshAccessibilityState(status)
-            syncSectionVisibility()
-            return
+        val phase = if (!status.active && castPermissionDenied) CastPhase.PERMISSION_DENIED else status.phase
+        castStatusView.text = getString(castPhaseMessage(phase))
+        castStatusView.setTextColor(toneColor(castPhaseTone(phase)))
+        val detail = when {
+            status.active -> {
+                val geometry = if (status.width > 0 && status.height > 0) {
+                    "${status.width}×${status.height} (${status.rotationDegrees}°)"
+                } else {
+                    null
+                }
+                listOfNotNull(
+                    status.codec.displayName,
+                    geometry,
+                    getString(R.string.cast_frames, status.ausSent, status.idrCount),
+                ).joinToString(" · ")
+            }
+            phase == CastPhase.FAILED || phase == CastPhase.HUB_REJECTED ->
+                getString(R.string.technical_detail, status.statusText)
+            else -> null
         }
-        val geom = if (status.width > 0 && status.height > 0) {
-            " · ${status.width}×${status.height} (${status.rotationDegrees}°)"
-        } else {
-            ""
-        }
-        val inputTag = if (status.active && !status.touchPolicy.allowsTouchInjection) {
-            " · View-only"
-        } else {
-            ""
-        }
-        val summary = if (status.active || status.ausSent > 0) {
-            "Cast: ${status.statusText}$geom$inputTag · ${status.codec.displayName} · ${status.ausSent} frames (${status.idrCount} IDR)"
-        } else {
-            "Cast: ${status.statusText}"
-        }
-        val isError = status.statusText.contains("error", ignoreCase = true) ||
-            status.statusText.contains("failed", ignoreCase = true) ||
-            status.statusText.contains("denied", ignoreCase = true)
-        setCastFeedback(summary, isError = isError)
+        castDetailView.text = detail.orEmpty()
+        castDetailView.visibility = if (detail == null) View.GONE else View.VISIBLE
         stopCastButton.isEnabled = status.active
         refreshAccessibilityState(status)
         syncSectionVisibility()
+    }
+
+    private fun castPhaseMessage(phase: CastPhase): Int = when (phase) {
+        CastPhase.IDLE -> R.string.cast_phase_idle
+        CastPhase.CONNECTING -> R.string.cast_phase_connecting
+        CastPhase.OPENING_MEDIA -> R.string.cast_phase_opening_media
+        CastPhase.STREAMING -> R.string.cast_phase_streaming
+        CastPhase.OUT_OF_VIEW -> R.string.cast_phase_out_of_view
+        CastPhase.SCREEN_LOCKED -> R.string.cast_phase_screen_locked
+        CastPhase.APP_HIDDEN -> R.string.cast_phase_app_hidden
+        CastPhase.WAITING_FOR_BOX -> R.string.cast_phase_waiting_for_box
+        CastPhase.RECONNECTING -> R.string.cast_phase_reconnecting
+        CastPhase.STOPPED -> R.string.cast_phase_stopped
+        CastPhase.PERMISSION_DENIED -> R.string.cast_phase_permission_denied
+        CastPhase.NOT_PAIRED -> R.string.cast_phase_not_paired
+        CastPhase.HUB_REJECTED -> R.string.cast_phase_hub_rejected
+        CastPhase.FAILED -> R.string.cast_phase_failed
+    }
+
+    private fun toneColor(tone: Tone): Int = when (tone) {
+        Tone.NEUTRAL -> Palette.TEXT_PRIMARY
+        Tone.SUCCESS -> Palette.TEXT_SUCCESS
+        Tone.WARNING -> Palette.TEXT_WARNING
+        Tone.ERROR -> Palette.TEXT_ERROR
     }
 
     private fun requestNotificationsPermissionIfNeeded() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
         }
+    }
+
+    /** Prefilled fields hide their hint, so each field keeps a visible label above it. */
+    private fun addLabeledField(parent: LinearLayout, input: EditText) {
+        input.id = View.generateViewId()
+        val label = infoLabel(input.hint?.toString().orEmpty(), color = Palette.TEXT_SECONDARY, sizeSp = 13f).apply {
+            labelFor = input.id
+            setPadding(0, dp(10), 0, 0)
+        }
+        input.hint = null
+        (input.layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(4)
+        parent.addView(label)
+        parent.addView(input)
+    }
+
+    private fun surface(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = roundedRect(Palette.SURFACE, Palette.SURFACE_BORDER, 1, 14)
     }
 
     private fun sectionHeader(title: String): View = LinearLayout(this).apply {
@@ -1030,5 +1183,8 @@ class MainActivity : Activity() {
         private const val REQ_NOTIFICATIONS = 1002
         private const val STATE_PAIRING_EXPANDED = "pairing_expanded"
         private const val STATE_ADVANCED_EXPANDED = "advanced_expanded"
+        private const val STATE_PENDING_LINK = "pending_confirm_link"
+        private const val ACCESSIBILITY_RECHECK_MS = 800L
+        private const val DEFAULT_HUB_PORT = "8443"
     }
 }

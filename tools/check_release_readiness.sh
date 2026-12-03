@@ -47,7 +47,8 @@ run_cmake_c11() {
   rm -rf "$bdir"
   local rc=0
   cmake -S "$ROOT/$dir" -B "$bdir" -DCMAKE_C_STANDARD=11 \
-    -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" && \
+    -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+    -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" && \
     cmake --build "$bdir" && \
     ctest --test-dir "$bdir" --output-on-failure || rc=$?
   rm -rf "$bdir"

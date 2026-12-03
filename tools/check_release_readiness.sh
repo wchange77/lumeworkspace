@@ -94,6 +94,19 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   fi
 fi
 
+# 3c. iOS LumeCast Swift Core unit tests (Darwin only, when ios/LumeCast is present)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ -f "$ROOT/ios/LumeCast/scripts/build_ios.sh" ]]; then
+    if command -v swiftc >/dev/null 2>&1; then
+      run_step "iOS LumeCast Swift Core unit tests" bash "$ROOT/ios/LumeCast/scripts/build_ios.sh" --test
+    else
+      record SKIP "iOS LumeCast Swift Core unit tests" "swiftc not installed"
+    fi
+  else
+    record SKIP "iOS LumeCast Swift Core unit tests" "ios/LumeCast/scripts/build_ios.sh not present"
+  fi
+fi
+
 # 4. Go suites (-race, uncached)
 if command -v go >/dev/null 2>&1; then
   run_step "Hub Go race tests" bash -c "cd '$ROOT/hub' && go test -race -count=1 ./..."

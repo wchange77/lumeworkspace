@@ -49,7 +49,9 @@ internal class ImuFeed(
         gravity.fill(0f)
         previousTime = 0
         val external = manager.getDynamicSensorList(Sensor.TYPE_GYROSCOPE).firstOrNull()
+            ?.takeIf { manager.registerListener(this, it, 5_000, handler) }
         gyro = external ?: manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+            ?.takeIf { manager.registerListener(this, it, 5_000, handler) }
         val tilt = if (external != null) {
             manager.getDynamicSensorList(Sensor.TYPE_GRAVITY).firstOrNull()
                 ?: manager.getDynamicSensorList(Sensor.TYPE_ACCELEROMETER).firstOrNull()
@@ -58,7 +60,6 @@ internal class ImuFeed(
                 ?: manager.getDefaultSensor(Sensor.TYPE_GRAVITY)
                 ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         }
-        gyro = gyro?.takeIf { manager.registerListener(this, it, 5_000, handler) }
         tilt?.let { manager.registerListener(this, it, 5_000, handler) }
     }
 
@@ -106,11 +107,23 @@ internal class ImuFeed(
 
     private fun send(x: Float, y: Float, z: Float, timestamp: Long) {
         val (ax, ay, az) = gravity
-        when (rotation) {
-            Surface.ROTATION_90 -> sample(y, -x, z, ay, -ax, az, timestamp)
-            Surface.ROTATION_180 -> sample(-x, -y, z, -ax, -ay, az, timestamp)
-            Surface.ROTATION_270 -> sample(-y, x, z, -ay, ax, az, timestamp)
-            else -> sample(x, y, z, ax, ay, az, timestamp)
+        toHeadAxes(rotation, gyro?.isDynamicSensor == true, x, y, z, ax, ay, az) { gx, gy, gz, hx, hy, hz ->
+            sample(gx, gy, gz, hx, hy, hz, timestamp)
         }
+    }
+}
+
+internal inline fun toHeadAxes(
+    rotation: Int,
+    external: Boolean,
+    x: Float, y: Float, z: Float,
+    ax: Float, ay: Float, az: Float,
+    sample: (Float, Float, Float, Float, Float, Float) -> Unit,
+) {
+    when (if (external) Surface.ROTATION_0 else rotation) {
+        Surface.ROTATION_90 -> sample(-y, x, z, -ay, ax, az)
+        Surface.ROTATION_180 -> sample(-x, -y, z, -ax, -ay, az)
+        Surface.ROTATION_270 -> sample(y, -x, z, ay, -ax, az)
+        else -> sample(x, y, z, ax, ay, az)
     }
 }

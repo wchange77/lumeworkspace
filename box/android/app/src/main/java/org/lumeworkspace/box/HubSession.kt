@@ -35,7 +35,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private val socket = File(state, "bus.sock")
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val executor = Executors.newSingleThreadScheduledExecutor()
-    private var daemon: Process? = null
+    @Volatile private var daemon: Process? = null
     private var poll: ScheduledFuture<*>? = null
     private var pairing: Pairing? = null
     private var tiles = emptyList<HubTile>()
@@ -44,10 +44,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private var canRestart = false
 
     fun start() = executor.execute {
-        if (poll != null) return@execute
+        if (poll != null || executor.isShutdown) return@execute
         canRestart = true
         statusChanged(HubStatus("Starting Hub"))
-        if (launch()) {
+        if (daemon?.isAlive == true || launch()) {
             poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
         } else {
             statusChanged(HubStatus("Hub could not start"))
@@ -162,12 +162,16 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         val input = client.inputStream.buffered()
         while (line.size() < 65_536) {
             val ch = input.read()
+            if (ch == -1) {
+                break
+            }
             if (ch == '\n'.code) {
                 val response = JSONObject(line.toString(Charsets.UTF_8.name()))
-                if (response.getBoolean("ok")) return@use response
-                throw IOException("Hub rejected the owner request")
+                if (!response.getBoolean("ok")) {
+                    throw IOException("Hub rejected the owner request")
+                }
+                return@use response
             }
-            if (ch == -1) break
             line.write(ch)
         }
         throw IOException("Invalid Hub owner response")
@@ -179,12 +183,12 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             poll = null
             daemon?.let {
                 it.destroy()
-                if (!it.waitFor(2, TimeUnit.SECONDS)) {
+                if (!it.waitFor(1, TimeUnit.SECONDS)) {
                     it.destroyForcibly()
-                    it.waitFor(2, TimeUnit.SECONDS)
+                    it.waitFor(1, TimeUnit.SECONDS)
                 }
+                if (!it.isAlive) daemon = null
             }
-            daemon = null
             pairing = null
             tiles = emptyList()
             ready = false
@@ -194,5 +198,12 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     fun close() {
         stop()
         executor.shutdown()
+        try {
+            executor.awaitTermination(3, TimeUnit.SECONDS)
+            daemon?.takeIf { it.isAlive }?.destroyForcibly()?.waitFor(200, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            daemon?.destroyForcibly()
+            Thread.currentThread().interrupt()
+        }
     }
 }

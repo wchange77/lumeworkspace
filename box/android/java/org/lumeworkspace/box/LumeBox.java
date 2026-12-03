@@ -39,29 +39,53 @@ public final class LumeBox implements AutoCloseable {
     }
 
     /** Null detaches; replacing the Surface waits for the old GPU work. */
-    public void setSurface(Surface surface) { check(nativeSetSurface(handle, surface)); }
-    public void setLayout(int layout) { check(nativeLayout(handle, layout)); }
-    public void recenter() { check(nativeRecenter(handle)); }
-    public boolean supportsVideo() { return nativeSupportsVideo(handle); }
+    public void setSurface(Surface surface) {
+        checkThread();
+        check(nativeSetSurface(handle, surface));
+    }
+
+    public void setLayout(int layout) {
+        checkThread();
+        check(nativeLayout(handle, layout));
+    }
+
+    public void recenter() {
+        checkThread();
+        check(nativeRecenter(handle));
+    }
+
+    public boolean supportsVideo() {
+        checkThread();
+        return nativeSupportsVideo(handle);
+    }
 
     /** Declares a tile in the standalone scene; both dimensions must be positive. */
     public void setTile(int tileId, int width, int height) {
+        checkThread();
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Invalid tile dimensions");
         check(nativeTile(handle, tileId, width, height));
     }
 
     /** Removes a tile and drains its RTC leases. */
-    public void removeTile(int tileId) { check(nativeTile(handle, tileId, 0, 0)); }
+    public void removeTile(int tileId) {
+        checkThread();
+        check(nativeTile(handle, tileId, 0, 0));
+    }
 
     /** Bind a matching LumeRtc tile ID, or 0 to unbind. Stop/destroy RTC after unbinding. */
-    public void bindRtcTile(int tileId, long rtcHandle) { check(nativeBindRtcTile(handle, tileId, rtcHandle)); }
+    public void bindRtcTile(int tileId, long rtcHandle) {
+        checkThread();
+        check(nativeBindRtcTile(handle, tileId, rtcHandle));
+    }
 
     /** Generic head-coordinate gyro and proper acceleration, on the monotonic clock. */
     public void pushImu(float gx, float gy, float gz, float ax, float ay, float az, long monotonicNs) {
+        checkThread();
         check(nativeImu(handle, gx, gy, gz, ax, ay, az, monotonicNs));
     }
 
     public int frame(long nowNs, long nextVsyncNs) {
+        checkThread();
         int status = nativeFrame(handle, nowNs, nextVsyncNs);
         check(status);
         return status;

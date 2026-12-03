@@ -47,6 +47,20 @@ export TMPDIR="$work/tmp"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$work/cargo-target"}
 CARGO_TARGET_DIR=$(realpath -m -- "$CARGO_TARGET_DIR")
 
+if [[ -n $apk ]]; then
+    gradle=${GRADLE:-gradle}
+    version=$("$gradle" -Djava.io.tmpdir="$TMPDIR" --version | awk '$1 == "Gradle" {print $2}') ||
+        die "could not run Gradle"
+    if [[ ! $version =~ ^8\.([0-9]+)(\.[0-9]+)?$ ]] || (( 10#${BASH_REMATCH[1]} < 7 )); then
+        die "the APK build requires Gradle 8.7 or later in the 8.x series"
+    fi
+    if [[ -z ${ANDROID_USER_HOME:-} ]]; then
+        export ANDROID_PREFS_ROOT=${ANDROID_PREFS_ROOT:-"$android/build/android-user"}
+        mkdir -p -- "$ANDROID_PREFS_ROOT"
+        export ANDROID_USER_HOME="${ANDROID_PREFS_ROOT%/}/.android"
+    fi
+fi
+
 if [[ -z $box_so ]]; then
     cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc" \
@@ -142,8 +156,7 @@ fi
 echo 'Staged Android arm64-v8a native files.'
 
 if [[ -n $apk ]]; then
-    export ANDROID_USER_HOME=${ANDROID_USER_HOME:-"$android/build/android-user"}
-    "${GRADLE:-gradle}" --no-daemon --project-cache-dir "$android/build/gradle-cache" \
+    "$gradle" --no-daemon --project-cache-dir "$android/build/gradle-cache" \
         -Djava.io.tmpdir="$TMPDIR" -Pkotlin.compiler.execution.strategy=in-process -p "$android" :app:assembleDebug
     install -m 0644 -- "$android/app/build/outputs/apk/debug/app-debug.apk" "$android/build/lumebox-android-arm64.apk"
     echo 'Built box/android/build/lumebox-android-arm64.apk'

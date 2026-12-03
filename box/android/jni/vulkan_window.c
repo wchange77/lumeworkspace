@@ -372,6 +372,7 @@ LumeBoxGpu box_vulkan_callbacks(BoxVulkan* gpu) {
 
 int32_t box_vulkan_present(void* context, const LumeBoxWarpDraw* draw) {
     BoxVulkan* gpu = context;
+    if (gpu->swapchain == VK_NULL_HANDLE) return -1;
     if (gpu->scene_vsync != draw->source_vsync_ns) return 0;
     uint32_t index;
     VkResult acquired = vkAcquireNextImageKHR(gpu->device, gpu->swapchain, 0, gpu->acquired, VK_NULL_HANDLE, &index);
@@ -381,7 +382,11 @@ int32_t box_vulkan_present(void* context, const LumeBoxWarpDraw* draw) {
         return 0;
     }
     if (acquired != VK_SUBOPTIMAL_KHR && acquired != VK_SUCCESS) return -1;
-    if (box_vk_draw_warp(gpu, draw, index) != 0) return -1;
+    if (box_vk_draw_warp(gpu, draw, index) != 0) {
+        // Acquisition may have signaled the semaphore without a matching queue wait.
+        gpu->window_changed = true;
+        return -1;
+    }
     VkSemaphore ready = gpu->swap_images[index].ready;
     VkResult status = vkQueuePresentKHR(gpu->queue, &(VkPresentInfoKHR){
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &ready,

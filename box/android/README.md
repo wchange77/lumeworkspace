@@ -15,7 +15,7 @@ bash ./tools/audit-public.sh
 bash box/android/scripts/stage_native.sh --apk
 ```
 
-Upload `box/android/build/lumebox-android-arm64.apk` as the CI artifact. The APK uses the runner's debug signing key and supports sideloading with `adb install -r`. A different signing key requires a fresh install or a matching update key.
+Upload `box/android/build/lumebox-android-arm64.apk` as the CI artifact. The APK uses the runner's debug signing key and supports sideloading with `adb install -r`. To reuse an existing debug signing key, set `ANDROID_USER_HOME` to the directory containing it.
 
 Omit `--apk` to stage just the four native files under `app/build/generated/lumeNative/jniLibs/arm64-v8a/`. Pass `--ndk DIR` to choose an NDK or supply `--box-so FILE`, `--rtc-so FILE` and `--lumehub-bin FILE` to reuse individual Android ARM64 builds. The script builds omitted inputs and always compiles the JNI host. It checks the Box C and JNI exports against the header and Java declarations. `liblumehub.so` is a PIE executable that Android extracts to its read-only native library directory. Gradle uses legacy JNI packaging for extraction and includes the GPL license and third-party notices.
 
@@ -44,3 +44,5 @@ bash ./tools/audit-public.sh
 ```
 
 The C11 host test uses JDK 17 JNI headers, a fake window and the Rust host library. It checks generational handles, wrong-thread and stale access, and the Contract 1 `1/0/error` translation and frame return.
+
+Run `gradle -p box/android :app:testDebugUnitTest` to check the IMU axis mapping on the JVM.

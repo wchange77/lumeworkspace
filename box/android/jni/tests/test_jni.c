@@ -14,6 +14,21 @@ static ANativeWindow window;
 static int rtc_class, stats_method, consume_method, release_method;
 static int consume_result, releases;
 static jlong frame_fields[] = {41, 17, 5, 640, 480, 600, 700};
+static bool pending_exception;
+static int clears, local_refs, global_refs;
+static JNIEnv* last_global_delete_env;
+enum Failure {
+    NO_FAILURE, COPY_PROFILE, PROFILE_LENGTH, FIND_RTC, GET_STATS, GET_CONSUME,
+    GET_RELEASE, GLOBAL_RTC, NEW_FRAME, GLOBAL_FRAME,
+};
+static enum Failure failure;
+
+static bool inject(enum Failure call) {
+    assert(!pending_exception);
+    if (failure != call) return false;
+    pending_exception = true;
+    return true;
+}
 
 typedef struct Bytes {
     const char* data;
@@ -63,6 +78,8 @@ LumeBoxGpu box_vulkan_callbacks(BoxVulkan* gpu) {
 static jclass find_class(JNIEnv* env, const char* name) {
     (void)env;
     assert(strcmp(name, "org/lumeworkspace/rtc/LumeRtc") == 0);
+    if (inject(FIND_RTC)) return NULL;
+    ++local_refs;
     return (jclass)&rtc_class;
 }
 
@@ -71,14 +88,14 @@ static jmethodID method(JNIEnv* env, jclass cls, const char* name, const char* s
     assert(cls == (jclass)&rtc_class);
     if (strcmp(name, "nativeGetStats") == 0) {
         assert(strcmp(sig, "(J[J)I") == 0);
-        return (jmethodID)&stats_method;
+        return inject(GET_STATS) ? NULL : (jmethodID)&stats_method;
     }
     if (strcmp(name, "nativeConsumeLatest") == 0) {
         assert(strcmp(sig, "(J[J)I") == 0);
-        return (jmethodID)&consume_method;
+        return inject(GET_CONSUME) ? NULL : (jmethodID)&consume_method;
     }
     assert(strcmp(name, "nativeReleaseFrame") == 0 && strcmp(sig, "(JJ)I") == 0);
-    return (jmethodID)&release_method;
+    return inject(GET_RELEASE) ? NULL : (jmethodID)&release_method;
 }
 
 static jint call_method(JNIEnv* env, jclass cls, jmethodID id, ...) {
@@ -105,21 +122,52 @@ static jint call_method(JNIEnv* env, jclass cls, jmethodID id, ...) {
 static jlongArray new_array(JNIEnv* env, jsize length) {
     (void)env;
     assert(length == FRAME_FIELDS);
+    if (inject(NEW_FRAME)) return NULL;
+    ++local_refs;
     return (jlongArray)frame_fields;
 }
 
-static jobject new_ref(JNIEnv* env, jobject object) { (void)env; return object; }
-static void delete_ref(JNIEnv* env, jobject object) { (void)env; (void)object; }
-static jboolean no_exception(JNIEnv* env) { (void)env; return JNI_FALSE; }
+static jobject new_ref(JNIEnv* env, jobject object) {
+    (void)env;
+    assert(object == (jobject)&rtc_class || object == (jobject)frame_fields);
+    if (inject(object == (jobject)&rtc_class ? GLOBAL_RTC : GLOBAL_FRAME)) return NULL;
+    ++global_refs;
+    return object;
+}
+
+static void delete_local(JNIEnv* env, jobject object) {
+    (void)env;
+    assert(object != NULL && local_refs > 0);
+    --local_refs;
+}
+
+static void delete_global(JNIEnv* env, jobject object) {
+    assert(object != NULL && global_refs > 0);
+    --global_refs;
+    last_global_delete_env = env;
+}
+
+static jboolean exception_check(JNIEnv* env) {
+    (void)env;
+    return pending_exception ? JNI_TRUE : JNI_FALSE;
+}
+
+static void exception_clear(JNIEnv* env) {
+    (void)env;
+    assert(pending_exception);
+    pending_exception = false;
+    ++clears;
+}
 
 static jsize array_length(JNIEnv* env, jarray array) {
     (void)env;
-    return ((const Bytes*)array)->size;
+    return inject(PROFILE_LENGTH) ? 0 : ((const Bytes*)array)->size;
 }
 
 static void byte_array(JNIEnv* env, jbyteArray source, jsize start, jsize length, jbyte* bytes) {
     (void)env;
     assert(start == 0 && length == ((const Bytes*)source)->size);
+    if (inject(COPY_PROFILE)) return;
     memcpy(bytes, ((const Bytes*)source)->data, (size_t)length);
 }
 
@@ -131,11 +179,25 @@ static void long_array(JNIEnv* env, jlongArray source, jsize start, jsize length
 
 static const struct JNINativeInterface_ methods = {
     .FindClass = find_class, .GetStaticMethodID = method, .CallStaticIntMethod = call_method,
-    .NewLongArray = new_array, .NewGlobalRef = new_ref, .DeleteGlobalRef = delete_ref,
-    .ExceptionCheck = no_exception, .GetArrayLength = array_length, .GetByteArrayRegion = byte_array,
+    .NewLongArray = new_array, .NewGlobalRef = new_ref, .DeleteGlobalRef = delete_global,
+    .DeleteLocalRef = delete_local, .ExceptionCheck = exception_check, .ExceptionClear = exception_clear,
+    .GetArrayLength = array_length, .GetByteArrayRegion = byte_array,
     .GetLongArrayRegion = long_array,
 };
 static JNIEnv fake_env = &methods;
+static JNIEnv refreshed_env = &methods;
+
+static void test_create_failures(jbyteArray profile) {
+    for (enum Failure call = COPY_PROFILE; call <= GLOBAL_FRAME; ++call) {
+        failure = call;
+        int previous_clears = clears;
+        int expected = call <= PROFILE_LENGTH ? LUME_BOX_INVALID_ARGUMENT : LUME_BOX_BUSY;
+        assert(JNI_BOX(nativeCreate)(&fake_env, NULL, profile) == expected);
+        assert(!pending_exception && clears == previous_clears + 1);
+        assert(local_refs == 0 && global_refs == 0);
+    }
+    failure = NO_FAILURE;
+}
 
 static void* wrong_thread(void* handle) {
     assert(JNI_BOX(nativeRecenter)(&fake_env, NULL, *(jlong*)handle) == LUME_BOX_INVALID_HANDLE);
@@ -144,8 +206,10 @@ static void* wrong_thread(void* handle) {
 
 static void test_rtc(BoxHost* host, jlong handle) {
     assert(JNI_BOX(nativeTile)(&fake_env, NULL, handle, 1, 640, 480) == LUME_BOX_OK);
+    assert(host->env == &fake_env);
     assert(JNI_BOX(nativeBindRtcTile)(&fake_env, NULL, handle, 1, 90) == LUME_BOX_INVALID_ARGUMENT);
-    assert(JNI_BOX(nativeBindRtcTile)(&fake_env, NULL, handle, 1, 91) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeBindRtcTile)(&refreshed_env, NULL, handle, 1, 91) == LUME_BOX_OK);
+    assert(host->env == &refreshed_env);
     LumeFramePool* pool = (LumeFramePool*)(void*)&host->bindings[0];
     LumeFrameDescriptor frame;
     LumeFrameToken token = 0;
@@ -178,8 +242,10 @@ int main(void) {
     Bytes profile = {json, sizeof json - 1};
     Bytes invalid = {NULL, PROFILE_LIMIT + 1};
     assert(JNI_BOX(nativeCreate)(&fake_env, NULL, (jbyteArray)&invalid) == LUME_BOX_INVALID_ARGUMENT);
+    test_create_failures((jbyteArray)&profile);
     jlong first = JNI_BOX(nativeCreate)(&fake_env, NULL, (jbyteArray)&profile);
     assert(first > 0);
+    assert(local_refs == 0 && global_refs == 2);
     assert(JNI_BOX(nativeRecenter)(&fake_env, NULL, first + HOST_SLOTS) == LUME_BOX_INVALID_HANDLE);
     pthread_t thread;
     assert(pthread_create(&thread, NULL, wrong_thread, &first) == 0);
@@ -187,10 +253,14 @@ int main(void) {
     assert(JNI_BOX(nativeImu)(&fake_env, NULL, first, 0, 0, 0, 0, 9.8f, 0, 1) == LUME_BOX_OK);
     assert(JNI_BOX(nativeImu)(&fake_env, NULL, first, 0, 0, 0, 0, 9.8f, 0, 1) == LUME_BOX_INVALID_ARGUMENT);
     assert(JNI_BOX(nativeLayout)(&fake_env, NULL, first, LUME_BOX_LAYOUT_DUAL_ROW) == LUME_BOX_OK);
-    assert(JNI_BOX(nativeSetSurface)(&fake_env, NULL, first, (jobject)&window) == LUME_BOX_UNSUPPORTED);
+    assert(JNI_BOX(nativeSetSurface)(&refreshed_env, NULL, first, (jobject)&window) == LUME_BOX_UNSUPPORTED);
+    assert(get_host(first)->env == &refreshed_env);
     assert(window.refs == 0);
     test_rtc(get_host(first), first);
+    assert(JNI_BOX(nativeFrame)(&refreshed_env, NULL, first, 1, 2) == LUME_BOX_SKIPPED);
+    assert(get_host(first)->env == &refreshed_env);
     assert(JNI_BOX(nativeDestroy)(&fake_env, NULL, first) == LUME_BOX_OK);
+    assert(global_refs == 0 && last_global_delete_env == &fake_env);
     jlong second = JNI_BOX(nativeCreate)(&fake_env, NULL, (jbyteArray)&profile);
     assert(second > 0 && (second & 255) == (first & 255) && second != first);
     assert(JNI_BOX(nativeDestroy)(&fake_env, NULL, first) == LUME_BOX_INVALID_HANDLE);

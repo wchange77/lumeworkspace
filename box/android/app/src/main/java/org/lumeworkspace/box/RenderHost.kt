@@ -4,6 +4,7 @@ package org.lumeworkspace.box
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Choreographer
 import android.view.Surface
 import java.util.concurrent.FutureTask
@@ -31,6 +32,13 @@ internal class RenderHost(
     private var connected = emptyList<HubTile>()
     private var localVideo = false
     private val sources = mutableMapOf<Int, Source>()
+    private val pendingRtcCloses = mutableMapOf<Long, Int>()
+    private val retryRtcClose = object : Runnable {
+        override fun run() {
+            retryPendingRtcCloses()
+            if (pendingRtcCloses.isNotEmpty()) handler.postDelayed(this, RTC_CLOSE_DELAY_MS)
+        }
+    }
     private val imu = ImuFeed(sensors, handler) { gx, gy, gz, ax, ay, az, time ->
         val runtime = box
         if (runtime != null && time > lastImu && time <= System.nanoTime() &&
@@ -203,10 +211,25 @@ internal class RenderHost(
         LumeRtc.nativeStop(handle)
         when (LumeRtc.nativeDestroy(handle)) {
             0 -> Unit
-            -16 -> handler.post {
-                if (LumeRtc.nativeDestroy(handle) != 0) status("A video receiver could not close", emptyMap())
+            RTC_BUSY -> {
+                if (pendingRtcCloses.isEmpty()) handler.postDelayed(retryRtcClose, RTC_CLOSE_DELAY_MS)
+                pendingRtcCloses[handle] = RTC_CLOSE_RETRIES
             }
             else -> status("A video receiver could not close", emptyMap())
+        }
+    }
+
+    private fun retryPendingRtcCloses() {
+        val entries = pendingRtcCloses.entries.iterator()
+        while (entries.hasNext()) {
+            val entry = entries.next()
+            val result = LumeRtc.nativeDestroy(entry.key)
+            if (result == RTC_BUSY && entry.value > 1) {
+                entry.setValue(entry.value - 1)
+            } else {
+                entries.remove()
+                if (result != 0) status("A video receiver could not close", emptyMap())
+            }
         }
     }
 
@@ -249,11 +272,22 @@ internal class RenderHost(
     }
 
     fun close() {
-        sync { pauseOnRenderThread() }
+        sync {
+            pauseOnRenderThread()
+            handler.removeCallbacks(retryRtcClose)
+            repeat(RTC_CLOSE_RETRIES) {
+                if (pendingRtcCloses.isEmpty()) return@sync
+                SystemClock.sleep(RTC_CLOSE_DELAY_MS)
+                retryPendingRtcCloses()
+            }
+        }
         thread.quitSafely()
     }
 
     companion object {
+        private const val RTC_BUSY = -16
+        private const val RTC_CLOSE_RETRIES = 10
+        private const val RTC_CLOSE_DELAY_MS = 20L
         private val PREVIEW = listOf(
             HubTile(Int.MAX_VALUE, 1280, 720, true),
             HubTile(Int.MAX_VALUE - 1, 1280, 720, true),

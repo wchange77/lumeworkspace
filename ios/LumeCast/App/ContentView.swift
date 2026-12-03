@@ -40,6 +40,8 @@ final class LumeCastViewModel: ObservableObject {
     @Published var showScanner: Bool = false
     /// A parsed link waiting for the user to check its code against the box.
     @Published var pendingPairURI: LumePairURI?
+    /// A link that arrived while another sheet was up; reviewed once that sheet has closed.
+    private var deferredLink: String?
     @Published var successHapticCount: Int = 0
     @Published var unpairHapticCount: Int = 0
 
@@ -66,6 +68,16 @@ final class LumeCastViewModel: ObservableObject {
 
     var canPairWithHub: Bool {
         !isPairing && hasRequiredPairingInputs && (mediaTransportMode == .hubTLS || validatedAUPort != nil)
+    }
+
+    var pairingGuidance: LocalizedStringKey? {
+        guard !isPairing, !hasRequiredPairingInputs else { return nil }
+        switch inputMode {
+        case .uri:
+            return "Paste a lume://pair link to enable Pair."
+        case .manual:
+            return "Enter the box address, the 6-digit code and the 64-character fingerprint to enable Pair."
+        }
     }
 
     var canSaveStreamPreferences: Bool {
@@ -97,6 +109,19 @@ final class LumeCastViewModel: ObservableObject {
     func handleIncomingURL(_ url: URL) {
         let raw = url.absoluteString
         guard raw.lowercased().hasPrefix("lume://pair?") else { return }
+        // SwiftUI shows one sheet at a time: close the open one, then review the link.
+        if showLicenseSheet || showScanner {
+            deferredLink = raw
+            showLicenseSheet = false
+            showScanner = false
+            return
+        }
+        reviewPairingLink(raw)
+    }
+
+    func reviewDeferredLink() {
+        guard let raw = deferredLink else { return }
+        deferredLink = nil
         reviewPairingLink(raw)
     }
 
@@ -117,11 +142,16 @@ final class LumeCastViewModel: ObservableObject {
 
     private func reviewPairingLink(_ raw: String) {
         statusBanner = nil
+        // A link must never replace the box this iPhone is paired with.
+        guard pairedConfig == nil else {
+            errorMessage = String(localized: "This iPhone is already paired with a box. To pair with another box, forget this one first.")
+            return
+        }
+        guard !isPairing else { return }
         do {
+            // The link is only kept for the confirm sheet; nothing is filled in until the user confirms.
             let parsed = try LumePairURI.parse(raw)
             errorMessage = nil
-            inputMode = .uri
-            uriInput = raw
             pendingPairURI = parsed
         } catch {
             pendingPairURI = nil
@@ -132,6 +162,7 @@ final class LumeCastViewModel: ObservableObject {
     func confirmPendingPairing() {
         guard let parsed = pendingPairURI else { return }
         pendingPairURI = nil
+        guard pairedConfig == nil else { return }
         pair(with: parsed)
     }
 
@@ -163,6 +194,7 @@ final class LumeCastViewModel: ObservableObject {
     }
 
     private func pair(with parsedURI: LumePairURI) {
+        guard !isPairing, pairedConfig == nil else { return }
         errorMessage = nil
         statusBanner = nil
 
@@ -413,7 +445,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .sheet(isPresented: $viewModel.showLicenseSheet) {
+            .sheet(isPresented: $viewModel.showLicenseSheet, onDismiss: viewModel.reviewDeferredLink) {
                 AboutLicenseSheet()
             }
             .fullScreenCover(isPresented: $viewModel.showScanner, onDismiss: {
@@ -422,6 +454,7 @@ struct ContentView: View {
                     scannedLink = nil
                     viewModel.handleScannedLink(link)
                 }
+                viewModel.reviewDeferredLink()
             }) {
                 PairingScannerView { link in
                     scannedLink = link
@@ -456,6 +489,7 @@ struct ContentView: View {
             .modifier(
                 OnChangeCompatModifier(value: viewModel.inputMode) { _ in
                     focusedField = nil
+                    viewModel.errorMessage = nil
                 }
             )
             .modifier(
@@ -503,6 +537,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
+            .disabled(viewModel.isPairing)
             .listRowSeparator(.hidden)
             .accessibilityIdentifier("scan-qr")
             if dynamicTypeSize.isAccessibilitySize {
@@ -533,6 +568,7 @@ struct ContentView: View {
         }
         .labelStyle(.titleAndIcon)
         .fixedSize()
+        .disabled(viewModel.isPairing)
     }
 
     private var manualPairingSection: some View {
@@ -597,6 +633,12 @@ struct ContentView: View {
                     }
                 }
                 .disabled(!viewModel.canPairWithHub)
+
+                if let guidance = viewModel.pairingGuidance {
+                    Text(guidance)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
 
                 Text("The 6-digit code is never saved. LumeCast keeps only the box's public fingerprint and this iPhone's key in the Keychain.")
                     .font(.footnote)

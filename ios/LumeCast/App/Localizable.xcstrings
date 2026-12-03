@@ -331,6 +331,16 @@
         }
       }
     },
+    "Enter the box address, the 6-digit code and the 64-character fingerprint to enable Pair.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "填好盒子地址、6 位配对码和 64 位指纹后即可配对。"
+          }
+        }
+      }
+    },
     "Entry": {
       "localizations": {
         "zh-Hans": {
@@ -644,6 +654,16 @@
         }
       }
     },
+    "Paste a lume://pair link to enable Pair.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "粘贴 lume://pair 链接后即可配对。"
+          }
+        }
+      }
+    },
     "Paused while this screen is out of view": {
       "localizations": {
         "zh-Hans": {
@@ -864,6 +884,16 @@
         }
       }
     },
+    "The camera is in use by another app.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相机正被其他 App 使用。"
+          }
+        }
+      }
+    },
     "The clipboard is empty. Copy a lume://pair link first.": {
       "localizations": {
         "zh-Hans": {
@@ -910,6 +940,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "这台设备没有 LumeCast 能用的相机，请改为粘贴配对链接。"
+          }
+        }
+      }
+    },
+    "This iPhone is already paired with a box. To pair with another box, forget this one first.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 已经配对了一台盒子。要配对另一台，请先忘记这台。"
           }
         }
       }

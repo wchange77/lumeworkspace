@@ -13,6 +13,7 @@ struct PairingScannerView: View {
     @Environment(\.openURL) private var openURL
     @State private var access: CameraAccess = CameraAccess.current
     @State private var rejectedOther = false
+    @State private var interrupted = false
 
     enum CameraAccess {
         case unavailable
@@ -36,7 +37,7 @@ struct PairingScannerView: View {
                 switch access {
                 case .granted:
                     ZStack(alignment: .bottom) {
-                        QRCaptureView { text in
+                        QRCaptureView(onCode: { text in
                             if text.lowercased().hasPrefix("lume://pair?") {
                                 onScan(text)
                                 dismiss()
@@ -44,11 +45,17 @@ struct PairingScannerView: View {
                             }
                             rejectedOther = true
                             return false
-                        }
+                        }, onStatus: { status in
+                            switch status {
+                            case .failed: access = .unavailable
+                            case .interrupted: interrupted = true
+                            case .running: interrupted = false
+                            }
+                        })
                         .ignoresSafeArea(edges: .bottom)
                         .accessibilityLabel(Text("Camera viewfinder"))
 
-                        Text(rejectedOther ? LocalizedStringKey("This QR code is not a LumeBox pairing code.") : LocalizedStringKey("Point the camera at the QR code on the box."))
+                        Text(hint)
                             .font(.callout)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 16)
@@ -56,6 +63,12 @@ struct PairingScannerView: View {
                             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .padding()
                             .accessibilityAddTraits(.updatesFrequently)
+                    }
+                    .task(id: rejectedOther) {
+                        // Drop the hint once the other code has been out of view for a moment.
+                        guard rejectedOther else { return }
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        rejectedOther = false
                     }
                 case .notDetermined:
                     ProgressView()
@@ -87,6 +100,12 @@ struct PairingScannerView: View {
         }
     }
 
+    private var hint: LocalizedStringKey {
+        if interrupted { return "The camera is in use by another app." }
+        if rejectedOther { return "This QR code is not a LumeBox pairing code." }
+        return "Point the camera at the QR code on the box."
+    }
+
     private func unavailableMessage(title: LocalizedStringKey, detail: LocalizedStringKey, showSettings: Bool) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "camera")
@@ -109,12 +128,19 @@ struct PairingScannerView: View {
     }
 }
 
+private enum CaptureStatus {
+    case running
+    case interrupted
+    case failed
+}
+
 /// Camera preview that reports QR payloads. `onCode` returns true to stop scanning.
 private struct QRCaptureView: UIViewControllerRepresentable {
     let onCode: (String) -> Bool
+    let onStatus: (CaptureStatus) -> Void
 
     func makeUIViewController(context: Context) -> QRCaptureController {
-        QRCaptureController(onCode: onCode)
+        QRCaptureController(onCode: onCode, onStatus: onStatus)
     }
 
     func updateUIViewController(_ controller: QRCaptureController, context: Context) {}
@@ -125,10 +151,17 @@ private final class QRCaptureController: UIViewController {
     private let sessionQueue = DispatchQueue(label: "org.lumeworkspace.cast.qr-session")
     private let metadataDelegate: QRMetadataDelegate
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private let onStatus: (CaptureStatus) -> Void
+    private var observers: [NSObjectProtocol] = []
 
-    init(onCode: @escaping (String) -> Bool) {
+    init(onCode: @escaping (String) -> Bool, onStatus: @escaping (CaptureStatus) -> Void) {
         metadataDelegate = QRMetadataDelegate(onCode: onCode)
+        self.onStatus = onStatus
         super.init(nibName: nil, bundle: nil)
+    }
+
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
     }
 
     @available(*, unavailable)
@@ -141,10 +174,10 @@ private final class QRCaptureController: UIViewController {
         view.backgroundColor = .black
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else { return }
+              session.canAddInput(input) else { return reportFailure() }
         session.addInput(input)
         let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else { return }
+        guard session.canAddOutput(output) else { return reportFailure() }
         session.addOutput(output)
         output.setMetadataObjectsDelegate(metadataDelegate, queue: .main)
         if output.availableMetadataObjectTypes.contains(.qr) {
@@ -155,6 +188,23 @@ private final class QRCaptureController: UIViewController {
         view.layer.addSublayer(layer)
         previewLayer = layer
         metadataDelegate.stop = { [weak self] in self?.stopSession() }
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main) { [weak self] _ in
+                self?.onStatus(.interrupted)
+            },
+            center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main) { [weak self] _ in
+                self?.onStatus(.running)
+            },
+            center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] _ in
+                self?.onStatus(.failed)
+            },
+        ]
+    }
+
+    private func reportFailure() {
+        // Defer so SwiftUI is not updated while it is still building this view.
+        DispatchQueue.main.async { [onStatus] in onStatus(.failed) }
     }
 
     override func viewDidLayoutSubviews() {

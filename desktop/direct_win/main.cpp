@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,7 +67,6 @@ void ListDisplays(const std::vector<Display>& displays) {
 }
 
 void SelfTest() {
-  const WinrtApartment apartment;
   const auto producer = MakeDevice(nullptr);
   const auto consumer = MakeDevice(nullptr).as<ID3D11Device1>();
   TestFrameIngress(producer.get(), consumer.get());
@@ -73,7 +74,6 @@ void SelfTest() {
 }
 
 void Capture(HMONITOR monitor, unsigned fps, unsigned duration) {
-  const WinrtApartment apartment;
   Require(winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported(),
           "Windows Graphics Capture is unavailable in this session");
   const auto adapter = SelectHardware();
@@ -166,6 +166,8 @@ void Usage(std::ostream& out) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  // Keep COM active through HRESULT reporting and exception destruction.
+  std::optional<WinrtApartment> apartment;
   try {
     const std::string_view mode = argc > 1 ? argv[1] : "--help";
     if (argc <= 2 && (mode == "--help" || mode == "-h")) {
@@ -173,6 +175,7 @@ int main(int argc, char* argv[]) {
       return 0;
     }
     if (argc == 2 && mode == "--self-test") {
+      apartment.emplace();
       SelfTest();
       return 0;
     }
@@ -195,6 +198,7 @@ int main(int argc, char* argv[]) {
     }
     const auto displays = Displays();
     if (index >= displays.size()) throw std::invalid_argument("display index is out of range; use --list-displays");
+    apartment.emplace();
     Capture(displays[index].handle, fps ? fps : 60, seconds ? seconds : 3);
     return 0;
   } catch (const std::invalid_argument& error) {
@@ -202,8 +206,9 @@ int main(int argc, char* argv[]) {
     Usage(std::cerr);
     return 2;
   } catch (const winrt::hresult_error& error) {
-    std::cerr << "WinRT or DXGI error 0x" << std::hex << static_cast<unsigned>(error.code().value)
-              << ": " << winrt::to_string(error.message()) << '\n';
+    std::cerr << "WinRT or DXGI error 0x" << std::hex << static_cast<unsigned>(error.code().value);
+    if (apartment) std::cerr << ": " << winrt::to_string(error.message());
+    std::cerr << '\n';
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
   }

@@ -103,8 +103,8 @@ def smoke(artifact: Path, config: dict, *, version: str | None = None,
                                      capture_output=True)
             require(invalid.returncode == 2, "Invalid HWND did not fail closed")
         elif artifact.suffix == ".deb" and sys.platform.startswith("linux"):
-            name = run("dpkg-deb", "--field", artifact, "Package", stdout=subprocess.PIPE)
-            require(name.decode().strip() in {slug, f"{slug}-virtual-desktop-xfce"},
+            package_name = run("dpkg-deb", "--field", artifact, "Package", stdout=subprocess.PIPE).decode().strip()
+            require(package_name in {slug, f"{slug}-virtual-desktop-xfce"},
                     "Unexpected Debian package name")
             if version is not None:
                 packaged = run("dpkg-deb", "--field", artifact, "Version", stdout=subprocess.PIPE)
@@ -112,8 +112,10 @@ def smoke(artifact: Path, config: dict, *, version: str | None = None,
             run("dpkg-deb", "--extract", artifact, root)
             scan_payload(root, config)
             library = root / "usr/lib" / slug
-            require((root / "usr/share/doc" / slug / "copyright").is_file(),
-                    "Debian package is missing GPL license")
+            copyright_file = root / "usr/share/doc" / package_name / "copyright"
+            require(copyright_file.is_file() and not copyright_file.is_symlink()
+                    and not copyright_file.parent.is_symlink(),
+                    f"Debian package is missing GPL license at usr/share/doc/{package_name}/copyright")
             verify_native(library / f"{slug}-bin", config, version=version,
                           env={**os.environ, "LD_LIBRARY_PATH": str(library)})
             verify_hubbridge(library / HUBBRIDGE_NAME, bundle_hubbridge, scratch)

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 import argparse
 import hashlib
 import os
@@ -101,6 +102,35 @@ class DesktopReleaseTest(unittest.TestCase):
             installers = package_linux(self.root, self.root, "0.3.0", "x86_64", "amd64", self.config, bridge)
             self.assertEqual(run.call_args.kwargs["env"]["LUME_HUBBRIDGE"], str(bridge))
             self.assertTrue(all(path.name.endswith("-0.3.0-hubbridge.deb") for path in installers))
+
+    def test_debian_smoke_checks_copyright_under_the_control_package_name(self):
+        slug = self.config["cli_prefix"]
+        virtual = f"{slug}-virtual-desktop-xfce"
+        installer = self.root / "installer.deb"
+        installer.write_bytes(b"debian package fixture")
+
+        for package_name, doc_name in ((slug, slug), (virtual, virtual), (virtual, slug)):
+            def dpkg(*command, **kwargs):
+                if command == ("dpkg-deb", "--field", installer, "Package"):
+                    return f"{package_name}\n".encode()
+                if command == ("dpkg-deb", "--field", installer, "Version"):
+                    return b"0.3.0\n"
+                self.assertEqual(command[:3], ("dpkg-deb", "--extract", installer))
+                docs = command[3] / "usr/share/doc" / doc_name
+                docs.mkdir(parents=True)
+                (docs / "copyright").write_text("GPL-3.0-only\n", encoding="utf-8")
+
+            with self.subTest(package_name=package_name, doc_name=doc_name), \
+                    patch("smoke_desktop.sys.platform", "linux"), \
+                    patch("smoke_desktop.run", side_effect=dpkg), \
+                    patch("smoke_desktop.verify_native") as verify:
+                if package_name == doc_name:
+                    smoke(installer, self.config, version="0.3.0")
+                    verify.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, "missing GPL license"):
+                        smoke(installer, self.config, version="0.3.0")
+                    verify.assert_not_called()
 
     def test_windows_packager_passes_bridge_path_only_when_enabled(self):
         bridge = self.root / "bundle path" / "lume-hubbridge.exe"

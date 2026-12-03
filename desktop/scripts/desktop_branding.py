@@ -179,6 +179,14 @@ def transform_script(relative: str, text: str, config: dict) -> str:
             'fi\n'
         )
         text = replace_once(text, license_install, license_install + bridge_payload, relative)
+        # The two packages reuse one staging tree and each needs its own copyright path.
+        loop = 'for package_name in "$PKG_NAME" "$VIRTUAL_PACKAGE_NAME"; do\n'
+        package_docs = (
+            '    if [[ "$package_name" != "$PKG_NAME" ]]; then\n'
+            '        mv -T -- "$DEB_DIR/usr/share/doc/$PKG_NAME" "$DEB_DIR/usr/share/doc/$package_name"\n'
+            '    fi\n'
+        )
+        text = replace_once(text, loop, loop + package_docs, relative)
     elif relative.endswith("/bundle_app.sh"):
         text = re.sub(
             r"# install_name_tool and strip invalidate existing signatures\.[\s\S]*?"

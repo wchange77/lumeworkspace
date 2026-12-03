@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Version and checksum format shared by the desktop packager and smoke test."""
 
 from __future__ import annotations

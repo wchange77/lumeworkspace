@@ -1,7 +1,97 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <resources>
-    <string name="app_name">LumeCast</string>
-    <string name="accessibility_service_label">LumeCast Touch Control (Opt-in)</string>
-    <string name="accessibility_service_description">Optional touch and Back/Home/Recents gesture injection for paired LumeWorkspace Hubs. Disable for view-only screen casting.</string>
+    <string name="app_name" translatable="false">LumeCast</string>
+    <string name="accessibility_service_label">LumeCast touch control (optional)</string>
+    <string name="accessibility_service_description">Optional touch and Back, Home and Recents gestures from a paired LumeBox. Leave it off to cast view-only.</string>
+
+    <string name="tagline">Cast your phone screen to LumeBox.</string>
+    <string name="hub_not_paired">Not paired with a box yet</string>
+    <string name="hub_paired">Paired with a box</string>
+
+    <string name="section_cast">Cast to the box</string>
+    <string name="cast_start">Start casting</string>
+    <string name="cast_stop">Stop casting</string>
+    <string name="cast_hevc">Prefer H.265 (HEVC) when the phone supports it</string>
+    <string name="cast_phase_idle">Not casting</string>
+    <string name="cast_phase_connecting">Connecting to the box…</string>
+    <string name="cast_phase_opening_media">Starting video…</string>
+    <string name="cast_phase_streaming">Casting</string>
+    <string name="cast_phase_out_of_view">Connected. Paused while this screen is out of view.</string>
+    <string name="cast_phase_screen_locked">Paused while the phone is locked.</string>
+    <string name="cast_phase_app_hidden">Paused while the shared app is in the background.</string>
+    <string name="cast_phase_waiting_for_box">Waiting for the box to accept video…</string>
+    <string name="cast_phase_reconnecting">Reconnecting…</string>
+    <string name="cast_phase_stopped">Casting stopped.</string>
+    <string name="cast_phase_permission_denied">Screen capture was not allowed. Tap Start casting to try again.</string>
+    <string name="cast_phase_not_paired">Pair with a box before casting.</string>
+    <string name="cast_phase_hub_rejected">The box did not accept this phone. Forget the box and pair again.</string>
+    <string name="cast_phase_failed">Casting stopped because of an error. Try again.</string>
+        <string name="cast_frames">frames %1$d · key frames %2$d</string>
+
+    <string name="section_touch">Touch control</string>
+    <string name="touch_on">On</string>
+    <string name="touch_off">Off</string>
+    <string name="touch_view_only_partial">View only while you share a single app</string>
+    <string name="touch_view_only_hidden">View only while the shared app is hidden</string>
+    <string name="touch_explain">You can watch your phone without it. Turn it on to control the phone with the AR cursor, no root needed.</string>
+    <string name="touch_open_settings">Turn on in Accessibility settings</string>
+    <string name="touch_manage">Accessibility settings</string>
+    <string name="touch_settings_unavailable">Could not open Accessibility settings.</string>
+
+    <string name="section_pair">Pair with a box</string>
+    <string name="pair_steps">On the box, tap Show pairing code. Then scan the QR code with this phone\'s camera.</string>
+    <string name="pair_paste">Paste pairing link</string>
+    <string name="pair_button">Pair</string>
+    <string name="pair_in_progress">Pairing…</string>
+    <string name="pair_another">Pair another box</string>
+    <string name="pair_hide">Hide pairing</string>
+    <string name="advanced_show">Manual entry and advanced options</string>
+    <string name="advanced_hide">Hide manual entry and advanced options</string>
+    <string name="hint_uri">lume://pair link</string>
+    <string name="hint_host">Box address or IP</string>
+    <string name="hint_port">Box TLS port, such as 8443</string>
+    <string name="hint_pin">Box fingerprint (64 hex characters)</string>
+    <string name="hint_code">6-digit pairing code</string>
+    <string name="hint_label">Name for this phone</string>
+    <string name="hint_tile">Tile ID (default 1)</string>
+    <string name="hint_media_port">Diagnostics only: ADB loopback LAU1 port (leave blank to use the box\'s TLS)</string>
+    <string name="udp_diagnostic">Diagnostics: UDP loopback (needs the port above)</string>
+    <string name="clipboard_empty">The clipboard is empty. Copy a lume://pair link first.</string>
+    <string name="link_invalid">This is not a valid pairing link.</string>
+    <string name="link_ready">Ready to pair with %1$s.</string>
+    <string name="details_invalid">Check the pairing details.</string>
+    <string name="invalid_port">Enter a box port from 1 to 65535.</string>
+    <string name="invalid_tile">The tile ID must be a whole number.</string>
+    <string name="invalid_media_port">The diagnostic port must be from 1 to 65535.</string>
+    <string name="pair_failed">Could not pair. Check that the code has not expired and that the phone and box are on the same network.</string>
+    <string name="technical_detail">Details: %1$s</string>
+    <string name="confirm_title">Pair with this box?</string>
+    <string name="confirm_message">Check that the box shows this code:</string>
+    <string name="confirm_address">Box address: %1$s</string>
+    <string name="confirm_pair">Pair</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="forget">Forget this box</string>
+    <string name="forget_title">Forget this box?</string>
+    <string name="forget_message">This stops casting and removes the box\'s saved fingerprint from this phone. You will need to pair again.</string>
+    <string name="forget_confirm">Forget</string>
+
+    <string name="device_id">Device ID %1$s… · touch bridge %2$s</string>
+    <string name="bridge_ready">ready</string>
+    <string name="bridge_fallback">fallback</string>
+    <string name="identity_unavailable">This phone could not create its pairing identity, so it cannot pair yet.</string>
+    <string name="paired_details">Box %1$s · fingerprint %2$s… · tile %3$d</string>
+    <string name="media_diagnostic">diagnostic %1$s %2$s:%3$d</string>
+
+    <string name="section_about">About</string>
+    <string name="about_button">About and license</string>
+    <string name="about_title">About LumeCast</string>
+    <string name="about_message">LumeCast for Android %1$s\nLicense: GPL-3.0-only\n\nOpen-source screen casting with optional touch control for LumeWorkspace.\n\nPairing and video on your network use TLS 1.3 and the box\'s pinned Ed25519 identity.\n\n%2$s</string>
+    <string name="close">Close</string>
+
+    <string name="cast_notification_title">LumeCast is casting</string>
+    <string name="cast_notification_text">Your screen is showing on the paired box.</string>
+    <string name="cast_notification_stop">Stop</string>
+    <string name="cast_notification_channel">Screen casting</string>
 </resources>

@@ -9,6 +9,8 @@ import zlib
 from functools import lru_cache
 from pathlib import Path
 
+from desktop_release import HUBBRIDGE_NAME
+
 
 DESKTOP = "apps/desktop/"
 SRC = DESKTOP + "src/"
@@ -139,6 +141,13 @@ def transform_script(relative: str, text: str, config: dict) -> str:
             f'    StrCpy $INSTDIR "$PROGRAMFILES64\\{config["product_name"]}"\n'
             "    Call StopInstalledService\n", relative,
         )
+        anchor = "    SetOverwrite on\n"
+        bridge_payload = (
+            "    !ifdef LUME_HUBBRIDGE\n"
+            f'    File /oname={HUBBRIDGE_NAME}.exe "${{LUME_HUBBRIDGE}}"\n'
+            "    !endif\n"
+        )
+        text = replace_once(text, anchor, anchor + bridge_payload, relative)
         before = "    ; Preserve an existing unattended opt-in and resume it after upgrades.\n"
         after = f'    DetailPrint "{config["product_name"]} service registered"\n'
         startup = (
@@ -164,6 +173,12 @@ def transform_script(relative: str, text: str, config: dict) -> str:
             '"$DEB_DIR/usr/share/doc/$PKG_NAME/MiniRTC-LICENSE"\n'
         )
         text = replace_once(text, anchor, anchor + license_install, relative)
+        bridge_payload = (
+            'if [[ -n "${LUME_HUBBRIDGE:-}" ]]; then\n'
+            f'    install -m 0755 "$LUME_HUBBRIDGE" "$PRIVATE_DIR/{HUBBRIDGE_NAME}"\n'
+            'fi\n'
+        )
+        text = replace_once(text, license_install, license_install + bridge_payload, relative)
     elif relative.endswith("/bundle_app.sh"):
         text = re.sub(
             r"# install_name_tool and strip invalidate existing signatures\.[\s\S]*?"

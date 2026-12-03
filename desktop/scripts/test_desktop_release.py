@@ -1,0 +1,151 @@
+import argparse
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from apply_branding import DEFAULT_CONFIG_PATH, load_config
+from build_desktop import main, package_linux, package_windows
+from desktop_release import CHECKSUMS_NAME, normalize_version, verify_checksums, write_checksums
+from smoke_desktop import scan_payload, smoke, verify_hubbridge, verify_native
+
+
+class DesktopReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.config = load_config(DEFAULT_CONFIG_PATH)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_version_normalization_preserves_numeric_version(self):
+        for version in ("0.3.0", "v0.3.0"):
+            self.assertEqual(normalize_version(version), "0.3.0")
+        for invalid in ("vv0.3.0", "03.0.0", "0.3.0-rc1", "0.65536.0", "v0.3", " v0.3.0"):
+            with self.subTest(invalid=invalid), self.assertRaises(argparse.ArgumentTypeError):
+                normalize_version(invalid)
+
+    def test_build_normalizes_version_and_publishes_only_after_smoke(self):
+        def package(source, stage, version, config, bridge):
+            self.assertEqual(version, "0.3.0")
+            self.assertEqual(bridge is not None, bundle)
+            name = "lume-0.3.0-hubbridge.exe" if bundle else "lume-0.3.0.exe"
+            installer = stage / name
+            installer.write_bytes(b"installer")
+            return installer
+
+        def verify(installer, config, *, version, bundle_hubbridge, checksums):
+            self.assertEqual(version, "0.3.0")
+            self.assertEqual(bundle_hubbridge, bundle)
+            self.assertFalse((output / CHECKSUMS_NAME).exists())
+            verify_checksums(checksums, [installer])
+
+        for bundle in (False, True):
+            output = self.root / str(bundle)
+            argv = ["build_desktop.py", "--work-dir", str(self.root), "--output", str(output),
+                    "--version", "v0.3.0"]
+            if bundle:
+                argv.append("--bundle-hubbridge")
+            with self.subTest(bundle=bundle), patch.dict(os.environ), \
+                    patch("build_desktop.sys.argv", argv), patch("build_desktop.sys.platform", "win32"), \
+                    patch("build_desktop.host_arch", return_value=("x64", "amd64")), \
+                    patch("build_desktop.prepare"), patch("build_desktop.build") as build, \
+                    patch("build_desktop.build_hubbridge", return_value=self.root / "bridge.exe") as go, \
+                    patch("build_desktop.package_windows", side_effect=package), \
+                    patch("smoke_desktop.smoke", side_effect=verify):
+                self.assertEqual(main(), 0)
+                self.assertEqual(go.call_count, int(bundle))
+                self.assertEqual(build.call_args.args[1], "0.3.0")
+            installers = list(output.glob("*.exe"))
+            self.assertEqual(len(installers), 1)
+            verify_checksums(output / CHECKSUMS_NAME, installers)
+
+    def test_checksum_manifest_is_sorted_and_checks_the_actual_payload(self):
+        first, second = self.root / "a.deb", self.root / "b.deb"
+        first.write_bytes(b"regular")
+        second.write_bytes(b"virtual")
+        manifest = write_checksums(self.root, [second, first])
+        expected = (f"{hashlib.sha256(b'regular').hexdigest()}  a.deb\n"
+                    f"{hashlib.sha256(b'virtual').hexdigest()}  b.deb\n").encode("ascii")
+        self.assertEqual(manifest.read_bytes(), expected)
+        write_checksums(self.root, [first, second])
+        self.assertEqual(manifest.read_bytes(), expected)
+        verify_checksums(manifest, [first, second])
+        second.write_bytes(b"tampered")
+        with patch("smoke_desktop.run") as run, self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            smoke(second, self.config, checksums=manifest)
+        run.assert_not_called()
+
+    def test_checksum_parser_rejects_ambiguous_and_unsafe_records(self):
+        installer = self.root / "one.exe"
+        installer.touch()
+        manifest = write_checksums(self.root, [installer])
+        line = manifest.read_text(encoding="ascii")
+        for records in (line + line.replace("one.exe", "ONE.exe"), line.replace("one.exe", "../one.exe"),
+                        line.replace("one.exe", "other.exe")):
+            with self.subTest(records=records):
+                manifest.write_text(records, encoding="ascii")
+                with self.assertRaises(ValueError):
+                    verify_checksums(manifest, [installer])
+
+    def test_debian_packager_ignores_inherited_bridge_setting(self):
+        with patch.dict(os.environ, {"LUME_HUBBRIDGE": "external-binary"}), \
+                patch("build_desktop.run") as run, patch("build_desktop.shutil.copy2") as copy:
+            copy.side_effect = lambda source, dest: dest
+            installers = package_linux(self.root, self.root, "0.3.0", "x86_64", "amd64", self.config)
+            self.assertEqual(run.call_args.kwargs["env"]["LUME_HUBBRIDGE"], "")
+            self.assertEqual(len(installers), 2)
+            bridge = self.root / "lume-hubbridge"
+            installers = package_linux(self.root, self.root, "0.3.0", "x86_64", "amd64", self.config, bridge)
+            self.assertEqual(run.call_args.kwargs["env"]["LUME_HUBBRIDGE"], str(bridge))
+            self.assertTrue(all(path.name.endswith("-0.3.0-hubbridge.deb") for path in installers))
+
+    def test_windows_packager_passes_bridge_path_only_when_enabled(self):
+        bridge = self.root / "bundle path" / "lume-hubbridge.exe"
+        with patch("build_desktop.run") as run, patch("build_desktop.shutil.copy2") as copy:
+            copy.side_effect = lambda source, dest: dest
+            package_windows(self.root, self.root, "0.3.0", self.config)
+            self.assertNotIn(f"/DLUME_HUBBRIDGE={bridge}", run.call_args.args)
+            installer = package_windows(self.root, self.root, "0.3.0", self.config, bridge)
+            self.assertIn(f"/DLUME_HUBBRIDGE={bridge}", run.call_args.args)
+            self.assertTrue(installer.name.endswith("-0.3.0-hubbridge.exe"))
+
+    def test_bridge_payload_must_exit_idle_with_default_settings(self):
+        bridge = self.root / "lume-hubbridge"
+        verify_hubbridge(bridge, False, self.root)
+        with self.assertRaisesRegex(ValueError, "Unexpected HubBridge payload"):
+            verify_hubbridge(bridge, True, self.root)
+        bridge.touch()
+        with self.assertRaisesRegex(ValueError, "Unexpected HubBridge payload"):
+            verify_hubbridge(bridge, False, self.root)
+        with patch("smoke_desktop.subprocess.run") as run:
+            idle = subprocess.CompletedProcess([], 0, b"", b"")
+            run.return_value = idle
+            verify_hubbridge(bridge, True, self.root)
+            self.assertEqual(run.call_args_list[0].args[0], [bridge])
+            command = run.call_args_list[1].args[0]
+            self.assertEqual(command[1], "--config")
+            self.assertEqual(command[2].read_text(encoding="utf-8"), "{}")
+            run.side_effect = [idle, subprocess.CompletedProcess([], 0, b'{"attempts":1}', b"")]
+            with self.assertRaisesRegex(ValueError, "did not exit idle"):
+                verify_hubbridge(bridge, True, self.root)
+
+    def test_native_application_version_must_match_the_release(self):
+        binary = self.root / "lumeworkspace"
+        binary.touch()
+        with patch("smoke_desktop.subprocess.run", return_value=subprocess.CompletedProcess(
+                [], 0, b"LumeWorkspace 0.3.0\n", b"")):
+            verify_native(binary, self.config, version="0.3.0")
+            with self.assertRaisesRegex(ValueError, "Unexpected --version"):
+                verify_native(binary, self.config, version="0.2.0")
+
+    def test_payload_rejects_legacy_product_filename(self):
+        (self.root / "CrossDesk.exe").touch()
+        with self.assertRaisesRegex(ValueError, "Legacy name"):
+            scan_payload(self.root, self.config)
+
+
+if __name__ == "__main__":
+    unittest.main()

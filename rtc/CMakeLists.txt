@@ -174,6 +174,15 @@ if(LUME_RTC_BUILD_TESTS)
         add_test(NAME au_receiver COMMAND test_au_receiver)
         set_tests_properties(au_receiver PROPERTIES TIMEOUT 60)
 
+        # The receiver again, with its test seam, for hide races inside one fragment.
+        add_executable(test_au_receiver_hide tests/test_au_receiver_hide.c src/au_receiver.c src/au_wire.c)
+        target_include_directories(test_au_receiver_hide PRIVATE include src)
+        target_compile_definitions(test_au_receiver_hide PRIVATE LUME_AU_RECEIVER_TEST_HOOK=1)
+        target_link_libraries(test_au_receiver_hide PRIVATE Threads::Threads)
+        target_compile_options(test_au_receiver_hide PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME au_receiver_hide COMMAND test_au_receiver_hide)
+        set_tests_properties(au_receiver_hide PROPERTIES TIMEOUT 60)
+
         add_executable(test_tile_scheduler tests/test_tile_scheduler.c)
         target_link_libraries(test_tile_scheduler PRIVATE lume_rtc_host)
         target_compile_options(test_tile_scheduler PRIVATE ${LUME_RTC_WARNINGS})

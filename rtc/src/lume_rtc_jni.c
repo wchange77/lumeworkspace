@@ -10,6 +10,10 @@
  * for its duration; nativeDestroy returns -EBUSY while any other call on the
  * same tile is in flight, and other calls get -EBUSY while it runs.
  *
+ * Control calls (nativeStart, nativeSetVisibility, nativeStop) on one tile are
+ * serialized here: a second one waits for the first. The C API wants them on
+ * one control thread (lume_rtc_android.h); Java does not promise that.
+ *
  * Status codes are the C API's (0 / 1 / -errno). The AHardwareBuffer* in a
  * frame record is for native code in this process (the box renderer).
  */
@@ -37,9 +41,11 @@ typedef struct HandleSlot {
     uint32_t calls;    /* JNI calls in flight on this tile */
     bool closing;      /* nativeDestroy in progress */
     bool retired;      /* exhausted the generation space */
+    bool ctl_busy;     /* a control call is running on this tile */
 } HandleSlot;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ctl_cv = PTHREAD_COND_INITIALIZER; /* a ctl_busy cleared */
 static HandleSlot g_slots[MAX_TILES];
 
 /* handle = generation << 32 | (slot + 1); never 0. */
@@ -77,6 +83,31 @@ static int pin(jlong h, uint32_t* idx, LumeRtcTile** out) {
 static void unpin(uint32_t idx) {
     pthread_mutex_lock(&g_mu);
     g_slots[idx].calls--;
+    pthread_mutex_unlock(&g_mu);
+}
+
+/* pin() for a control call, which then waits its turn behind any other
+ * control call on the tile. The pin keeps nativeDestroy out meanwhile.
+ * Pair with unpin_control(). */
+static int pin_control(jlong h, uint32_t* idx, LumeRtcTile** out) {
+    int rc = pin(h, idx, out);
+    if (rc != 0) {
+        return rc;
+    }
+    pthread_mutex_lock(&g_mu);
+    while (g_slots[*idx].ctl_busy) {
+        pthread_cond_wait(&g_ctl_cv, &g_mu);
+    }
+    g_slots[*idx].ctl_busy = true;
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+static void unpin_control(uint32_t idx) {
+    pthread_mutex_lock(&g_mu);
+    g_slots[idx].ctl_busy = false;
+    g_slots[idx].calls--;
+    pthread_cond_broadcast(&g_ctl_cv);
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -131,6 +162,7 @@ JNIEXPORT jlong JNICALL LUME_JNI(nativeCreate)(JNIEnv* env, jclass cls, jint til
             s->gen = s->gen != 0 ? s->gen : 1u;
             s->tile = t;
             s->calls = 0;
+            s->ctl_busy = false;
             h = (jlong)(((uint64_t)s->gen << 32) | (i + 1u));
         }
     }
@@ -147,12 +179,12 @@ JNIEXPORT jint JNICALL LUME_JNI(nativeStart)(JNIEnv* env, jclass cls, jlong tile
     (void)cls;
     uint32_t idx;
     LumeRtcTile* t;
-    int rc = pin(tile, &idx, &t);
+    int rc = pin_control(tile, &idx, &t);
     if (rc != 0) {
         return rc;
     }
     rc = lume_rtc_tile_start(t);
-    unpin(idx);
+    unpin_control(idx);
     return rc;
 }
 
@@ -185,9 +217,9 @@ JNIEXPORT void JNICALL LUME_JNI(nativeSetVisibility)(JNIEnv* env, jclass cls, jl
     (void)cls;
     uint32_t idx;
     LumeRtcTile* t;
-    if (pin(tile, &idx, &t) == 0) {
+    if (pin_control(tile, &idx, &t) == 0) {
         lume_rtc_tile_set_visibility(t, (LumeTileVisibility)visibility);
-        unpin(idx);
+        unpin_control(idx);
     }
 }
 
@@ -284,9 +316,9 @@ JNIEXPORT void JNICALL LUME_JNI(nativeStop)(JNIEnv* env, jclass cls, jlong tile)
     (void)cls;
     uint32_t idx;
     LumeRtcTile* t;
-    if (pin(tile, &idx, &t) == 0) {
+    if (pin_control(tile, &idx, &t) == 0) {
         lume_rtc_tile_stop(t);
-        unpin(idx);
+        unpin_control(idx);
     }
 }
 

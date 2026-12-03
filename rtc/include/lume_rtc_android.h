@@ -32,6 +32,7 @@
 #include "lume_au_receiver.h"
 #include "lume_decode_ingress.h"
 #include "lume_frame_ingress.h"
+#include "lume_rtc_wire.h" /* LUME_CODEC_H264 / LUME_CODEC_H265 for cfg.codec */
 #include "lume_tile_qos.h"
 #include "lume_video_transport.h"
 

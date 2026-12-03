@@ -322,6 +322,109 @@ static void test_handles_and_records(void) {
     check_no_leaks("handles");
 }
 
+/* ---- control calls from many threads (PR #24 P1-2) -------------------------------- */
+
+typedef struct Ctl {
+    jlong h;
+    unsigned seed;
+    atomic_bool* go;
+} Ctl;
+
+static void* flipper_main(void* arg) {
+    Ctl* c = arg;
+    while (!atomic_load(c->go)) {
+        sleep_us(100);
+    }
+    for (unsigned i = 0; i < 200; ++i) {
+        c->seed = c->seed * 1103515245u + 12345u;
+        jint v = (jint)((c->seed >> 16) % 3u); /* hidden, peripheral, focus */
+        LUME_JNI(nativeSetVisibility)(g_env, NULL, c->h, v);
+        if ((c->seed >> 8) % 4u == 0) {
+            sleep_us(500); /* let a hide reach its wait for the output thread */
+        }
+    }
+    return NULL;
+}
+
+typedef struct SetVis {
+    jlong h;
+    jint v;
+    atomic_bool done;
+} SetVis;
+
+static void* set_vis_main(void* arg) {
+    SetVis* s = arg;
+    LUME_JNI(nativeSetVisibility)(g_env, NULL, s->h, s->v);
+    atomic_store(&s->done, true);
+    return NULL;
+}
+
+static void test_concurrent_control(void) {
+    fake_ndk_reset();
+    jlong h = create_tile();
+    CHECK(h != 0);
+    CHECK(LUME_JNI(nativeStart)(g_env, NULL, h) == 0);
+
+    /* A control call waits for the one in flight on the same tile. */
+    uint32_t idx, gen;
+    CHECK(decode_handle(h, &idx, &gen));
+    pthread_mutex_lock(&g_mu);
+    g_slots[idx].ctl_busy = true; /* stands in for a control call in progress */
+    pthread_mutex_unlock(&g_mu);
+    SetVis sv = {.h = h, .v = LUME_TILE_HIDDEN};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, set_vis_main, &sv) == 0);
+    sleep_us(50000);
+    CHECK(!atomic_load(&sv.done));
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == -EBUSY); /* the waiter holds a pin */
+    pthread_mutex_lock(&g_mu);
+    g_slots[idx].ctl_busy = false;
+    pthread_cond_broadcast(&g_ctl_cv);
+    pthread_mutex_unlock(&g_mu);
+    pthread_join(th, NULL);
+    CHECK(atomic_load(&sv.done));
+
+    /* Rapid hide / wake from four threads while frames flow. */
+    atomic_bool go = false;
+    Ctl c[4];
+    pthread_t ths[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        c[i] = (Ctl){h, 0x9e3779b9u * (i + 1u), &go};
+        CHECK(pthread_create(&ths[i], NULL, flipper_main, &c[i]) == 0);
+    }
+    atomic_store(&go, true);
+    FakeBuf direct = {g_key, (jlong)sizeof g_key};
+    jlong fr[FRAME_FIELDS];
+    FakeLongs frame = {fr, FRAME_FIELDS};
+    jlong seq = 1;
+    for (uint64_t end = now_us() + 400000u; now_us() < end;) {
+        (void)LUME_JNI(nativePushAu)(g_env, NULL, h, seq++, (jlong)now_us(), JBUF(direct), 0, (jint)sizeof g_key);
+        if (LUME_JNI(nativeConsumeLatest)(g_env, NULL, h, JLONGS(frame)) == 1) {
+            CHECK(LUME_JNI(nativeReleaseFrame)(g_env, NULL, h, fr[0]) == 0);
+        }
+        sleep_us(2000);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        pthread_join(ths[i], NULL);
+    }
+
+    /* Visible again, it still decodes. */
+    LUME_JNI(nativeSetVisibility)(g_env, NULL, h, LUME_TILE_FOCUS);
+    jint got = 0;
+    for (uint64_t end = now_us() + 2000000u; got != 1 && now_us() < end;) {
+        (void)LUME_JNI(nativePushAu)(g_env, NULL, h, seq++, (jlong)now_us(), JBUF(direct), 0, (jint)sizeof g_key);
+        got = LUME_JNI(nativeConsumeLatest)(g_env, NULL, h, JLONGS(frame));
+        sleep_us(5000);
+    }
+    CHECK(got == 1);
+    if (got == 1) {
+        CHECK(LUME_JNI(nativeReleaseFrame)(g_env, NULL, h, fr[0]) == 0);
+    }
+    LUME_JNI(nativeStop)(g_env, NULL, h);
+    CHECK(LUME_JNI(nativeDestroy)(g_env, NULL, h) == 0);
+    check_no_leaks("concurrent control");
+}
+
 static void test_table_full(void) {
     fake_ndk_reset();
     jlong h[MAX_TILES];
@@ -385,6 +488,7 @@ int main(void) {
     build_key();
     test_create_errors();
     test_handles_and_records();
+    test_concurrent_control();
     test_table_full();
     test_handle_corpus();
     if (g_failures != 0) {

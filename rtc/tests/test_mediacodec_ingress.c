@@ -19,6 +19,7 @@
 
 #include "fake_ndk.h"
 #include "wait_for.h"
+#include "decode_ingress_internal.h" /* lume_decode_ingress_change_visibility */
 #include "lume_decode_ingress.h"
 #include "lume_frame_ingress.h"
 #include "lume_rtc_wire.h"
@@ -729,6 +730,55 @@ static void test_opaque_stride_zero(void) {
     rig_close(&r, "stride zero");
 }
 
+/* P1-2 (PR #24): a hide waiting for the output thread (it polls the decoder
+ * with io_mu dropped) while another thread wakes the tile must neither hang
+ * nor suspend the codec under the now-visible tile. */
+typedef struct HideCall {
+    LumeDecodeIngress* in;
+    int rc;
+} HideCall;
+
+static void* hide_main(void* arg) {
+    HideCall* c = arg;
+    c->rc = lume_decode_ingress_change_visibility(c->in, LUME_TILE_HIDDEN);
+    return NULL;
+}
+
+static void test_concurrent_hide_wake(void) {
+    fake_ndk_reset();
+    Rig r;
+    CHECK(rig_open(&r, W, H));
+    CHECK(rig_push(&r, true) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok;
+    CHECK(rig_take(&r, &d, &tok, 500000));
+    lume_frame_pool_release(r.pool, tok);
+
+    for (unsigned i = 0; i < 64; ++i) {
+        HideCall c = {r.s.in, -1};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, hide_main, &c) == 0);
+        sleep_us((i % 4u) * 1000u); /* mostly lands while the hide waits */
+        CHECK(lume_decode_ingress_change_visibility(r.s.in, LUME_TILE_FOCUS) == 0);
+        pthread_join(th, NULL);
+        CHECK(c.rc == 0);
+        /* The wake may have run first; end every round visible. */
+        CHECK(lume_decode_ingress_change_visibility(r.s.in, LUME_TILE_FOCUS) == 0);
+    }
+
+    /* Still decoding on a live codec. */
+    CHECK(rig_push(&r, true) == 0);
+    bool got = rig_take(&r, &d, &tok, 500000);
+    CHECK(got);
+    if (got) {
+        lume_frame_pool_release(r.pool, tok);
+    }
+    FakeNdkStats f;
+    fake_ndk_get_stats(&f);
+    CHECK(f.codecs_live == 1 && f.bad_calls == 0);
+    rig_close(&r, "concurrent hide/wake");
+}
+
 /* P1-6: peripheral (720p) -> focus (1080p) size change without a codec error. */
 static void test_upward_resize(void) {
     fake_ndk_reset();
@@ -761,6 +811,7 @@ int main(void) {
     test_start_hidden();
     test_destroy_waits_for_release();
     test_rapid_toggle_no_stale_frame();
+    test_concurrent_hide_wake();
     test_resume_needs_accepted_frame();
     test_saturated_release();
     test_codec_recovery(false);

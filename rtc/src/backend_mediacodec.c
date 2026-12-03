@@ -214,10 +214,10 @@ fail:
 
 int lume_mediacodec_recover(void* p, bool flush) {
     McDec* d = p;
-    if (flush) {
+    if (flush && d->codec != NULL) {
         return AMediaCodec_flush(d->codec) == AMEDIA_OK ? 0 : -EIO;
     }
-    lume_mediacodec_suspend(d);
+    lume_mediacodec_suspend(d); /* no codec to flush: reopen it */
     return lume_mediacodec_activate(d);
 }
 

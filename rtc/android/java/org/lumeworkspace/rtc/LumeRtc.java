@@ -12,6 +12,14 @@ import java.nio.ByteBuffer;
  * table slot + generation, not a pointer: every call with an unknown, stale or destroyed handle
  * returns -22 (EINVAL) and touches nothing. While {@link #nativeDestroy} runs, other calls on that
  * tile return -16 (EBUSY). At most 16 tiles exist at once.
+ *
+ * <p>Threading: {@link #nativeStart}, {@link #nativeSetVisibility} and {@link #nativeStop} are
+ * control calls. The native side serializes them per tile (a second control call on the same tile
+ * waits until the first returns), so they may come from any thread, but their order is then the
+ * order in which they win that wait: callers that need a definite final visibility must order the
+ * calls themselves. {@link #nativePushAu} from one decode thread (only without a receiver);
+ * {@link #nativeConsumeLatest} and {@link #nativeReleaseFrame} on the render thread;
+ * {@link #nativeGetStats} on any thread; {@link #nativeDestroy} once the others have returned.
  */
 public final class LumeRtc {
     static {
@@ -89,6 +97,10 @@ public final class LumeRtc {
     public static native int nativePushAu(long tile, long seq, long captureTsUs, ByteBuffer au, int offset,
             int length);
 
+    /**
+     * Hidden stops decoding and releases the decoder; peripheral or focus reopens it and asks for a
+     * key frame. Serialized with the other control calls on this tile.
+     */
     public static native void nativeSetVisibility(long tile, int visibility);
 
     /** Takes the newest frame into out (length >= FRAME_FIELDS): 1, 0 = none, or -errno. */

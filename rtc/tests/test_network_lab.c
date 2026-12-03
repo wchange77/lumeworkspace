@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* A seeded packet impairment link over real UDP loopback. */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* MSG_DONTWAIT, INADDR_LOOPBACK on macOS hosts */
+#endif
 #include "fake_ndk.h"
 #include "lume_rtc_android.h"
 #include "lume_rtc_wire.h"

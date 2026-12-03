@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Fixed-seed mutation corpus for LAU1 headers and receiver reassembly. */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* INADDR_LOOPBACK on macOS hosts */
+#endif
 #include "lume_au_receiver.h"
 #include "lume_rtc_wire.h"
 

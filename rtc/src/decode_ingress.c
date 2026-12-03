@@ -471,13 +471,18 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
     apply_pool(in, act);
     pthread_mutex_unlock(&in->ctl_mu);
     if (act.pause_pool) {
-        while (in->output_busy) {
+        /* The wait drops io_mu: a concurrent wake may reopen the tile (or stop
+         * may quit it) meanwhile. Only suspend a codec that is still hidden;
+         * a woken tile keeps decoding on it. */
+        while (in->output_busy && in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
-        lume_mediacodec_suspend(in->dec);
-        in->codec_state = CODEC_RUNNING;
-        in->recovery_attempts = 0;
-        in->recovery_feedback = (LumeQosActions){0};
+        if (in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
+            lume_mediacodec_suspend(in->dec);
+            in->codec_state = CODEC_RUNNING;
+            in->recovery_attempts = 0;
+            in->recovery_feedback = (LumeQosActions){0};
+        }
     }
     pthread_cond_broadcast(&in->io_cv);
     pthread_mutex_unlock(&in->io_mu);

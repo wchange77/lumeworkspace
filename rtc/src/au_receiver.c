@@ -36,6 +36,20 @@
  * silent this long (or on a new TCP connection): a stray packet cannot. */
 #define RX_STREAM_HOLD_US 500000u
 
+#ifdef LUME_AU_RECEIVER_TEST_HOOK
+/* Test-only seam (never defined in product builds): runs in on_fragment()
+ * right after the visibility check has let a fragment through. */
+void (*lume_au_receiver_test_hook)(LumeAuReceiver* rx, uint64_t seq);
+#define TEST_HOOK(rx, seq)                              \
+    do {                                                \
+        if (lume_au_receiver_test_hook != NULL) {       \
+            lume_au_receiver_test_hook((rx), (seq));    \
+        }                                               \
+    } while (0)
+#else
+#define TEST_HOOK(rx, seq) ((void)0)
+#endif
+
 /* ---- receiver ------------------------------------------------------------------ */
 
 typedef struct RxSlot {
@@ -66,13 +80,17 @@ struct LumeAuReceiver {
     bool running;
     atomic_bool quit;
     atomic_int visibility;
-    atomic_bool discard_slots;
+    /* Bumped by every hide, after visibility is stored: reassembly begun
+     * before it never completes after the wake. */
+    atomic_uint hide_gen;
     LumeAuSinkFn sink;
     void* sink_ctx;
 
     /* Receive thread only. */
     struct sockaddr_storage peer;
     socklen_t peer_len;
+    unsigned seen_hide_gen; /* hide_gen whose discard has been done */
+    bool resync;            /* hidden since the last AU: the next one starts a fresh floor */
     bool have_stream;
     uint32_t stream_id;
     uint64_t stream_last_us;  /* last packet of the current stream (0: may be replaced now) */
@@ -234,18 +252,33 @@ static void deliver(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* au
     pthread_mutex_unlock(&rx->mu);
 }
 
+/* Drops everything in reassembly if a hide happened since the last call. */
 static void discard_paused_slots(LumeAuReceiver* rx) {
-    if (atomic_exchange(&rx->discard_slots, false)) {
+    unsigned g = atomic_load(&rx->hide_gen);
+    if (g != rx->seen_hide_gen) {
+        rx->seen_hide_gen = g;
         abandon_slots_below(rx, 0, true);
         reset_estimator(rx);
+        rx->resync = true;
     }
+}
+
+static void count_hidden(LumeAuReceiver* rx, uint64_t now) {
+    rx->stream_last_us = now;
+    pthread_mutex_lock(&rx->mu);
+    rx->pacing.packets_hidden++;
+    pthread_mutex_unlock(&rx->mu);
 }
 
 /* Deliver contiguous AUs immediately. A complete AU beyond a hole waits for
  * the gap budget unless the bounded window is full. */
 static uint64_t drain_udp(LumeAuReceiver* rx, bool pressure) {
-    discard_paused_slots(rx);
-    while (!atomic_load(&rx->quit) && atomic_load(&rx->visibility) != LUME_TILE_HIDDEN) {
+    while (!atomic_load(&rx->quit)) {
+        discard_paused_slots(rx); /* every round: a hide + wake can land in the sink */
+        if (atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
+            abandon_slots_below(rx, 0, true); /* nothing pre-hide may wait for the wake */
+            break;
+        }
         RxSlot* next = NULL;
         uint64_t earliest = UINT64_MAX;
         uint64_t budget = gap_budget(rx);
@@ -286,17 +319,23 @@ static uint64_t drain_udp(LumeAuReceiver* rx, bool pressure) {
 static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* p, uint32_t n,
                         const struct sockaddr_storage* from, socklen_t from_len) {
     discard_paused_slots(rx);
+    unsigned gen = rx->seen_hide_gen; /* read before the visibility check below */
     uint64_t now = mono_us();
     if (!stream_accept(rx, h, from, from_len, now)) {
         STAT_ADD(rx, rejected_mismatch, 1);
         return;
     }
     if (atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
-        rx->stream_last_us = now;
-        pthread_mutex_lock(&rx->mu);
-        rx->pacing.packets_hidden++;
-        pthread_mutex_unlock(&rx->mu);
+        count_hidden(rx, now);
         return;
+    }
+    TEST_HOOK(rx, h->seq);
+    if (rx->resync) {
+        /* First AU after a wake: the ingress gates to the next IRAP anyway, so
+         * do not hold it for the gap budget against the pre-hide seqs. */
+        rx->resync = false;
+        rx->have_stream_last = false;
+        rx->stream_floor = h->seq;
     }
     /* Late: in sender seq space, within this stream. */
     if (h->seq < rx->stream_floor || (rx->have_stream_last && h->seq <= rx->last_sender_seq)) {
@@ -329,6 +368,10 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
         }
         if (s == NULL) {
             drain_udp(rx, true);
+            if (rx->seen_hide_gen != gen || atomic_load(&rx->visibility) == LUME_TILE_HIDDEN) {
+                count_hidden(rx, now); /* a hide landed after the check above: pre-hide */
+                return;
+            }
             if (rx->have_stream_last && h->seq <= rx->last_sender_seq) {
                 STAT_ADD(rx, late_packets, 1);
                 return;
@@ -612,7 +655,7 @@ int lume_au_receiver_create(const LumeAuReceiverConfig* cfg, LumeAuReceiver** ou
     rx->fd = rx->conn = rx->wake[0] = rx->wake[1] = -1;
     atomic_init(&rx->quit, false);
     atomic_init(&rx->visibility, LUME_TILE_FOCUS);
-    atomic_init(&rx->discard_slots, false);
+    atomic_init(&rx->hide_gen, 0u);
     int err = pthread_mutex_init(&rx->mu, NULL);
     if (err != 0) {
         free(rx);
@@ -729,11 +772,13 @@ void lume_au_receiver_set_visibility(void* ctx, LumeTileVisibility v) {
         return;
     }
     pthread_mutex_lock(&rx->mu);
+    atomic_store(&rx->visibility, (int)v);
     if (v == LUME_TILE_HIDDEN) {
         rx->req_pending = false;
-        atomic_store(&rx->discard_slots, true);
+        /* After the store above: whoever sees the new generation sees HIDDEN
+         * (or a later wake). */
+        atomic_fetch_add(&rx->hide_gen, 1u);
     }
-    atomic_store(&rx->visibility, (int)v);
     pthread_mutex_unlock(&rx->mu);
     wake(rx);
 }

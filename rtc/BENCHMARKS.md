@@ -67,7 +67,7 @@ Device glass-to-glass latency remains pending. RK3566 decode results are below.
 | 0 software-decode fallback | 0 | Android: AOSP software codecs refused at open (`-ENODEV`). Linux: structural (no software decoder in the worker); `--gates` requires `rkmpp` | ADR-001 Android path, A1 |
 | No OOM / frame-pool leak | 0 | Host: 0 outstanding frames, 0 fd delta, flat worker RSS | invariant checks below |
 | 0 video while hidden | 0 | Host: 0 AUs reached a worker while its tile was hidden (Linux); 0 AUs decoded and 0 buffers held while hidden, even with the sender still sending (Android) | `hidden_zero_video`; `test_mediacodec_ingress` |
-| hidden → valid frame | ≤ 150 ms | RK3566 H.264: avg 98 / max 114 ms (passes). RK3566 H.265: avg 186 / max 214 ms (**fails**; ~70 ms is codec reopen). Host: Linux max 66.7 ms, Android fake-NDK max 36.8 ms | RK3566 results below; `resume` scenario; `test_mediacodec_ingress` |
+| hidden → valid frame | ≤ 150 ms | RK3566 H.264 (idle): avg 98 / max 114 ms (0 of 29; passes). RK3566 H.265 cold reopen: avg 186 / max 214 ms idle, 270 / 314 ms loaded (29 of 29; fails). RK3566 H.265 short-grace warm (≤ 3 s hide, 1 warm slot): 1-tile p50 18.3 / max 35.8 ms (0 of 29), 4-tile focus p50 29.2 / max 42.2 ms (0 of 29); cold reopen after grace expiry or multi-tile reclaim still > 150 ms. Decode-ready only (excludes network/Vulkan/display M2P). Host: Linux max 66.7 ms, Android fake-NDK max 36.8 ms | RK3566 results below; `resume` scenario; `test_mediacodec_ingress` |
 
 ## Checks enforced on every run (CI included)
 
@@ -189,8 +189,35 @@ adb shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench \
 
 Findings:
 - The RK OMX decoders reject the `low-latency` key and ACodec then fails configure; `backend_mediacodec.c` retries once without it. Without low-latency mode the decoder holds about one frame, so `ready` misses the 10 ms gate.
-- Codec reopen (create + configure + start) takes 68–94 ms, most of the resume time. H.264 stays inside 150 ms; H.265 does not. Keeping the codec configured while hidden is the obvious lever.
+- Codec reopen (create + configure + start) takes 68–94 ms, and the first H.265 frame after a cold start adds ~100–130 ms on `OMX.rk.video_decoder.hevc`. H.264 stays inside 150 ms on an idle board; cold H.265 reopen does not.
 - Right after start or flush the decoder takes 7–12 ms to hand out the first input buffer and stalls 25–50 ms around the 8th. The 4 ms input timeout dropped the IRAP and cost another key-frame round trip, so input waits up to 50 ms during the first 32 AUs.
+
+### RK3566 HEVC short-grace warm retention A/B (2026-12-03, NDK r28)
+
+Same RK3566 Android 11 (API 30) board, same closed-GOP 30 s bitstreams, and the same `lume-rtc-devbench` binary built with NDK r28 (`arm64-v8a`, API 28, Release), swapping only `liblume_rtc.so` between baseline (immediate destroy on hide) and short-grace warm retention (flushed via `AMediaCodec_flush` + `AImageReader` drained on hide, at most 1 warm hidden HEVC slot process-wide, 3 s grace timer, immediate reclamation when another tile activates or a second HEVC tile hides; H.264 unchanged).
+
+Scope boundary: `resume` measures local decode-ready latency (`lume_rtc_tile_set_visibility(..., FOCUS)` to first valid post-resume decoded frame accepted into the `LumeFramePool`, with 0 bps pushed while hidden and an immediate IDR request on wake). It excludes network RTT, remote encoder IDR turnaround, Vulkan import, and display scanout (not glass-to-glass M2P).
+
+Board condition during this A/B session: concurrent Android foreground/compositor load (load average 2.8–5.3 on 4 cores, thermal ~55 °C), which shifted cold-reopen latencies upward for both H.264 and H.265 relative to the earlier idle-board run above; all A/B pairs ran back-to-back under the same load.
+
+| Scenario (RK3566 Android 11) | Lib | Cycles | Resume p50 / p95 / max / avg | Over 150 ms | Focus `ready` p50 / p99 | Decode errors | Stale frames | Process RSS start → end (max) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| H.265 1 tile, hide/show 1 s, 60 s | baseline | 29 | 274.3 / 308.9 / 313.8 / 270.1 ms | 29 / 29 | 14.12 / 100.00 ms | 1 | 0 | 100344 → 100660 (100792) KB |
+| H.265 1 tile, hide/show 1 s, 60 s | warm (3 s) | 29 | 18.3 / 25.1 / 35.8 / 18.9 ms | 0 / 29 | 12.68 / 28.09 ms | 0 | 0 | 100372 → 101184 (101196) KB |
+| H.265 4 tiles (1 focus cycling 1 s + 3 periph), 60 s | baseline | 29 | 306.3 / 404.1 / 432.5 / 322.1 ms | 29 / 29 | 14.95 / 100.00 ms | 14 ¹ | 0 | 112660 → 113100 (113392) KB |
+| H.265 4 tiles (1 focus cycling 1 s + 3 periph), 60 s | warm (3 s) | 29 | 29.2 / 42.0 / 42.2 / 27.1 ms | 0 / 29 | 14.03 / 26.22 ms | 1 ² | 0 | 112700 → 114024 (114024) KB |
+| H.264 1 tile control, hide/show 1 s, 60 s | baseline | 29 | 146.1 / 162.3 / 170.8 / 145.7 ms | 7 / 29 | 13.79 / 40.75 ms | 0 | 0 | 67488 → 67748 (67868) KB |
+| H.264 1 tile control, hide/show 1 s, 60 s | warm (3 s) | 29 | 143.0 / 161.1 / 168.3 / 146.1 ms | 10 / 29 | 13.81 / 40.97 ms | 0 | 0 | 67424 → 67688 (67784) KB |
+| H.265 1 tile grace expiry, hide/show 4 s, 40 s | warm (3 s) | 4 | 272.4 / 345.3 / 345.3 / 290.4 ms | 4 / 4 | 12.90 / 100.00 ms | 2 ¹ | 0 | 100792 → 101024 (101588) KB |
+| H.265 2 tiles pressure swap (`--swap-tiles` 1 s), 30 s | warm (3 s) | 14 / 15 | T0: 329.2 / 358.6 / 358.6 / 329.3 ms; T1: 210.6 / 273.3 / 273.3 / 228.0 ms | 14 / 14, 15 / 15 | T0: 14.57 / 100.00 ms | 2 / 0 ¹ | 0 | 111740 → 112164 (112164) KB |
+
+¹ Under heavy background load, cold `OMX.rk.video_decoder.hevc` start occasionally exceeds the 50 ms warm-up input timeout (`decoder_rejected`), triggering an extra IDR retry; warm resumes after `AMediaCodec_flush` saw 0 errors across all 29 cycles.
+² In the 4-tile warm run, focus T0 had 1 initial cold-start `decoder_rejected` and peripheral T3 had 1 initial cold-start `decoder_rejected` (T1/T2: 0); peripheral tiles also improved from 14.46–14.50 fps (baseline) to 14.97–14.98 fps because T0 no longer blocked the control loop on repeated cold codec opens.
+
+Reclamation checks on RK3566 (`media.codec` service `VmRSS`, idle baseline 17.0–17.4 MB):
+- **Grace expiry (`--hide-every-ms 4000`):** `media.codec` `VmRSS` held at 19.1–19.6 MB during the first 2 s of each hide, then dropped to 17.3–17.4 MB at the 3 s mark (with `devbench` RSS dropping ~400–460 KB), and the subsequent wake at 4 s took a cold reopen.
+- **Multi-tile pressure (`--tiles 2 --swap-tiles --hide-every-ms 1000`):** waking the alternate tile immediately reclaimed the hidden tile's warm slot before opening its own decoder; `media.codec` `VmRSS` stayed within 17.4–19.4 MB (single-decoder footprint) for the entire run, with 0 stale frames.
+- **Codec guidance on RK3566:** short hides (≤ 3 s) of the active HEVC tile now recover decode-ready in 18–42 ms (well inside 150 ms) with 0 bps while hidden, 0 stale frames, and no extra concurrent decoder slots. Cold HEVC opens (> 3 s hide or after another tile claims a slot) still exceed 150 ms on `OMX.rk.video_decoder.hevc`, so H.264 remains the safer default on RK3566 when workloads perform frequent cold multi-tile switches.
 
 The Linux + MPP procedure (`tools/box-bench.sh`) still applies to RK356x boards that run Linux; it was not run.
 

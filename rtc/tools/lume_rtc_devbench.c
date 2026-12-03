@@ -16,6 +16,8 @@
  *   --h265               both files are H.265
  *   --seconds S          run time (default 30)
  *   --hide-every-ms M    toggle tile 0 hidden <-> focus every M ms (resume test)
+ *   --swap-tiles         with --tiles >= 2 and --hide-every-ms, alternate hiding
+ *                        tile 0 and tile 1 to exercise multi-tile warm reclamation
  *   --render-hz H        consume rate (default 0 = poll every 1 ms)
  *
  * Prints one line per second and a final "RESULT" line with key=value pairs.
@@ -57,9 +59,16 @@ typedef struct Tile {
     uint32_t fps;
     atomic_bool want_idr;
     atomic_bool hidden;
+    atomic_uint_fast64_t seq;
     uint64_t consumed, lat_n, lat_max;
     uint64_t lat_hist[512]; /* 0.25 ms buckets up to 128 ms */
     uint64_t last_consumed;
+    bool resume_armed;
+    uint64_t resume_min_seq;
+    uint64_t stale_after_resume;
+    uint32_t last_resumes;
+    uint64_t* resume_us;
+    size_t resume_n, resume_cap;
     pthread_t th;
 } Tile;
 
@@ -172,7 +181,7 @@ static void on_idr(void* ctx, uint32_t tile_id, uint32_t reason, uint32_t attemp
 static void* feeder(void* arg) {
     Tile* tl = arg;
     const Stream* s = tl->s;
-    uint64_t period = 1000000u / tl->fps, next = mono_us(), seq = 1;
+    uint64_t period = 1000000u / tl->fps, next = mono_us();
     size_t i = 0;
     while (atomic_load(&g_run)) {
         if (!atomic_load(&tl->hidden)) { /* a real sender pauses while hidden */
@@ -184,7 +193,8 @@ static void* feeder(void* arg) {
                 i = j;
             }
             const Au* a = &s->aus[i];
-            lume_rtc_tile_push_au(tl->t, seq++, mono_us(), s->buf + a->off, a->len);
+            uint64_t seq = atomic_fetch_add(&tl->seq, 1u) + 1u;
+            lume_rtc_tile_push_au(tl->t, seq, mono_us(), s->buf + a->off, a->len);
             i = (i + 1) % s->n;
             if (i == 0) {
                 atomic_store(&tl->want_idr, false); /* file loops at an IRAP */
@@ -212,6 +222,49 @@ static uint64_t hist_pct(const Tile* tl, double p) {
         }
     }
     return 128000u;
+}
+
+static int cmp_u64(const void* a, const void* b) {
+    uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t resume_pct(Tile* tl, double pct) {
+    if (tl->resume_n == 0) {
+        return 0;
+    }
+    qsort(tl->resume_us, tl->resume_n, sizeof tl->resume_us[0], cmp_u64);
+    size_t idx = (size_t)((pct / 100.0) * (double)tl->resume_n + 0.999999999);
+    if (idx == 0) {
+        idx = 1;
+    }
+    if (idx > tl->resume_n) {
+        idx = tl->resume_n;
+    }
+    return tl->resume_us[idx - 1];
+}
+
+static void sample_resume(Tile* tl) {
+    LumeRtcTileStats st;
+    lume_rtc_tile_get_stats(tl->t, &st);
+    if (st.ingress.qos.resumes <= tl->last_resumes) {
+        return;
+    }
+    tl->last_resumes = st.ingress.qos.resumes;
+    tl->resume_armed = false;
+    if (tl->resume_n == tl->resume_cap) {
+        size_t next_cap = tl->resume_cap ? tl->resume_cap * 2u : 64u;
+        if (next_cap > SIZE_MAX / sizeof tl->resume_us[0]) {
+            return;
+        }
+        uint64_t* grown = realloc(tl->resume_us, next_cap * sizeof tl->resume_us[0]);
+        if (!grown) {
+            return;
+        }
+        tl->resume_us = grown;
+        tl->resume_cap = next_cap;
+    }
+    tl->resume_us[tl->resume_n++] = st.ingress.qos.resume_last_us;
 }
 
 static long rss_kb(void) {
@@ -267,12 +320,16 @@ int main(int argc, char** argv) {
     const char *focus = NULL, *periph = NULL;
     uint32_t ffps = 60, pfps = 15, fw = 1920, fh = 1080, pw = 1280, ph = 720, render_hz = 0;
     uint32_t ntiles_u = 1, seconds = 30, hide_ms = 0;
-    bool h265 = false;
+    bool h265 = false, swap_tiles = false;
     for (int a = 1; a < argc; a++) {
         const char* k = argv[a];
         const char* v = a + 1 < argc ? argv[a + 1] : NULL;
         if (!strcmp(k, "--h265")) {
             h265 = true;
+            continue;
+        }
+        if (!strcmp(k, "--swap-tiles")) {
+            swap_tiles = true;
             continue;
         }
         if (!v) {
@@ -311,7 +368,7 @@ int main(int argc, char** argv) {
         }
     }
     int ntiles = (int)ntiles_u;
-    if (!focus || (ntiles > 1 && !periph)) {
+    if (!focus || (ntiles > 1 && !periph) || (swap_tiles && (ntiles < 2 || hide_ms == 0))) {
         fprintf(stderr, "usage: see the header of lume_rtc_devbench.c\n");
         return 2;
     }
@@ -336,12 +393,14 @@ int main(int argc, char** argv) {
         tl->idx = i;
         tl->s = i == 0 ? &sf : &sp;
         tl->fps = i == 0 ? ffps : pfps;
+        LumeTileVisibility init_vis = i == 0 ? LUME_TILE_FOCUS : (swap_tiles && i == 1 ? LUME_TILE_HIDDEN : LUME_TILE_PERIPHERAL);
+        atomic_store(&tl->hidden, init_vis == LUME_TILE_HIDDEN);
         LumeRtcTileConfig cfg = {
             .tile_id = (uint32_t)i,
             .codec = h265 ? LUME_CODEC_H265 : LUME_CODEC_H264,
             .width = i == 0 ? fw : pw,
             .height = i == 0 ? fh : ph,
-            .initial = i == 0 ? LUME_TILE_FOCUS : LUME_TILE_PERIPHERAL,
+            .initial = init_vis,
             .rx_transport = LUME_AU_TRANSPORT_NONE,
             .request_idr = on_idr,
             .ctx = tl,
@@ -387,16 +446,40 @@ int main(int argc, char** argv) {
                 }
                 uint64_t b = lat / 250u;
                 tl->lat_hist[b < 511 ? b : 511]++;
+                if (tl->resume_armed && d.frame_seq < tl->resume_min_seq) {
+                    tl->stale_after_resume++;
+                }
                 lume_rtc_tile_release_frame(tl->t, tok);
+                if (tl->resume_armed) {
+                    sample_resume(tl);
+                }
             }
         }
         if (hide_ms != 0 && now >= next_hide) {
             bool h = !atomic_load(&tiles[0].hidden);
             if (h) {
+                if (tiles[0].resume_armed) {
+                    sample_resume(&tiles[0]);
+                }
                 atomic_store(&tiles[0].hidden, true);
                 lume_rtc_tile_set_visibility(tiles[0].t, LUME_TILE_HIDDEN);
+                if (swap_tiles) {
+                    tiles[1].resume_min_seq = atomic_load(&tiles[1].seq) + 1u;
+                    lume_rtc_tile_set_visibility(tiles[1].t, LUME_TILE_PERIPHERAL);
+                    tiles[1].resume_armed = true;
+                    atomic_store(&tiles[1].hidden, false);
+                }
             } else {
+                if (swap_tiles) {
+                    if (tiles[1].resume_armed) {
+                        sample_resume(&tiles[1]);
+                    }
+                    atomic_store(&tiles[1].hidden, true);
+                    lume_rtc_tile_set_visibility(tiles[1].t, LUME_TILE_HIDDEN);
+                }
+                tiles[0].resume_min_seq = atomic_load(&tiles[0].seq) + 1u;
                 lume_rtc_tile_set_visibility(tiles[0].t, LUME_TILE_FOCUS);
+                tiles[0].resume_armed = true;
                 atomic_store(&tiles[0].hidden, false);
             }
             uint64_t after_hide = mono_us();
@@ -447,27 +530,35 @@ int main(int argc, char** argv) {
     int fail = 0;
     for (int i = 0; i < ntiles; i++) {
         Tile* tl = &tiles[i];
+        if (tl->resume_armed) {
+            sample_resume(tl);
+        }
         LumeRtcTileStats st;
         lume_rtc_tile_get_stats(tl->t, &st);
         const LumeTileQosStats* q = &st.ingress.qos;
         printf("RESULT tile=%d fps=%.2f consumed=%llu push_to_consume_p50_ms=%.2f p99_ms=%.2f max_ms=%.2f "
                "ready_p50_ms=%.2f ready_p99_ms=%.2f ready_max_ms=%.2f decode_errors=%llu idr_requests=%llu "
-               "decoder_rejected=%llu dropped_full=%llu dropped_invalid=%llu resumes=%u resume_max_ms=%.1f "
-               "resume_avg_ms=%.1f resumes_over_budget=%u\n",
+               "decoder_rejected=%llu dropped_full=%llu dropped_invalid=%llu resumes=%u resume_p50_ms=%.1f "
+               "resume_p95_ms=%.1f resume_max_ms=%.1f resume_avg_ms=%.1f resumes_over_budget=%u "
+               "stale_after_resume=%llu\n",
                i, tl->consumed / secs, (unsigned long long)tl->consumed, hist_pct(tl, 0.50) / 1000.0,
                hist_pct(tl, 0.99) / 1000.0, tl->lat_max / 1000.0, st.ingress.ready_p50_us / 1000.0,
                st.ingress.ready_p99_us / 1000.0, st.ingress.ready_max_us / 1000.0,
                (unsigned long long)q->decode_errors, (unsigned long long)q->idr_requests,
                (unsigned long long)st.ingress.decoder_rejected, (unsigned long long)st.ingress.dropped_full,
-               (unsigned long long)st.ingress.dropped_invalid, q->resumes, q->resume_max_us / 1000.0,
-               q->resumes ? (double)q->resume_sum_us / q->resumes / 1000.0 : 0.0, q->resumes_over_budget);
+               (unsigned long long)st.ingress.dropped_invalid, q->resumes, resume_pct(tl, 50.0) / 1000.0,
+               resume_pct(tl, 95.0) / 1000.0, q->resume_max_us / 1000.0,
+               q->resumes ? (double)q->resume_sum_us / q->resumes / 1000.0 : 0.0, q->resumes_over_budget,
+               (unsigned long long)tl->stale_after_resume);
+        free(tl->resume_us);
+        tl->resume_us = NULL;
         lume_rtc_tile_stop(tl->t);
         int d = lume_rtc_tile_destroy(tl->t);
         if (d) {
             printf("RESULT tile=%d destroy=%d\n", i, d);
             fail = 1;
         }
-        if (q->decode_errors) {
+        if (q->decode_errors || tl->stale_after_resume) {
             fail = 1;
         }
     }
@@ -482,6 +573,8 @@ cleanup_fail:
         pthread_join(tiles[i].th, NULL);
     }
     for (int i = 0; i < opened; i++) {
+        free(tiles[i].resume_us);
+        tiles[i].resume_us = NULL;
         lume_rtc_tile_stop(tiles[i].t);
         (void)lume_rtc_tile_destroy(tiles[i].t);
         tiles[i].t = NULL;

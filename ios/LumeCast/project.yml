@@ -71,6 +71,7 @@ targets:
     dependencies:
       - target: LumeCastBroadcast
         embed: true
+      - sdk: AVFoundation.framework
       - sdk: ReplayKit.framework
       - sdk: VideoToolbox.framework
       - sdk: CoreMedia.framework

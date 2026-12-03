@@ -23,7 +23,7 @@ gen() { # name size fps kbps codec
       -x264-params repeat-headers=1:aud=1 -f h264 "$out/$name.h264"
   else
     ffmpeg -hide_banner -loglevel error -y "${src[@]}" -c:v libx265 -preset ultrafast -tune zerolatency \
-      "${rc[@]}" -x265-params "log-level=error:bframes=0:keyint=${gop}:min-keyint=${gop}:scenecut=0:repeat-headers=1:aud=1" \
+      "${rc[@]}" -x265-params "log-level=error:bframes=0:open-gop=0:keyint=${gop}:min-keyint=${gop}:scenecut=0:repeat-headers=1:aud=1" \
       -f hevc "$out/$name.h265"
   fi
 }

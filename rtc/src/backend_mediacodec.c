@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,15 @@
  * reader can never hold more decoder buffers than the pipeline can use. */
 #define MC_MAX_IMAGES ((int32_t)LUME_FRAME_POOL_MAX_IN_FLIGHT + 1)
 #define MC_INPUT_TIMEOUT_US 4000 /* put_au waits at most this long for an input buffer */
+/* Right after start or flush, RK3566 OMX (Android 11) takes 7-12 ms to hand
+ * out the first input buffer and stalls 25-50 ms around the 8th; a 4 ms miss
+ * there drops the IRAP and costs another key-frame round trip. Wait longer
+ * during that warm-up only. */
+#define MC_WARMUP_INPUTS 32
+#define MC_WARMUP_INPUT_TIMEOUT_US 50000
+
+/* Whether the decoder accepts the "low-latency" key, per codec type (h264, h265). */
+static atomic_int g_low_latency[2];
 #define MC_OUTPUT_SLICE_US 5000  /* one dequeueOutputBuffer wait inside get_frame */
 #define MC_MAX_INPUT_BYTES (2 * 1024 * 1024)
 /* Default adaptive-playback ceiling: the focus tier (ADR-001 A3). Lets a tile
@@ -64,6 +74,7 @@ typedef struct McDec {
     LumeDecOpts opts;
     AMediaCodec* codec;
     bool started;
+    int warmup_inputs; /* put_au calls left in the post-start warm-up */
     AImageReader* reader;
     ANativeWindow* window;
     AImageReader_ImageListener listener; /* must outlive the reader */
@@ -182,29 +193,56 @@ int lume_mediacodec_activate(void* p) {
         goto fail;
     }
 
-    AMediaFormat* fmt = AMediaFormat_new();
-    if (fmt == NULL) {
-        rc = -ENOMEM;
-        goto fail;
+    /* Some vendor OMX decoders (RK3566, Android 11: OMX.rk.video_decoder.avc)
+     * reject the low-latency config index, and ACodec then fails configure for
+     * any value of the key. Until one configure has succeeded, a failure with
+     * the key is retried once on a fresh codec without it; the answer is then
+     * remembered per codec type for the rest of the process, so later
+     * configure failures surface as before. */
+    int ll_slot = o->codec == LUME_CODEC_H265 ? 1 : 0;
+    int ll_known = atomic_load(&g_low_latency[ll_slot]); /* 0 unknown, 1 supported, -1 unsupported */
+    media_status_t st = AMEDIA_ERROR_UNKNOWN;
+    for (int low_latency = ll_known >= 0; low_latency >= 0 && st != AMEDIA_OK; low_latency--) {
+        if (d->codec == NULL && (d->codec = AMediaCodec_createDecoderByType(mime)) == NULL) {
+            goto fail;
+        }
+        AMediaFormat* fmt = AMediaFormat_new();
+        if (fmt == NULL) {
+            rc = -ENOMEM;
+            goto fail;
+        }
+        AMediaFormat_setString(fmt, "mime", mime);
+        AMediaFormat_setInt32(fmt, "width", (int32_t)o->width);
+        AMediaFormat_setInt32(fmt, "height", (int32_t)o->height);
+        AMediaFormat_setInt32(fmt, "max-input-size", MC_MAX_INPUT_BYTES);
+        /* Adaptive playback: in-band size changes up to this ceiling need no reset. */
+        uint32_t max_w = o->max_width != 0 ? o->max_width : MC_DEFAULT_MAX_WIDTH;
+        uint32_t max_h = o->max_height != 0 ? o->max_height : MC_DEFAULT_MAX_HEIGHT;
+        AMediaFormat_setInt32(fmt, "max-width", (int32_t)(max_w > o->width ? max_w : o->width));
+        AMediaFormat_setInt32(fmt, "max-height", (int32_t)(max_h > o->height ? max_h : o->height));
+        if (low_latency) {
+            AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
+        }
+        AMediaFormat_setInt32(fmt, "priority", 0); /* realtime */
+        st = AMediaCodec_configure(d->codec, fmt, d->window, NULL, 0);
+        AMediaFormat_delete(fmt);
+        if (st != AMEDIA_OK && low_latency && ll_known == 0) {
+            fprintf(stderr, "lume-decode: mediacodec: configure with low-latency failed (%d); retrying without\n",
+                    (int)st);
+            AMediaCodec_delete(d->codec);
+            d->codec = NULL;
+        } else if (st != AMEDIA_OK) {
+            break;
+        } else if (ll_known == 0) {
+            atomic_store(&g_low_latency[ll_slot], low_latency ? 1 : -1);
+        }
     }
-    AMediaFormat_setString(fmt, "mime", mime);
-    AMediaFormat_setInt32(fmt, "width", (int32_t)o->width);
-    AMediaFormat_setInt32(fmt, "height", (int32_t)o->height);
-    AMediaFormat_setInt32(fmt, "max-input-size", MC_MAX_INPUT_BYTES);
-    /* Adaptive playback: in-band size changes up to this ceiling need no reset. */
-    uint32_t max_w = o->max_width != 0 ? o->max_width : MC_DEFAULT_MAX_WIDTH;
-    uint32_t max_h = o->max_height != 0 ? o->max_height : MC_DEFAULT_MAX_HEIGHT;
-    AMediaFormat_setInt32(fmt, "max-width", (int32_t)(max_w > o->width ? max_w : o->width));
-    AMediaFormat_setInt32(fmt, "max-height", (int32_t)(max_h > o->height ? max_h : o->height));
-    AMediaFormat_setInt32(fmt, "low-latency", 1); /* API 30+; ignored before */
-    AMediaFormat_setInt32(fmt, "priority", 0);    /* realtime */
-    media_status_t st = AMediaCodec_configure(d->codec, fmt, d->window, NULL, 0);
-    AMediaFormat_delete(fmt);
     if (st != AMEDIA_OK || AMediaCodec_start(d->codec) != AMEDIA_OK) {
         rc = -EIO;
         goto fail;
     }
     d->started = true;
+    d->warmup_inputs = MC_WARMUP_INPUTS;
     return 0;
 
 fail:
@@ -215,6 +253,7 @@ fail:
 int lume_mediacodec_recover(void* p, bool flush) {
     McDec* d = p;
     if (flush && d->codec != NULL) {
+            d->warmup_inputs = MC_WARMUP_INPUTS;
         return AMediaCodec_flush(d->codec) == AMEDIA_OK ? 0 : -EIO;
     }
     lume_mediacodec_suspend(d); /* no codec to flush: reopen it */
@@ -260,7 +299,11 @@ static int mc_open(const LumeDecOpts* o, void** out) {
 
 static int mc_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) {
     McDec* d = p;
-    ssize_t idx = AMediaCodec_dequeueInputBuffer(d->codec, MC_INPUT_TIMEOUT_US);
+    ssize_t idx = AMediaCodec_dequeueInputBuffer(d->codec, d->warmup_inputs > 0 ? MC_WARMUP_INPUT_TIMEOUT_US
+                                                                             : MC_INPUT_TIMEOUT_US);
+    if (d->warmup_inputs > 0) {
+        d->warmup_inputs--;
+    }
     if (idx < 0) {
         return idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER ? -EAGAIN : -EIO;
     }

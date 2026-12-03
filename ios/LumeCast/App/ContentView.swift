@@ -26,13 +26,58 @@ final class LumeCastViewModel: ObservableObject {
     @Published var auTransport: LumeAUTransport = .tcp
     @Published var codec: LumePreferredCodec = .h264
 
+    enum ErrorContext {
+        case pairing
+        case keychain
+        case saveSettings
+    }
+
     @Published var isPairing: Bool = false
     @Published var errorMessage: String?
     @Published var statusBanner: String?
     @Published var showLicenseSheet: Bool = false
     @Published var showUnpairConfirmation: Bool = false
+    @Published var successHapticCount: Int = 0
+    @Published var unpairHapticCount: Int = 0
 
     private let store: LumeSharedStore
+
+    var validatedAUPort: UInt16? {
+        Self.parseValidPort(auPortText)
+    }
+
+    var portValidationError: String? {
+        validatedAUPort == nil ? "Enter a port between 1 and 65535." : nil
+    }
+
+    var hasRequiredPairingInputs: Bool {
+        switch inputMode {
+        case .uri:
+            return !uriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .manual:
+            return !manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !manualCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !manualPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var canPairWithHub: Bool {
+        !isPairing && hasRequiredPairingInputs && validatedAUPort != nil
+    }
+
+    var pairingGuidance: String? {
+        guard !isPairing, !hasRequiredPairingInputs else { return nil }
+        switch inputMode {
+        case .uri:
+            return "Paste a lume://pair link from your Hub to enable pairing."
+        case .manual:
+            return "Enter the Hub address, 6-digit code, and 64-character pin to enable pairing."
+        }
+    }
+
+    var canSaveStreamPreferences: Bool {
+        pairedConfig != nil && validatedAUPort != nil
+    }
 
     init(store: LumeSharedStore = LumeSharedStore()) {
         self.store = store
@@ -65,11 +110,12 @@ final class LumeCastViewModel: ObservableObject {
 
     func pasteURIFromClipboard() {
         // Read clipboard only on explicit operator tap; never log clipboard contents.
+        statusBanner = nil
         if let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             uriInput = text
             errorMessage = nil
         } else {
-            errorMessage = "Clipboard does not contain text."
+            errorMessage = "Clipboard is empty. Copy the lume://pair link from your Hub and try again."
         }
     }
 
@@ -94,11 +140,15 @@ final class LumeCastViewModel: ObservableObject {
                 )
             }
         } catch {
-            errorMessage = "\(error)"
+            errorMessage = Self.userFacingErrorMessage(for: error, context: .pairing)
             return
         }
 
-        let portVal = UInt16(auPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? LumeSharedConfig.defaultAUPort
+        guard let validPort = validatedAUPort else {
+            errorMessage = "Enter a media port between 1 and 65535 before pairing."
+            return
+        }
+
         let label = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
         let chosenTransport = auTransport
         let chosenCodec = codec
@@ -107,7 +157,7 @@ final class LumeCastViewModel: ObservableObject {
         do {
             privateKey = try store.loadOrCreateEd25519PrivateKey()
         } catch {
-            errorMessage = "Unable to initialize device Keychain identity: \(error)"
+            errorMessage = Self.userFacingErrorMessage(for: error, context: .keychain)
             return
         }
 
@@ -133,34 +183,45 @@ final class LumeCastViewModel: ObservableObject {
                     deviceID: result.deviceID,
                     deviceLabel: result.deviceLabel,
                     tileID: tileID,
-                    auPort: portVal > 0 ? portVal : LumeSharedConfig.defaultAUPort,
+                    auPort: validPort,
                     auTransport: chosenTransport,
                     codec: chosenCodec
                 )
                 try self.store.savePairedConfig(config)
                 self.pairedConfig = config
+                self.deviceLabel = config.deviceLabel
+                self.auPortText = String(config.auPort)
                 self.manualPin = ""
                 self.statusBanner = "Paired with Hub (TLS 1.3 Ed25519 pin verified)."
+                self.successHapticCount += 1
             } catch {
-                self.errorMessage = "\(error)"
+                self.errorMessage = Self.userFacingErrorMessage(for: error, context: .pairing)
             }
         }
     }
 
     func saveStreamPreferences() {
         guard var cfg = pairedConfig else { return }
-        let parsedPort = UInt16(auPortText.trimmingCharacters(in: .whitespacesAndNewlines))
-        cfg.auPort = (parsedPort ?? 0) > 0 ? parsedPort! : LumeSharedConfig.defaultAUPort
+        guard let validPort = validatedAUPort else {
+            statusBanner = nil
+            errorMessage = "Enter a media port between 1 and 65535 before saving."
+            return
+        }
+        cfg.auPort = validPort
         cfg.auTransport = auTransport
         cfg.codec = codec
         cfg.deviceLabel = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
         do {
             try store.savePairedConfig(cfg)
             pairedConfig = cfg
-            statusBanner = "Saved stream settings to App Group."
+            deviceLabel = cfg.deviceLabel
+            auPortText = String(cfg.auPort)
+            statusBanner = "Stream settings saved. Changes apply on your next broadcast."
             errorMessage = nil
+            successHapticCount += 1
         } catch {
-            errorMessage = "Failed to save settings: \(error)"
+            statusBanner = nil
+            errorMessage = Self.userFacingErrorMessage(for: error, context: .saveSettings)
         }
     }
 
@@ -172,7 +233,71 @@ final class LumeCastViewModel: ObservableObject {
         manualCode = ""
         manualPin = ""
         errorMessage = nil
-        statusBanner = "Unpaired Hub and wiped local Ed25519 key."
+        statusBanner = "Unpaired from Hub and deleted this device's pairing key."
+        unpairHapticCount += 1
+    }
+
+    static func parseValidPort(_ raw: String) -> UInt16? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let value = UInt16(trimmed),
+              value >= 1 else {
+            return nil
+        }
+        return value
+    }
+
+    static func userFacingErrorMessage(for error: Error, context: ErrorContext) -> String {
+        if let parseError = error as? LumePairURI.ParseError {
+            switch parseError {
+            case .invalidURI:
+                return "Invalid pairing link. Copy the full lume://pair URI from your Hub and try again."
+            case .invalidCode:
+                return "Pairing code must be 6 digits. Check the code shown on your Hub."
+            case .invalidPin:
+                return "Hub pin must be 64 hexadecimal characters. Re-copy it from your Hub."
+            case .invalidAddressCount:
+                return "Enter between 1 and 8 Hub host:port addresses."
+            case .invalidOrDuplicateAddress:
+                return "Check the Hub address format (for example, hub.local:8443) and remove duplicates."
+            }
+        }
+        if let storeError = error as? LumeSharedStoreError {
+            switch storeError {
+            case .keychainFailure:
+                return "Could not access the device Keychain. Unlock your device and try again."
+            case .corruptedKeyMaterial:
+                return "This device's pairing key could not be read. Unpair or reinstall LumeCast to reset it."
+            }
+        }
+        if let sessionError = error as? LumeHubSessionError {
+            switch sessionError {
+            case .invalidAddress:
+                return "Hub address is invalid. Check the host and port and try again."
+            case .tlsVerificationFailed, .pairingConfirmationMismatch:
+                return "Hub security pin did not match. Start a fresh pairing window on your Hub and try again."
+            case .timeout, .heartbeatTimeout:
+                return "Timed out reaching the Hub. Confirm both devices are on the same network and try again."
+            case .connectionFailed:
+                return "Could not reach the Hub. Make sure the Hub is running on the same network."
+            case .pairingDenied(let code):
+                if code == 401 || code == 403 || code == 410 {
+                    return "Pairing code was rejected or expired. Generate a new code on your Hub and try again."
+                }
+                return "Hub declined pairing (HTTP \(code)). Start a new pairing window on your Hub and try again."
+            case .httpProtocolError, .upgradeRejected, .attachRejected, .controlFrameTooLarge, .protocolViolation:
+                return "Unexpected response from the Hub. Confirm LumeCast and the Hub are up to date and try again."
+            }
+        }
+        switch context {
+        case .pairing:
+            return "Pairing did not complete. Check the Hub address, code, and network connection, then try again."
+        case .keychain:
+            return "Could not prepare this device's pairing key. Unlock your device and try again."
+        case .saveSettings:
+            return "Could not save stream settings. Please try again."
+        }
     }
 
     static func shortFingerprint(_ hex: String) -> String {
@@ -182,8 +307,27 @@ final class LumeCastViewModel: ObservableObject {
 }
 
 struct ContentView: View {
+    private enum Field: Hashable {
+        case uriInput
+        case manualAddress
+        case manualCode
+        case manualPin
+        case deviceLabel
+        case auPort
+    }
+
     @ObservedObject var viewModel: LumeCastViewModel
-    private let telemetryTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @FocusState private var focusedField: Field?
+
+    private var shouldPollTelemetry: Bool {
+        scenePhase == .active && viewModel.pairedConfig != nil
+    }
+
+    private var isBroadcastActive: Bool {
+        viewModel.telemetry.state == .streaming || viewModel.telemetry.state == .pausedHidden
+    }
 
     var body: some View {
         NavigationStack {
@@ -198,15 +342,23 @@ struct ContentView: View {
                 }
                 viewOnlyNoticeSection
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("LumeCast")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
+                        focusedField = nil
                         viewModel.showLicenseSheet = true
                     } label: {
                         Image(systemName: "info.circle")
                     }
                     .accessibilityLabel("About and GPL-3.0 License")
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        focusedField = nil
+                    }
                 }
             }
             .sheet(isPresented: $viewModel.showLicenseSheet) {
@@ -220,79 +372,150 @@ struct ContentView: View {
             } message: {
                 Text("This clears the saved Hub pin and deletes this device's Ed25519 private key from Keychain.")
             }
-            .onReceive(telemetryTimer) { _ in
-                viewModel.refreshTelemetry()
+            .modifier(
+                SensoryFeedbackModifier(
+                    successTrigger: viewModel.successHapticCount,
+                    unpairTrigger: viewModel.unpairHapticCount
+                )
+            )
+            .modifier(
+                OnChangeCompatModifier(value: scenePhase) { newPhase in
+                    if newPhase == .active, viewModel.pairedConfig != nil {
+                        viewModel.refreshTelemetry()
+                    }
+                }
+            )
+            .modifier(
+                OnChangeCompatModifier(value: viewModel.inputMode) { _ in
+                    focusedField = nil
+                    viewModel.errorMessage = nil
+                }
+            )
+            .task(id: shouldPollTelemetry) {
+                guard shouldPollTelemetry else { return }
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch {
+                        break
+                    }
+                    guard !Task.isCancelled else { break }
+                    viewModel.refreshTelemetry()
+                }
             }
         }
     }
 
     private var statusHeaderSection: some View {
         Section("Broadcast Status") {
-            HStack {
-                Label(statusTitle, systemImage: statusIcon)
-                    .foregroundColor(statusColor)
-                    .font(.headline)
-                Spacer()
-                Text(viewModel.pairedConfig != nil ? "Paired" : "Unpaired")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background((viewModel.pairedConfig != nil ? Color.green : Color.secondary).opacity(0.15))
-                    .foregroundColor(viewModel.pairedConfig != nil ? .green : .secondary)
-                    .clipShape(Capsule())
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    statusHeaderTitle
+                    pairingStatusBadge
+                }
+            } else {
+                HStack {
+                    statusHeaderTitle
+                    Spacer(minLength: 8)
+                    pairingStatusBadge
+                }
             }
 
             if viewModel.telemetry.state != .idle {
                 LabeledContent("Visibility", value: viewModel.telemetry.visibility.rawValue)
                 if viewModel.telemetry.encodedWidth > 0 && viewModel.telemetry.encodedHeight > 0 {
-                    LabeledContent(
-                        "Stream",
-                        value: "\(viewModel.telemetry.encodedWidth)×\(viewModel.telemetry.encodedHeight) (\(viewModel.telemetry.rotation)°) · \(viewModel.telemetry.codec.uppercased())"
-                    )
+                    LabeledContent("Stream") {
+                        Text("\(viewModel.telemetry.encodedWidth)×\(viewModel.telemetry.encodedHeight) (\(viewModel.telemetry.rotation)°) · \(viewModel.telemetry.codec.uppercased())")
+                            .monospacedDigit()
+                    }
                 }
-                LabeledContent(
-                    "Sent",
-                    value: "\(viewModel.telemetry.framesSent) frames (\(viewModel.telemetry.keyFramesSent) IDR) · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.telemetry.bytesSent, UInt64(Int64.max))), countStyle: .binary))"
-                )
+                LabeledContent("Sent") {
+                    Text("\(viewModel.telemetry.framesSent) frames (\(viewModel.telemetry.keyFramesSent) IDR) · \(ByteCountFormatter.string(fromByteCount: Int64(min(viewModel.telemetry.bytesSent, UInt64(Int64.max))), countStyle: .binary))")
+                        .monospacedDigit()
+                }
             }
 
             if let lastErr = viewModel.telemetry.lastError, !lastErr.isEmpty {
-                Text("Extension: \(lastErr)")
+                Text("Broadcast: \(lastErr)")
                     .font(.footnote)
-                    .foregroundColor(.red)
+                    .foregroundStyle(.red)
             }
             if let err = viewModel.errorMessage {
                 Text(err)
                     .font(.footnote)
-                    .foregroundColor(.red)
+                    .foregroundStyle(.red)
             }
             if let banner = viewModel.statusBanner {
                 Text(banner)
                     .font(.footnote)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
+    private var statusHeaderTitle: some View {
+        Label(statusTitle, systemImage: statusIcon)
+            .foregroundStyle(statusColor)
+            .font(.headline)
+    }
+
+    private var pairingStatusBadge: some View {
+        Text(viewModel.pairedConfig != nil ? "Paired" : "Unpaired")
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background((viewModel.pairedConfig != nil ? Color.green : Color.secondary).opacity(0.15))
+            .foregroundStyle(viewModel.pairedConfig != nil ? .green : .secondary)
+            .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
     private var broadcastSection: some View {
-        Section("Screen Broadcast") {
-            HStack(spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.accentColor)
-                        .frame(width: 56, height: 56)
-                    BroadcastPickerRepresentable(showsMicrophoneButton: false)
-                        .frame(width: 56, height: 56)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Start or Stop Broadcast")
-                        .font(.headline)
-                    Text("Tap the system broadcast icon to stream this screen to your paired LumeWorkspace Hub. Output pauses to 0 bps whenever the tile is hidden.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+        let pickerLabel = isBroadcastActive ? "Stop Screen Broadcast" : "Start Screen Broadcast"
+        let pickerHint = "Opens the iOS broadcast picker for LumeCast."
+        return Section("Screen Broadcast") {
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 12) {
+                        broadcastPickerControl(label: pickerLabel, hint: pickerHint)
+                        broadcastCopy
+                    }
+                } else {
+                    HStack(spacing: 16) {
+                        broadcastPickerControl(label: pickerLabel, hint: pickerHint)
+                        broadcastCopy
+                    }
                 }
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private func broadcastPickerControl(label: String, hint: String) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(uiColor: .tertiarySystemFill))
+                .frame(width: 56, height: 56)
+            BroadcastPickerRepresentable(
+                showsMicrophoneButton: false,
+                tintColor: isBroadcastActive ? .systemRed : .tintColor,
+                controlSize: 56,
+                accessibilityLabel: label,
+                accessibilityHint: hint
+            )
+            .frame(width: 56, height: 56)
+            .accessibilityLabel(label)
+            .accessibilityHint(hint)
+        }
+    }
+
+    private var broadcastCopy: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(isBroadcastActive ? "Broadcast Active" : "Start or Stop Broadcast")
+                .font(.headline)
+            Text("Tap the system broadcast icon to start or stop streaming this screen to your paired LumeWorkspace Hub. Output pauses to 0 bps whenever the tile is hidden.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -301,9 +524,13 @@ struct ContentView: View {
             LabeledContent("Addresses", value: cfg.hubAddresses.joined(separator: ", "))
             LabeledContent("Hub Ed25519 Pin", value: LumeCastViewModel.shortFingerprint(cfg.hubPin))
             LabeledContent("Device Key ID", value: LumeCastViewModel.shortFingerprint(cfg.deviceID))
-            LabeledContent("Tile ID", value: String(cfg.tileID))
+            LabeledContent("Tile ID") {
+                Text(String(cfg.tileID))
+                    .monospacedDigit()
+            }
 
             Button(role: .destructive) {
+                focusedField = nil
                 viewModel.showUnpairConfirmation = true
             } label: {
                 Label("Unpair Hub", systemImage: "trash")
@@ -315,14 +542,12 @@ struct ContentView: View {
         Section("Media & Encoder Options") {
             TextField("Device Label", text: $viewModel.deviceLabel)
                 .textInputAutocapitalization(.words)
-            HStack {
-                Text("LAU1 Media Port")
-                Spacer()
-                TextField("5000", text: $viewModel.auPortText)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 90)
-            }
+                .submitLabel(.next)
+                .focused($focusedField, equals: .deviceLabel)
+                .onSubmit {
+                    focusedField = .auPort
+                }
+            portInputRow
             Picker("Transport", selection: $viewModel.auTransport) {
                 Text("TCP (Reliable)").tag(LumeAUTransport.tcp)
                 Text("UDP (Low Latency)").tag(LumeAUTransport.udp)
@@ -333,8 +558,10 @@ struct ContentView: View {
                 }
             }
             Button("Save Stream Settings") {
+                focusedField = nil
                 viewModel.saveStreamPreferences()
             }
+            .disabled(!viewModel.canSaveStreamPreferences)
         }
     }
 
@@ -353,8 +580,10 @@ struct ContentView: View {
                     .autocorrectionDisabled(true)
                     .font(.footnote.monospaced())
                     .lineLimit(2...4)
+                    .focused($focusedField, equals: .uriInput)
 
                 Button {
+                    focusedField = nil
                     viewModel.pasteURIFromClipboard()
                 } label: {
                     Label("Paste lume://pair URI", systemImage: "doc.on.clipboard")
@@ -364,26 +593,32 @@ struct ContentView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .keyboardType(.URL)
+                    .submitLabel(.next)
+                    .focused($focusedField, equals: .manualAddress)
+                    .onSubmit {
+                        focusedField = .manualCode
+                    }
                 TextField("6-digit one-time pairing code", text: $viewModel.manualCode)
                     .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
                     .font(.body.monospaced())
+                    .focused($focusedField, equals: .manualCode)
                 TextField("64-hex Hub Ed25519 SPKI pin", text: $viewModel.manualPin, axis: .vertical)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .font(.footnote.monospaced())
                     .lineLimit(2...3)
+                    .focused($focusedField, equals: .manualPin)
             }
 
             TextField("Device Label", text: $viewModel.deviceLabel)
                 .textInputAutocapitalization(.words)
-            HStack {
-                Text("LAU1 Media Port")
-                Spacer()
-                TextField("5000", text: $viewModel.auPortText)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 90)
-            }
+                .submitLabel(.next)
+                .focused($focusedField, equals: .deviceLabel)
+                .onSubmit {
+                    focusedField = .auPort
+                }
+            portInputRow
             Picker("Video Codec", selection: $viewModel.codec) {
                 ForEach(LumePreferredCodec.allCases, id: \.self) { item in
                     Text(item.displayName).tag(item)
@@ -391,6 +626,7 @@ struct ContentView: View {
             }
 
             Button {
+                focusedField = nil
                 viewModel.pairWithHub()
             } label: {
                 if viewModel.isPairing {
@@ -402,12 +638,48 @@ struct ContentView: View {
                     Label("Pair with Hub (TLS 1.3)", systemImage: "lock.shield")
                 }
             }
-            .disabled(viewModel.isPairing)
+            .disabled(!viewModel.canPairWithHub)
+
+            if let guidance = viewModel.pairingGuidance {
+                Text(guidance)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             Text("One-time 6-digit pairing codes are never saved to disk. Only the Hub's public Ed25519 pin and your device-local Keychain key are retained.")
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
+    }
+
+    private var portInputRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text("LAU1 Media Port")
+                portTextField(alignment: .leading)
+            } else {
+                HStack(spacing: 12) {
+                    Text("LAU1 Media Port")
+                    Spacer(minLength: 12)
+                    portTextField(alignment: .trailing)
+                }
+            }
+            if let portError = viewModel.portValidationError {
+                Text(portError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func portTextField(alignment: TextAlignment) -> some View {
+        TextField("5000", text: $viewModel.auPortText)
+            .keyboardType(.numberPad)
+            .multilineTextAlignment(alignment)
+            .monospacedDigit()
+            .frame(minWidth: 72)
+            .focused($focusedField, equals: .auPort)
+            .accessibilityLabel("LAU1 Media Port")
     }
 
     private var viewOnlyNoticeSection: some View {
@@ -455,6 +727,36 @@ struct ContentView: View {
         case .streaming: return .green
         case .pausedHidden: return .orange
         case .error: return .red
+        }
+    }
+}
+
+private struct SensoryFeedbackModifier: ViewModifier {
+    let successTrigger: Int
+    let unpairTrigger: Int
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content
+                .sensoryFeedback(.success, trigger: successTrigger)
+                .sensoryFeedback(.warning, trigger: unpairTrigger)
+        } else {
+            content
+        }
+    }
+}
+
+private struct OnChangeCompatModifier<Value: Equatable>: ViewModifier {
+    let value: Value
+    let action: (Value) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            content.onChange(of: value, perform: action)
         }
     }
 }

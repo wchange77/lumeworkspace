@@ -531,12 +531,34 @@ jobs:
       - name: Run Android Box host JNI C11 ASan/UBSan tests
         run: bash box/android/jni/tests/run.sh
 
-      - name: Run Android Box AirPlay framing C11 ASan/UBSan tests
+      - name: Run Android Box AirPlay C11 ASan/UBSan tests & manifest checks
         run: |
           set -euo pipefail
           cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
           "$RUNNER_TEMP/test_lau1_frame"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay box/airplay/test_airplay_video_url.c box/airplay/airplay_video_url.c \
+            -lm -o "$RUNNER_TEMP/test_airplay_video_url"
+          "$RUNNER_TEMP/test_airplay_video_url"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay -Ibox/audio/include \
+            box/airplay/test_airplay_audio.c box/airplay/airplay_audio.c \
+            box/audio/src/audio_bus.c box/audio/src/ring_buffer.c box/audio/src/audio_route_json.c \
+            -lm -ldl -lpthread -o "$RUNNER_TEMP/test_airplay_audio"
+          "$RUNNER_TEMP/test_airplay_audio"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay -Irtc/include \
+            box/airplay/test_airplay_local_transport.c box/airplay/airplay_local_transport.c \
+            rtc/src/local_media_transport.c rtc/src/annexb.c \
+            -lpthread -o "$RUNNER_TEMP/test_airplay_local_transport"
+          "$RUNNER_TEMP/test_airplay_local_transport"
+
+          bash -n box/airplay/build_android_arm64.sh
+          python3 -c 'import json; m=json.load(open("box/airplay/adapter-manifest.json")); assert m["adapter"]=="airplay" and m["isolation"]=="separate_process" and m["auth_strength"]=="cryptographic"'
 
       - name: Run Android Box host JVM unit tests
         run: gradle -p box/android --no-daemon :app:testDebugUnitTest

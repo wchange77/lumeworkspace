@@ -110,11 +110,12 @@ class ConsentGateTest {
         assertTrue(gate.enqueue(ConsentRequest("req-1", "miracast", "peer-1", "Device 1")) is ConsentEnqueueResult.Ignored)
     }
 
-    @Test fun reconcileHubPendingPreservesAirPlayAndAutoAllowsRemembered() {
+    @Test fun reconcileHubPendingUsesHubAsSingleSourceOfTruthAndResolvesById() {
         val gate = ConsentGateController(
             initialRemembered = listOf(RememberedPeer("trusted-peer", "dlna", "Media Tablet")),
         )
-        gate.enqueue(ConsentRequest("airplay:1", "airplay", "iphone-1", "Living Room iPhone"))
+        // Even if a request was previously queued locally, Hub pending_requests is authoritative.
+        gate.enqueue(ConsentRequest("ap-1-e1", "airplay", "02:11:22:33:44:55", "Living Room Phone"))
 
         val autoAllowed = gate.reconcileHubPending(
             listOf(
@@ -126,21 +127,61 @@ class ConsentGateTest {
                     rememberable = true,
                     authStrength = AuthStrength.CRYPTOGRAPHIC,
                 ),
+                ConsentRequest(
+                    "ap-2-e2",
+                    "airplay",
+                    "02:22:33:44:55:66",
+                    "Guest Phone",
+                    rememberable = true,
+                    authStrength = AuthStrength.CRYPTOGRAPHIC,
+                ),
                 ConsentRequest("hub-2", "miracast", "guest-laptop", "Guest Laptop"),
             ),
         )
         assertEquals(1, autoAllowed.size)
         assertEquals("hub-1", autoAllowed[0].reqId)
         assertEquals(2, gate.pendingCount)
-        assertEquals("airplay:1", gate.activeRequest!!.reqId)
+        assertEquals("ap-2-e2", gate.activeRequest!!.reqId)
 
-        // When Hub drops hub-2, reconciliation clears it while preserving airplay:1.
-        gate.reconcileHubPending(emptyList())
+        // Targeted resolveById resolves only the Hub-confirmed request.
+        val resolved = gate.resolveById("hub-2", ConsentDecisionAction.DENY)
+        assertNotNull(resolved)
+        assertEquals("hub-2", resolved!!.request.reqId)
         assertEquals(1, gate.pendingCount)
-        assertEquals("airplay:1", gate.activeRequest!!.reqId)
+        assertEquals("ap-2-e2", gate.activeRequest!!.reqId)
 
-        assertTrue(gate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX))
+        // When Hub drops all pending requests, reconciliation clears them with zero local bypass.
+        gate.reconcileHubPending(emptyList())
+        assertEquals(0, gate.pendingCount)
         assertFalse(gate.hasPending)
+    }
+
+    @Test fun airplayHubAuthIdentityRequiresVerifiedDeviceIdForCryptographic() {
+        val (didPeer, didStrength) = ConsentGateController.airplayHubAuthIdentity(
+            deviceId = "02:11:22:33:44:55",
+            clientName = "Phone",
+            clientModel = "iPhone17,2",
+        )
+        assertEquals("02:11:22:33:44:55", didPeer)
+        assertEquals(AuthStrength.CRYPTOGRAPHIC, didStrength)
+
+        // Name-only or model-only without verified did MUST stay fail-closed NONE.
+        val (namePeer, nameStrength) = ConsentGateController.airplayHubAuthIdentity(
+            deviceId = "",
+            clientName = "Spoofable Name",
+            clientModel = "iPhone17,2",
+        )
+        assertEquals("Spoofable Name|iPhone17,2", namePeer)
+        assertEquals(AuthStrength.NONE, nameStrength)
+
+        // Anonymous wildcard device IDs MUST stay fail-closed NONE.
+        val (anonDidPeer, anonDidStrength) = ConsentGateController.airplayHubAuthIdentity(
+            deviceId = "airplay-client",
+            clientName = "",
+            clientModel = "",
+        )
+        assertEquals(ConsentGateController.ANONYMOUS_AIRPLAY_PEER_ID, anonDidPeer)
+        assertEquals(AuthStrength.NONE, anonDidStrength)
     }
 
     @Test fun jsonPersistenceRoundTripsEscapedFieldsAndHandlesCorruption() {

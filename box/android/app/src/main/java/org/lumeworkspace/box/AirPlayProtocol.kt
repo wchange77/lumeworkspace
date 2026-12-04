@@ -34,6 +34,8 @@ internal data class AirPlayStatus(
     val clientRememberable: Boolean = false,
     val width: Int = 0,
     val height: Int = 0,
+    val activeVideoUrl: String? = null,
+    val videoUrlAction: String? = null,
     val message: String = "AirPlay unavailable",
     val failed: Boolean = false,
 )
@@ -53,6 +55,13 @@ internal sealed interface AirPlayEvent {
     data class Client(val name: String, val model: String, val deviceId: String = "", val epoch: Long = 0L) : AirPlayEvent
     data class Connected(val epoch: Long = 0L) : AirPlayEvent
     data class Resized(val width: Int, val height: Int, val codec: String, val epoch: Long = 0L) : AirPlayEvent
+    data class VideoUrl(
+        val action: String,
+        val url: String,
+        val positionSec: Double = 0.0,
+        val rate: Double = 1.0,
+        val epoch: Long = 0L,
+    ) : AirPlayEvent
     data object Disconnected : AirPlayEvent
     data object Evicted : AirPlayEvent
 }
@@ -117,7 +126,8 @@ internal fun reduceAirPlayEvent(
         val cleanName = event.name.trim().ifBlank { null }
         val cleanModel = event.model.trim().ifBlank { null }
         val label = cleanName ?: cleanModel ?: "iPhone"
-        val (_, rememberable) = ConsentGateController.airplayPeerIdentity(cleanDid, cleanName, cleanModel)
+        val (_, authStrength) = ConsentGateController.airplayHubAuthIdentity(cleanDid, cleanName, cleanModel)
+        val rememberable = authStrength == AuthStrength.CRYPTOGRAPHIC
         val nextPhase = when (currentStatus.phase) {
             AirPlayPhase.CONNECTED, AirPlayPhase.STREAMING -> currentStatus.phase
             else -> AirPlayPhase.CONNECTING
@@ -205,6 +215,19 @@ internal fun reduceAirPlayEvent(
             refreshHub = true,
         )
     }
+    is AirPlayEvent.VideoUrl -> {
+        val nextUrl = if (event.action == "stop") null else event.url.ifBlank { currentStatus.activeVideoUrl }
+        AirPlayTransition(
+            status = currentStatus.copy(
+                activeVideoUrl = nextUrl,
+                videoUrlAction = event.action,
+                failed = false,
+            ),
+            clientSeq = currentSeq,
+            clientEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch,
+            approved = currentApproved,
+        )
+    }
     AirPlayEvent.Disconnected -> {
         val suffix = if (pinRequired) " · PIN on" else ""
         AirPlayTransition(
@@ -247,6 +270,33 @@ internal fun reduceAirPlayEvent(
 }
 
 internal const val AIRPLAY_TILE_ID = 9001
+internal const val MAX_AIRPLAY_VIDEO_URL_LEN = 2048
+private val AIRPLAY_VIDEO_ACTIONS = setOf("play", "scrub", "rate", "stop")
+
+internal fun isValidAirPlayVideoUrl(url: String): Boolean {
+    if (url.isEmpty() || url.length > MAX_AIRPLAY_VIDEO_URL_LEN) return false
+    val schemeLen = when {
+        url.startsWith("http://") -> 7
+        url.startsWith("https://") -> 8
+        else -> return false
+    }
+    for (ch in url) {
+        if (ch.code <= 0x20 || ch.code == 0x7F || ch.code in 0x80..0x9F) return false
+    }
+    val remainder = url.substring(schemeLen)
+    if (remainder.isEmpty()) return false
+    val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.isEmpty()) return false
+    val host = if (hostPort.startsWith("[")) {
+        val close = hostPort.indexOf(']')
+        if (close <= 1) return false
+        hostPort.substring(1, close)
+    } else {
+        hostPort.substringBefore(':')
+    }
+    return host.isNotEmpty()
+}
 
 /**
  * Formats 6 random bytes as a locally-administered unicast MAC address (bit 1 set, bit 0 clear).
@@ -310,6 +360,20 @@ internal fun parseAirPlayEvent(line: String): AirPlayEvent? {
                 epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
             )
         }
+        "video_url" -> {
+            val action = extractJsonString(trimmed, "action")?.trim().orEmpty()
+            if (action !in AIRPLAY_VIDEO_ACTIONS) return null
+            val url = extractJsonString(trimmed, "url").orEmpty()
+            if (action == "play") {
+                if (!isValidAirPlayVideoUrl(url)) return null
+            } else if (url.isNotEmpty() && !isValidAirPlayVideoUrl(url)) {
+                return null
+            }
+            val pos = extractJsonDouble(trimmed, "pos")?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val rate = extractJsonDouble(trimmed, "rate")?.takeIf { it.isFinite() && it >= 0.0 } ?: 1.0
+            val epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L
+            AirPlayEvent.VideoUrl(action = action, url = url, positionSec = pos, rate = rate, epoch = epoch)
+        }
         "disconnected" -> AirPlayEvent.Disconnected
         "evicted" -> AirPlayEvent.Evicted
         else -> null
@@ -340,6 +404,22 @@ private fun extractJsonLong(json: String, key: String): Long? {
     while (i < json.length && json[i].isDigit()) i++
     if (i == start) return null
     return json.substring(start, i).toLongOrNull()
+}
+
+private fun extractJsonDouble(json: String, key: String): Double? {
+    val needle = "\"$key\":"
+    val keyIdx = json.indexOf(needle)
+    if (keyIdx < 0) return null
+    var i = keyIdx + needle.length
+    while (i < json.length && json[i].isWhitespace()) i++
+    val start = i
+    if (i < json.length && (json[i] == '-' || json[i] == '+')) i++
+    while (i < json.length && (json[i].isDigit() || json[i] == '.' || json[i] == 'e' || json[i] == 'E' || json[i] == '-' || json[i] == '+')) {
+        if ((json[i] == '-' || json[i] == '+') && i > start && json[i - 1] != 'e' && json[i - 1] != 'E') break
+        i++
+    }
+    if (i == start) return null
+    return json.substring(start, i).toDoubleOrNull()
 }
 
 private fun extractJsonStringMap(json: String, key: String): Map<String, String> {

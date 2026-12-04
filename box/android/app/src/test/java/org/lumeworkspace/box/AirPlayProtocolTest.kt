@@ -174,6 +174,88 @@ class AirPlayProtocolTest {
         assertFalse(identified.approved)
     }
 
+    @Test fun parsesAndValidatesVideoUrlEventsAndClearsOnDisconnect() {
+        val playEv = parseAirPlayEvent(
+            """{"event":"video_url","action":"play","url":"https://media.example.org/hls/stream.m3u8?t=1","pos":12.5,"rate":1.0,"epoch":4}""",
+        ) as AirPlayEvent.VideoUrl
+        assertEquals("play", playEv.action)
+        assertEquals("https://media.example.org/hls/stream.m3u8?t=1", playEv.url)
+        assertEquals(12.5, playEv.positionSec, 1e-6)
+        assertEquals(1.0, playEv.rate, 1e-6)
+        assertEquals(4L, playEv.epoch)
+
+        val scrubEv = parseAirPlayEvent("""{"event":"video_url","action":"scrub","url":"","pos":45.25,"rate":1.0,"epoch":4}""") as AirPlayEvent.VideoUrl
+        assertEquals("scrub", scrubEv.action)
+        assertEquals("", scrubEv.url)
+        assertEquals(45.25, scrubEv.positionSec, 1e-6)
+
+        val rateEv = parseAirPlayEvent("""{"event":"video_url","action":"rate","url":"","pos":0.0,"rate":0.0,"epoch":4}""") as AirPlayEvent.VideoUrl
+        assertEquals("rate", rateEv.action)
+        assertEquals(0.0, rateEv.rate, 1e-6)
+
+        val stopEv = parseAirPlayEvent("""{"event":"video_url","action":"stop","url":"","pos":0.0,"rate":0.0,"epoch":4}""") as AirPlayEvent.VideoUrl
+        assertEquals("stop", stopEv.action)
+
+        // Reject unsafe schemes, control chars, whitespace, empty host, oversized URLs, and unknown actions.
+        assertFalse(isValidAirPlayVideoUrl("file:///etc/passwd"))
+        assertFalse(isValidAirPlayVideoUrl("rtsp://example.org/live"))
+        assertFalse(isValidAirPlayVideoUrl("http://example.org/a b"))
+        assertFalse(isValidAirPlayVideoUrl("https://example.org/a\r\nb"))
+        assertFalse(isValidAirPlayVideoUrl("https:///missing-host"))
+        assertFalse(isValidAirPlayVideoUrl("https://example.org/" + "a".repeat(MAX_AIRPLAY_VIDEO_URL_LEN)))
+        assertTrue(isValidAirPlayVideoUrl("http://example.org:8080/video.mp4"))
+        assertTrue(isValidAirPlayVideoUrl("https://[2001:db8::1]:8443/live.m3u8"))
+
+        assertNull(parseAirPlayEvent("""{"event":"video_url","action":"play","url":"file:///etc/passwd","pos":0.0,"rate":1.0,"epoch":1}"""))
+        assertNull(parseAirPlayEvent("""{"event":"video_url","action":"play","url":"rtsp://example.org/stream","pos":0.0,"rate":1.0,"epoch":1}"""))
+        assertNull(parseAirPlayEvent("""{"event":"video_url","action":"play","url":"","pos":0.0,"rate":1.0,"epoch":1}"""))
+        assertNull(parseAirPlayEvent("""{"event":"video_url","action":"exec","url":"https://example.org/v.mp4","pos":0.0,"rate":1.0,"epoch":1}"""))
+
+        // Reducer tracks activeVideoUrl across play -> scrub -> stop and clears on disconnect/evict.
+        val base = AirPlayStatus(
+            available = true,
+            enabled = true,
+            running = true,
+            connected = true,
+            phase = AirPlayPhase.CONNECTED,
+            displayName = "LumeBox",
+            clientSeq = 1L,
+            clientEpoch = 4L,
+        )
+        val playing = reduceAirPlayEvent(base, 1L, currentApproved = true, pinRequired = false, "LumeBox", playEv)
+        assertEquals("https://media.example.org/hls/stream.m3u8?t=1", playing.status.activeVideoUrl)
+        assertEquals("play", playing.status.videoUrlAction)
+        assertTrue(playing.approved)
+
+        val scrubbed = reduceAirPlayEvent(playing.status, 1L, currentApproved = true, pinRequired = false, "LumeBox", scrubEv)
+        assertEquals("https://media.example.org/hls/stream.m3u8?t=1", scrubbed.status.activeVideoUrl)
+        assertEquals("scrub", scrubbed.status.videoUrlAction)
+
+        val stopped = reduceAirPlayEvent(scrubbed.status, 1L, currentApproved = true, pinRequired = false, "LumeBox", stopEv)
+        assertNull(stopped.status.activeVideoUrl)
+        assertEquals("stop", stopped.status.videoUrlAction)
+
+        val afterDisconnect = reduceAirPlayEvent(playing.status, 1L, currentApproved = true, pinRequired = false, "LumeBox", AirPlayEvent.Disconnected)
+        assertNull(afterDisconnect.status.activeVideoUrl)
+        assertNull(afterDisconnect.status.videoUrlAction)
+    }
+
+    @Test fun clientWithoutVerifiedDeviceIdStaysNonRememberable() {
+        val ready = AirPlayStatus(available = true, enabled = true, running = true, phase = AirPlayPhase.READY)
+        val nameOnly = reduceAirPlayEvent(
+            ready,
+            0L,
+            false,
+            pinRequired = false,
+            "LumeBox",
+            AirPlayEvent.Client(name = "Guest Phone", model = "iPhone17,2", deviceId = "", epoch = 1L),
+        )
+        assertFalse(nameOnly.status.clientRememberable)
+        assertNull(nameOnly.status.clientDeviceId)
+        assertEquals(1L, nameOnly.clientSeq)
+        assertEquals(1L, nameOnly.clientEpoch)
+    }
+
     @Test fun rejectsMalformedOrOutOfRangeEvents() {
         assertNull(parseAirPlayEvent("not json"))
         assertNull(parseAirPlayEvent("""{"event":"ready","name":"LumeBox","raop_name":"X","port":0}"""))

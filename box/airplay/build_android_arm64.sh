@@ -123,6 +123,9 @@ fi
 "$cc" -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror -ffile-prefix-map="$script_dir=/lume-airplay" \
     -I"$script_dir" -I"$prefix/include/uxplay" -I"$prefix/include" \
     "$script_dir/lume_airplay.c" \
+    "$script_dir/airplay_video_url.c" \
+    "$script_dir/airplay_audio.c" \
+    "$script_dir/airplay_local_transport.c" \
     "$prefix/lib/libuxplay_airplay.a" \
     "$prefix/lib/libplist-2.0.a" \
     "$prefix/lib/libcrypto.a" \

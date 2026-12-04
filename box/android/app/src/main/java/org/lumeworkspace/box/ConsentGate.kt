@@ -126,9 +126,9 @@ internal class ConsentGateController(
     }
 
     /**
-     * Reconciles a 1 Hz Hub `pending_requests` snapshot while preserving unrelated local requests
-     * (such as local AirPlay requests whose `reqId` uses [LOCAL_AIRPLAY_REQ_PREFIX]).
-     * Returns requests that were immediately auto-allowed because the peer is already remembered.
+     * Reconciles a 1 Hz Hub `pending_requests` snapshot as the single authoritative source of
+     * pending consent requests (zero local-only AirPlay bypass).
+     * Returns requests that were immediately auto-allowed if local remembered peers were seeded.
      */
     fun reconcileHubPending(hubRequests: List<ConsentRequest>): List<ConsentRequest> {
         val liveHubIds = HashSet<String>(hubRequests.size)
@@ -143,7 +143,7 @@ internal class ConsentGateController(
         val previousActiveId = pending.firstOrNull()?.reqId
         val retained = ArrayDeque<ConsentRequest>(pending.size)
         for (item in pending) {
-            if (item.reqId.startsWith(LOCAL_AIRPLAY_REQ_PREFIX) || item.reqId in liveHubIds) {
+            if (item.reqId in liveHubIds) {
                 retained.addLast(item)
             }
         }
@@ -190,6 +190,18 @@ internal class ConsentGateController(
 
     fun decide(action: ConsentDecisionAction): ConsentResolution? {
         val current = pending.removeFirstOrNull() ?: return null
+        return finalizeResolution(current, action)
+    }
+
+    /** Resolves a specific pending request by `reqId` (invoked only after Hub confirmation). */
+    fun resolveById(reqId: String, action: ConsentDecisionAction): ConsentResolution? {
+        val idx = pending.indexOfFirst { it.reqId == reqId }
+        if (idx < 0) return null
+        val target = pending.removeAt(idx)
+        return finalizeResolution(target, action)
+    }
+
+    private fun finalizeResolution(current: ConsentRequest, action: ConsentDecisionAction): ConsentResolution {
         selectedIndex = 0
         recordResolvedId(current.reqId)
         val effectiveAction = if (action == ConsentDecisionAction.ALLOW_REMEMBER &&
@@ -249,7 +261,6 @@ internal class ConsentGateController(
     companion object {
         const val MAX_PENDING_REQUESTS = 16
         const val MAX_REMEMBERED_PEERS = 64
-        const val LOCAL_AIRPLAY_REQ_PREFIX = "airplay:"
         const val ANONYMOUS_AIRPLAY_PEER_ID = "airplay-client"
         private const val MAX_REQ_ID_CHARS = 64
         private const val MAX_PEER_FIELD_CHARS = 128
@@ -356,6 +367,32 @@ internal class ConsentGateController(
             } else {
                 ANONYMOUS_AIRPLAY_PEER_ID to false
             }
+        }
+
+        /**
+         * Derives Hub Contract 3 `(peerId, AuthStrength)` for an AirPlay client.
+         * Only a verified non-anonymous device ID (`did`) qualifies as [AuthStrength.CRYPTOGRAPHIC];
+         * anonymous or name-only fallback identities remain fail-closed [AuthStrength.NONE] so
+         * wildcard or spoofed LAN names can never be remembered or auto-allowed.
+         */
+        fun airplayHubAuthIdentity(
+            deviceId: String?,
+            clientName: String?,
+            clientModel: String?,
+        ): Pair<String, AuthStrength> {
+            val did = sanitizeField(deviceId.orEmpty(), 64).orEmpty()
+            if (did.isNotEmpty() && isRememberablePeerId(did)) {
+                return did to AuthStrength.CRYPTOGRAPHIC
+            }
+            val name = sanitizeField(clientName.orEmpty(), 64).orEmpty()
+            val model = sanitizeField(clientModel.orEmpty(), 48).orEmpty()
+            val fallback = when {
+                name.isNotEmpty() && model.isNotEmpty() -> "$name|$model"
+                name.isNotEmpty() -> name
+                model.isNotEmpty() -> model
+                else -> ANONYMOUS_AIRPLAY_PEER_ID
+            }
+            return fallback to AuthStrength.NONE
         }
 
         /** Legacy helper kept for callers passing name/model only. */

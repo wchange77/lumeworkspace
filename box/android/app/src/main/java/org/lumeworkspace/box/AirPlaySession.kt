@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 internal class AirPlaySession(
     context: Context,
     private val hub: HubSession,
+    private val onVideoUrl: (AirPlayEvent.VideoUrl) -> Unit = {},
     private val statusChanged: (AirPlayStatus) -> Unit,
 ) {
     private val executable = File(context.applicationInfo.nativeLibraryDir, "liblumeairplay.so")
@@ -61,6 +62,9 @@ internal class AirPlaySession(
     private var hubEnrolled = false
     private var lastMediaPort = 0
     private var lastSentMediaPort = -1
+    private var streamHandoffSocketPath: String? = null
+    private var audioSocketPath: String? = null
+    private var mediaSocketPath: String? = null
     private var activeAirPlayListener: NsdManager.RegistrationListener? = null
     private var activeRaopListener: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -128,10 +132,38 @@ internal class AirPlaySession(
         sendCommandLocked("PORT $effectivePort")
     }
 
-    /** Admits the active AirPlay client in fail-closed `--consent` mode using its connection epoch. */
-    fun approveCurrentClient(expectedSeq: Long = 0L) = post {
+    fun setStreamHandoffSocket(path: String?) = post {
+        val clean = path?.trim()?.ifEmpty { null }
+        if (clean == streamHandoffSocketPath) return@post
+        streamHandoffSocketPath = clean
+        if (activeProcess?.isAlive == true) {
+            sendCommandLocked("STREAM_HANDOFF_SOCK ${clean ?: "-"}")
+        }
+    }
+
+    fun setAudioSocket(path: String?) = post {
+        val clean = path?.trim()?.ifEmpty { null }
+        if (clean == audioSocketPath) return@post
+        audioSocketPath = clean
+        if (activeProcess?.isAlive == true) {
+            sendCommandLocked("AUDIO_SOCK ${clean ?: "-"}")
+        }
+    }
+
+    fun setMediaSocket(path: String?) = post {
+        val clean = path?.trim()?.ifEmpty { null }
+        if (clean == mediaSocketPath) return@post
+        mediaSocketPath = clean
+        if (activeProcess?.isAlive == true) {
+            sendCommandLocked("MEDIA_SOCK ${clean ?: "-"}")
+        }
+    }
+
+    /** Admits the active AirPlay client in fail-closed `--consent` mode iff both seq and epoch match. */
+    fun approveCurrentClient(expectedSeq: Long = 0L, expectedEpoch: Long = 0L) = post {
         if (expectedSeq != 0L && expectedSeq != clientSeq) return@post
         val epoch = clientEpoch
+        if (expectedEpoch != 0L && expectedEpoch != epoch) return@post
         if (!desiredPinRequired && epoch <= 0L) return@post
         currentClientApproved = true
         if (activeProcess?.isAlive == true) {
@@ -229,6 +261,18 @@ internal class AirPlaySession(
         )
         if (!desiredPinRequired) {
             args.add("--consent")
+        }
+        streamHandoffSocketPath?.let {
+            args.add("--stream-handoff-socket")
+            args.add(it)
+        }
+        audioSocketPath?.let {
+            args.add("--audio-socket")
+            args.add(it)
+        }
+        mediaSocketPath?.let {
+            args.add("--media-socket")
+            args.add(it)
         }
         publish(
             AirPlayStatus(
@@ -333,6 +377,8 @@ internal class AirPlaySession(
             hubEnrolled = false
             lastHubPublicKey?.let(::enrollLocked)
             registerNsdLocked(event)
+        } else if (event is AirPlayEvent.VideoUrl) {
+            onVideoUrl(event)
         }
         val transition = reduceAirPlayEvent(
             currentStatus = currentStatus,

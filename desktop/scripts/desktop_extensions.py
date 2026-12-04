@@ -429,7 +429,7 @@ def upstream_sponsors(p: Seams) -> None:
     strip = SRC + "gui/ui/sponsor_strip.slint"
     text = p.load(strip)
     if "special: [];" not in text:
-        text, count = re.subn(r"(in-out property <\[Sponsor\]> special: )\[.*?\n    \];",
+        text, count = re.subn(r"(in-out property <\[Sponsor\]> special: )\[(?:(?!\];).)*?\];",
                               r"\1[];", text, count=1, flags=re.S)
         if count != 1:
             raise ValueError(f"{strip}: upstream sponsor list moved")

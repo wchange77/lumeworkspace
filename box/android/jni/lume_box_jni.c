@@ -345,14 +345,28 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeImu)(JNIEnv* env, jclass cls, jlong handle,
     return lume_box_push_imu(host->runtime, sample);
 }
 
+static jint configure_workspace(jlong handle, jint layout, jfloat distance_m, jfloat scale) {
+    BoxHost* host = get_host(handle);
+    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
+    if (!(distance_m >= 0.25f && distance_m <= 16.0f) || !(scale >= 0.25f && scale <= 3.0f)) {
+        return LUME_BOX_INVALID_ARGUMENT;
+    }
+    return lume_box_configure_workspace(host->runtime, (LumeBoxWorkspace){
+        .layout = (uint32_t)layout, .distance_m = distance_m, .scale = scale,
+    });
+}
+
+JNIEXPORT jint JNICALL JNI_BOX(nativeWorkspace)(JNIEnv* env, jclass cls, jlong handle,
+                                                jint layout, jfloat distance_m, jfloat scale) {
+    (void)env;
+    (void)cls;
+    return configure_workspace(handle, layout, distance_m, scale);
+}
+
 JNIEXPORT jint JNICALL JNI_BOX(nativeLayout)(JNIEnv* env, jclass cls, jlong handle, jint layout) {
     (void)env;
     (void)cls;
-    BoxHost* host = get_host(handle);
-    if (host == NULL) return LUME_BOX_INVALID_HANDLE;
-    return lume_box_configure_workspace(host->runtime, (LumeBoxWorkspace){
-        .layout = (uint32_t)layout, .distance_m = 2.0f, .scale = 1.0f,
-    });
+    return configure_workspace(handle, layout, 2.0f, 1.0f);
 }
 
 JNIEXPORT jint JNICALL JNI_BOX(nativeRecenter)(JNIEnv* env, jclass cls, jlong handle) {

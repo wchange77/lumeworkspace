@@ -2,6 +2,7 @@
 #include "../lume_box_jni.c"
 
 #include <assert.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -328,6 +329,28 @@ int main(void) {
     assert(JNI_BOX(nativeImu)(&fake_env, NULL, first, 0, 0, 0, 0, 9.8f, 0, 1) == LUME_BOX_OK);
     assert(JNI_BOX(nativeImu)(&fake_env, NULL, first, 0, 0, 0, 0, 9.8f, 0, 1) == LUME_BOX_INVALID_ARGUMENT);
     assert(JNI_BOX(nativeLayout)(&fake_env, NULL, first, LUME_BOX_LAYOUT_DUAL_ROW) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 2.0f, 1.38f) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_DUAL_ROW, 0.25f, 0.25f) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 16.0f, 3.0f) == LUME_BOX_OK);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first + HOST_SLOTS, LUME_BOX_LAYOUT_THEATER_ARC, 2.0f, 1.38f) ==
+           LUME_BOX_INVALID_HANDLE);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, 99, 2.0f, 1.38f) == LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 0.24f, 1.0f) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 16.1f, 1.0f) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, NAN, 1.0f) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, INFINITY, 1.0f) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 2.0f, 0.24f) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 2.0f, 3.01f) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 2.0f, NAN) ==
+           LUME_BOX_INVALID_ARGUMENT);
+    assert(JNI_BOX(nativeWorkspace)(&fake_env, NULL, first, LUME_BOX_LAYOUT_THEATER_ARC, 2.0f, -INFINITY) ==
+           LUME_BOX_INVALID_ARGUMENT);
     assert(JNI_BOX(nativeSetSurface)(&refreshed_env, NULL, first, (jobject)&window) == LUME_BOX_UNSUPPORTED);
     assert(get_host(first)->env == &refreshed_env);
     assert(window.refs == 0);

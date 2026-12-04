@@ -18,6 +18,26 @@ internal enum class BoxDisplayMode(val prefValue: String) {
     }
 }
 
+internal enum class WorkspaceFillPreset(
+    val prefValue: String,
+    val scale: Float,
+    val distanceM: Float = DEFAULT_WORKSPACE_DISTANCE_M,
+) {
+    COMPACT("compact", scale = 1.0f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    FILL("fill", scale = 1.38f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    CINEMA("cinema", scale = 1.65f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    ;
+
+    fun next(): WorkspaceFillPreset = entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromPref(value: String?): WorkspaceFillPreset =
+            entries.firstOrNull { it.prefValue == value } ?: FILL
+    }
+}
+
+internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
+
 internal enum class OverlayStereoMode {
     MONO,
     SBS_HALF,

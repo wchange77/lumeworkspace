@@ -149,4 +149,94 @@ class ImuFeedTest {
         assertTrue(alignment.isIdentity)
         assertArrayEquals(floatArrayOf(1f, 2f, 3f, 0f, 0f, 9.81f), out, 1e-5f)
     }
+
+    @Test fun orderGyroCandidatesPrioritizesDynamicThenSecondaryStaticThenDefault() {
+        data class FakeSensor(val id: String, val wakeUp: Boolean = false)
+
+        val defaultGyro = FakeSensor("board-gyro")
+        val wakeupGyro = FakeSensor("board-gyro-wakeup", wakeUp = true)
+        val secondaryGyro = FakeSensor("head-gyro-static")
+        val dynamicGyro = FakeSensor("usb-gyro-dynamic")
+
+        val ordered = orderGyroCandidates(
+            dynamicSensors = listOf(dynamicGyro),
+            allStaticSensors = listOf(defaultGyro, wakeupGyro, secondaryGyro),
+            defaultSensor = defaultGyro,
+        ) { it.wakeUp }
+
+        assertEquals(
+            listOf(
+                GyroCandidate(dynamicGyro, GyroCandidateSource.DYNAMIC),
+                GyroCandidate(secondaryGyro, GyroCandidateSource.SECONDARY_STATIC),
+                GyroCandidate(defaultGyro, GyroCandidateSource.DEFAULT_STATIC),
+            ),
+            ordered,
+        )
+        assertTrue(ordered[0].isExternalHeadFrame)
+        assertTrue(ordered[1].isExternalHeadFrame)
+        assertFalse(ordered[2].isExternalHeadFrame)
+    }
+
+    @Test fun orderGyroCandidatesIgnoresWakeUpAliasAndDeduplicates() {
+        data class FakeSensor(val id: String, val wakeUp: Boolean = false)
+
+        val defaultGyro = FakeSensor("board-gyro")
+        val wakeupGyro = FakeSensor("board-gyro-wakeup", wakeUp = true)
+
+        val onlyBuiltIn = orderGyroCandidates(
+            dynamicSensors = emptyList(),
+            allStaticSensors = listOf(defaultGyro, wakeupGyro, defaultGyro),
+            defaultSensor = defaultGyro,
+        ) { it.wakeUp }
+
+        assertEquals(
+            listOf(GyroCandidate(defaultGyro, GyroCandidateSource.DEFAULT_STATIC)),
+            onlyBuiltIn,
+        )
+
+        val duplicatedDynamic = orderGyroCandidates(
+            dynamicSensors = listOf(defaultGyro),
+            allStaticSensors = listOf(defaultGyro),
+            defaultSensor = defaultGyro,
+        ) { it.wakeUp }
+
+        assertEquals(
+            listOf(GyroCandidate(defaultGyro, GyroCandidateSource.DYNAMIC)),
+            duplicatedDynamic,
+        )
+    }
+
+    @Test fun selectNonDefaultStaticSensorsFindsSecondaryTiltWithoutWakeUpOrDefault() {
+        data class FakeSensor(val id: String, val wakeUp: Boolean = false)
+
+        val defaultAccel = FakeSensor("board-accel")
+        val wakeupAccel = FakeSensor("board-accel-wakeup", wakeUp = true)
+        val headAccel = FakeSensor("head-accel")
+
+        val selected = selectNonDefaultStaticSensors(
+            allStaticSensors = listOf(defaultAccel, wakeupAccel, headAccel, headAccel),
+            defaultSensor = defaultAccel,
+        ) { it.wakeUp }
+
+        assertEquals(listOf(headAccel), selected)
+    }
+
+    @Test fun gyroSourceSelectorKeepsDefaultAliveUntilSecondaryEmitsAndDemotesOnSilence() {
+        val selector = GyroSourceSelector(promotionTimeoutNs = 500_000_000L)
+
+        // When secondary static gyro never emits (stub HAL), default static gyro keeps flowing.
+        assertTrue(selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, 1_000_000_000L))
+
+        // First live event from secondary static gyro promotes it and suppresses default.
+        assertTrue(selector.shouldEmit(GyroCandidateSource.SECONDARY_STATIC, 1_010_000_000L))
+        assertFalse(selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, 1_015_000_000L))
+
+        // Dynamic gyro outranks secondary static gyro when live.
+        assertTrue(selector.shouldEmit(GyroCandidateSource.DYNAMIC, 1_020_000_000L))
+        assertFalse(selector.shouldEmit(GyroCandidateSource.SECONDARY_STATIC, 1_025_000_000L))
+        assertFalse(selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, 1_025_000_000L))
+
+        // After > 500 ms silence from dynamic and secondary, default automatically resumes.
+        assertTrue(selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, 1_530_000_000L))
+    }
 }

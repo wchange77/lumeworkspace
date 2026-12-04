@@ -23,12 +23,20 @@ internal class ImuFeed(
             if (field != value) {
                 field = value
                 mounting.reset()
-                gravity.fill(0f)
+                defaultGravity.fill(0f)
                 previousTime = 0L
             }
         }
-    private var gyro: Sensor? = null
-    private val gravity = floatArrayOf(0f, 0f, 0f)
+    private var dynamicGyro: Sensor? = null
+    private var secondaryGyro: Sensor? = null
+    private var defaultGyro: Sensor? = null
+    private var dynamicTilt: Sensor? = null
+    private var secondaryTilt: Sensor? = null
+    private var defaultTilt: Sensor? = null
+    private val dynamicGravity = floatArrayOf(0f, 0f, 0f)
+    private val secondaryGravity = floatArrayOf(0f, 0f, 0f)
+    private val defaultGravity = floatArrayOf(0f, 0f, 0f)
+    private val selector = GyroSourceSelector()
     private val matrix = FloatArray(9)
     private val previous = FloatArray(4)
     private val quaternion = FloatArray(4)
@@ -60,22 +68,68 @@ internal class ImuFeed(
 
     private fun selectSensors() {
         manager.unregisterListener(this)
-        gravity.fill(0f)
+        dynamicGyro = null
+        secondaryGyro = null
+        defaultGyro = null
+        dynamicTilt = null
+        secondaryTilt = null
+        defaultTilt = null
+        dynamicGravity.fill(0f)
+        secondaryGravity.fill(0f)
+        defaultGravity.fill(0f)
+        selector.reset()
         mounting.reset()
         previousTime = 0
-        val external = manager.getDynamicSensorList(Sensor.TYPE_GYROSCOPE).firstOrNull()
-            ?.takeIf { manager.registerListener(this, it, 5_000, handler) }
-        gyro = external ?: manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-            ?.takeIf { manager.registerListener(this, it, 5_000, handler) }
-        val tilt = if (external != null) {
-            manager.getDynamicSensorList(Sensor.TYPE_GRAVITY).firstOrNull()
-                ?: manager.getDynamicSensorList(Sensor.TYPE_ACCELEROMETER).firstOrNull()
+
+        val dynamicGyros = if (manager.isDynamicSensorDiscoverySupported) {
+            manager.getDynamicSensorList(Sensor.TYPE_GYROSCOPE)
         } else {
-            manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-                ?: manager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-                ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            emptyList()
         }
-        tilt?.let { manager.registerListener(this, it, 5_000, handler) }
+        val staticGyros = manager.getSensorList(Sensor.TYPE_GYROSCOPE)
+        val defaultStaticGyro = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        val candidates = orderGyroCandidates(dynamicGyros, staticGyros, defaultStaticGyro) { it.isWakeUpSensor }
+
+        // Always keep DEFAULT_STATIC active as a live baseline; DYNAMIC and SECONDARY_STATIC are
+        // also registered when present and promoted only while they actively emit SensorEvents.
+        dynamicGyro = candidates
+            .asSequence()
+            .filter { it.source == GyroCandidateSource.DYNAMIC }
+            .map { it.sensor }
+            .firstOrNull { manager.registerListener(this, it, 5_000, handler) }
+        secondaryGyro = candidates
+            .asSequence()
+            .filter { it.source == GyroCandidateSource.SECONDARY_STATIC }
+            .map { it.sensor }
+            .firstOrNull { manager.registerListener(this, it, 5_000, handler) }
+        defaultGyro = candidates
+            .asSequence()
+            .filter { it.source == GyroCandidateSource.DEFAULT_STATIC }
+            .map { it.sensor }
+            .firstOrNull { manager.registerListener(this, it, 5_000, handler) }
+
+        if (dynamicGyro != null) {
+            val dynamicTilts = manager.getDynamicSensorList(Sensor.TYPE_GRAVITY) +
+                manager.getDynamicSensorList(Sensor.TYPE_ACCELEROMETER)
+            dynamicTilt = dynamicTilts.firstOrNull { manager.registerListener(this, it, 5_000, handler) }
+        }
+        if (secondaryGyro != null) {
+            val secondaryTilts = selectNonDefaultStaticSensors(
+                manager.getSensorList(Sensor.TYPE_GRAVITY),
+                manager.getDefaultSensor(Sensor.TYPE_GRAVITY),
+            ) { it.isWakeUpSensor } +
+                selectNonDefaultStaticSensors(
+                    manager.getSensorList(Sensor.TYPE_ACCELEROMETER),
+                    manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER),
+                ) { it.isWakeUpSensor }
+            secondaryTilt = secondaryTilts.firstOrNull { manager.registerListener(this, it, 5_000, handler) }
+        }
+        val defaultTilts = listOfNotNull(
+            manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR),
+            manager.getDefaultSensor(Sensor.TYPE_GRAVITY),
+            manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER),
+        )
+        defaultTilt = defaultTilts.firstOrNull { manager.registerListener(this, it, 5_000, handler) }
     }
 
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {}
@@ -83,16 +137,46 @@ internal class ImuFeed(
     override fun onSensorChanged(event: SensorEvent) {
         val v = event.values
         val timestamp = event.timestamp + clockDelta
-        when (event.sensor.type) {
-            Sensor.TYPE_GYROSCOPE -> send(v[0], v[1], v[2], timestamp)
-            Sensor.TYPE_ROTATION_VECTOR -> {
-                SensorManager.getRotationMatrixFromVector(matrix, v)
-                for (axis in 0..2) gravity[axis] = matrix[6 + axis] * SensorManager.GRAVITY_EARTH
-                if (gyro == null) rotationVelocity(v, timestamp)
+        val nowNs = System.nanoTime()
+        val sensor = event.sensor
+        when (sensor) {
+            dynamicGyro -> {
+                if (selector.shouldEmit(GyroCandidateSource.DYNAMIC, nowNs)) {
+                    send(GyroCandidateSource.DYNAMIC, v[0], v[1], v[2], dynamicGravity, timestamp)
+                }
             }
-            Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GRAVITY -> {
-                v.copyInto(gravity, endIndex = 3)
-                if (gyro == null) send(0f, 0f, 0f, timestamp)
+            secondaryGyro -> {
+                if (selector.shouldEmit(GyroCandidateSource.SECONDARY_STATIC, nowNs)) {
+                    send(GyroCandidateSource.SECONDARY_STATIC, v[0], v[1], v[2], secondaryGravity, timestamp)
+                }
+            }
+            defaultGyro -> {
+                if (selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, nowNs)) {
+                    send(GyroCandidateSource.DEFAULT_STATIC, v[0], v[1], v[2], defaultGravity, timestamp)
+                }
+            }
+            dynamicTilt -> {
+                if (v.size >= 3) v.copyInto(dynamicGravity, endIndex = 3)
+            }
+            secondaryTilt -> {
+                if (v.size >= 3) v.copyInto(secondaryGravity, endIndex = 3)
+            }
+            defaultTilt -> {
+                when (sensor.type) {
+                    Sensor.TYPE_ROTATION_VECTOR -> {
+                        SensorManager.getRotationMatrixFromVector(matrix, v)
+                        for (axis in 0..2) defaultGravity[axis] = matrix[6 + axis] * SensorManager.GRAVITY_EARTH
+                        if (defaultGyro == null && selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, nowNs)) {
+                            rotationVelocity(v, timestamp)
+                        }
+                    }
+                    Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GRAVITY -> {
+                        if (v.size >= 3) v.copyInto(defaultGravity, endIndex = 3)
+                        if (defaultGyro == null && selector.shouldEmit(GyroCandidateSource.DEFAULT_STATIC, nowNs)) {
+                            send(GyroCandidateSource.DEFAULT_STATIC, 0f, 0f, 0f, defaultGravity, timestamp)
+                        }
+                    }
+                }
             }
         }
     }
@@ -111,18 +195,25 @@ internal class ImuFeed(
             if (length > 1e-6f) {
                 val sign = if (dw < 0) -1f else 1f
                 val rate = sign * 2f * atan2(length, kotlin.math.abs(dw)) / (length * dt * 1e-9f)
-                send(dx * rate, dy * rate, dz * rate, timestamp)
+                send(GyroCandidateSource.DEFAULT_STATIC, dx * rate, dy * rate, dz * rate, defaultGravity, timestamp)
             } else {
-                send(0f, 0f, 0f, timestamp)
+                send(GyroCandidateSource.DEFAULT_STATIC, 0f, 0f, 0f, defaultGravity, timestamp)
             }
         }
         quaternion.copyInto(previous)
         previousTime = timestamp
     }
 
-    private fun send(x: Float, y: Float, z: Float, timestamp: Long) {
-        val (ax, ay, az) = gravity
-        val external = gyro?.isDynamicSensor == true
+    private fun send(
+        source: GyroCandidateSource,
+        x: Float, y: Float, z: Float,
+        gravityVec: FloatArray,
+        timestamp: Long,
+    ) {
+        val external = source != GyroCandidateSource.DEFAULT_STATIC
+        val ax = gravityVec[0]
+        val ay = gravityVec[1]
+        val az = gravityVec[2]
         toHeadAxes(rotation, external, x, y, z, ax, ay, az) { gx, gy, gz, hx, hy, hz ->
             mounting.align(external, gx, gy, gz, hx, hy, hz, timestamp, onMountingReset) {
                     agx, agy, agz, ahx, ahy, ahz ->
@@ -130,6 +221,97 @@ internal class ImuFeed(
             }
         }
     }
+}
+
+internal class GyroSourceSelector(
+    private val promotionTimeoutNs: Long = 500_000_000L,
+) {
+    private var hasDynamic = false
+    private var lastDynamicNs = 0L
+    private var hasSecondary = false
+    private var lastSecondaryNs = 0L
+
+    fun reset() {
+        hasDynamic = false
+        lastDynamicNs = 0L
+        hasSecondary = false
+        lastSecondaryNs = 0L
+    }
+
+    fun shouldEmit(source: GyroCandidateSource, nowNs: Long): Boolean {
+        val dynamicLive = isLive(hasDynamic, lastDynamicNs, nowNs)
+        val secondaryLive = isLive(hasSecondary, lastSecondaryNs, nowNs)
+        return when (source) {
+            GyroCandidateSource.DYNAMIC -> {
+                hasDynamic = true
+                lastDynamicNs = nowNs
+                true
+            }
+            GyroCandidateSource.SECONDARY_STATIC -> {
+                if (dynamicLive) return false
+                hasSecondary = true
+                lastSecondaryNs = nowNs
+                true
+            }
+            GyroCandidateSource.DEFAULT_STATIC -> !dynamicLive && !secondaryLive
+        }
+    }
+
+    private fun isLive(seen: Boolean, lastNs: Long, nowNs: Long): Boolean =
+        seen && nowNs >= lastNs && (nowNs - lastNs) <= promotionTimeoutNs
+}
+
+internal enum class GyroCandidateSource {
+    DYNAMIC,
+    SECONDARY_STATIC,
+    DEFAULT_STATIC,
+}
+
+internal data class GyroCandidate<T>(
+    val sensor: T,
+    val source: GyroCandidateSource,
+) {
+    val isExternalHeadFrame: Boolean
+        get() = source != GyroCandidateSource.DEFAULT_STATIC
+}
+
+internal fun <T> selectNonDefaultStaticSensors(
+    allStaticSensors: List<T>,
+    defaultSensor: T?,
+    isWakeUp: (T) -> Boolean = { false },
+): List<T> {
+    val result = mutableListOf<T>()
+    val seen = LinkedHashSet<T>()
+    for (sensor in allStaticSensors) {
+        if (sensor != defaultSensor && !isWakeUp(sensor) && seen.add(sensor)) {
+            result.add(sensor)
+        }
+    }
+    return result
+}
+
+internal fun <T> orderGyroCandidates(
+    dynamicSensors: List<T>,
+    allStaticSensors: List<T>,
+    defaultSensor: T?,
+    isWakeUp: (T) -> Boolean = { false },
+): List<GyroCandidate<T>> {
+    val result = mutableListOf<GyroCandidate<T>>()
+    val seen = LinkedHashSet<T>()
+    for (sensor in dynamicSensors) {
+        if (seen.add(sensor)) {
+            result.add(GyroCandidate(sensor, GyroCandidateSource.DYNAMIC))
+        }
+    }
+    for (sensor in selectNonDefaultStaticSensors(allStaticSensors, defaultSensor, isWakeUp)) {
+        if (seen.add(sensor)) {
+            result.add(GyroCandidate(sensor, GyroCandidateSource.SECONDARY_STATIC))
+        }
+    }
+    if (defaultSensor != null && seen.add(defaultSensor)) {
+        result.add(GyroCandidate(defaultSensor, GyroCandidateSource.DEFAULT_STATIC))
+    }
+    return result
 }
 
 /**

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from apply_branding import DEFAULT_CONFIG_PATH, apply_branding, load_config, verify_branding
 from desktop_extensions import apply_extensions
+from desktop_theme import apply_desktop_theme
 from desktop_release import HUBBRIDGE_NAME, normalize_version, write_checksums
 
 
@@ -62,7 +63,9 @@ def prepare(source: Path, lock: dict, config: dict) -> None:
         if (tree / "LICENSE").read_bytes().replace(b"\r\n", b"\n") != expected.replace(b"\r\n", b"\n"):
             raise ValueError(f"Upstream LICENSE was modified in {tree}")
     apply_extensions(source)
-    print(f"Prepared {revision} with MiniRTC {mini} ({report.total_changes} branding changes)", flush=True)
+    theme = apply_desktop_theme(source, config)
+    print(f"Prepared {revision} with MiniRTC {mini} ({report.total_changes} branding changes, "
+          f"{theme.total} theme colours)", flush=True)
 
 
 def host_arch() -> tuple[str, str]:

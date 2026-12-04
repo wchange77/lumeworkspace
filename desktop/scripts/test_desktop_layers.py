@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config, render_branding_header
 from build_desktop import build
+from desktop_extensions import SRC, Seams, _sponsor_ui, upstream_sponsors
 from desktop_branding import generated_files, replace_once, transform
 from smoke_desktop import scan_payload
 
@@ -72,6 +73,54 @@ class DesktopLayersTest(unittest.TestCase):
                                self.config["upstream_strip_hosts"]["root_domain"].encode("utf-16le"))
             with self.assertRaisesRegex(ValueError, "Legacy endpoint"):
                 scan_payload(root, self.config)
+
+    def test_payload_audit_detects_upstream_sponsor_links(self):
+        for link, encoding in (("https://ko-fi.com/kunkundi", "utf-8"),
+                               ("https://lumeworkspace.hualong-ai.com/", "utf-16le")):
+            with self.subTest(link=link), TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "lumeworkspace.bin").write_bytes(b"\0" * 64 + link.encode(encoding))
+                with self.assertRaisesRegex(ValueError, "sponsor link"):
+                    scan_payload(root, self.config)
+
+    def test_upstream_sponsor_links_are_removed_once_and_notices_stay(self):
+        notice = '    Text { text: UiStrings.copyright; }\n'
+        files = {
+            SRC + "gui/ui/sponsor_strip.slint": (
+                'export global SponsorDirectory {\n'
+                '    in-out property <[Sponsor]> special: [\n'
+                '        { name: "A", url: "https://lumeworkspace.hualong-ai.com/" },\n'
+                '        { name: "B", url: "https://zhenapi.ai/p/lumeworkspace" },\n'
+                '    ];\n}\n'),
+            SRC + "gui/ui/main_window.slint": (
+                "welcome {\n" + _sponsor_ui(16, True) + "}\nabout {\n" + _sponsor_ui(20, True)
+                + notice + "}\nupdate {\n" + _sponsor_ui(16, False) + "}\n"),
+            SRC + "gui/application/gui_application.cpp": "".join(
+                f'  main->on_open_{name}_sponsor([this] {{\n    OpenUrl("https://{url}");\n  }});\n'
+                for name, url in (("afdian", "afdian.com/a/kunkundi"),
+                                  ("github", "github.com/sponsors/kunkundi"),
+                                  ("kofi", "ko-fi.com/kunkundi"))),
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, text in files.items():
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(text, encoding="utf-8")
+            results = []
+            for _ in range(2):
+                seams = Seams(root)
+                upstream_sponsors(seams)
+                for relative, text in seams.files.items():
+                    (root / relative).write_text(text, encoding="utf-8")
+                results.append({r: (root / r).read_text(encoding="utf-8") for r in files})
+            self.assertEqual(results[0], results[1])
+            out = "".join(results[0].values())
+            for gone in ("kunkundi", "hualong-ai", "zhenapi", "SponsorshipSection {",
+                         "SpecialSponsorStrip {"):
+                self.assertNotIn(gone, out)
+            self.assertIn("special: [];", out)
+            self.assertIn(notice, out)
+            self.assertEqual(out.count("upstream sponsor links removed"), 3)
 
     def test_payload_audit_detects_driver_files_and_directories(self):
         for name in ("USBMMIDD.inf", "vendor-usbMmidD64.dll", "USBMMIDD-v3",

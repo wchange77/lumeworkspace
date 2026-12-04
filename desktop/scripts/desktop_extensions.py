@@ -1,6 +1,7 @@
 """Apply checked desktop seams to an isolated upstream build checkout."""
 
 from pathlib import Path
+import re
 
 from desktop_branding import replace_once
 
@@ -16,10 +17,13 @@ class Seams:
         self.root = root
         self.files: dict[str, str] = {}
 
-    def replace(self, relative: str, old: str, new: str) -> None:
+    def load(self, relative: str) -> str:
         if relative not in self.files:
             self.files[relative] = (self.root / relative).read_text(encoding="utf-8")
-        self.files[relative] = replace_once(self.files[relative], old, new, relative)
+        return self.files[relative]
+
+    def replace(self, relative: str, old: str, new: str) -> None:
+        self.files[relative] = replace_once(self.load(relative), old, new, relative)
 
     def after(self, relative: str, anchor: str, addition: str) -> None:
         self.replace(relative, anchor, anchor + addition)
@@ -404,12 +408,52 @@ def windows_service_startup(p: Seams) -> None:
 """)
 
 
+def _sponsor_ui(indent: int, strip: bool) -> str:
+    pad = " " * indent
+    text = (f"{pad}if SponsorDirectory.special.length > 0: SpecialSponsorStrip {{\n"
+            f"{pad}    active: root.window-active;\n"
+            f"{pad}    open-link(url) => {{ root.open-about-link(url); }}\n"
+            f"{pad}}}\n") if strip else ""
+    return text + (f"{pad}SponsorshipSection {{\n"
+                   f"{pad}    open-afdian => {{ root.open-afdian-sponsor(); }}\n"
+                   f"{pad}    open-kofi => {{ root.open-kofi-sponsor(); }}\n"
+                   f"{pad}    open-github => {{ root.open-github-sponsor(); }}\n"
+                   f"{pad}}}\n")
+
+
+def upstream_sponsors(p: Seams) -> None:
+    """Drop upstream's sponsor cards and donation buttons; the About notices stay.
+
+    Each removed block leaves a distinct comment, so a second prepare finds it and stops.
+    """
+    strip = SRC + "gui/ui/sponsor_strip.slint"
+    text = p.load(strip)
+    if "special: [];" not in text:
+        text, count = re.subn(r"(in-out property <\[Sponsor\]> special: )\[(?:(?!\];).)*?\];",
+                              r"\1[];", text, count=1, flags=re.S)
+        if count != 1:
+            raise ValueError(f"{strip}: upstream sponsor list moved")
+        p.files[strip] = text
+    window = SRC + "gui/ui/main_window.slint"
+    for indent, strip_too, place in ((16, True, "release welcome"), (20, True, "About"),
+                                     (16, False, "update dialog")):
+        p.replace(window, _sponsor_ui(indent, strip_too),
+                  f"{' ' * indent}// LumeWorkspace: upstream sponsor links removed ({place}).\n")
+    handlers = "".join(f'  main->on_open_{name}_sponsor([this] {{\n    OpenUrl("{url}");\n  }});\n'
+                       for name, url in (("afdian", "https://afdian.com/a/kunkundi"),
+                                         ("github", "https://github.com/sponsors/kunkundi"),
+                                         ("kofi", "https://ko-fi.com/kunkundi")))
+    p.replace(SRC + "gui/application/gui_application.cpp", handlers,
+              "  // LumeWorkspace: upstream donation links removed.\n")
+
+
 def apply_extensions(root: Path) -> None:
     provider = Seams(root)
     window_capture(provider)
     input_coexistence(provider)
     virtual_displays(provider)
     windows_service_startup(provider)
+    upstream_sponsors(provider)
     provider.replace("deps/thirdparty/slint/xmake.lua",
                      '    add_deps("rust 1.92.0", {host = true, private = true, system = false})\n',
                      '    if not (is_plat("windows") and os.getenv("LUME_USE_PREINSTALLED_RUST") == "1") then\n'

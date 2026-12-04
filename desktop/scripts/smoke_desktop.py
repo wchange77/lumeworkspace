@@ -53,9 +53,14 @@ def verify_hubbridge(executable: Path, bundled: bool, scratch: Path) -> None:
                 "Bundled HubBridge did not exit idle with default settings")
 
 
+# Upstream's donation and sponsor links, removed by desktop_extensions.upstream_sponsors.
+UPSTREAM_SPONSOR_LINKS = ("afdian.com/a/kunkundi", "sponsors/kunkundi", "ko-fi.com/kunkundi",
+                          "hualong-ai.com", "zhenapi.ai")
+
+
 def scan_payload(root: Path, config: dict) -> None:
     domain = config["upstream_strip_hosts"]["root_domain"]
-    needles = tuple(value.encode(encoding) for value in (domain, "signpath")
+    needles = tuple(value.encode(encoding) for value in (domain, "signpath", *UPSTREAM_SPONSOR_LINKS)
                     for encoding in ("utf-8", "utf-16le"))
     for path in root.rglob("*"):
         name = path.name.casefold()
@@ -70,7 +75,7 @@ def scan_payload(root: Path, config: dict) -> None:
                 while block := payload.read(1024 * 1024):
                     lower = block.lower()
                     require(all(needle not in lower for needle in needles),
-                            f"Legacy endpoint or signing text in {path.name}")
+                            f"Legacy endpoint, signing text or sponsor link in {path.name}")
                     if len(block) == 1024 * 1024:
                         payload.seek(-max(map(len, needles)), os.SEEK_CUR)
 

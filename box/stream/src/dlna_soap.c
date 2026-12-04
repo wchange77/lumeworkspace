@@ -281,11 +281,30 @@ static bool parse_u32_str(const char *s, uint32_t *out) {
 }
 
 static void sanitize_title_inplace(char *s, size_t max_len) {
+    size_t raw_len = strlen(s);
+    size_t i = 0u;
     size_t w = 0u;
-    for (size_t i = 0u; s[i] != '\0' && w < max_len; i++) {
+    while (i < raw_len && w < max_len) {
         unsigned char c = (unsigned char)s[i];
-        if (c >= 0x20u && c != 0x7Fu) {
+        if (c < 0x20u || c == 0x7Fu) {
+            i++;
+            continue;
+        }
+        if (c >= 0x80u) {
+            size_t seq = 0u;
+            if (!lume_stream_is_valid_utf8_seq((const unsigned char *)s + i, raw_len - i, &seq)) {
+                i++;
+                continue;
+            }
+            if (w + seq > max_len) break;
+            if (w != i) {
+                memmove(s + w, s + i, seq);
+            }
+            w += seq;
+            i += seq;
+        } else {
             s[w++] = (char)c;
+            i++;
         }
     }
     while (w > 0u && s[w - 1u] == ' ') w--;

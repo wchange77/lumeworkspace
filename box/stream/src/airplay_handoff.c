@@ -313,6 +313,28 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
     return 0;
 }
 
+int lume_handoff_receiver_evict_tile(LumeHandoffReceiver *rx, uint32_t tile_id) {
+    if (!rx || tile_id == 0u) return -EINVAL;
+    LumeHandoffTileState *existing = find_existing_tile(rx, tile_id);
+    if (!existing) {
+        return 0; /* Never allocate a slot for unrelated tile evictions. */
+    }
+    bool was_active = existing->playing || existing->paused || existing->active_url[0] != '\0';
+    LumeHandoffTileState next = *existing;
+    next.playing = false;
+    next.paused = false;
+    next.pos_sec = 0.0;
+    next.rate = 0.0;
+    next.active_url[0] = '\0';
+    /* Preserve next.last_epoch so subsequent normal handoffs on tile_id still work. */
+    if (was_active && rx->dispatch_cb) {
+        int rc = rx->dispatch_cb(rx->dispatch_ctx, LUME_HANDOFF_OP_STOP, &next);
+        if (rc != 0) return rc;
+    }
+    *existing = next;
+    return 0;
+}
+
 int lume_handoff_receiver_bind(LumeHandoffReceiver *rx, const char *socket_path) {
     if (!rx || !socket_path || socket_path[0] == '\0') return -EINVAL;
 

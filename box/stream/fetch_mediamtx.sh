@@ -92,7 +92,7 @@ case "$arch" in
 esac
 
 version=$(read_pin_value "MEDIAMTX_VERSION")
-[[ "$asset" =~ ^[A-Za-z0-9._-]+$ ]] || die "unsafe asset filename '$asset' in $pin_file"
+[[ "$asset" =~ ^[A-Za-z0-9._-]+$ && "$asset" != "." && "$asset" != ".." ]] || die "unsafe asset filename '$asset' in $pin_file"
 [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || die "invalid SHA-256 checksum in $pin_file"
 [[ "$url" =~ ^https://github\.com/bluenviron/mediamtx/releases/download/ ]] || die "unexpected URL in $pin_file"
 

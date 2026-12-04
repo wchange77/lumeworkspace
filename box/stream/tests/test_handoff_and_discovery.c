@@ -162,6 +162,51 @@ static void test_handoff_atomic_commit_and_avahi_asan(void) {
     CHECK(lume_handoff_receiver_apply(&rx, &cmd, NULL) == -EIO);
     CHECK(rx.tiles[0].in_use == false);
 
+    /* P1 #2 regression: evicting 10 unrelated tiles must consume 0 slots, and evicting an
+     * active tile stops playback while preserving last_epoch (never bricking with UINT64_MAX). */
+    HandoffLog elog;
+    memset(&elog, 0, sizeof(elog));
+    LumeHandoffReceiver erx;
+    lume_handoff_receiver_init(&erx, LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                               on_handoff_dispatch, &elog);
+    for (uint32_t tid = 100u; tid < 110u; tid++) {
+        CHECK(lume_handoff_receiver_evict_tile(&erx, tid) == 0);
+    }
+    for (size_t i = 0u; i < LUME_HANDOFF_MAX_TILES; i++) {
+        CHECK(erx.tiles[i].in_use == false);
+    }
+    CHECK(elog.count == 0u);
+
+    const char *p2 =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"https://media.example/a.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":55,\"epoch\":2}";
+    CHECK(lume_handoff_parse_json(p2, strlen(p2), erx.url_flags, &cmd) == 0);
+    CHECK(lume_handoff_receiver_apply(&erx, &cmd, NULL) == 0);
+    CHECK(erx.tiles[0].playing == true);
+    CHECK(erx.tiles[0].last_epoch == 2u);
+
+    CHECK(lume_handoff_receiver_evict_tile(&erx, 55u) == 0);
+    CHECK(erx.tiles[0].playing == false);
+    CHECK(erx.tiles[0].active_url[0] == '\0');
+    CHECK(erx.tiles[0].last_epoch == 2u); /* Preserved, NOT UINT64_MAX! */
+    CHECK(elog.count == 2u);
+    CHECK(elog.ops[1] == LUME_HANDOFF_OP_STOP);
+
+    /* Stale epoch 1 still rejected, while normal epoch 3 succeeds cleanly after eviction. */
+    const char *p1_stale =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"https://media.example/old.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":55,\"epoch\":1}";
+    CHECK(lume_handoff_parse_json(p1_stale, strlen(p1_stale), erx.url_flags, &cmd) == 0);
+    CHECK(lume_handoff_receiver_apply(&erx, &cmd, NULL) == -ESTALE);
+
+    const char *p3 =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"https://media.example/b.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":55,\"epoch\":3}";
+    CHECK(lume_handoff_parse_json(p3, strlen(p3), erx.url_flags, &cmd) == 0);
+    CHECK(lume_handoff_receiver_apply(&erx, &cmd, NULL) == 0);
+    CHECK(erx.tiles[0].playing == true);
+    CHECK(erx.tiles[0].last_epoch == 3u);
+
     /* P1 #1: ASan non-NUL-terminated exact-size heap buffer in Avahi TXT parser + boundary check. */
     const char *raw_avahi =
         "=;eth0;IPv4;CamA;_rtsp._tcp;local;c.local;198.51.100.30;554;\"notpath=/evil\" \"path=/ok\"\n"

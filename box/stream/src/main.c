@@ -261,12 +261,7 @@ int main(int argc, char **argv) {
                 LumeBusEvent ev;
                 if (lume_stream_bus_parse_event(bus_line, (size_t)n, &ev) == 0 &&
                     ev.type == LUME_BUS_EVENT_SOURCE_EVICT) {
-                    LumeHandoffCommand stop_cmd;
-                    memset(&stop_cmd, 0, sizeof(stop_cmd));
-                    stop_cmd.action = LUME_HANDOFF_ACTION_STOP;
-                    stop_cmd.tile_id = ev.tile_id;
-                    stop_cmd.epoch = UINT64_MAX;
-                    (void)lume_handoff_receiver_apply(&handoff, &stop_cmd, NULL);
+                    (void)lume_handoff_receiver_evict_tile(&handoff, ev.tile_id);
                 }
             }
         }

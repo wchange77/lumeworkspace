@@ -96,6 +96,9 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
                                 const LumeHandoffCommand *cmd,
                                 LumeHandoffPipelineOp *op_out);
 
+/* Evicts an existing tile (no-op if not present; preserves last_epoch for future normal handoffs). */
+int lume_handoff_receiver_evict_tile(LumeHandoffReceiver *rx, uint32_t tile_id);
+
 /* Binds a 0600 local AF_UNIX SOCK_STREAM socket (with same-UID peer verification). */
 int lume_handoff_receiver_bind(LumeHandoffReceiver *rx, const char *socket_path);
 

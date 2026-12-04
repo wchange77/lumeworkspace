@@ -463,8 +463,8 @@ int lume_dlna_dmr_on_bus_event(LumeDlnaDmr *dmr, const LumeBusEvent *ev) {
             return 0;
         }
         if (ev->consent_action == LUME_CONSENT_DENY) {
-            dmr->consent_state = LUME_DLNA_CONSENT_DENIED;
             stop_active_playback(dmr);
+            dmr->consent_state = LUME_DLNA_CONSENT_DENIED;
             dmr->current_uri[0] = '\0';
             dmr->pending_req_id[0] = '\0';
             return 0;

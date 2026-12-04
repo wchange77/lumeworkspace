@@ -337,6 +337,43 @@ static void test_contract3_fail_closed_gate_and_eviction(void) {
     CHECK(dmr.transport_state == LUME_DLNA_STATE_STOPPED);
     CHECK(dmr.consent_state == LUME_DLNA_CONSENT_EVICTED);
     CHECK(env.stop_calls == 3);
+
+    /* P1 #1 regression: LUME_CONSENT_DENY MUST keep consent_state == DENIED (not clobbered to NONE). */
+    CHECK(lume_dlna_dmr_handle_soap(&dmr, "203.0.113.42",
+                                    "\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
+                                    set_uri_soap, strlen(set_uri_soap),
+                                    &status, resp, sizeof(resp), &rlen) == 0);
+    CHECK(dmr.consent_state == LUME_DLNA_CONSENT_PENDING);
+    char deny_dec[256];
+    snprintf(deny_dec, sizeof(deny_dec),
+             "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"%s\",\"action\":\"deny\"}",
+             dmr.pending_req_id);
+    CHECK(lume_stream_bus_parse_event(deny_dec, strlen(deny_dec), &ev) == 0);
+    CHECK(lume_dlna_dmr_on_bus_event(&dmr, &ev) == 0);
+    CHECK(dmr.consent_state == LUME_DLNA_CONSENT_DENIED);
+    CHECK(dmr.playback_active == false);
+    CHECK(dmr.current_uri[0] == '\0');
+
+    /* P2 regression: Multi-byte UTF-8 DIDL-Lite title truncation must preserve valid UTF-8. */
+    char utf8_title[180];
+    utf8_title[0] = '\0';
+    for (int i = 0; i < 50; i++) {
+        strcat(utf8_title, "\xE4\xB8\xAD"); /* 150 bytes (> 128 byte LUME_STREAM_LABEL_MAX) */
+    }
+    char utf8_soap[1024];
+    snprintf(utf8_soap, sizeof(utf8_soap),
+             "<s:Envelope><s:Body><u:SetAVTransportURI>"
+             "<InstanceID>0</InstanceID>"
+             "<CurrentURI>https://media.example/utf8.mp4</CurrentURI>"
+             "<CurrentURIMetaData>&lt;DIDL-Lite&gt;&lt;dc:title&gt;%s&lt;/dc:title&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>"
+             "</u:SetAVTransportURI></s:Body></s:Envelope>",
+             utf8_title);
+    LumeDlnaSoapRequest ureq;
+    CHECK(lume_dlna_parse_soap_request("\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
+                                       utf8_soap, strlen(utf8_soap), 0u, &ureq) == 0);
+    /* 128 / 3 == 42 whole 3-byte UTF-8 characters == 126 bytes (never sliced mid-codepoint). */
+    CHECK(strlen(ureq.title) == 126u);
+    CHECK(lume_stream_is_valid_utf8(ureq.title, strlen(ureq.title)) == true);
 }
 
 typedef struct DlnaHttpLoopArg {

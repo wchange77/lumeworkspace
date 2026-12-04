@@ -20,8 +20,13 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -673,10 +678,50 @@ int lume_stream_bus_connect_unix(const char *socket_path) {
 
 int lume_stream_bus_send_line(int fd, const char *json_line, size_t len) {
     if (fd < 0 || !json_line || len == 0u || len > LUME_STREAM_BUS_LINE_MAX) return -EINVAL;
-    int rc = lume_stream_write_all(fd, json_line, len);
-    if (rc != 0) return rc;
+
     char nl = '\n';
-    return lume_stream_write_all(fd, &nl, 1u);
+    size_t total = len + 1u;
+    size_t sent = 0u;
+    bool use_writev = false;
+
+    while (sent < total) {
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (sent < len) {
+            iov[iovcnt].iov_base = (void *)(json_line + sent);
+            iov[iovcnt].iov_len = len - sent;
+            iovcnt++;
+            iov[iovcnt].iov_base = &nl;
+            iov[iovcnt].iov_len = 1u;
+            iovcnt++;
+        } else {
+            iov[iovcnt].iov_base = &nl;
+            iov[iovcnt].iov_len = 1u;
+            iovcnt++;
+        }
+
+        ssize_t n;
+        do {
+            if (!use_writev) {
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_iov = iov;
+                msg.msg_iovlen = (size_t)iovcnt;
+                n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+                if (n < 0 && errno == ENOTSOCK) {
+                    use_writev = true;
+                    n = writev(fd, iov, iovcnt);
+                }
+            } else {
+                n = writev(fd, iov, iovcnt);
+            }
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) return -errno;
+        if (n == 0) return -EPIPE;
+        sent += (size_t)n;
+    }
+    return 0;
 }
 
 ssize_t lume_stream_bus_recv_line(int fd, char *buf, size_t cap, int timeout_ms) {
@@ -684,14 +729,21 @@ ssize_t lume_stream_bus_recv_line(int fd, char *buf, size_t cap, int timeout_ms)
     size_t used = 0u;
     bool overflow = false;
     size_t drain_count = 0u;
-    uint64_t deadline = timeout_ms > 0 ? lume_stream_mono_ms() + (uint64_t)timeout_ms : 0u;
+    bool have_deadline = (timeout_ms > 0);
+    uint64_t deadline = have_deadline ? (lume_stream_mono_ms() + (uint64_t)timeout_ms) : 0u;
 
     for (;;) {
-        int rem = timeout_ms;
-        if (timeout_ms > 0) {
+        int rem;
+        if (timeout_ms < 0) {
+            rem = -1;
+        } else if (have_deadline) {
             uint64_t now = lume_stream_mono_ms();
             rem = (now < deadline) ? (int)(deadline - now) : 0;
+        } else {
+            /* timeout_ms == 0 with no bytes read yet stays strictly 0-ms non-blocking. */
+            rem = 0;
         }
+
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLIN;
@@ -729,6 +781,12 @@ ssize_t lume_stream_bus_recv_line(int fd, char *buf, size_t cap, int timeout_ms)
                 return -ECONNRESET;
             }
             break;
+        }
+        /* Once at least 1 byte of a line has arrived during a 0-ms poll, arm a short
+         * bounded line-completion deadline (50 ms) so split writes finish cleanly. */
+        if (!have_deadline && timeout_ms == 0) {
+            have_deadline = true;
+            deadline = lume_stream_mono_ms() + 50u;
         }
         if (ch == '\n') {
             if (overflow) {

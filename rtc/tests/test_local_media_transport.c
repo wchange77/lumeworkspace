@@ -589,6 +589,12 @@ static void test_malformed_bounds_and_abrupt_disconnect(void) {
     CHECK(raw_send_with_fd(fd2, &m, -1) == 0);
     close(fd2);
 
+    /* Drain all fd2 rejections before connecting fd3 so io_main does not replace fd2 early. */
+    WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st),
+              st.rejected_bounds >= 3u && st.rejected_oversize >= 1u &&
+                  st.rejected_mismatch >= 2u && st.rejected_malformed >= 4u));
+    uint64_t malformed_before_fd3 = st.rejected_malformed;
+
     /* 2h. Excess SCM_RIGHTS fds (> 8) -> cleanly closed & rejected without fd leak. */
     int fd3 = raw_connect_and_read_auth(path);
     CHECK(fd3 >= 0);
@@ -603,8 +609,7 @@ static void test_malformed_bounds_and_abrupt_disconnect(void) {
     close(fd3);
 
     WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st),
-              st.rejected_bounds >= 3u && st.rejected_oversize >= 1u &&
-                  st.rejected_mismatch >= 2u && st.rejected_malformed >= 5u));
+              st.rejected_malformed > malformed_before_fd3 && st.rejected_malformed >= 5u));
     CHECK(st.aus_delivered == 0u);
 
 #if defined(__linux__)

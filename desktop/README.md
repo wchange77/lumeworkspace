@@ -24,6 +24,12 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 
 单独验包用 `python3 desktop/scripts/smoke_desktop.py "$INSTALLER" --version v0.3.0`。脚本读取同目录的 `SHA256SUMS.txt`，也可用 `--checksums` 指定必验的清单。验带 HubBridge 的包时加 `--bundle-hubbridge`，脚本会运行包内的桥接程序并检查默认状态。
 
+## 深色主题
+
+桌面端使用 LumeBox 深色配色，与盒子和手机端一致。颜色集中在 [branding.json](branding.json) 的 `desktop_theme`：`tokens` 是配色，`globals` 指定上游共用样式（`WorkbenchStyle`、`ControlStyle`、`ButtonStyle`、`UiSurface`、`DeviceCardStyle`）各属性用哪个颜色。
+
+准备源码时，[desktop_theme.py](scripts/desktop_theme.py) 按每个颜色所在的属性判断它是底色、文字还是线条，再按色系和明暗换成对应配色。上游文件不手改，跟进上游时照常重新生成。深蓝色半透明遮罩换成同样透明度的黑色，深色界面上才会变暗；其余半透明阴影、视频区的纯黑、头像色和远端光标保持原样。Slint 标准控件改用 `fluent-dark`。准备时会打印换色数量；上游新增的颜色会自动归类，归类不对时在 `globals` 里补一项。
+
 ## 连接与输入
 
 - 首次启动选择局域网直连，默认信令地址为 `wss://localhost:9090`。在设置中的「自托管服务器」填写局域网信令地址和端口。信令服务器需要客户端信任的 TLS 证书。后台更新查询关闭，手动检查打开 LumeWorkspace Releases。

@@ -157,6 +157,9 @@ static int push_owned(LumeLau1GopQueue *q,
     if (frame_len > q->max_bytes) {
         free(owned_buf);
         q->dropped_frames++;
+        if (is_irap) {
+            q->awaiting_irap = true;
+        }
         return -EMSGSIZE;
     }
 
@@ -221,6 +224,9 @@ int lume_lau1_gop_queue_push(LumeLau1GopQueue *q,
     }
     if (frame_len > q->max_bytes) {
         q->dropped_frames++;
+        if (is_irap) {
+            q->awaiting_irap = true;
+        }
         return -EMSGSIZE;
     }
     if (q->awaiting_irap && !is_irap) {
@@ -284,6 +290,9 @@ int lume_scrcpy_lau1_bridge_enqueue(LumeScrcpyLau1Bridge *bridge,
         free(buf);
         if (rc == -EMSGSIZE) {
             q->dropped_frames++;
+            if (is_irap) {
+                q->awaiting_irap = true;
+            }
         }
         return rc;
     }
@@ -384,10 +393,18 @@ int lume_scrcpy_unix_seqpacket_connect(const char *path, int *out_fd) {
 #endif
     (void)one;
 
+    /* Best-effort enlarge SO_SNDBUF so large IDR frames fit single SEQPACKET records. */
+    int sndbuf = (int)(LUME_SCRCPY_MAX_PACKET_SIZE + LUME_SCRCPY_LAU1_HEADER_SIZE);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, (socklen_t)sizeof(sndbuf));
+
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, plen + 1u);
 
-    if (connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) < 0) {
+    int crc;
+    do {
+        crc = connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    } while (crc < 0 && errno == EINTR);
+    if (crc < 0) {
         int err = errno;
         close(fd);
         return -err;

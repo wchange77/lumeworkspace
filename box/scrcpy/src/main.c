@@ -304,12 +304,33 @@ static int open_lau1_channel(const SessionParams *sp, int *out_fd, LumeLau1Socke
     return 0;
 }
 
+static bool has_non_whitespace(const char *s) {
+    if (!s) {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p > 0x20u && *p != 0x7fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int run_session(const SessionParams *sp) {
     char server_cmd[LUME_SCRCPY_CMD_MAX];
     int rc = lume_scrcpy_build_server_cmd(sp->launch_cfg, server_cmd, sizeof(server_cmd), NULL);
     if (rc != 0) {
         fprintf(stderr, "lume-scrcpy: invalid launch configuration (%d)\n", rc);
         return 2;
+    }
+    if (sp->req_id && sp->req_id[0] != '\0') {
+        char req_probe[512];
+        if (lume_scrcpy_bus_build_source_request(
+                sp->req_id, sp->launch_cfg->serial, sp->launch_cfg->start_app,
+                req_probe, sizeof(req_probe), NULL) != 0) {
+            fprintf(stderr, "lume-scrcpy: invalid --req-id\n");
+            return 2;
+        }
     }
 
     char err[256] = {0};
@@ -363,6 +384,13 @@ static int run_session(const SessionParams *sp) {
     if (rc != 0) {
         fprintf(stderr, "lume-scrcpy: control tunnel connect failed (%d)\n", rc);
         goto cleanup;
+    }
+
+    /* Grant full 5 s handshake budget for virtual-display + MediaCodec metadata headers
+     * regardless of how much time the dummy-byte retry loop consumed. */
+    lume_scrcpy_socket_configure(video_fd, 5000u);
+    if (audio_fd >= 0) {
+        lume_scrcpy_socket_configure(audio_fd, 5000u);
     }
 
     char device_name[LUME_SCRCPY_DEVICE_NAME_SIZE + 1u];
@@ -432,7 +460,7 @@ static int run_session(const SessionParams *sp) {
     adapter_init = true;
     lume_scrcpy_adapter_set_reclaim_cb(&adapter, reclaim_gop_queue_cb, &gop_q);
 
-    const char *label = device_name[0] != '\0' ? device_name : sp->launch_cfg->start_app;
+    const char *label = has_non_whitespace(device_name) ? device_name : sp->launch_cfg->start_app;
     if (sp->req_id && sp->req_id[0] != '\0') {
         char req_json[512];
         if (lume_scrcpy_bus_build_source_request(
@@ -534,7 +562,19 @@ static int run_session(const SessionParams *sp) {
             nfds++;
         }
 
-        int prc = poll(pfds, nfds, 250);
+        int poll_timeout_ms = 250;
+        if (sp->idle_timeout_ms > 0u) {
+            uint64_t now = lume_scrcpy_monotonic_ms();
+            uint64_t elapsed = (now >= last_activity_ms) ? (now - last_activity_ms) : 0u;
+            if (elapsed >= (uint64_t)sp->idle_timeout_ms) {
+                break;
+            }
+            uint64_t remain = (uint64_t)sp->idle_timeout_ms - elapsed;
+            if (remain < (uint64_t)poll_timeout_ms) {
+                poll_timeout_ms = remain > 0u ? (int)remain : 1;
+            }
+        }
+        int prc = poll(pfds, nfds, poll_timeout_ms);
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -646,6 +686,10 @@ static int run_session(const SessionParams *sp) {
                                 (void)lume_scrcpy_adapter_handle_line(&adapter, stdin_line);
                                 if (prev_state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING &&
                                     adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+                                    /* Gate forwarder to a fresh IDR and request encoder reset so no
+                                     * orphan P-frames leak after consent approval. */
+                                    gop_q.awaiting_irap = true;
+                                    (void)lume_scrcpy_adapter_reset_video(&adapter);
                                     if (sp->uhid_enabled) {
                                         (void)lume_scrcpy_adapter_open_uhid(&adapter);
                                     }

@@ -123,7 +123,59 @@ static void test_sustained_overflow_bounded_memory(void) {
 
     CHECK(q.gop_resets > 0u);
     CHECK(q.dropped_frames > 0u);
+    /* Oversize IRAP drop must arm awaiting_irap so dependent P-frames do not enqueue behind it. */
+    uint8_t huge_irap[512];
+    memset(huge_irap, 0x11, sizeof(huge_irap));
+    LumeLau1GopQueue small_q;
+    CHECK(lume_lau1_gop_queue_init(&small_q, 4u, 256u) == 0);
+    CHECK(lume_lau1_gop_queue_push(&small_q, huge_irap, sizeof(huge_irap), true, 1u) == -EMSGSIZE);
+    CHECK(small_q.awaiting_irap == true);
+    CHECK(lume_lau1_gop_queue_push(&small_q, huge_irap, 64u, false, 2u) == 0);
+    CHECK(lume_lau1_gop_queue_is_empty(&small_q));
+    lume_lau1_gop_queue_destroy(&small_q);
+
     lume_lau1_gop_queue_destroy(&q);
+}
+
+static void test_nonblock_split_key_request(void) {
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(lume_scrcpy_socket_set_nonblock(sv[0], true) == 0);
+
+    LumeScrcpyLau1Bridge br;
+    CHECK(lume_scrcpy_lau1_bridge_init(&br, 7u, 0x00112233u, LUME_SCRCPY_CODEC_H264) == 0);
+
+    uint8_t kpkt[LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE];
+    memset(kpkt, 0, sizeof(kpkt));
+    memcpy(kpkt, "LAU1", 4u);
+    kpkt[4] = 1u;
+    kpkt[5] = 2u; /* LUME_AU_PKT_KEY_REQUEST */
+    lume_scrcpy_put_be32(kpkt + 8, 7u);
+    lume_scrcpy_put_be32(kpkt + 12, 0x00112233u);
+    lume_scrcpy_put_be64(kpkt + 16, 42u);
+    lume_scrcpy_put_be32(kpkt + 32, 8u);
+    lume_scrcpy_put_be16(kpkt + 38, 1u);
+    lume_scrcpy_put_be32(kpkt + 44, 3u);
+    lume_scrcpy_put_be32(kpkt + 48, 2u);
+
+    LumeScrcpyLau1KeyRequest out;
+    /* Spurious poll with no bytes available must return 0, not -EAGAIN. */
+    CHECK(lume_scrcpy_lau1_try_read_key_request(&br, sv[0], &out) == 0);
+
+    /* Split 52-byte KEY_REQUEST into 20 + 32 bytes across two non-blocking reads. */
+    CHECK(send(sv[1], kpkt, 20u, 0) == 20);
+    CHECK(lume_scrcpy_lau1_try_read_key_request(&br, sv[0], &out) == 0);
+    CHECK(br.key_req_rx_used == 20u);
+
+    CHECK(send(sv[1], kpkt + 20u, sizeof(kpkt) - 20u, 0) == (ssize_t)(sizeof(kpkt) - 20u));
+    CHECK(lume_scrcpy_lau1_try_read_key_request(&br, sv[0], &out) == 1);
+    CHECK(br.key_req_rx_used == 0u);
+    CHECK(br.key_requests_rx == 1u);
+    CHECK(out.tile_id == 7u && out.stream_id == 0x00112233u && out.last_seq == 42u);
+    CHECK(out.reason == 3u && out.attempt == 2u);
+
+    close(sv[0]);
+    close(sv[1]);
 }
 
 typedef struct BackpressureServer {
@@ -348,9 +400,10 @@ static void test_unix_seqpacket_support(void) {
 
 int main(void) {
     test_gop_overflow_and_latest_irap_jump();
+    test_nonblock_split_key_request();
     test_sustained_overflow_bounded_memory();
     test_tcp_loopback_backpressure_nonblocking();
     test_unix_seqpacket_support();
-    printf("[PASS] test_gop_queue (4 test suites: anti-HOL latest-GOP + 10k stress + TCP EAGAIN + SEQPACKET)\n");
+    printf("[PASS] test_gop_queue (5 test suites: anti-HOL latest-GOP + split nonblock KEY_REQUEST + 10k stress + TCP EAGAIN + SEQPACKET)\n");
     return 0;
 }

@@ -99,6 +99,8 @@ typedef struct LumeScrcpyLau1Bridge {
     uint64_t keyframes_sent;
     uint64_t key_requests_rx;
     uint64_t dropped_oversize;
+    uint8_t key_req_rx[LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE];
+    size_t key_req_rx_used;
 } LumeScrcpyLau1Bridge;
 
 /* ---- scrcpy-server v3.x pure parsing / encoding ---- */

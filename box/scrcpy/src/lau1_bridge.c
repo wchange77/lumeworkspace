@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
+#include <sys/socket.h>
 
 static bool is_irap_nal(uint8_t lau1_codec, uint8_t hdr_byte) {
     if (lau1_codec == LUME_SCRCPY_LAU1_CODEC_H264) {
@@ -340,12 +341,46 @@ int lume_scrcpy_lau1_try_read_key_request(LumeScrcpyLau1Bridge *bridge,
         return 0;
     }
 
-    uint8_t raw[LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE];
-    int rc = lume_scrcpy_read_exact(lau1_fd, raw, sizeof(raw));
-    if (rc != 0) {
-        return rc;
+    uint8_t fallback_raw[LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE];
+    uint8_t *raw = bridge ? bridge->key_req_rx : fallback_raw;
+    size_t used = bridge ? bridge->key_req_rx_used : 0u;
+
+    /* Non-blocking incremental accumulator so split TCP segments or spurious POLLIN
+     * on O_NONBLOCK sockets never return spurious -EAGAIN errors or lose partial bytes. */
+    while (used < LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE) {
+        ssize_t got;
+        do {
+            got = recv(lau1_fd,
+                       raw + used,
+                       LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE - used,
+                       MSG_DONTWAIT);
+        } while (got < 0 && errno == EINTR);
+
+        if (got < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (bridge) {
+                    bridge->key_req_rx_used = used;
+                }
+                return 0;
+            }
+            if (bridge) {
+                bridge->key_req_rx_used = 0u;
+            }
+            return -errno;
+        }
+        if (got == 0) {
+            if (bridge) {
+                bridge->key_req_rx_used = 0u;
+            }
+            return -ECONNRESET;
+        }
+        used += (size_t)got;
     }
-    rc = lume_scrcpy_lau1_parse_key_request(raw, sizeof(raw), out);
+
+    if (bridge) {
+        bridge->key_req_rx_used = 0u;
+    }
+    int rc = lume_scrcpy_lau1_parse_key_request(raw, LUME_SCRCPY_LAU1_KEY_REQUEST_SIZE, out);
     if (rc != 0) {
         return rc;
     }

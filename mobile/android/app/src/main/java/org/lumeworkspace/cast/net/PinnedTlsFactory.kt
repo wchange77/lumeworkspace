@@ -11,6 +11,7 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Date
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -157,10 +158,135 @@ class PinnedTlsFactory(
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
+    private class PakeHubTrustManager(
+        private val expectedHubPinHolder: AtomicReference<String?>,
+    ) : X509ExtendedTrustManager() {
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            throw CertificateException("Client trust checks are not supported by client socket factory")
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+            checkClientTrusted(chain, authType)
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+            checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            if (chain.isNullOrEmpty()) {
+                throw CertificateException("Empty server certificate chain")
+            }
+            lockOrVerifyHubPin(chain[0], expectedHubPinHolder)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+            checkServerTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+            checkServerTrusted(chain, authType)
+        }
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+
     companion object {
         const val TLS_1_3 = "TLSv1.3"
         const val DEFAULT_CONNECT_TIMEOUT_MS = 3_000
         const val DEFAULT_READ_TIMEOUT_MS = 5_000
+
+        /**
+         * Creates a zero-trust TLS 1.3 mTLS [SSLContext] for SPAKE2-P256 pairing.
+         * Verifies the Hub server certificate via [verifyHubCertificateBinding] (accepting direct
+         * Ed25519 or Ed25519-bound P-256 `HubP256BindingOID` certificates and rejecting unbound or
+         * tampered certificates), then locks the verified 64-hex `hubPin` into
+         * [expectedHubPinHolder] so subsequent connections (e.g. `/finish`) fail closed if the
+         * server certificate identity changes.
+         */
+        fun createPakeContext(
+            identity: Ed25519Identity,
+            expectedHubPinHolder: AtomicReference<String?>,
+        ): SSLContext = SSLContext.getInstance(TLS_1_3).apply {
+            val km: Array<KeyManager> = arrayOf(ClientIdentityKeyManager(identity))
+            val tm: Array<TrustManager> = arrayOf(PakeHubTrustManager(expectedHubPinHolder))
+            init(km, tm, SecureRandom())
+        }
+
+        /**
+         * Opens a TLS 1.3 mTLS socket for PAKE pairing, cryptographically verifying the Hub
+         * certificate binding and locking/checking its 64-hex `hubPin` in [expectedHubPinHolder].
+         */
+        fun connectPake(
+            host: String,
+            port: Int,
+            identity: Ed25519Identity,
+            expectedHubPinHolder: AtomicReference<String?>,
+            connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        ): Pair<SSLSocket, String> {
+            PairingTarget.validateHost(host)
+            require(port in 1..65535) { "Invalid TCP port: $port" }
+
+            val pakeContext = createPakeContext(identity, expectedHubPinHolder)
+            val rawSocket = Socket()
+            var sslSocket: SSLSocket? = null
+            try {
+                rawSocket.tcpNoDelay = true
+                rawSocket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                rawSocket.soTimeout = readTimeoutMs
+
+                sslSocket = pakeContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket
+                sslSocket.enabledProtocols = arrayOf(TLS_1_3)
+                sslSocket.useClientMode = true
+                sslSocket.soTimeout = readTimeoutMs
+                sslSocket.startHandshake()
+
+                val session = sslSocket.session
+                if (session.protocol != TLS_1_3) {
+                    throw SSLHandshakeException("Refusing non-TLS 1.3 session: ${session.protocol}")
+                }
+                val peerCerts = session.peerCertificates
+                if (peerCerts.isEmpty() || peerCerts[0] !is X509Certificate) {
+                    throw SSLHandshakeException("Hub did not present an X.509 certificate")
+                }
+                val verifiedHubPin = lockOrVerifyHubPin(peerCerts[0] as X509Certificate, expectedHubPinHolder)
+                return sslSocket to verifiedHubPin
+            } catch (e: Exception) {
+                try {
+                    sslSocket?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    rawSocket.close()
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        }
+
+        @Throws(CertificateException::class)
+        private fun lockOrVerifyHubPin(
+            cert: X509Certificate,
+            expectedHubPinHolder: AtomicReference<String?>,
+        ): String {
+            val actualPinBytes = verifyHubCertificateBinding(cert)
+            val actualPinHex = Ed25519Identity.toLowerHex(actualPinBytes)
+            if (expectedHubPinHolder.get() == null) {
+                expectedHubPinHolder.compareAndSet(null, actualPinHex)
+            }
+            val lockedHex = expectedHubPinHolder.get()
+                ?: throw CertificateException("Hub pin lock unavailable")
+            val lockedBytes = try {
+                Ed25519Identity.decodeHexPin(lockedHex)
+            } catch (e: IllegalArgumentException) {
+                throw CertificateException("Invalid locked Hub pin", e)
+            }
+            if (!MessageDigest.isEqual(actualPinBytes, lockedBytes)) {
+                throw CertificateException("Hub certificate identity changed during PAKE pairing")
+            }
+            return lockedHex
+        }
 
         // DER OID content for HubP256BindingOID (1.3.6.1.4.1.59999.1.1).
         internal val HUB_P256_BINDING_OID_BYTES = byteArrayOf(
@@ -172,34 +298,23 @@ class PinnedTlsFactory(
         private const val ED25519_SIG_ALG_OID = "1.3.101.112"
 
         /**
-         * Verifies that [cert] proves possession of the Hub's pinned Ed25519 root key whose
-         * SHA-256 equals [expectedPinBytes] in constant time. Accepts either:
-         * 1. A direct RFC 8410 Ed25519 Hub certificate, or
-         * 2. A bound NIST P-256 compatibility certificate carrying extension
-         *    `1.3.6.1.4.1.59999.1.1` with
-         *    `ed25519_pubkey (32B) || ed25519_sig("lume-hub-p256-binding-v1\0" || SHA-256(p256_spki)) (64B)`,
-         *    matching `hub/internal/pairing/identity.go` (`VerifyHubCertificateBinding`).
-         *
-         * Matches offline-clock resilience: if wall clock is outside validity bounds, verifies
-         * self-signature explicitly.
+         * Verifies that [cert] cryptographically proves possession of a Hub Ed25519 root key
+         * (either a direct RFC 8410 Ed25519 cert or an Ed25519-bound NIST P-256 cert carrying
+         * `HubP256BindingOID` `1.3.6.1.4.1.59999.1.1`) and returns its 32-byte SHA-256 root pin.
+         * Rejects unbound P-256 certificates, bad signatures, duplicate OIDs, and malformed DER.
          */
         @Throws(CertificateException::class)
-        fun verifyPinnedEd25519Cert(cert: X509Certificate, expectedPinBytes: ByteArray) {
+        fun verifyHubCertificateBinding(cert: X509Certificate): ByteArray {
             val parsed = parseHubCertSpkiAndBinding(cert.encoded)
             val directEdPub = Ed25519Identity.extractRawEd25519FromSpki(parsed.rawSpki)
             if (directEdPub != null) {
-                val actualDigest = MessageDigest.getInstance("SHA-256").digest(directEdPub)
-                if (!MessageDigest.isEqual(actualDigest, expectedPinBytes)) {
-                    throw CertificateException("Hub Ed25519 certificate pin mismatch")
-                }
                 verifyOfflineClockIfNeeded(cert, directEdPub)
-                return
+                return MessageDigest.getInstance("SHA-256").digest(directEdPub)
             }
 
             // Path 2: Bound NIST P-256 compatibility certificate (served to Android Conscrypt / Apple TLS).
             val rawP256 = Ed25519Identity.extractRawP256FromSpki(parsed.rawSpki)
                 ?: throw CertificateException("Server certificate is neither Ed25519 nor valid NIST P-256")
-            // rawP256 was validated on-curve by extractRawP256FromSpki; verify HubP256BindingOID proof.
             if (rawP256.size != Ed25519Identity.P256_PUBLIC_KEY_BYTES) {
                 throw CertificateException("Invalid P-256 server public key")
             }
@@ -213,10 +328,6 @@ class PinnedTlsFactory(
             if (!Ed25519Identity.isNonZeroKey(edPub)) {
                 throw CertificateException("Hub P-256 binding carries invalid Ed25519 public key")
             }
-            val actualDigest = MessageDigest.getInstance("SHA-256").digest(edPub)
-            if (!MessageDigest.isEqual(actualDigest, expectedPinBytes)) {
-                throw CertificateException("Hub P-256 bound Ed25519 pin mismatch")
-            }
             val spkiHash = MessageDigest.getInstance("SHA-256").digest(parsed.rawSpki)
             val bindingMsg = ByteArray(HUB_P256_BINDING_DOMAIN.size + spkiHash.size)
             System.arraycopy(HUB_P256_BINDING_DOMAIN, 0, bindingMsg, 0, HUB_P256_BINDING_DOMAIN.size)
@@ -225,6 +336,19 @@ class PinnedTlsFactory(
                 throw CertificateException("Hub P-256 binding Ed25519 signature invalid")
             }
             verifyOfflineClockIfNeeded(cert, directEdPub = null)
+            return MessageDigest.getInstance("SHA-256").digest(edPub)
+        }
+
+        /**
+         * Verifies that [cert] proves possession of the Hub's pinned Ed25519 root key whose
+         * SHA-256 equals [expectedPinBytes] in constant time.
+         */
+        @Throws(CertificateException::class)
+        fun verifyPinnedEd25519Cert(cert: X509Certificate, expectedPinBytes: ByteArray) {
+            val actualDigest = verifyHubCertificateBinding(cert)
+            if (!MessageDigest.isEqual(actualDigest, expectedPinBytes)) {
+                throw CertificateException("Hub Ed25519 certificate pin mismatch")
+            }
         }
 
         @Throws(CertificateException::class)

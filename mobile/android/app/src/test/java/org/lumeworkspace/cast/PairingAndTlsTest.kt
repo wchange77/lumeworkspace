@@ -18,6 +18,7 @@ import org.lumeworkspace.cast.net.PairedHubStore
 import org.lumeworkspace.cast.net.PairingClient
 import org.lumeworkspace.cast.net.PairingTarget
 import org.lumeworkspace.cast.net.PinnedTlsFactory
+import org.lumeworkspace.cast.net.Spake2P256
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -37,13 +38,18 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
@@ -500,6 +506,234 @@ class PairingAndTlsTest {
         }
     }
 
+    @Test
+    fun pakeEnrollmentSucceedsOverDirectEd25519AndBoundP256CertsAndFailsClosedOnAttacks() {
+        val hubEdRoot = Ed25519Identity.generateEd25519()
+        val otherHubEdRoot = Ed25519Identity.generateEd25519()
+        val hubP256 = Ed25519Identity.generate()
+        val boundHubCert = buildBoundP256HubCert(hubP256, hubEdRoot)
+        val clientId = Ed25519Identity.generate()
+        val client = PairingClient(connectTimeoutMs = 1500, readTimeoutMs = 2000)
+
+        // 0. Input validation rejects malformed codes and host injection before touching network.
+        for (badHost in listOf("hub.example/evil", "hub.example?a=1", "hub.example#frag", "user@hub.example", "0.0.0.0")) {
+            try {
+                client.enrollWithCode(badHost, 9443, "123456", "Pixel", clientId)
+                fail("Expected host injection/invalid host to be rejected: $badHost")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        for (badCode in listOf("12345", "1234567", "abcdef", "１２３４５６")) {
+            try {
+                client.enrollWithCode("127.0.0.1", 9443, badCode, "Pixel", clientId)
+                fail("Expected invalid 6-digit code to be rejected: $badCode")
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+
+        // 1. Happy path over bound P-256 Hub certificate (Android Conscrypt path) + wrong-code rejection.
+        val finishCalls = AtomicInteger(0)
+        val sessions = ConcurrentHashMap<String, Pair<String, ByteArray>>()
+        val boundServer = startMockHubTlsServer(boundHubCert, hubP256.privateKey) { sock, clientCert ->
+            handleMockPakeRequest(
+                sock = sock,
+                clientCert = clientCert,
+                hubPin = hubEdRoot.deviceId,
+                serverCode = "042819",
+                sessions = sessions,
+                finishCalls = finishCalls,
+            )
+        }
+        try {
+            val paired = client.enrollWithCode(
+                host = "127.0.0.1",
+                port = boundServer.localPort,
+                code = "042819",
+                label = "Pixel Zero-QR",
+                identity = clientId,
+                tileId = 4L,
+            )
+            assertEquals("127.0.0.1", paired.hubHost)
+            assertEquals(boundServer.localPort, paired.hubPort)
+            assertEquals(hubEdRoot.deviceId, paired.hubPin)
+            assertEquals(clientId.deviceId, paired.deviceId)
+            assertEquals(4L, paired.tileId)
+            assertEquals("Pixel Zero-QR", paired.label)
+            assertEquals(MediaTransportKind.HUB_TLS, paired.mediaTransport)
+            assertEquals(1, finishCalls.get())
+
+            // Verify paired record immediately passes GET /v1/ready with pinned TLS 1.3 mTLS.
+            assertTrue(client.checkReady(paired, clientId))
+
+            // Wrong 6-digit code MUST fail cB verification locally and NEVER call /finish.
+            val beforeFinish = finishCalls.get()
+            try {
+                client.enrollWithCode("127.0.0.1", boundServer.localPort, "999999", "Pixel", clientId)
+                fail("Expected wrong 6-digit code to fail PAKE verification")
+            } catch (_: PairingClient.PairingDeniedException) {
+            }
+            assertEquals("Client MUST NOT call /finish after server MAC mismatch", beforeFinish, finishCalls.get())
+        } finally {
+            boundServer.close()
+        }
+
+        // 2. Direct Ed25519 Hub cert happy path.
+        val edSessions = ConcurrentHashMap<String, Pair<String, ByteArray>>()
+        val edServer = startMockHubTlsServer(hubEdRoot) { sock, clientCert ->
+            handleMockPakeRequest(
+                sock = sock,
+                clientCert = clientCert,
+                hubPin = hubEdRoot.deviceId,
+                serverCode = "777001",
+                sessions = edSessions,
+                finishCalls = AtomicInteger(0),
+            )
+        }
+        try {
+            val paired = client.enrollWithCode("127.0.0.1", edServer.localPort, "777001", "Pixel Ed", clientId)
+            assertEquals(hubEdRoot.deviceId, paired.hubPin)
+            assertEquals(MediaTransportKind.HUB_TLS, paired.mediaTransport)
+        } finally {
+            edServer.close()
+        }
+
+        // 3. Unbound P-256 Hub cert MUST fail closed during TLS 1.3 handshake.
+        val unboundServer = startMockHubTlsServer(hubP256.certificate, hubP256.privateKey) { sock, _ ->
+            sock.outputStream.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray())
+            sock.outputStream.flush()
+        }
+        try {
+            try {
+                client.enrollWithCode("127.0.0.1", unboundServer.localPort, "123456", "Pixel", clientId)
+                fail("Expected unbound P-256 Hub cert to be rejected")
+            } catch (_: SSLException) {
+            } catch (_: IOException) {
+            }
+        } finally {
+            unboundServer.close()
+        }
+
+        // 4. JSON hub_pin mismatch (MITM lying in JSON while presenting a different TLS cert) MUST be rejected before /finish.
+        val spoofFinishCalls = AtomicInteger(0)
+        val spoofServer = startMockHubTlsServer(hubEdRoot) { sock, clientCert ->
+            handleMockPakeRequest(
+                sock = sock,
+                clientCert = clientCert,
+                hubPin = hubEdRoot.deviceId,
+                advertisedJsonHubPin = otherHubEdRoot.deviceId,
+                serverCode = "123456",
+                sessions = ConcurrentHashMap(),
+                finishCalls = spoofFinishCalls,
+            )
+        }
+        try {
+            try {
+                client.enrollWithCode("127.0.0.1", spoofServer.localPort, "123456", "Pixel", clientId)
+                fail("Expected JSON hub_pin mismatch against TLS cert to be rejected")
+            } catch (_: PairingClient.PairingDeniedException) {
+            }
+            assertEquals(0, spoofFinishCalls.get())
+        } finally {
+            spoofServer.close()
+        }
+
+        // 5. HTTP 302 redirect on /start MUST be rejected (no redirect following).
+        val redirectServer = startMockHubTlsServer(hubEdRoot) { sock, _ ->
+            val input = BufferedInputStream(sock.inputStream)
+            while (readAsciiLine(input).isNotEmpty()) {
+            }
+            sock.outputStream.write(
+                "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:9443/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .toByteArray(StandardCharsets.US_ASCII),
+            )
+            sock.outputStream.flush()
+        }
+        try {
+            try {
+                client.enrollWithCode("127.0.0.1", redirectServer.localPort, "123456", "Pixel", clientId)
+                fail("Expected HTTP 302 redirect to fail closed")
+            } catch (e: PairingClient.PairingDeniedException) {
+                assertTrue(e.message.orEmpty().contains("302"))
+            }
+        } finally {
+            redirectServer.close()
+        }
+
+        // 6. Cert-switch attack between /start (Hub A) and /finish (Hub B) MUST fail closed during TLS handshake!
+        val switchCount = AtomicInteger(0)
+        val finishReachedAfterSwitch = AtomicBoolean(false)
+        val switchSessions = ConcurrentHashMap<String, Pair<String, ByteArray>>()
+        val switchingServer = startMockSwitchingHubTlsServer(
+            firstCert = hubEdRoot.certificate,
+            firstKey = hubEdRoot.privateKey,
+            secondCert = otherHubEdRoot.certificate,
+            secondKey = otherHubEdRoot.privateKey,
+            connCounter = switchCount,
+        ) { sock, clientCert ->
+            handleMockPakeRequest(
+                sock = sock,
+                clientCert = clientCert,
+                hubPin = hubEdRoot.deviceId,
+                serverCode = "314159",
+                sessions = switchSessions,
+                finishCalls = AtomicInteger(0),
+                onFinishHit = { finishReachedAfterSwitch.set(true) },
+            )
+        }
+        try {
+            try {
+                client.enrollWithCode("127.0.0.1", switchingServer.localPort, "314159", "Pixel", clientId)
+                fail("Expected cert-switch between /start and /finish to fail closed")
+            } catch (_: SSLException) {
+            } catch (_: IOException) {
+            }
+            assertFalse("Cert-switched /finish MUST NOT complete HTTP handler", finishReachedAfterSwitch.get())
+        } finally {
+            switchingServer.close()
+        }
+    }
+
+    @Test
+    fun httpResponseParserRejectsChunkOverflowUnboundedTrailersAndAmbiguousHeaders() {
+        fun parseRaw(raw: String) = PairingClient.readHttpResponse(
+            BufferedInputStream(ByteArrayInputStream(raw.toByteArray(StandardCharsets.US_ASCII))),
+            4096,
+        )
+
+        // 1. Valid chunked response with a single trailer succeeds.
+        val okChunked = parseRaw(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                "2\r\n{}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+        )
+        assertEquals(200, okChunked.statusCode)
+        assertEquals("{}", String(okChunked.body, StandardCharsets.UTF_8))
+
+        // 2. Signed 32-bit int overflow chunk length (7fffffff after 1 byte) MUST fail closed without OOM!
+        val badResponses = listOf(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n7fffffff\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+            // Unbounded chunked trailers (>16 lines).
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" +
+                (1..17).joinToString("") { "X-T$it: v\r\n" } + "\r\n",
+            // Dual Content-Length and Transfer-Encoding.
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            // Duplicate Content-Length headers.
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            // Present-but-unparseable / signed Content-Length.
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+        )
+        for (raw in badResponses) {
+            try {
+                parseRaw(raw)
+                fail("Expected IOException for malformed HTTP response: ${raw.take(80)}")
+            } catch (_: IOException) {
+            }
+        }
+    }
+
     companion object {
         fun buildUri(code: String, pin: String, addrs: List<String>): String {
             val parts = ArrayList<String>(addrs.size + 2)
@@ -730,6 +964,162 @@ class PairingAndTlsTest {
             val raw = out.toByteArray()
             val end = if (raw.isNotEmpty() && raw[raw.size - 1] == '\r'.code.toByte()) raw.size - 1 else raw.size
             return String(raw, 0, end, StandardCharsets.US_ASCII)
+        }
+
+        private fun handleMockPakeRequest(
+            sock: SSLSocket,
+            clientCert: X509Certificate,
+            hubPin: String,
+            serverCode: String,
+            sessions: ConcurrentHashMap<String, Pair<String, ByteArray>>,
+            finishCalls: AtomicInteger,
+            advertisedJsonHubPin: String = hubPin,
+            onFinishHit: (() -> Unit)? = null,
+        ) {
+            val input = BufferedInputStream(sock.inputStream)
+            val reqLine = readAsciiLine(input)
+            var contentLen = 0
+            while (true) {
+                val h = readAsciiLine(input)
+                if (h.isEmpty()) break
+                if (h.lowercase().startsWith("content-length:")) {
+                    contentLen = h.substringAfter(':').trim().toInt()
+                }
+            }
+            if (reqLine.startsWith("GET /v1/ready ")) {
+                sock.outputStream.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                sock.outputStream.flush()
+                return
+            }
+            val body = ByteArray(contentLen)
+            var off = 0
+            while (off < contentLen) {
+                val n = input.read(body, off, contentLen - off)
+                if (n < 0) break
+                off += n
+            }
+            val reqJson = JSONObject(String(body, StandardCharsets.UTF_8))
+            val clientDeviceId = Ed25519Identity.keyId(clientCert)
+
+            if (reqLine.startsWith("POST /v1/pair/pake/start ")) {
+                val pa = Base64.getDecoder().decode(reqJson.getString("pa"))
+                val exchange = Spake2P256.serverRespond(
+                    code = serverCode,
+                    pA = pa,
+                    clientDeviceIdHex = clientDeviceId,
+                    hubPinHex = hubPin,
+                )
+                val sessionId = "0123456789abcdef0123456789abcdef"
+                sessions[sessionId] = clientDeviceId to exchange.expectedMacClient
+                val reply = JSONObject().apply {
+                    put("session_id", sessionId)
+                    put("pb", Base64.getEncoder().encodeToString(exchange.pB))
+                    put("mac_server", Base64.getEncoder().encodeToString(exchange.macServer))
+                    put("hub_pin", advertisedJsonHubPin)
+                }.toString().toByteArray(StandardCharsets.UTF_8)
+                val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.size}\r\nConnection: close\r\n\r\n"
+                sock.outputStream.write(resp.toByteArray(StandardCharsets.US_ASCII))
+                sock.outputStream.write(reply)
+                sock.outputStream.flush()
+            } else if (reqLine.startsWith("POST /v1/pair/pake/finish ")) {
+                finishCalls.incrementAndGet()
+                onFinishHit?.invoke()
+                val sessionId = reqJson.getString("session_id")
+                val macClient = Base64.getDecoder().decode(reqJson.getString("mac_client"))
+                val expected = sessions.remove(sessionId)
+                if (expected != null &&
+                    expected.first == clientDeviceId &&
+                    MessageDigest.isEqual(expected.second, macClient)
+                ) {
+                    val reply = JSONObject().apply {
+                        put("device_id", clientDeviceId)
+                        put("hub_pin", hubPin)
+                    }.toString().toByteArray(StandardCharsets.UTF_8)
+                    val resp = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${reply.size}\r\nConnection: close\r\n\r\n"
+                    sock.outputStream.write(resp.toByteArray(StandardCharsets.US_ASCII))
+                    sock.outputStream.write(reply)
+                } else {
+                    sock.outputStream.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                }
+                sock.outputStream.flush()
+            }
+        }
+
+        private fun startMockSwitchingHubTlsServer(
+            firstCert: X509Certificate,
+            firstKey: PrivateKey,
+            secondCert: X509Certificate,
+            secondKey: PrivateKey,
+            connCounter: AtomicInteger,
+            handler: (SSLSocket, X509Certificate) -> Unit,
+        ): SSLServerSocket {
+            val ctx = SSLContext.getInstance(PinnedTlsFactory.TLS_1_3)
+            val km = arrayOf<KeyManager>(
+                object : X509ExtendedKeyManager() {
+                    override fun getClientAliases(k: String?, i: Array<out Principal>?) = null
+                    override fun chooseClientAlias(k: Array<out String>?, i: Array<out Principal>?, s: Socket?) = null
+                    override fun getServerAliases(k: String?, i: Array<out Principal>?) = arrayOf("hub1", "hub2")
+                    override fun chooseServerAlias(k: String?, i: Array<out Principal>?, s: Socket?): String =
+                        if (connCounter.incrementAndGet() == 1) "hub1" else "hub2"
+                    override fun chooseEngineServerAlias(k: String?, i: Array<out Principal>?, e: SSLEngine?): String =
+                        if (connCounter.incrementAndGet() == 1) "hub1" else "hub2"
+                    override fun getCertificateChain(a: String?) = when (a) {
+                        "hub1" -> arrayOf(firstCert)
+                        "hub2" -> arrayOf(secondCert)
+                        else -> null
+                    }
+                    override fun getPrivateKey(a: String?): PrivateKey? = when (a) {
+                        "hub1" -> firstKey
+                        "hub2" -> secondKey
+                        else -> null
+                    }
+                },
+            )
+            val tm = arrayOf<TrustManager>(
+                object : X509ExtendedTrustManager() {
+                    override fun checkClientTrusted(c: Array<out X509Certificate>?, a: String?) {
+                        require(!c.isNullOrEmpty())
+                        Ed25519Identity.extractRawPublicKey(c[0].publicKey)
+                    }
+                    override fun checkClientTrusted(c: Array<out X509Certificate>?, a: String?, s: Socket?) = checkClientTrusted(c, a)
+                    override fun checkClientTrusted(c: Array<out X509Certificate>?, a: String?, e: SSLEngine?) = checkClientTrusted(c, a)
+                    override fun checkServerTrusted(c: Array<out X509Certificate>?, a: String?) = Unit
+                    override fun checkServerTrusted(c: Array<out X509Certificate>?, a: String?, s: Socket?) = Unit
+                    override fun checkServerTrusted(c: Array<out X509Certificate>?, a: String?, e: SSLEngine?) = Unit
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                },
+            )
+            ctx.init(km, tm, SecureRandom())
+            val serverSocket = ctx.serverSocketFactory.createServerSocket(0, 16, InetAddress.getByName("127.0.0.1")) as SSLServerSocket
+            serverSocket.enabledProtocols = arrayOf(PinnedTlsFactory.TLS_1_3)
+            serverSocket.needClientAuth = true
+
+            Thread({
+                while (!serverSocket.isClosed) {
+                    val client = try {
+                        serverSocket.accept() as SSLSocket
+                    } catch (_: IOException) {
+                        break
+                    }
+                    Thread({
+                        try {
+                            client.use { sock ->
+                                sock.startHandshake()
+                                val cert = sock.session.peerCertificates[0] as X509Certificate
+                                handler(sock, cert)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }, "mock-switch-conn").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }, "mock-switch-accept").apply {
+                isDaemon = true
+                start()
+            }
+            return serverSocket
         }
     }
 }

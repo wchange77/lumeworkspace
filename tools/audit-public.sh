@@ -34,6 +34,8 @@ FILES=$(find . -type f \
   -not -path '*/target/*' \
   -not -path './build/*' \
   -not -path '*/build/*' \
+  -not -path '*/.cxx/*' \
+  -not -path '*/.build/*' \
   -not -path './.gradle/*' \
   -not -path '*/.gradle/*' \
   -not -path '*/LumeCast.xcodeproj/*' \

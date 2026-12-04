@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
 import android.util.Log
@@ -41,6 +42,8 @@ import org.lumeworkspace.cast.capture.TouchInputPolicy
 import org.lumeworkspace.cast.capture.VideoCodec
 import org.lumeworkspace.cast.input.LumeAccessibilityService
 import org.lumeworkspace.cast.net.AndroidKeyStoreEnvelope
+import org.lumeworkspace.cast.net.DiscoveredHub
+import org.lumeworkspace.cast.net.LanHubDiscovery
 import org.lumeworkspace.cast.net.MediaTransportKind
 import org.lumeworkspace.cast.net.PairedHubRecord
 import org.lumeworkspace.cast.net.PairedHubStore
@@ -48,18 +51,22 @@ import org.lumeworkspace.cast.net.PairingClient
 import org.lumeworkspace.cast.net.PairingTarget
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Native zero-dependency Android UI for LumeCast:
- * - Task-first: paired users land on Cast and Touch control; new users scan the box's QR code
- *   with the system camera, which opens the `lume://pair` link here and asks them to confirm the
- *   6-digit code. Pasting the link and manual or diagnostic fields stay under a collapsed section.
+ * - Task-first: paired users land on Cast and Touch control; new users discover nearby pairing
+ *   LumeBox hubs automatically on LAN and connect with only the 6-digit SPAKE2-P256 code.
+ *   System-camera QR `lume://pair` links, clipboard paste, and manual/diagnostic fields stay
+ *   available under the secondary collapsible section.
  * - Zero-trust TLS 1.3 + Ed25519 pinned pairing, opt-in Accessibility touch injection, and
  *   hardware MediaProjection + MediaCodec H.264/H.265 streaming.
  */
 class MainActivity : Activity() {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val scanExecutor = Executors.newSingleThreadExecutor()
     private lateinit var store: PairedHubStore
 
     private var parsedUriTarget: PairingTarget? = null
@@ -73,6 +80,12 @@ class MainActivity : Activity() {
     private var pendingConfirmLink: String? = null
     private var pairingInFlight = false
     private var deviceLine: String = ""
+
+    private var discoveredHubs: List<DiscoveredHub> = emptyList()
+    private var selectedHub: DiscoveredHub? = null
+    private var scanInFlight = false
+    private val scanGeneration = AtomicInteger(0)
+    private var activeScanCancel: AtomicBoolean? = null
 
     private lateinit var root: ScrollView
     private lateinit var hubStatusView: TextView
@@ -90,6 +103,12 @@ class MainActivity : Activity() {
     private lateinit var advancedContainer: LinearLayout
     private lateinit var togglePairingButton: Button
     private lateinit var toggleAdvancedButton: Button
+
+    private lateinit var lanStatusView: TextView
+    private lateinit var discoveredHubListContainer: LinearLayout
+    private lateinit var rescanButton: Button
+    private lateinit var quickCodeInput: EditText
+    private lateinit var quickConnectButton: Button
 
     private lateinit var uriInput: EditText
     private lateinit var hostInput: EditText
@@ -157,19 +176,25 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         renderCastStatus(ScreenCastService.currentStatus())
+        if ((!isPaired || pairingExpanded) && !scanInFlight && !pairingInFlight && discoveredHubs.isEmpty()) {
+            startLanScan()
+        }
         root.removeCallbacks(accessibilityRecheck)
         root.postDelayed(accessibilityRecheck, ACCESSIBILITY_RECHECK_MS)
     }
 
     override fun onPause() {
+        cancelActiveLanScan()
         root.removeCallbacks(accessibilityRecheck)
         super.onPause()
     }
 
     override fun onDestroy() {
+        cancelActiveLanScan()
         activeDialog?.dismiss()
         activeDialog = null
         ScreenCastService.setStatusListener(null)
+        scanExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -301,6 +326,8 @@ class MainActivity : Activity() {
             pairingExpanded = !pairingExpanded
             if (!pairingExpanded) {
                 clearPairingFeedback()
+            } else if (!scanInFlight && discoveredHubs.isEmpty()) {
+                startLanScan()
             }
             syncSectionVisibility()
         }.apply {
@@ -312,11 +339,79 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         pairingFormContainer.addView(infoLabel(getString(R.string.pair_steps), sizeSp = 15f))
-        pairingFormContainer.addView(
-            actionButton(getString(R.string.pair_paste), style = ButtonStyle.SECONDARY) {
-                pastePairingUriFromClipboard()
+
+        // Primary Zero-QR card: LAN auto-discovery + 6-digit code.
+        val lanCard = surface().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        val lanHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        lanHeaderRow.addView(
+            TextView(this).apply {
+                text = getString(R.string.lan_discovery_title)
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Palette.TEXT_PRIMARY)
             },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
+        rescanButton = actionButton(getString(R.string.lan_rescan), style = ButtonStyle.SECONDARY) {
+            startLanScan()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        lanHeaderRow.addView(rescanButton)
+        lanCard.addView(lanHeaderRow)
+
+        lanStatusView = infoLabel(getString(R.string.lan_none_found), color = Palette.TEXT_SECONDARY, sizeSp = 13.5f).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        lanCard.addView(lanStatusView)
+
+        discoveredHubListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        lanCard.addView(discoveredHubListContainer)
+        pairingFormContainer.addView(lanCard)
+
+        quickCodeInput = styledInput(
+            getString(R.string.quick_code_label),
+            InputType.TYPE_CLASS_NUMBER,
+            EditorInfo.IME_ACTION_DONE,
+        ).apply {
+            filters = arrayOf(InputFilter.LengthFilter(16))
+            textSize = 22f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            letterSpacing = 0.14f
+            gravity = Gravity.CENTER_HORIZONTAL
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    startQuickCodePairing()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        addLabeledField(pairingFormContainer, quickCodeInput)
+        quickCodeInput.hint = getString(R.string.quick_code_hint)
+
+        quickConnectButton = actionButton(getString(R.string.quick_connect), style = ButtonStyle.PRIMARY) {
+            startQuickCodePairing()
+        }
+        pairingFormContainer.addView(quickConnectButton)
 
         pairingFeedbackView = infoLabel("", color = Palette.TEXT_SECONDARY, sizeSp = 14f).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -335,6 +430,16 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
+        advancedContainer.addView(
+            infoLabel(getString(R.string.advanced_qr_hint), color = Palette.TEXT_SECONDARY, sizeSp = 13.5f).apply {
+                setPadding(0, dp(8), 0, dp(2))
+            },
+        )
+        advancedContainer.addView(
+            actionButton(getString(R.string.pair_paste), style = ButtonStyle.SECONDARY) {
+                pastePairingUriFromClipboard()
+            },
+        )
 
         val uriTextType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_VARIATION_URI or
@@ -532,6 +637,7 @@ class MainActivity : Activity() {
     private fun resetPairingFields() {
         populatingFromUri = true
         try {
+            quickCodeInput.setText("")
             uriInput.setText("")
             hostInput.setText("")
             portInput.setText(DEFAULT_HUB_PORT)
@@ -542,6 +648,171 @@ class MainActivity : Activity() {
         }
         parsedUriTarget = null
         manualEdited = false
+    }
+
+    private fun cancelActiveLanScan() {
+        scanGeneration.incrementAndGet()
+        activeScanCancel?.set(true)
+        activeScanCancel = null
+        scanInFlight = false
+        if (!isDestroyed && !isFinishing && ::rescanButton.isInitialized) {
+            renderDiscoveredHubs()
+        }
+    }
+
+    private fun startLanScan() {
+        if (isDestroyed || isFinishing) return
+        cancelActiveLanScan()
+        val generation = scanGeneration.incrementAndGet()
+        val cancelFlag = AtomicBoolean(false)
+        activeScanCancel = cancelFlag
+        scanInFlight = true
+        renderDiscoveredHubs()
+
+        val appContext = applicationContext
+        scanExecutor.execute {
+            val found = try {
+                LanHubDiscovery.discoverOnAndroid(
+                    context = appContext,
+                    timeoutMs = LanHubDiscovery.DEFAULT_SCAN_TIMEOUT_MS,
+                    cancelFlag = cancelFlag,
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "LAN scan failed: ${e.javaClass.simpleName}")
+                emptyList()
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing || scanGeneration.get() != generation) return@runOnUiThread
+                scanInFlight = false
+                if (activeScanCancel === cancelFlag) {
+                    activeScanCancel = null
+                }
+                discoveredHubs = found
+                selectedHub = resolveAutoSelectedHub(found, selectedHub)
+                renderDiscoveredHubs()
+            }
+        }
+    }
+
+    private fun renderDiscoveredHubs() {
+        rescanButton.isEnabled = !scanInFlight && !pairingInFlight
+        rescanButton.text = getString(if (scanInFlight) R.string.lan_scanning_button else R.string.lan_rescan)
+        discoveredHubListContainer.removeAllViews()
+
+        when {
+            scanInFlight && discoveredHubs.isEmpty() -> {
+                lanStatusView.text = getString(R.string.lan_scanning)
+                lanStatusView.setTextColor(Palette.TEXT_SECONDARY)
+            }
+            discoveredHubs.isEmpty() -> {
+                lanStatusView.text = getString(R.string.lan_none_found)
+                lanStatusView.setTextColor(Palette.TEXT_SECONDARY)
+            }
+            discoveredHubs.size == 1 -> {
+                lanStatusView.text = getString(R.string.lan_one_found)
+                lanStatusView.setTextColor(Palette.TEXT_SUCCESS)
+            }
+            else -> {
+                lanStatusView.text = getString(R.string.lan_multi_found, discoveredHubs.size)
+                lanStatusView.setTextColor(Palette.TEXT_PRIMARY)
+            }
+        }
+
+        for (hub in discoveredHubs) {
+            val isSelected = selectedHub?.let {
+                it.endpointKey == hub.endpointKey && it.pinPrefix == hub.pinPrefix
+            } == true
+            val labelText = formatDiscoveredHubLabel(hub)
+            val button = actionButton(
+                label = if (isSelected) "✓ $labelText" else labelText,
+                style = if (isSelected) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY,
+            ) {
+                selectedHub = hub
+                renderDiscoveredHubs()
+            }.apply {
+                this.isSelected = isSelected
+                this.isEnabled = !pairingInFlight
+                fontFeatureSettings = "tnum"
+                contentDescription = if (isSelected) {
+                    getString(R.string.lan_selected_a11y, labelText)
+                } else {
+                    labelText
+                }
+            }
+            discoveredHubListContainer.addView(button)
+        }
+    }
+
+    private fun startQuickCodePairing() {
+        if (pairingInFlight) return
+        val hub = selectedHub
+        if (hub == null) {
+            setPairingFeedback(getString(R.string.quick_select_box_first), isError = true)
+            return
+        }
+        val code = normalizeQuickPairingCode(quickCodeInput.text.toString())
+        if (code == null) {
+            setPairingFeedback(getString(R.string.quick_code_invalid), isError = true)
+            return
+        }
+        val label = currentLabel()
+        val tileId = try {
+            currentTileId()
+        } catch (e: Exception) {
+            setPairingFeedback(withDetail(getString(R.string.details_invalid), e), isError = true)
+            return
+        }
+
+        setPairingButtonsInFlight(inFlight = true, quickFlow = true)
+        setPairingFeedback(getString(R.string.quick_connecting), isError = false)
+        ioExecutor.execute {
+            var failureMessage = R.string.identity_unavailable
+            try {
+                val identity = store.loadOrCreateIdentity()
+                failureMessage = R.string.pair_failed
+                val record = PairingClient().enrollWithCode(
+                    host = hub.host,
+                    port = hub.port,
+                    code = code,
+                    label = label,
+                    identity = identity,
+                    tileId = tileId,
+                )
+                failureMessage = R.string.pair_save_failed
+                store.savePairedHub(record)
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    setPairingButtonsInFlight(inFlight = false, quickFlow = true)
+                    resetPairingFields()
+                    clearPairingFeedback()
+                    pairingExpanded = false
+                    renderPairedHub(record)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Code pairing failed: ${e.javaClass.simpleName}")
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    setPairingButtonsInFlight(inFlight = false, quickFlow = true)
+                    setPairingFeedback(
+                        getString(failureMessage) + "\n" + getString(R.string.technical_detail, e.javaClass.simpleName),
+                        isError = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun setPairingButtonsInFlight(inFlight: Boolean, quickFlow: Boolean) {
+        pairingInFlight = inFlight
+        quickConnectButton.isEnabled = !inFlight
+        quickConnectButton.text = getString(
+            if (inFlight && quickFlow) R.string.quick_connecting else R.string.quick_connect,
+        )
+        pairButton.isEnabled = !inFlight
+        pairButton.text = getString(
+            if (inFlight && !quickFlow) R.string.pair_in_progress else R.string.pair_button,
+        )
+        renderDiscoveredHubs()
     }
 
     /**
@@ -669,9 +940,7 @@ class MainActivity : Activity() {
             return
         }
 
-        pairingInFlight = true
-        pairButton.isEnabled = false
-        pairButton.text = getString(R.string.pair_in_progress)
+        setPairingButtonsInFlight(inFlight = true, quickFlow = false)
         setPairingFeedback(getString(R.string.pair_in_progress), isError = false)
         ioExecutor.execute {
             // Name the right cause: a missing identity is not a network or code problem.
@@ -684,24 +953,23 @@ class MainActivity : Activity() {
                 failureMessage = R.string.pair_save_failed
                 store.savePairedHub(record)
                 runOnUiThread {
-                    pairingInFlight = false
                     if (isDestroyed || isFinishing) return@runOnUiThread
+                    setPairingButtonsInFlight(inFlight = false, quickFlow = false)
                     // Wipe one-time pairing code and stale endpoint inputs immediately after enrollment.
                     resetPairingFields()
                     clearPairingFeedback()
-                    pairButton.isEnabled = true
-                    pairButton.text = getString(R.string.pair_button)
                     pairingExpanded = false
                     renderPairedHub(record)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Pairing failed: ${e.javaClass.simpleName}")
                 runOnUiThread {
-                    pairingInFlight = false
                     if (isDestroyed || isFinishing) return@runOnUiThread
-                    pairButton.isEnabled = true
-                    pairButton.text = getString(R.string.pair_button)
-                    setPairingFeedback(withDetail(getString(failureMessage), e), isError = true)
+                    setPairingButtonsInFlight(inFlight = false, quickFlow = false)
+                    setPairingFeedback(
+                        getString(failureMessage) + "\n" + getString(R.string.technical_detail, e.javaClass.simpleName),
+                        isError = true,
+                    )
                 }
             }
         }
@@ -851,6 +1119,9 @@ class MainActivity : Activity() {
         hubStatusView.setTextColor(Palette.TEXT_PRIMARY)
         pairedDetailsView.visibility = View.GONE
         syncSectionVisibility()
+        if (!scanInFlight) {
+            startLanScan()
+        }
     }
 
     private fun renderPairedHub(record: PairedHubRecord) {

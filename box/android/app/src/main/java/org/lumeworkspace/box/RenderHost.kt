@@ -5,8 +5,10 @@ import android.content.Context
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
+import java.util.Locale
 import java.util.concurrent.FutureTask
 import kotlin.math.roundToLong
 
@@ -41,6 +43,8 @@ internal class RenderHost(
     private var framePeriod = 16_666_667L
     private var vsync = 0L
     private val imuArbiter = ImuStreamArbiter()
+    private val externalAlignment = ExternalHeadAlignment()
+    private var pendingExternalStreamStart = false
     private var layout = LumeBox.THEATER_ARC
     private var workspaceDistanceM = WorkspaceFillPreset.FILL.distanceM
     private var workspaceScale = WorkspaceFillPreset.FILL.scale
@@ -63,6 +67,7 @@ internal class RenderHost(
     private var extWriteIndex = 0
     private var extCount = 0
     private var extDrainScheduled = false
+    private var extStreamStartQueued = false
     @Volatile private var lastUsbHidSampleNs = 0L
     private val drainExternalImu = Runnable { drainExternalSamples() }
     private val usbHidImu = UsbHidImuReader(
@@ -120,6 +125,8 @@ internal class RenderHost(
             handler.removeCallbacks(drainExternalImu)
             imu.stop()
             imuArbiter.reset()
+            externalAlignment.reset()
+            pendingExternalStreamStart = false
             stopBox()
         }
     }
@@ -188,7 +195,9 @@ internal class RenderHost(
     }
 
     fun recenter() = handler.post {
-        if (!imuArbiter.isExternalActive(System.nanoTime())) {
+        if (imuArbiter.isExternalActive(System.nanoTime())) {
+            externalAlignment.requestRecenter()
+        } else {
             imu.recenterTilt()
         }
         safely { box?.recenter() }
@@ -233,6 +242,7 @@ internal class RenderHost(
             )
             val initialImuNs = System.nanoTime()
             imuArbiter.onRuntimeReset(initialImuNs)
+            externalAlignment.armAutoRecenter()
             runtime.pushImu(0f, 0f, 0f, 0f, SensorManager.GRAVITY_EARTH, 0f, initialImuNs)
             syncTiles(runtime)
             drawing = true
@@ -284,7 +294,9 @@ internal class RenderHost(
             hubAttached = hub.attachScene(runtime)
             if (hubAttached) {
                 preview = false
-                if (!imuArbiter.isExternalActive(System.nanoTime())) {
+                if (imuArbiter.isExternalActive(System.nanoTime())) {
+                    externalAlignment.requestRecenter()
+                } else {
                     imu.recenterTilt()
                 }
                 runtime.recenter()
@@ -294,6 +306,7 @@ internal class RenderHost(
             PREVIEW.forEach { runtime.setTile(it.id, it.width, it.height) }
             preview = true
         }
+        externalAlignment.setTileCount(if (hubAttached) connected.size.coerceAtLeast(1) else PREVIEW.size)
         val video = hubAttached && runtime.supportsVideo()
         media.update(if (video) connected else emptyList())
         val ports = media.ports
@@ -342,10 +355,12 @@ internal class RenderHost(
         ax: Float, ay: Float, az: Float,
         sampleNs: Long, recvNs: Long, flags: Int,
     ) {
-        @Suppress("UNUSED_VARIABLE")
-        val reservedFlags = flags
+        val streamStart = (flags and EXTERNAL_POSE_FLAG_STREAM_START) != 0
         val schedule: Boolean
         synchronized(externalQueueLock) {
+            if (streamStart) {
+                extStreamStartQueued = true
+            }
             if (extCount == EXTERNAL_QUEUE_CAPACITY) {
                 extReadIndex = (extReadIndex + 1) % EXTERNAL_QUEUE_CAPACITY
                 extCount--
@@ -382,6 +397,7 @@ internal class RenderHost(
             val az: Float
             val sampleNs: Long
             val recvNs: Long
+            val dequeuedStreamStart: Boolean
             synchronized(externalQueueLock) {
                 if (extCount == 0) {
                     extDrainScheduled = false
@@ -396,8 +412,13 @@ internal class RenderHost(
                 az = extAz[slot]
                 sampleNs = extSampleNs[slot]
                 recvNs = extRecvNs[slot]
+                dequeuedStreamStart = extStreamStartQueued
+                extStreamStartQueued = false
                 extReadIndex = (slot + 1) % EXTERNAL_QUEUE_CAPACITY
                 extCount--
+            }
+            if (dequeuedStreamStart) {
+                pendingExternalStreamStart = true
             }
             processed++
             if (!active) continue
@@ -406,7 +427,25 @@ internal class RenderHost(
             // bypassing display-rotation remapping and internal box MountingAlignment.
             val ts = imuArbiter.acceptExternal(gx, gy, gz, ax, ay, az, sampleNs, recvNs, System.nanoTime())
                 ?: continue
-            pushImuSample(runtime, gx, gy, gz, ax, ay, az, ts)
+            val streamStart = pendingExternalStreamStart
+            pendingExternalStreamStart = false
+            var shouldRecenter = false
+            externalAlignment.align(gx, gy, gz, ax, ay, az, ts, streamStart) {
+                    agx, agy, agz, aax, aay, aaz, recenter ->
+                shouldRecenter = recenter
+                pushImuSample(runtime, agx, agy, agz, aax, aay, aaz, ts)
+            }
+            if (shouldRecenter && box === runtime) {
+                Log.i(
+                    USB_IMU_LOG_TAG,
+                    String.format(
+                        Locale.US,
+                        "Auto-recentered external 3DoF workspace (pitchOffset=%.1f deg)",
+                        externalAlignment.pitchOffsetDeg,
+                    ),
+                )
+                safely { runtime.recenter() }
+            }
         }
         val repost = synchronized(externalQueueLock) {
             if (active && extCount > 0) {
@@ -429,6 +468,7 @@ internal class RenderHost(
             extWriteIndex = 0
             extCount = 0
             extDrainScheduled = false
+            extStreamStartQueued = false
         }
     }
 
@@ -508,10 +548,10 @@ internal class RenderHost(
     }
 
     companion object {
-        private const val EXTERNAL_QUEUE_CAPACITY = 32
+        private const val USB_IMU_LOG_TAG = "LumeBoxUsbImu"
+        private const val EXTERNAL_QUEUE_CAPACITY = 256
         private val PREVIEW = listOf(
-            HubTile(Int.MAX_VALUE, 1280, 720, true),
-            HubTile(Int.MAX_VALUE - 1, 1280, 720, true),
+            HubTile(Int.MAX_VALUE, 1920, 1080, true),
         )
     }
 }

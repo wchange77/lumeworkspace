@@ -83,8 +83,8 @@ class DisplayModeProfileTest {
         assertEquals(WorkspaceFillPreset.CINEMA, WorkspaceFillPreset.fromPref("cinema"))
 
         assertEquals(1.0f, WorkspaceFillPreset.COMPACT.scale, 1e-6f)
-        assertEquals(1.38f, WorkspaceFillPreset.FILL.scale, 1e-6f)
-        assertEquals(1.65f, WorkspaceFillPreset.CINEMA.scale, 1e-6f)
+        assertEquals(1.50f, WorkspaceFillPreset.FILL.scale, 1e-6f)
+        assertEquals(1.75f, WorkspaceFillPreset.CINEMA.scale, 1e-6f)
         for (preset in WorkspaceFillPreset.entries) {
             assertEquals(2.0f, preset.distanceM, 1e-6f)
             assertTrue(preset.distanceM in 0.25f..16.0f)
@@ -94,5 +94,32 @@ class DisplayModeProfileTest {
         assertEquals(WorkspaceFillPreset.CINEMA, WorkspaceFillPreset.FILL.next())
         assertEquals(WorkspaceFillPreset.COMPACT, WorkspaceFillPreset.CINEMA.next())
         assertEquals(WorkspaceFillPreset.FILL, WorkspaceFillPreset.COMPACT.next())
+    }
+
+    @Test fun workspaceZoomControllerStepsScrollsPersistsAndSupportsLegacyPrefs() {
+        assertEquals(1.50f, WorkspaceZoomController.fromPref(null), 1e-4f)
+        assertEquals(1.00f, WorkspaceZoomController.fromPref("compact"), 1e-4f)
+        assertEquals(1.50f, WorkspaceZoomController.fromPref("fill"), 1e-4f)
+        assertEquals(1.75f, WorkspaceZoomController.fromPref("cinema"), 1e-4f)
+        assertEquals(2.50f, WorkspaceZoomController.fromPref("2.50"), 1e-4f)
+        assertEquals(3.00f, WorkspaceZoomController.fromPref("9.0"), 1e-4f)
+
+        val zoom = WorkspaceZoomController()
+        assertEquals(150, zoom.percent)
+        assertTrue(zoom.step(1))
+        assertEquals(175, zoom.percent)
+        assertTrue(zoom.step(1))
+        assertEquals(200, zoom.percent)
+        assertTrue(!zoom.applyScroll(0.5f)) // fractional trackpad accumulates
+        assertTrue(zoom.applyScroll(0.5f)) // reaches 1.0 >= 1.0 -> +1 stop
+        assertEquals(250, zoom.percent)
+        assertTrue(zoom.applyScroll(-1.0f)) // opposite scroll resets accum and zooms out 1 stop
+        assertEquals(200, zoom.percent)
+        assertTrue(zoom.resetToDefault())
+        assertEquals(150, zoom.percent)
+        assertEquals("1.50", zoom.prefValue())
+        for (stop in WORKSPACE_ZOOM_STOPS) {
+            assertTrue(stop in 0.25f..3.0f)
+        }
     }
 }

@@ -113,28 +113,70 @@ class UsbHidImuTest {
         assertFalse(UsbHidImuCodec.isEnableAgmAck(ack, length = 6))
     }
 
-    @Test fun decoderParsesLittleEndianAgmConvertsUnitsAndMapsFluToRubHeadFrame() {
+    @Test fun decoderParsesLittleEndianAgmConvertsUnitsAndMapsEnuToRubHeadFrame() {
         val decoder = UsbHidAgmDecoder()
-        // Sensor FLU resting upright (+Z up = 1g), turning head left (+90 deg/s around +Z),
-        // looking up (-45 deg/s around +Y left), tilting right ear down (+30 deg/s around +X forward).
+        // Sensor ENU (+X right, +Y forward, +Z up) resting upright (+Z up = 1g), turning head left
+        // (+90 deg/s around +Z up), looking up (+45 deg/s around +X right), tilting left ear down
+        // (-30 deg/s around +Y forward -> +30 deg/s around +Z back).
         val pkt1 = buildAgmPacket(
             order = ByteOrder.LITTLE_ENDIAN,
             ax = 0.0f, ay = 0.0f, az = 1.0f,
-            gxDps = 30.0f, gyDps = -45.0f, gzDps = 90.0f,
+            gxDps = 45.0f, gyDps = -30.0f, gzDps = 90.0f,
             mx = 20.0f, my = -10.0f, mz = 40.0f,
             timestamp = 10_000L,
         )
         val s1 = decoder.decode(pkt1)
         assertNotNull(s1)
         assertEquals(ByteOrder.LITTLE_ENDIAN, decoder.detectedByteOrder)
-        // Head RUB: hx = -sy, hy = sz, hz = -sx
+        // Head RUB: hx = +sx, hy = +sz, hz = -sy
         assertEquals((45.0 * PI / 180.0).toFloat(), s1!!.gx, 1e-4f) // +gx = look up
         assertEquals((90.0 * PI / 180.0).toFloat(), s1.gy, 1e-4f) // +gy = turn left
-        assertEquals((-30.0 * PI / 180.0).toFloat(), s1.gz, 1e-4f) // -gz = tilt right ear down
+        assertEquals((30.0 * PI / 180.0).toFloat(), s1.gz, 1e-4f) // +gz = tilt left ear down
         assertEquals(0f, s1.ax, 1e-4f)
         assertEquals(STANDARD_GRAVITY_MPS2, s1.ay, 1e-3f) // +Y up = +9.80665 m/s^2
         assertEquals(0f, s1.az, 1e-4f)
         assertEquals(0L, s1.sampleNs) // First sample lets arbiter anchor to recvNs.
+        assertEquals(0f, UsbHidImuCodec.headGravityPitchDeg(s1.ax, s1.ay, s1.az), 1e-3f)
+        assertEquals(0f, UsbHidImuCodec.headGravityRollDeg(s1.ax, s1.ay), 1e-3f)
+
+        // Verify SO(3) pitch/roll gravity consistency:
+        // Nose pitched up 30 deg -> world up (0, g, 0) in head RUB is (0, g cos 30, -g sin 30),
+        // which in sensor ENU (+X right, +Y forward, +Z up) is (0, +g sin 30, g cos 30).
+        val pitchUp = buildAgmPacket(
+            order = ByteOrder.LITTLE_ENDIAN,
+            ax = 0.0f, ay = 0.5f, az = 0.8660254f,
+            gxDps = 0f, gyDps = 0f, gzDps = 0f,
+            mx = 0f, my = 0f, mz = 0f,
+            timestamp = 10_500L,
+        )
+        val sPitch = decoder.decode(pitchUp)!!
+        assertEquals(30.0f, UsbHidImuCodec.headGravityPitchDeg(sPitch.ax, sPitch.ay, sPitch.az), 0.1f)
+        assertEquals(0.0f, UsbHidImuCodec.headGravityRollDeg(sPitch.ax, sPitch.ay), 0.1f)
+
+        // Nose pitched down 15 deg (pantoscopic tilt) -> world up in ENU is (0, -g sin 15, g cos 15).
+        val pitchDown = buildAgmPacket(
+            order = ByteOrder.LITTLE_ENDIAN,
+            ax = 0.0f, ay = -0.25881904f, az = 0.9659258f,
+            gxDps = 0f, gyDps = 0f, gzDps = 0f,
+            mx = 0f, my = 0f, mz = 0f,
+            timestamp = 10_600L,
+        )
+        val sPitchDown = decoder.decode(pitchDown)!!
+        assertEquals(-15.0f, UsbHidImuCodec.headGravityPitchDeg(sPitchDown.ax, sPitchDown.ay, sPitchDown.az), 0.1f)
+        assertEquals(0.0f, UsbHidImuCodec.headGravityRollDeg(sPitchDown.ax, sPitchDown.ay), 0.1f)
+
+        // Left ear rolled down 30 deg -> world up in head RUB is (+g sin 30, g cos 30, 0),
+        // which in sensor ENU is (+g sin 30, 0, g cos 30).
+        val rollLeft = buildAgmPacket(
+            order = ByteOrder.LITTLE_ENDIAN,
+            ax = 0.5f, ay = 0.0f, az = 0.8660254f,
+            gxDps = 0f, gyDps = 0f, gzDps = 0f,
+            mx = 0f, my = 0f, mz = 0f,
+            timestamp = 10_750L,
+        )
+        val sRoll = decoder.decode(rollLeft)!!
+        assertEquals(0.0f, UsbHidImuCodec.headGravityPitchDeg(sRoll.ax, sRoll.ay, sRoll.az), 0.1f)
+        assertEquals(30.0f, UsbHidImuCodec.headGravityRollDeg(sRoll.ax, sRoll.ay), 0.1f)
 
         // Second packet +1000 us later (1000 Hz) unwraps to +1_000_000 ns.
         val pkt2 = buildAgmPacket(
@@ -347,6 +389,289 @@ class UsbHidImuTest {
         assertEquals(11_204_000_000L, tResume2)
     }
 
+    @Test fun externalHeadAlignmentRemovesPantoscopicTiltCrossTalkAndAutoRecentersOnWear() {
+        val alignment = ExternalHeadAlignment()
+        // Glasses pitched nose-down 15 deg (pantoscopic tilt): RUB accel = (0, g cos 15, +g sin 15).
+        val cos15 = 0.9659258f
+        val sin15 = 0.25881904f
+        val g = STANDARD_GRAVITY_MPS2
+        val ax = 0f
+        val ay = g * cos15
+        val az = g * sin15
+
+        // Stream starts while glasses are sitting upside-down on a desk (ay = -g): must NOT calibrate or recenter.
+        var recenterCount = 0
+        for (i in 0..600) {
+            val ts = 1_000_000_000L + i * 2_000_000L
+            alignment.align(0f, 0f, 0f, 0f, -g, 0f, ts, streamStart = (i == 0)) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals(0, recenterCount)
+        assertEquals(0f, alignment.pitchOffsetDeg, 1e-3f)
+
+        // User picks up glasses and wears them upright steadily for 400 ms: auto-recenters ONCE and levels pitch.
+        var alignedAy = 0f
+        var alignedAz = 0f
+        for (i in 0..200) {
+            val ts = 3_000_000_000L + i * 2_000_000L
+            alignment.align(0f, 0f, 0f, ax, ay, az, ts, streamStart = false) { _, _, _, _, ray, raz, r ->
+                alignedAy = ray
+                alignedAz = raz
+                if (r) recenterCount++
+            }
+        }
+        assertEquals(1, recenterCount)
+        assertEquals(15.0f, alignment.pitchOffsetDeg, 0.1f)
+        assertEquals(g, alignedAy, 1e-2f)
+        assertEquals(0f, alignedAz, 1e-2f)
+
+        // Pure world-vertical left yaw (1.0 rad/s around world +Y) appears in tilted glasses as
+        // (0, cos 15, sin 15): after SO(3) pitch alignment, yaw is pure +1.0 rad/s with ZERO roll cross-talk.
+        var alignedGx = 0f
+        var alignedGy = 0f
+        var alignedGz = 0f
+        alignment.align(0f, cos15, sin15, ax, ay, az, 4_000_000_000L, streamStart = false) { rgx, rgy, rgz, _, _, _, r ->
+            alignedGx = rgx
+            alignedGy = rgy
+            alignedGz = rgz
+            if (r) recenterCount++
+        }
+        assertEquals(0f, alignedGx, 1e-4f)
+        assertEquals(1.0f, alignedGy, 1e-4f)
+        assertEquals(0f, alignedGz, 1e-4f)
+        assertEquals(1, recenterCount)
+
+        // Normal head look-up/down (40 deg) during wear must NEVER trigger unworn auto-recenter.
+        val ay40 = g * 0.7660444f
+        val az40 = g * 0.6427876f
+        for (i in 0..700) {
+            val ts = 5_000_000_000L + i * 2_000_000L
+            alignment.align(0f, 0f, 0f, 0f, ay40, az40, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0..250) {
+            val ts = 7_000_000_000L + i * 2_000_000L
+            alignment.align(0f, 0f, 0f, ax, ay, az, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals(1, recenterCount)
+
+        // Explicit manual recenter updates pitch offset immediately to reclined posture (20 deg nose up -> -20 deg offset).
+        val cos20 = 0.9396926f
+        val sin20 = 0.34202014f
+        alignment.requestRecenter()
+        alignment.align(0f, 0f, 0f, 0f, g * cos20, -g * sin20, 8_000_000_000L, streamStart = false) { _, _, _, _, ray, raz, _ ->
+            alignedAy = ray
+            alignedAz = raz
+        }
+        assertEquals(-20.0f, alignment.pitchOffsetDeg, 0.1f)
+        assertEquals(g, alignedAy, 1e-2f)
+        assertEquals(0f, alignedAz, 1e-2f)
+    }
+
+    @Test fun decoderCalibratesNon1MhzHardwareTimerAgainstHostClock() {
+        val decoder = UsbHidAgmDecoder()
+        val arbiter = ImuStreamArbiter(externalTimeoutNs = 500_000_000L)
+        val baseRecvNs = 100_000_000_000L
+        arbiter.reset(initialTimestampNs = baseRecvNs - 1_000_000L)
+
+        // Simulate a 900 kHz MCU timer streaming at 500 Hz (1800 ticks every 2 ms) for 10 seconds.
+        var lastTs = 0L
+        var maxStepNs = 0L
+        for (i in 0..5000) {
+            val rawTs = 1_000_000L + i * 1_800L
+            val recvNs = baseRecvNs + i * 2_000_000L
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 30f,
+                mx = -620f, my = 840f, mz = -510f, // > 500 uT near electronics must NOT drop packets!
+                timestamp = rawTs,
+                counter = i,
+            )
+            val sample = decoder.decode(pkt, recvNs = recvNs)
+            assertNotNull(sample)
+            val accepted = arbiter.acceptExternal(
+                sample!!.gx, sample.gy, sample.gz, sample.ax, sample.ay, sample.az,
+                sample.sampleNs, recvNs, recvNs,
+            )
+            assertNotNull("sample $i must not be dropped", accepted)
+            if (i > 600 && lastTs > 0L) {
+                val step = accepted!! - lastTs
+                if (step > maxStepNs) maxStepNs = step
+            }
+            lastTs = accepted!!
+        }
+        assertEquals(900_000.0, decoder.estimatedTickRateHz, 2_000.0)
+        // After calibration locks (~1.0 s), every 500 Hz step stays ~2 ms with zero 500 ms skew re-anchor jumps.
+        assertTrue("expected <= 3 ms steady step, got $maxStepNs ns", maxStepNs <= 3_000_000L)
+
+        // A momentary hardware clock repeat while the 16-bit sequence counter advances bridges cleanly.
+        val glitchPkt = buildAgmPacket(
+            order = ByteOrder.LITTLE_ENDIAN,
+            ax = 0f, ay = 0f, az = 9.81f,
+            gxDps = 0f, gyDps = 0f, gzDps = 180f,
+            mx = Float.NaN, my = 2000f, mz = -2000f,
+            timestamp = 1_000_000L + 5000L * 1_800L, // repeated rawTs
+            counter = 5001,
+        )
+        val glitchSample = decoder.decode(glitchPkt, recvNs = baseRecvNs + 5001L * 2_000_000L)
+        assertNotNull("active sequence counter must bridge repeated clock and ignore Mag NaN/overflow", glitchSample)
+        assertTrue(glitchSample!!.sampleNs > 0L)
+
+        // Device with permanently zero hardware timestamp falls back cleanly to host recvNs (sampleNs == 0L)
+        // even when the 16-bit sequence counter increments.
+        val zeroClockDecoder = UsbHidAgmDecoder()
+        for (i in 1..5) {
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 1f,
+                gxDps = 0f, gyDps = 0f, gzDps = 10f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = 0L,
+                counter = i,
+            )
+            val s = zeroClockDecoder.decode(pkt, recvNs = baseRecvNs + i * 1_000_000L)
+            assertNotNull(s)
+            assertEquals(0L, s!!.sampleNs)
+        }
+    }
+
+    @Test fun externalHeadAlignmentLearnsBiasDetectsUprightDeskPickupAndRunsEmptyWatch() {
+        val alignment = ExternalHeadAlignment()
+        val g = STANDARD_GRAVITY_MPS2
+        val degToRad = (PI / 180.0).toFloat()
+        var ts = 1_000_000_000L
+        val stepNs = 2_000_000L // 500 Hz
+
+        // 1. Glasses sit upright on desk with 1.8 deg/s raw gyro bias for 4 seconds.
+        val rawBiasY = 1.8f * degToRad
+        var recenterCount = 0
+        var lastGy = 0f
+        for (i in 0 until 2000) {
+            ts += stepNs
+            alignment.align(0f, rawBiasY, 0f, 0f, g, 0f, ts, streamStart = (i == 0)) { _, gy, _, _, _, _, r ->
+                lastGy = gy
+                if (r) recenterCount++
+            }
+        }
+        assertEquals(1, recenterCount) // Immediate startup centering on first upright sample.
+        assertTrue("expected gyro bias to settle during desk rest", alignment.biasSettled)
+        assertTrue("expected glasses detected as resting on desk", alignment.isResting)
+        assertTrue("expected residual yaw bias < 0.6 deg/s, got ${lastGy / degToRad} dps", kotlin.math.abs(lastGy) < 0.6f * degToRad)
+
+        // 2. Small desk bump (< 60 deg rotation, < 25 deg tilt) followed by stillness must NOT recenter.
+        for (i in 0 until 100) {
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 25f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0 until 1600) {
+            ts += stepNs
+            alignment.align(0f, rawBiasY, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals(1, recenterCount)
+        assertTrue(alignment.isResting)
+
+        // 3. Pick up from upright desk (rotate ~90 deg over 0.6 s) and settle on head (~2 deg/s micro-sway for 0.8 s).
+        for (i in 0 until 300) {
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0 until 400) {
+            ts += stepNs
+            val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
+            alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("pickup from upright desk and wear settle must auto-recenter", 2, recenterCount)
+
+        // Grace window allows at most ONE follow-up re-settle (e.g. paused in hand, then placed on nose),
+        // then closes permanently so subsequent cross-screen scans never falsely recenter or self-renew grace.
+        for (i in 0 until 250) { // ~75 deg movement onto face inside 10 s grace
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0 until 400) { // settle on face -> one-shot grace recenter fires (#3) and closes grace
+            ts += stepNs
+            val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
+            alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("one-shot grace re-settle must fire once", 3, recenterCount)
+
+        // Immediately scanning +/-38 deg across screens (76 deg total) right after grace closes must NOT recenter!
+        alignment.setTileCount(3)
+        for (i in 0 until 255) { // +38 deg then -38 deg scan (~76 deg cumulative)
+            ts += stepNs
+            val rate = (if (i < 127) 150f else -150f) * degToRad
+            alignment.align(0f, rawBiasY + rate, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0 until 450) { // settle 0.9 s
+            ts += stepNs
+            val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
+            alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("grace window must not self-renew or false-recenter on cross-screen scans", 3, recenterCount)
+
+        // 4. EmptyWatch: turn 75 deg left past single-tile edge; brief 1 s glance must NOT recenter.
+        alignment.setTileCount(1)
+        for (i in 0 until 250) { // 0.5 s * 150 deg/s = 75 deg
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0 until 500) { // 1.0 s steady (< 2.0 s threshold)
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 1.5f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("brief 1 s glance away must not trigger EmptyWatch", 3, recenterCount)
+
+        // Hold steady facing empty space another 1.5 s (total 2.5 s >= 2.0 s) -> EmptyWatch recenters ONCE.
+        for (i in 0 until 750) {
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 1.5f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("staring steadily at empty space for >= 2 s must auto-recenter", 4, recenterCount)
+
+        // With 3 tiles in an arc, holding 70 deg to the side looks at a side tile and must NOT trigger EmptyWatch.
+        alignment.setTileCount(3)
+        for (i in 0 until 233) { // ~70 deg
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        for (i in 0 until 1500) { // 3.0 s steady
+            ts += stepNs
+            alignment.align(0f, rawBiasY + 1.0f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("looking at side screen in 3-tile arc must not trigger EmptyWatch", 4, recenterCount)
+    }
+
     private fun buildAgmPacket(
         order: ByteOrder,
         ax: Float, ay: Float, az: Float,
@@ -355,10 +680,12 @@ class UsbHidImuTest {
         timestamp: Long,
         packetLen: Int = 64,
         corruptChecksum: Boolean = false,
+        counter: Int = 0,
     ): ByteArray {
         val buf = ByteArray(packetLen)
         val bb = ByteBuffer.wrap(buf).order(order)
         buf[0] = HID_AGM_REPORT_ID
+        bb.putShort(3, (counter and 0xFFFF).toShort())
         buf[6] = 3
         buf[7] = 3
         buf[8] = 3

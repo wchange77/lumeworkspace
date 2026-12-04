@@ -12,6 +12,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.Process
 import android.util.Log
 import java.security.SecureRandom
 import java.util.Locale
@@ -321,6 +322,10 @@ internal class UsbHidImuReader(
         runningFlag: AtomicBoolean,
     ) {
         if (!runningFlag.get()) return
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        } catch (_: Throwable) {
+        }
         synchronized(usbIoLock) {
             if (!runningFlag.get() || Thread.currentThread().isInterrupted) return
             runReaderLoopLocked(manager, device, binding, token, runningFlag)
@@ -399,7 +404,11 @@ internal class UsbHidImuReader(
             val buffer = ByteArray(readLen)
             var consecutiveReadErrors = 0
             var consecutiveDecodeFailures = 0
+            var reEnableFailures = 0
             var activated = false
+            var waitingForResume = false
+            var lastDiagLogNs = 0L
+            var diagSamplesSinceLog = 0L
 
             while (runningFlag.get() && !Thread.currentThread().isInterrupted) {
                 val count = try {
@@ -410,48 +419,124 @@ internal class UsbHidImuReader(
                 if (!runningFlag.get()) break
                 if (count >= HID_AGM_PACKET_BYTES) {
                     consecutiveReadErrors = 0
+                    reEnableFailures = 0
                     val recvNs = nanoClock()
-                    val decoded = decoder.decodeUnboxed(buffer, count) { gx, gy, gz, ax, ay, az, sampleNs, _ ->
+                    val decoded = decoder.decodeUnboxed(buffer, count, recvNs = recvNs) { gx, gy, gz, ax, ay, az, sampleNs, rawTs ->
                         if (!runningFlag.get()) return@decodeUnboxed
-                        if (!activated) {
+                        diagSamplesSinceLog++
+                        val streamStart = !activated || waitingForResume
+                        if (streamStart) {
+                            val resumed = waitingForResume
                             activated = true
+                            waitingForResume = false
                             markSessionActive(token)
+                            val pitchDeg = UsbHidImuCodec.headGravityPitchDeg(ax, ay, az)
+                            val rollDeg = UsbHidImuCodec.headGravityRollDeg(ax, ay)
                             Log.i(
                                 TAG,
                                 String.format(
                                     Locale.US,
-                                    "USB HID IMU streaming (%s): accel=(%.2f, %.2f, %.2f) m/s^2 gyro=(%.3f, %.3f, %.3f) rad/s",
+                                    "USB HID IMU %s (%s, csum=%b, ts=%d): rawAccel=(%.2f, %.2f, %.2f) m/s^2 rawGyro=(%.2f, %.2f, %.2f) dps rawMag=(%.1f, %.1f, %.1f) -> headAccel=(%.2f, %.2f, %.2f) headGyro=(%.3f, %.3f, %.3f) rad/s tilt=(pitch=%.1f, roll=%.1f deg)",
+                                    if (resumed) "resumed" else "streaming",
                                     decoder.detectedByteOrder,
+                                    decoder.isChecksumEnforced,
+                                    rawTs,
+                                    decoder.lastRawAxMps2, decoder.lastRawAyMps2, decoder.lastRawAzMps2,
+                                    decoder.lastRawGxDps, decoder.lastRawGyDps, decoder.lastRawGzDps,
+                                    decoder.lastRawMx, decoder.lastRawMy, decoder.lastRawMz,
                                     ax, ay, az, gx, gy, gz,
+                                    pitchDeg, rollDeg,
                                 ),
                             )
+                            lastDiagLogNs = recvNs
+                            diagSamplesSinceLog = 0L
+                        } else if (Log.isLoggable(TAG, Log.DEBUG) && (recvNs - lastDiagLogNs) >= DIAG_LOG_INTERVAL_NS) {
+                            val dtSec = (recvNs - lastDiagLogNs).coerceAtLeast(1L) / 1e9
+                            val hz = diagSamplesSinceLog / dtSec
+                            val pitchDeg = UsbHidImuCodec.headGravityPitchDeg(ax, ay, az)
+                            val rollDeg = UsbHidImuCodec.headGravityRollDeg(ax, ay)
+                            Log.d(
+                                TAG,
+                                String.format(
+                                    Locale.US,
+                                    "IMU diag (%.0f Hz, clk=%.0fkHz, ts=%d): rawA=(%.2f,%.2f,%.2f) rawG=(%.2f,%.2f,%.2f)dps headA=(%.2f,%.2f,%.2f) headG=(%.3f,%.3f,%.3f) tilt=(P=%.1f,R=%.1f)",
+                                    hz,
+                                    decoder.estimatedTickRateHz / 1_000.0,
+                                    rawTs,
+                                    decoder.lastRawAxMps2, decoder.lastRawAyMps2, decoder.lastRawAzMps2,
+                                    decoder.lastRawGxDps, decoder.lastRawGyDps, decoder.lastRawGzDps,
+                                    ax, ay, az, gx, gy, gz,
+                                    pitchDeg, rollDeg,
+                                ),
+                            )
+                            lastDiagLogNs = recvNs
+                            diagSamplesSinceLog = 0L
                         }
-                        onSample(gx, gy, gz, ax, ay, az, sampleNs, recvNs, 0)
+                        val flags = if (streamStart) EXTERNAL_POSE_FLAG_STREAM_START else 0
+                        onSample(gx, gy, gz, ax, ay, az, sampleNs, recvNs, flags)
                     }
                     if (decoded) {
                         consecutiveDecodeFailures = 0
                     } else {
                         consecutiveDecodeFailures++
-                        if (consecutiveDecodeFailures >= MAX_CONSECUTIVE_DECODE_FAILURES) {
-                            Log.w(TAG, "USB HID IMU stream stopped after $consecutiveDecodeFailures undecodable packets")
-                            terminalState = if (isDeviceStillAttached(manager, device.deviceId)) {
-                                UsbImuState.FAILED
-                            } else {
-                                UsbImuState.NO_DEVICE
-                            }
-                            break
+                        if (consecutiveDecodeFailures == DECODE_WARN_STREAK ||
+                            (consecutiveDecodeFailures > DECODE_WARN_STREAK && consecutiveDecodeFailures % DECODE_WARN_REPEAT == 0)
+                        ) {
+                            Log.w(TAG, "USB HID IMU skipped $consecutiveDecodeFailures undecodable packets; stream stays open")
                         }
                     }
+                } else if (count > 0) {
+                    // Short or foreign HID report proves the endpoint is still alive; skip without faulting.
+                    consecutiveReadErrors = 0
                 } else {
                     consecutiveReadErrors++
                     if (consecutiveReadErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
-                        Log.w(TAG, "USB HID IMU stream stopped after $consecutiveReadErrors short/failed reads (last=$count)")
-                        terminalState = if (isDeviceStillAttached(manager, device.deviceId)) {
-                            UsbImuState.FAILED
-                        } else {
-                            UsbImuState.NO_DEVICE
+                        if (!isDeviceStillAttached(manager, device.deviceId)) {
+                            terminalState = UsbImuState.NO_DEVICE
+                            break
                         }
-                        break
+                        if (!hasPermissionSafe(manager, device)) {
+                            terminalState = UsbImuState.PERMISSION_NEEDED
+                            break
+                        }
+                        // Glasses commonly pause HID IMU traffic during proximity sleep or brief
+                        // power-save intervals; re-arm AGM streaming while still attached instead
+                        // of permanently failing the session.
+                        if (!waitingForResume) {
+                            Log.i(TAG, "USB HID IMU stream idle after $consecutiveReadErrors reads (last=$count); waiting to resume")
+                            waitingForResume = true
+                        }
+                        consecutiveReadErrors = 0
+                        decoder.reset()
+                        try {
+                            Thread.sleep(IDLE_REARM_BACKOFF_MS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                        if (!runningFlag.get()) break
+                        if (!isDeviceStillAttached(manager, device.deviceId)) {
+                            terminalState = UsbImuState.NO_DEVICE
+                            break
+                        }
+                        if (!hasPermissionSafe(manager, device)) {
+                            terminalState = UsbImuState.PERMISSION_NEEDED
+                            break
+                        }
+                        if (enableAgmStreaming(connection, cmdInterface, cmdOutEndpoint, cmdInEndpoint, runningFlag)) {
+                            reEnableFailures = 0
+                        } else {
+                            reEnableFailures++
+                            if (reEnableFailures >= MAX_REENABLE_FAILURES) {
+                                Log.w(TAG, "USB HID IMU re-enable failed $reEnableFailures times; stopping stream")
+                                terminalState = if (isDeviceStillAttached(manager, device.deviceId)) {
+                                    UsbImuState.FAILED
+                                } else {
+                                    UsbImuState.NO_DEVICE
+                                }
+                                break
+                            }
+                        }
                     }
                 }
             }
@@ -646,9 +731,13 @@ internal class UsbHidImuReader(
         private const val EXTRA_PERMISSION_NONCE = "org.lumeworkspace.box.extra.USB_PERMISSION_NONCE"
         private const val CMD_TIMEOUT_MS = 400
         private const val CMD_FLUSH_TIMEOUT_MS = 200
-        private const val STREAM_READ_TIMEOUT_MS = 200
-        private const val MAX_CONSECUTIVE_READ_ERRORS = 15
-        private const val MAX_CONSECUTIVE_DECODE_FAILURES = 200
+        private const val STREAM_READ_TIMEOUT_MS = 50
+        private const val MAX_CONSECUTIVE_READ_ERRORS = 60
+        private const val IDLE_REARM_BACKOFF_MS = 1000L
+        private const val MAX_REENABLE_FAILURES = 10
+        private const val DIAG_LOG_INTERVAL_NS = 500_000_000L
+        private const val DECODE_WARN_STREAK = 200
+        private const val DECODE_WARN_REPEAT = 1000
         private const val STOP_JOIN_TIMEOUT_MS = 350L
     }
 }

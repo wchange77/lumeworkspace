@@ -5,6 +5,7 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
@@ -33,8 +34,7 @@ private const val DEG_TO_RAD_F = (PI / 180.0).toFloat()
 
 private const val MAX_RAW_ACCEL_ABS = 200.0f
 private const val MIN_RAW_ACCEL_NORM = 0.05f
-private const val MAX_RAW_GYRO_DPS = 2500.0f
-private const val MAX_RAW_MAG_ABS = 500.0f
+private const val MAX_RAW_GYRO_DPS = 4000.0f
 private const val ACCEL_G_UPPER_BOUND = 2.5f
 private const val ACCEL_MPS2_LOWER_BOUND = 5.0f
 private const val GRAVITY_PROXIMITY_REL_TOL = 0.25f
@@ -44,8 +44,17 @@ private const val MIN_US_DELTA = 200L
 private const val MAX_US_DELTA = 100_000L
 private const val MIN_MS_DELTA = 1L
 private const val MAX_MS_DELTA = 100L
-private const val MAX_STEP_NS = 500_000_000L
+private const val MAX_STEP_NS = 250_000_000L
 private const val MAX_ACCUMULATED_NS = Long.MAX_VALUE / 2L
+private const val CLOCK_CAL_WINDOW_NS = 1_000_000_000L
+private const val CLOCK_CAL_MIN_PACKETS = 150
+private const val CLOCK_CAL_MAX_JITTER_NS = 25_000_000L
+private const val MIN_NS_PER_TICK = 1.0
+private const val MAX_NS_PER_TICK = 10_000_000.0
+private const val CLOCK_CAL_EMA_ALPHA = 0.15
+private const val CLOCK_CAL_MAX_REL_STEP = 0.25
+private const val MAX_COUNTER_FALLBACK_STEP = 250
+private const val DEFAULT_NOMINAL_SAMPLE_NS = 2_000_000.0
 
 internal data class HidEndpointDescriptor(
     val address: Int,
@@ -179,22 +188,37 @@ internal object UsbHidImuCodec {
     }
 
     /**
-     * Maps glasses IMU sensor coordinates (FLU: +X forward, +Y left, +Z up) into the
-     * LumeBox right-handed head frame (RUB: +X right, +Y up, +Z back).
+     * Maps glasses IMU sensor coordinates (ENU: +X right, +Y forward, +Z up — standard flat-PCB
+     * brow-bar orientation where +Z is up, +X runs left-to-right across the frame, and +Y points
+     * out the lenses) into the LumeBox right-handed head frame (RUB: +X right, +Y up, +Z back).
      *
-     * Determinant is +1 (proper SO(3) rotation):
-     * - `hx = -sy` (+pitch looks up around +X right)
-     * - `hy =  sz` (+yaw turns left around +Y up, resting gravity along +Y)
-     * - `hz = -sx` (+roll tilts left around +Z back)
+     * Determinant is +1 (proper SO(3) -90 deg rotation around +X):
+     * - `hx = sx` (+pitch looks up around +X right)
+     * - `hy = sz` (+yaw turns left around +Y up, resting gravity along +Y)
+     * - `hz = -sy` (+roll tilts left ear down around +Z back)
      */
-    internal inline fun sensorFluToHeadRub(
+    internal inline fun sensorEnuToHeadRub(
         sx: Float,
         sy: Float,
         sz: Float,
         out: (hx: Float, hy: Float, hz: Float) -> Unit,
     ) {
-        out(-sy, sz, -sx)
+        out(sx, sz, -sy)
     }
+
+    /**
+     * Computes head pitch and roll tilt angles in degrees from a RUB head-frame gravity reaction
+     * vector `(ax, ay, az)` where upright rest is `(0, +g, 0)`:
+     * - positive pitch = nose up (`az < 0`),
+     * - positive roll = left ear down (`ax > 0`).
+     */
+    internal fun headGravityPitchDeg(ax: Float, ay: Float, az: Float): Float {
+        val horiz = sqrt((ax * ax + ay * ay).toDouble())
+        return Math.toDegrees(kotlin.math.atan2(-az.toDouble(), horiz)).toFloat()
+    }
+
+    internal fun headGravityRollDeg(ax: Float, ay: Float): Float =
+        Math.toDegrees(kotlin.math.atan2(ax.toDouble(), ay.toDouble())).toFloat()
 
     internal fun readInt32(buf: ByteArray, offset: Int, littleEndian: Boolean): Int = if (littleEndian) {
         (buf[offset].toInt() and 0xFF) or
@@ -213,6 +237,12 @@ internal object UsbHidImuCodec {
 
     internal fun readUInt32(buf: ByteArray, offset: Int, littleEndian: Boolean): Long =
         readInt32(buf, offset, littleEndian).toLong() and 0xFFFF_FFFFL
+
+    internal fun readUInt16(buf: ByteArray, offset: Int, littleEndian: Boolean): Int = if (littleEndian) {
+        (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
+    } else {
+        ((buf[offset].toInt() and 0xFF) shl 8) or (buf[offset + 1].toInt() and 0xFF)
+    }
 }
 
 /**
@@ -237,14 +267,45 @@ internal class UsbHidAgmDecoder {
     private var accelScale = 0f
     private var hasPrevRawTs = false
     private var prevRawTs = 0L
-    private var tsScaleNs = 0L
+    private var prevCounter = 0
+    private var hasActiveCounter = false
+    private var nsPerTick = 0.0
+    private var nominalSampleNs = DEFAULT_NOMINAL_SAMPLE_NS
+    private var clockCalibrated = false
+    private var calStartRecvNs = 0L
+    private var calPrevRecvNs = 0L
+    private var calAccumTicks = 0L
+    private var calPackets = 0
     private var accumulatedNs = 0L
+    private var accumulatedFracNs = 0.0
+
+    var lastRawAxMps2: Float = 0f
+        private set
+    var lastRawAyMps2: Float = 0f
+        private set
+    var lastRawAzMps2: Float = 0f
+        private set
+    var lastRawGxDps: Float = 0f
+        private set
+    var lastRawGyDps: Float = 0f
+        private set
+    var lastRawGzDps: Float = 0f
+        private set
+    var lastRawMx: Float = 0f
+        private set
+    var lastRawMy: Float = 0f
+        private set
+    var lastRawMz: Float = 0f
+        private set
 
     val detectedByteOrder: ByteOrder?
         get() = byteOrder
 
     val isChecksumEnforced: Boolean
         get() = checksumPolicy == ChecksumPolicy.ENFORCED
+
+    val estimatedTickRateHz: Double
+        get() = if (nsPerTick > 0.0) 1_000_000_000.0 / nsPerTick else 0.0
 
     fun reset() {
         byteOrder = null
@@ -257,13 +318,36 @@ internal class UsbHidAgmDecoder {
         accelScale = 0f
         hasPrevRawTs = false
         prevRawTs = 0L
-        tsScaleNs = 0L
+        prevCounter = 0
+        hasActiveCounter = false
+        nsPerTick = 0.0
+        nominalSampleNs = DEFAULT_NOMINAL_SAMPLE_NS
+        clockCalibrated = false
+        calStartRecvNs = 0L
+        calPrevRecvNs = 0L
+        calAccumTicks = 0L
+        calPackets = 0
         accumulatedNs = 0L
+        accumulatedFracNs = 0.0
+        lastRawAxMps2 = 0f
+        lastRawAyMps2 = 0f
+        lastRawAzMps2 = 0f
+        lastRawGxDps = 0f
+        lastRawGyDps = 0f
+        lastRawGzDps = 0f
+        lastRawMx = 0f
+        lastRawMy = 0f
+        lastRawMz = 0f
     }
 
-    fun decode(buffer: ByteArray, length: Int = buffer.size, offset: Int = 0): UsbHidImuSample? {
+    fun decode(
+        buffer: ByteArray,
+        length: Int = buffer.size,
+        offset: Int = 0,
+        recvNs: Long = 0L,
+    ): UsbHidImuSample? {
         var result: UsbHidImuSample? = null
-        decodeUnboxed(buffer, length, offset) { gx, gy, gz, ax, ay, az, sampleNs, rawTs ->
+        decodeUnboxed(buffer, length, offset, recvNs) { gx, gy, gz, ax, ay, az, sampleNs, rawTs ->
             result = UsbHidImuSample(gx, gy, gz, ax, ay, az, sampleNs, rawTs)
         }
         return result
@@ -273,6 +357,7 @@ internal class UsbHidAgmDecoder {
         buffer: ByteArray,
         length: Int,
         offset: Int = 0,
+        recvNs: Long = 0L,
         onValid: (
             gx: Float, gy: Float, gz: Float,
             ax: Float, ay: Float, az: Float,
@@ -301,7 +386,7 @@ internal class UsbHidAgmDecoder {
         val rawMy = UsbHidImuCodec.readFloat32(buffer, offset + 37, littleEndian)
         val rawMz = UsbHidImuCodec.readFloat32(buffer, offset + 41, littleEndian)
 
-        if (!isPlausibleAgmFloats(rawAx, rawAy, rawAz, rawGxDps, rawGyDps, rawGzDps, rawMx, rawMy, rawMz)) {
+        if (!isPlausibleAgmFloats(rawAx, rawAy, rawAz, rawGxDps, rawGyDps, rawGzDps)) {
             return false
         }
 
@@ -316,7 +401,7 @@ internal class UsbHidAgmDecoder {
         var hgx = 0f
         var hgy = 0f
         var hgz = 0f
-        UsbHidImuCodec.sensorFluToHeadRub(gxRad, gyRad, gzRad) { x, y, z ->
+        UsbHidImuCodec.sensorEnuToHeadRub(gxRad, gyRad, gzRad) { x, y, z ->
             hgx = x
             hgy = y
             hgz = z
@@ -324,7 +409,7 @@ internal class UsbHidAgmDecoder {
         var hax = 0f
         var hay = 0f
         var haz = 0f
-        UsbHidImuCodec.sensorFluToHeadRub(axMps2, ayMps2, azMps2) { x, y, z ->
+        UsbHidImuCodec.sensorEnuToHeadRub(axMps2, ayMps2, azMps2) { x, y, z ->
             hax = x
             hay = y
             haz = z
@@ -333,8 +418,19 @@ internal class UsbHidAgmDecoder {
             return false
         }
 
+        val rawCounter = UsbHidImuCodec.readUInt16(buffer, offset + 3, littleEndian)
         val rawTs = UsbHidImuCodec.readUInt32(buffer, offset + 45, littleEndian)
-        val sampleNs = advanceTimestampNs(rawTs) ?: return false
+        val sampleNs = advanceTimestampNs(rawTs, rawCounter, recvNs) ?: return false
+
+        lastRawAxMps2 = axMps2
+        lastRawAyMps2 = ayMps2
+        lastRawAzMps2 = azMps2
+        lastRawGxDps = rawGxDps
+        lastRawGyDps = rawGyDps
+        lastRawGzDps = rawGzDps
+        lastRawMx = rawMx
+        lastRawMy = rawMy
+        lastRawMz = rawMz
 
         onValid(hgx, hgy, hgz, hax, hay, haz, sampleNs, rawTs)
         return true
@@ -457,19 +553,18 @@ internal class UsbHidAgmDecoder {
             UsbHidImuCodec.readFloat32(buffer, offset + 21, littleEndian),
             UsbHidImuCodec.readFloat32(buffer, offset + 25, littleEndian),
             UsbHidImuCodec.readFloat32(buffer, offset + 29, littleEndian),
-            UsbHidImuCodec.readFloat32(buffer, offset + 33, littleEndian),
-            UsbHidImuCodec.readFloat32(buffer, offset + 37, littleEndian),
-            UsbHidImuCodec.readFloat32(buffer, offset + 41, littleEndian),
         )
 
+    /**
+     * Validates 6-DoF accel and gyro ranges only. Magnetometer readings are not used by 6-DoF
+     * fusion and routinely exceed 500 units near desks/electronics, so they must never drop packets.
+     */
     private fun isPlausibleAgmFloats(
         ax: Float, ay: Float, az: Float,
         gx: Float, gy: Float, gz: Float,
-        mx: Float, my: Float, mz: Float,
     ): Boolean {
         if (!ax.isFinite() || !ay.isFinite() || !az.isFinite() ||
-            !gx.isFinite() || !gy.isFinite() || !gz.isFinite() ||
-            !mx.isFinite() || !my.isFinite() || !mz.isFinite()
+            !gx.isFinite() || !gy.isFinite() || !gz.isFinite()
         ) {
             return false
         }
@@ -477,9 +572,6 @@ internal class UsbHidAgmDecoder {
             return false
         }
         if (abs(gx) > MAX_RAW_GYRO_DPS || abs(gy) > MAX_RAW_GYRO_DPS || abs(gz) > MAX_RAW_GYRO_DPS) {
-            return false
-        }
-        if (abs(mx) > MAX_RAW_MAG_ABS || abs(my) > MAX_RAW_MAG_ABS || abs(mz) > MAX_RAW_MAG_ABS) {
             return false
         }
         val accNorm = sqrt(ax * ax + ay * ay + az * az)
@@ -503,49 +595,141 @@ internal class UsbHidAgmDecoder {
     }
 
     /**
-     * Unwraps the 32-bit unsigned hardware timestamp into monotonic nanoseconds.
+     * Unwraps the 32-bit unsigned hardware timestamp into monotonic nanoseconds, calibrating
+     * the exact tick rate against host monotonic [recvNs] when supplied so non-1 MHz device
+     * timers (e.g. 900 kHz MCU timers) stay 1:1 with real time without periodic skew jumps.
+     * When a 16-bit hardware sample counter (`bytes 3..4`) is active, it cross-checks clock
+     * glitches so brief timer anomalies fall back smoothly to nominal sample cadence instead
+     * of stalling tracking.
      * Returns `0L` when the host receive timestamp should be used (initial sample,
      * unpopulated sensor clock, or discontinuity), or `null` to drop a duplicate sample.
      */
-    private fun advanceTimestampNs(rawTs: Long): Long? {
+    private fun advanceTimestampNs(rawTs: Long, rawCounter: Int, recvNs: Long): Long? {
         if (!hasPrevRawTs) {
             hasPrevRawTs = true
             prevRawTs = rawTs
+            prevCounter = rawCounter
+            resetClockCal(recvNs)
             return 0L
+        }
+        val counterDelta = (rawCounter - prevCounter) and 0xFFFF
+        prevCounter = rawCounter
+        if (counterDelta in 1..MAX_COUNTER_FALLBACK_STEP) {
+            hasActiveCounter = true
         }
         val delta = (rawTs - prevRawTs) and 0xFFFF_FFFFL
         prevRawTs = rawTs
         if (delta == 0L) {
-            return if (tsScaleNs == 0L) 0L else null
+            if (!hasActiveCounter || counterDelta == 0 || nsPerTick == 0.0) {
+                resetClockCal(recvNs)
+                return if (nsPerTick == 0.0) 0L else null
+            }
+            // Active sequence counter advanced while a live hardware clock momentarily repeated:
+            // synthesize nominal delta instead of stalling.
+            return advanceByStepNs(counterDelta.toDouble() * nominalSampleNs, recvNs, resetCal = true)
         }
-        if (tsScaleNs == 0L) {
+        if (nsPerTick == 0.0) {
             when (delta) {
                 in MIN_US_DELTA..MAX_US_DELTA -> {
-                    tsScaleNs = 1_000L
+                    nsPerTick = 1_000.0
                     accumulatedNs = delta * 1_000L
+                    accumulatedFracNs = 0.0
+                    accumulateClockCal(delta, recvNs)
                     return accumulatedNs
                 }
                 in MIN_MS_DELTA..MAX_MS_DELTA -> {
-                    tsScaleNs = 1_000_000L
+                    nsPerTick = 1_000_000.0
                     accumulatedNs = delta * 1_000_000L
+                    accumulatedFracNs = 0.0
+                    accumulateClockCal(delta, recvNs)
                     return accumulatedNs
                 }
-                else -> return 0L
+                else -> {
+                    resetClockCal(recvNs)
+                    return 0L
+                }
             }
         }
-        val maxDeltaTicks = MAX_STEP_NS / tsScaleNs
-        if (delta > maxDeltaTicks) {
+        val stepNsExact = delta.toDouble() * nsPerTick
+        if (hasActiveCounter && counterDelta in 1..MAX_COUNTER_FALLBACK_STEP && clockCalibrated) {
+            val expectedNs = counterDelta.toDouble() * nominalSampleNs
+            if (!stepNsExact.isFinite() || stepNsExact < expectedNs * 0.5 || stepNsExact > expectedNs * 2.0) {
+                return advanceByStepNs(expectedNs, recvNs, resetCal = true)
+            }
+        }
+        if (!stepNsExact.isFinite() || stepNsExact > MAX_STEP_NS.toDouble()) {
+            resetClockCal(recvNs)
             // Advance well past ImuStreamArbiter's skew window so the next sample re-anchors immediately.
             val jumped = accumulatedNs + 2_000_000_000L
             accumulatedNs = if (jumped <= 0L || jumped > MAX_ACCUMULATED_NS) 0L else jumped
+            accumulatedFracNs = 0.0
             return 0L
         }
-        val next = accumulatedNs + delta * tsScaleNs
+        accumulateClockCal(delta, recvNs)
+        return advanceByStepNs(delta.toDouble() * nsPerTick, recvNs, resetCal = false)
+    }
+
+    private fun advanceByStepNs(stepNs: Double, recvNs: Long, resetCal: Boolean): Long {
+        if (resetCal) {
+            resetClockCal(recvNs)
+        }
+        if (!stepNs.isFinite() || stepNs <= 0.0 || stepNs > MAX_STEP_NS.toDouble()) {
+            val jumped = accumulatedNs + 2_000_000_000L
+            accumulatedNs = if (jumped <= 0L || jumped > MAX_ACCUMULATED_NS) 0L else jumped
+            accumulatedFracNs = 0.0
+            return 0L
+        }
+        val totalStep = stepNs + accumulatedFracNs
+        val wholeNs = totalStep.roundToLong().coerceAtLeast(1L)
+        accumulatedFracNs = (totalStep - wholeNs.toDouble()).coerceIn(-1.0, 1.0)
+        val next = accumulatedNs + wholeNs
         if (next <= 0L || next > MAX_ACCUMULATED_NS) {
             accumulatedNs = 0L
+            accumulatedFracNs = 0.0
             return 0L
         }
         accumulatedNs = next
         return accumulatedNs
+    }
+
+    private fun resetClockCal(recvNs: Long) {
+        calStartRecvNs = if (recvNs > 0L) recvNs else 0L
+        calPrevRecvNs = calStartRecvNs
+        calAccumTicks = 0L
+        calPackets = 0
+    }
+
+    private fun accumulateClockCal(deltaTicks: Long, recvNs: Long) {
+        if (recvNs <= 0L) return
+        if (calStartRecvNs <= 0L || recvNs < calPrevRecvNs || (recvNs - calPrevRecvNs) > CLOCK_CAL_MAX_JITTER_NS) {
+            resetClockCal(recvNs)
+            return
+        }
+        calPrevRecvNs = recvNs
+        calAccumTicks += deltaTicks
+        calPackets++
+        val elapsedRecvNs = recvNs - calStartRecvNs
+        if (elapsedRecvNs >= CLOCK_CAL_WINDOW_NS && calPackets >= CLOCK_CAL_MIN_PACKETS && calAccumTicks > 0L) {
+            val measured = elapsedRecvNs.toDouble() / calAccumTicks.toDouble()
+            val measuredSampleNs = elapsedRecvNs.toDouble() / calPackets.toDouble()
+            if (measured.isFinite() && measured in MIN_NS_PER_TICK..MAX_NS_PER_TICK) {
+                if (!clockCalibrated) {
+                    nsPerTick = measured
+                    if (measuredSampleNs in 200_000.0..50_000_000.0) {
+                        nominalSampleNs = measuredSampleNs
+                    }
+                    clockCalibrated = true
+                } else {
+                    val relDiff = abs(measured - nsPerTick) / nsPerTick
+                    if (relDiff <= CLOCK_CAL_MAX_REL_STEP) {
+                        nsPerTick = nsPerTick * (1.0 - CLOCK_CAL_EMA_ALPHA) + measured * CLOCK_CAL_EMA_ALPHA
+                        if (measuredSampleNs in 200_000.0..50_000_000.0) {
+                            nominalSampleNs = nominalSampleNs * (1.0 - CLOCK_CAL_EMA_ALPHA) + measuredSampleNs * CLOCK_CAL_EMA_ALPHA
+                        }
+                    }
+                }
+            }
+            resetClockCal(recvNs)
+        }
     }
 }

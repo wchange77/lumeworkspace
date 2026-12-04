@@ -249,6 +249,39 @@ class ExternalPoseBridgeTest {
         )
     }
 
+    @Test fun arbiterPreservesRealDtAcrossQueuedRenderDrainBurstWithFastCrystal() {
+        val arbiter = ImuStreamArbiter(externalTimeoutNs = 500_000_000L)
+        val t0 = 50_000_000_000L
+        arbiter.reset(initialTimestampNs = t0 - 1_000_000L)
+
+        // Anchor stream at t0.
+        assertEquals(
+            t0,
+            arbiter.acceptExternal(0f, 1f, 0f, 0f, 9.81f, 0f, sampleNs = 2_000_000L, recvNs = t0, nowNs = t0),
+        )
+
+        // Simulate a 30 ms Vulkan frame stall where 15 fast-crystal packets (+5% fast: 2.1 ms per 2.0 ms)
+        // arrive in the USB thread and are drained together at nowNs = t0 + 30 ms.
+        val drainNowNs = t0 + 30_000_000L
+        var prevTs = t0
+        var totalIntegratedNs = 0L
+        for (i in 1..15) {
+            val sampleNs = 2_000_000L + i * 2_100_000L
+            val recvNs = t0 + i * 2_000_000L
+            val ts = arbiter.acceptExternal(
+                0f, 3.0f, 0f, 0f, 9.81f, 0f,
+                sampleNs = sampleNs,
+                recvNs = recvNs,
+                nowNs = drainNowNs + i * 5_000L,
+            )
+            assertNotNull("queued packet $i must not be dropped", ts)
+            totalIntegratedNs += (ts!! - prevTs)
+            prevTs = ts
+        }
+        // Total integrated span must preserve ~30 ms of real head turn instead of collapsing to microseconds.
+        assertTrue("expected >= 28 ms total dt across burst, got $totalIntegratedNs ns", totalIntegratedNs >= 28_000_000L)
+    }
+
     @Test fun bridgeBindsLoopbackOnlyReceivesValidPacketsAndDropsMalformed() {
         val latch = CountDownLatch(1)
         val received = AtomicReference<ExternalPoseSample?>()

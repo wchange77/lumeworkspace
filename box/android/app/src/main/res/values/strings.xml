@@ -63,12 +63,14 @@
     <string name="display_mode_mono">Display mode: 2D mirror</string>
     <string name="display_mode_sbs_help">Each eye gets its own image, so screens have depth. Use this when the glasses are in 3D mode.</string>
     <string name="display_mode_mono_help">Both eyes see the same image. Use this when the glasses are in 2D mode.</string>
-    <string name="canvas_fill_compact">Screen size: compact</string>
-    <string name="canvas_fill_full">Screen size: fill</string>
-    <string name="canvas_fill_cinema">Screen size: cinema</string>
+    <string name="canvas_zoom_label">Zoom: %1$d%%</string>
+    <string name="canvas_zoom_out">Zoom out</string>
+    <string name="canvas_zoom_in">Zoom in</string>
+    <string name="canvas_zoom_toast">Zoom %1$d%%</string>
     <string name="layout_arc">Layout: theater arc</string>
     <string name="layout_rows">Layout: two rows</string>
     <string name="recenter">Recenter</string>
+    <string name="recenter_toast">View recentered</string>
     <string name="usb_imu_active">Glasses 3DoF head tracking active</string>
     <string name="usb_imu_permission_needed">Glasses sensor detected. Allow USB access for head tracking.</string>
     <string name="usb_imu_failed">Glasses head tracking could not start. Reconnect or retry.</string>

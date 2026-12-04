@@ -211,6 +211,16 @@
         }
       }
     },
+    "Connect": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接"
+          }
+        }
+      }
+    },
     "Connecting to the box…": {
       "localizations": {
         "zh-Hans": {
@@ -267,6 +277,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "设置没有保存成功，请重试。"
+          }
+        }
+      }
+    },
+    "Could not verify this box's identity. Show a new pairing code on the box and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法验证这台盒子的身份。请在盒子上重新显示配对码后再试。"
           }
         }
       }
@@ -421,6 +441,16 @@
         }
       }
     },
+    "ID %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编号 %@"
+          }
+        }
+      }
+    },
     "If the code is different, cancel. The link did not come from your box.": {
       "localizations": {
         "zh-Hans": {
@@ -437,6 +467,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "链接"
+          }
+        }
+      }
+    },
+    "Looking for nearby boxes…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在寻找附近的盒子…"
           }
         }
       }
@@ -494,12 +534,42 @@
         }
       }
     },
+    "LumeCast verifies the box over TLS 1.3 using the 6-digit code. No QR scan or IP address needed, and the code is never saved.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LumeCast 会通过 TLS 1.3 用 6 位配对码核验盒子身份，无需扫码或输入 IP，配对码也不会被保存。"
+          }
+        }
+      }
+    },
+    "Make sure the box is showing a pairing code on the same Wi-Fi, then tap Rescan.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请确认盒子在同一 Wi-Fi 下且正在显示配对码，然后点「重新扫描」。"
+          }
+        }
+      }
+    },
     "Manual entry and advanced options": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "手动输入与高级选项"
+          }
+        }
+      }
+    },
+    "Multiple boxes found. Tap the one matching the ID on screen.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现了多台盒子。请点选与屏幕上编号一致的那台。"
           }
         }
       }
@@ -524,12 +594,42 @@
         }
       }
     },
+    "No pairing box found yet.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂未找到处于配对状态的盒子。"
+          }
+        }
+      }
+    },
     "Not casting": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "未在投屏"
+          }
+        }
+      }
+    },
+    "Not selected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选中"
+          }
+        }
+      }
+    },
+    "On the box, tap Show pairing code. Choose your box and enter the 6-digit code.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在盒子上点「显示配对码」，选择盒子并输入 6 位配对码。"
           }
         }
       }
@@ -684,12 +784,32 @@
         }
       }
     },
+    "QR code, link, or manual entry": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "二维码、链接或手动输入"
+          }
+        }
+      }
+    },
     "Queue": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
             "value": "队列"
+          }
+        }
+      }
+    },
+    "Rescan": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新扫描"
           }
         }
       }
@@ -734,6 +854,16 @@
         }
       }
     },
+    "Scanning…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在扫描…"
+          }
+        }
+      }
+    },
     "Screen number": {
       "localizations": {
         "zh-Hans": {
@@ -750,6 +880,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "安全"
+          }
+        }
+      }
+    },
+    "Select a discovered box first.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先选择一台发现的盒子。"
+          }
+        }
+      }
+    },
+    "Selected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选中"
           }
         }
       }
@@ -800,6 +950,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "点按钮，选择 LumeCast，再点「开始直播」。"
+          }
+        }
+      }
+    },
+    "The 6-digit code did not match this box. Check the code on the box and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "6 位配对码与这台盒子不匹配。请核对盒子上的配对码后再试。"
           }
         }
       }
@@ -860,6 +1020,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "盒子指纹必须是 64 位十六进制字符。"
+          }
+        }
+      }
+    },
+    "The box returned an unexpected redirect and pairing was stopped for safety.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子返回了意外的重定向，为安全起见已停止配对。"
           }
         }
       }
@@ -990,6 +1160,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "想在盒子上操控 iPhone，请把 ESP32 键鼠适配器连到 iPhone，并在盒子上把它绑定到这块画面。"
+          }
+        }
+      }
+    },
+    "Too many pairing attempts. Wait a moment or show a new pairing code on the box.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尝试次数过多。请稍等片刻，或在盒子上重新显示配对码。"
           }
         }
       }

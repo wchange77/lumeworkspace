@@ -15,6 +15,8 @@ public enum LumeHubSessionError: Error, CustomStringConvertible, Sendable {
     case httpProtocolError(String)
     case pairingDenied(Int)
     case pairingConfirmationMismatch
+    case pakeAuthenticationFailed
+    case redirectRejected(Int)
     case upgradeRejected(Int)
     case attachRejected(String)
     case controlFrameTooLarge
@@ -30,6 +32,8 @@ public enum LumeHubSessionError: Error, CustomStringConvertible, Sendable {
         case .httpProtocolError(let msg): return "HTTP protocol error: \(msg)"
         case .pairingDenied(let code): return "Hub rejected pairing (HTTP \(code))"
         case .pairingConfirmationMismatch: return "Hub pairing confirmation did not match pinned identity"
+        case .pakeAuthenticationFailed: return "SPAKE2-P256 verification failed (wrong 6-digit code or hub mismatch)"
+        case .redirectRejected(let code): return "Hub returned disallowed HTTP redirect (HTTP \(code))"
         case .upgradeRejected(let code): return "Hub rejected source upgrade (HTTP \(code))"
         case .attachRejected(let msg): return "Hub rejected source.attach: \(msg)"
         case .controlFrameTooLarge: return "Control NDJSON line exceeded 64 KiB bound"
@@ -747,14 +751,14 @@ public final class LumeHubSession: @unchecked Sendable {
         }
     }
 
-    fileprivate static func formatHTTPHostHeader(host: String, port: UInt16) -> String {
+    internal static func formatHTTPHostHeader(host: String, port: UInt16) -> String {
         if host.contains(":") {
             return "[\(host)]:\(port)"
         }
         return "\(host):\(port)"
     }
 
-    fileprivate static func parseHTTPResponseHeaders(_ data: Data) throws -> (Int, [String: String]) {
+    internal static func parseHTTPResponseHeaders(_ data: Data) throws -> (Int, [String: String]) {
         guard let text = String(data: data, encoding: .utf8) else {
             throw LumeHubSessionError.httpProtocolError("Non-UTF8 HTTP header")
         }

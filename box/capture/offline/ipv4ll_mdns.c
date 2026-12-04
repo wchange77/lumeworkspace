@@ -311,27 +311,31 @@ int lume_offline_probe_wired_eth(const char* sysfs_net_dir,
             }
             char pbuf[512];
             struct stat st;
+            int pn;
             /* Skip wireless interfaces. */
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/wireless", dir_path, ent->d_name);
-            if (stat(pbuf, &st) == 0) {
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/wireless", dir_path, ent->d_name);
+            if (pn <= 0 || (size_t)pn >= sizeof(pbuf) || stat(pbuf, &st) == 0) {
                 continue;
             }
             /* Skip USB iPhone ipheth interfaces (handled separately by iphone_usb.c). */
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/device/driver", dir_path, ent->d_name);
-            char link_target[256];
-            ssize_t rlen = readlink(pbuf, link_target, sizeof(link_target) - 1u);
-            if (rlen > 0) {
-                link_target[rlen] = '\0';
-                const char* base = strrchr(link_target, '/');
-                base = base ? (base + 1) : link_target;
-                if (strcmp(base, "ipheth") == 0) {
-                    continue;
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/device/driver", dir_path, ent->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(pbuf)) {
+                char link_target[256];
+                ssize_t rlen = readlink(pbuf, link_target, sizeof(link_target) - 1u);
+                if (rlen > 0) {
+                    link_target[rlen] = '\0';
+                    const char* base = strrchr(link_target, '/');
+                    base = base ? (base + 1) : link_target;
+                    if (strcmp(base, "ipheth") == 0) {
+                        continue;
+                    }
                 }
             }
             /* Require Ethernet ARPHRD_ETHER (type == 1). */
             char val[64];
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/type", dir_path, ent->d_name);
-            if (!read_small_file(pbuf, val, sizeof(val)) || strcmp(val, "1") != 0) {
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/type", dir_path, ent->d_name);
+            if (pn <= 0 || (size_t)pn >= sizeof(pbuf) ||
+                !read_small_file(pbuf, val, sizeof(val)) || strcmp(val, "1") != 0) {
                 continue;
             }
 
@@ -343,16 +347,16 @@ int lume_offline_probe_wired_eth(const char* sysfs_net_dir,
             }
             item->speed_mbps = -1;
 
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/carrier", dir_path, ent->d_name);
-            if (read_small_file(pbuf, val, sizeof(val))) {
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/carrier", dir_path, ent->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(pbuf) && read_small_file(pbuf, val, sizeof(val))) {
                 item->carrier_up = (strcmp(val, "1") == 0);
             }
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/address", dir_path, ent->d_name);
-            if (read_small_file(pbuf, item->mac_str, sizeof(item->mac_str))) {
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/address", dir_path, ent->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(pbuf) && read_small_file(pbuf, item->mac_str, sizeof(item->mac_str))) {
                 item->mac_valid = parse_mac_str(item->mac_str, item->mac);
             }
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/speed", dir_path, ent->d_name);
-            if (read_small_file(pbuf, val, sizeof(val))) {
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/speed", dir_path, ent->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(pbuf) && read_small_file(pbuf, val, sizeof(val))) {
                 item->speed_mbps = (int32_t)strtol(val, NULL, 10);
             }
             found++;
@@ -401,6 +405,71 @@ int lume_offline_probe_wired_eth(const char* sysfs_net_dir,
  * Part 3: Clean-Room RFC 6762 / RFC 6763 mDNS / DNS-SD Wire Codec
  * ============================================================================ */
 
+/* Validates a single RFC 3629 non-control UTF-8 character for RFC 6763 labels. */
+static bool valid_utf8_label_char(const uint8_t* p, size_t rem, size_t* out_step) {
+    if (!p || rem == 0u || !out_step) {
+        return false;
+    }
+    uint8_t b0 = p[0];
+    if (b0 < 0x80u) {
+        if (b0 < 0x20u || b0 == 0x7Fu) {
+            return false;
+        }
+        *out_step = 1u;
+        return true;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (rem < 2u || (p[1] & 0xC0u) != 0x80u) {
+            return false;
+        }
+        /* Reject C1 control range U+0080..U+009F (0xC2 0x80..0x9F). */
+        if (b0 == 0xC2u && p[1] <= 0x9Fu) {
+            return false;
+        }
+        *out_step = 2u;
+        return true;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (rem < 3u || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) {
+            return false;
+        }
+        if (b0 == 0xE0u && p[1] < 0xA0u) {
+            return false; /* overlong */
+        }
+        if (b0 == 0xEDu && p[1] >= 0xA0u) {
+            return false; /* UTF-16 surrogate */
+        }
+        *out_step = 3u;
+        return true;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (rem < 4u || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u || (p[3] & 0xC0u) != 0x80u) {
+            return false;
+        }
+        if (b0 == 0xF0u && p[1] < 0x90u) {
+            return false; /* overlong */
+        }
+        if (b0 == 0xF4u && p[1] > 0x8Fu) {
+            return false; /* > U+10FFFF */
+        }
+        *out_step = 4u;
+        return true;
+    }
+    return false;
+}
+
+static bool valid_utf8_label(const uint8_t* label, size_t len) {
+    size_t i = 0u;
+    while (i < len) {
+        size_t step = 0u;
+        if (!valid_utf8_label_char(label + i, len - i, &step)) {
+            return false;
+        }
+        i += step;
+    }
+    return true;
+}
+
 static int encode_dns_name(const char* name, uint8_t* out, size_t cap, size_t* out_len) {
     if (!name || name[0] == '\0' || !out || !out_len) {
         return -EINVAL;
@@ -418,14 +487,11 @@ static int encode_dns_name(const char* name, uint8_t* out, size_t cap, size_t* o
     while (i < slen) {
         size_t label_start = i;
         while (i < slen && name[i] != '.') {
-            unsigned char c = (unsigned char)name[i];
-            if (c < 0x20u || c >= 0x7Fu) {
-                return -EINVAL;
-            }
             i++;
         }
         size_t llen = i - label_start;
-        if (llen == 0u || llen > 63u) {
+        if (llen == 0u || llen > 63u ||
+            !valid_utf8_label((const uint8_t*)(name + label_start), llen)) {
             return -EINVAL;
         }
         if (pos + 1u + llen + 1u > cap || pos + 1u + llen + 1u > 255u) {
@@ -450,8 +516,9 @@ static int encode_dns_name(const char* name, uint8_t* out, size_t cap, size_t* o
     return 0;
 }
 
-/* Strict RFC 1035 / RFC 6762 DNS name decoder with monotonic compression-pointer
- * validation (mathematically rejects self-loops, mutual loops, and out-of-bounds jumps). */
+/* Strict RFC 1035 / RFC 6762 / RFC 6763 DNS name decoder with true monotonic
+ * compression-pointer validation (ptr >= 12, ptr < cur, ptr < min_ptr_bound,
+ * min_ptr_bound = ptr) and non-control UTF-8 label validation. */
 static int decode_dns_name(const uint8_t* pkt,
                            size_t pkt_len,
                            size_t start_off,
@@ -486,16 +553,16 @@ static int decode_dns_name(const uint8_t* pkt,
                 return -EBADMSG;
             }
             uint16_t ptr = (uint16_t)(((uint16_t)(b & 0x3Fu) << 8) | pkt[cur + 1u]);
-            /* RFC 1035 §4.1.4: compression pointers MUST reference a strictly earlier
-             * offset (and never exceed the lowest offset already jumped to -> zero loops). */
-            if (ptr >= pkt_len || ptr >= cur || ptr >= min_ptr_bound || hops >= 16u) {
+            /* RFC 1035 §4.1.4: compression pointers MUST target a prior name after the
+             * 12-byte header and strictly decrease below the lowest prior pointer target. */
+            if (ptr < 12u || ptr >= pkt_len || ptr >= cur || ptr >= min_ptr_bound || hops >= 16u) {
                 return -EBADMSG;
             }
             if (!jumped) {
                 next_after = cur + 2u;
                 jumped = true;
             }
-            min_ptr_bound = cur;
+            min_ptr_bound = (size_t)ptr;
             cur = (size_t)ptr;
             hops++;
             continue;
@@ -506,23 +573,17 @@ static int decode_dns_name(const uint8_t* pkt,
         }
 
         size_t llen = (size_t)b;
-        if (llen > 63u || cur + 1u + llen >= pkt_len + 1u) {
-            return -EBADMSG;
-        }
-        /* Reject malformed names with out-of-bounds payload or NUL/control bytes. */
-        if (cur + 1u + llen > pkt_len) {
+        if (llen > 63u || cur + 1u + llen > pkt_len) {
             return -EBADMSG;
         }
         if (out_pos + llen + 2u > out_cap || out_pos + llen + 1u > 255u) {
             return -EBADMSG;
         }
-        for (size_t k = 0u; k < llen; ++k) {
-            unsigned char ch = pkt[cur + 1u + k];
-            if (ch < 0x20u || ch >= 0x7Fu) {
-                return -EBADMSG;
-            }
-            out[out_pos++] = (char)ch;
+        if (!valid_utf8_label(pkt + cur + 1u, llen)) {
+            return -EBADMSG;
         }
+        memcpy(out + out_pos, pkt + cur + 1u, llen);
+        out_pos += llen;
         out[out_pos++] = '.';
         cur += 1u + llen;
     }
@@ -681,6 +742,42 @@ int lume_mdns_build_service_response(const LumeMdnsServiceRecord* rec,
     return 0;
 }
 
+static bool dns_names_equal_ci(const char* a, const char* b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca < 0x80u) ca = (unsigned char)tolower(ca);
+        if (cb < 0x80u) cb = (unsigned char)tolower(cb);
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+typedef struct ParsedSrvRec {
+    char owner[LUME_MDNS_NAME_MAX];
+    char target[LUME_MDNS_NAME_MAX];
+    uint16_t priority;
+    uint16_t weight;
+    uint16_t port;
+    uint32_t ttl;
+} ParsedSrvRec;
+
+typedef struct ParsedTxtRec {
+    char owner[LUME_MDNS_NAME_MAX];
+    size_t count;
+    char entries[LUME_MDNS_MAX_TXT][LUME_MDNS_TXT_ENTRY_MAX];
+} ParsedTxtRec;
+
+typedef struct ParsedARec {
+    char owner[LUME_MDNS_NAME_MAX];
+    uint32_t ipv4_host_order;
+} ParsedARec;
+
 int lume_mdns_parse_packet(const uint8_t* pkt, size_t len, LumeMdnsParsedPacket* out) {
     if (!pkt || !out || len < 12u) {
         return -EBADMSG;
@@ -723,7 +820,13 @@ int lume_mdns_parse_packet(const uint8_t* pkt, size_t len, LumeMdnsParsedPacket*
     }
 
     bool saw_ptr = false;
-    bool saw_srv = false;
+    ParsedSrvRec srvs[LUME_MDNS_MAX_RECORDS];
+    size_t srv_count = 0u;
+    ParsedTxtRec txts[LUME_MDNS_MAX_RECORDS];
+    size_t txt_count = 0u;
+    ParsedARec arecs[LUME_MDNS_MAX_RECORDS];
+    size_t a_count = 0u;
+
     for (uint32_t r = 0u; r < total_rr; ++r) {
         char owner[LUME_MDNS_NAME_MAX];
         size_t next_off = 0u;
@@ -746,10 +849,12 @@ int lume_mdns_parse_packet(const uint8_t* pkt, size_t len, LumeMdnsParsedPacket*
             if (rc != 0 || end_off != rdata_off + rdlen) {
                 return -EBADMSG;
             }
-            (void)snprintf(out->service.service_type, sizeof(out->service.service_type), "%s", owner);
-            (void)snprintf(out->service.instance_name, sizeof(out->service.instance_name), "%s", inst);
-            out->service.ttl_sec = ttl;
-            saw_ptr = true;
+            if (!saw_ptr) {
+                (void)snprintf(out->service.service_type, sizeof(out->service.service_type), "%s", owner);
+                (void)snprintf(out->service.instance_name, sizeof(out->service.instance_name), "%s", inst);
+                out->service.ttl_sec = ttl;
+                saw_ptr = true;
+            }
         } else if (rtype == LUME_DNS_TYPE_SRV) {
             if (rdlen < 7u) {
                 return -EBADMSG;
@@ -763,16 +868,19 @@ int lume_mdns_parse_packet(const uint8_t* pkt, size_t len, LumeMdnsParsedPacket*
             if (rc != 0 || end_off != rdata_off + rdlen) {
                 return -EBADMSG;
             }
-            if (out->service.instance_name[0] == '\0') {
-                (void)snprintf(out->service.instance_name, sizeof(out->service.instance_name), "%s", owner);
+            if (srv_count < LUME_MDNS_MAX_RECORDS) {
+                ParsedSrvRec* sr = &srvs[srv_count++];
+                (void)snprintf(sr->owner, sizeof(sr->owner), "%s", owner);
+                (void)snprintf(sr->target, sizeof(sr->target), "%s", target);
+                sr->priority = prio;
+                sr->weight = weight;
+                sr->port = port;
+                sr->ttl = ttl;
             }
-            out->service.priority = prio;
-            out->service.weight = weight;
-            out->service.port = port;
-            out->service.ttl_sec = ttl;
-            (void)snprintf(out->service.target_host, sizeof(out->service.target_host), "%s", target);
-            saw_srv = true;
         } else if (rtype == LUME_DNS_TYPE_TXT) {
+            ParsedTxtRec tmp_txt;
+            memset(&tmp_txt, 0, sizeof(tmp_txt));
+            (void)snprintf(tmp_txt.owner, sizeof(tmp_txt.owner), "%s", owner);
             size_t tpos = rdata_off;
             size_t tend = rdata_off + rdlen;
             while (tpos < tend) {
@@ -780,27 +888,76 @@ int lume_mdns_parse_packet(const uint8_t* pkt, size_t len, LumeMdnsParsedPacket*
                 if (tpos + slen > tend) {
                     return -EBADMSG;
                 }
-                if (slen > 0u && out->service.txt_count < LUME_MDNS_MAX_TXT) {
+                if (slen > 0u && tmp_txt.count < LUME_MDNS_MAX_TXT) {
                     size_t copy = slen < (LUME_MDNS_TXT_ENTRY_MAX - 1u) ? slen : (LUME_MDNS_TXT_ENTRY_MAX - 1u);
-                    memcpy(out->service.txt[out->service.txt_count], pkt + tpos, copy);
-                    out->service.txt[out->service.txt_count][copy] = '\0';
-                    out->service.txt_count++;
+                    memcpy(tmp_txt.entries[tmp_txt.count], pkt + tpos, copy);
+                    tmp_txt.entries[tmp_txt.count][copy] = '\0';
+                    tmp_txt.count++;
                 }
                 tpos += slen;
+            }
+            if (txt_count < LUME_MDNS_MAX_RECORDS) {
+                txts[txt_count++] = tmp_txt;
             }
         } else if (rtype == LUME_DNS_TYPE_A) {
             if (rdlen != 4u) {
                 return -EBADMSG;
             }
-            out->service.ipv4_host_order = lume_cap_get_be32(pkt + rdata_off);
-            out->service.has_ipv4 = true;
+            if (a_count < LUME_MDNS_MAX_RECORDS) {
+                ParsedARec* ar = &arecs[a_count++];
+                (void)snprintf(ar->owner, sizeof(ar->owner), "%s", owner);
+                ar->ipv4_host_order = lume_cap_get_be32(pkt + rdata_off);
+            }
         }
 
         pos = rdata_off + rdlen;
         out->total_rrs++;
     }
 
-    out->has_service = saw_ptr || saw_srv;
+    /* Correlate SRV & TXT strictly by PTR instance_name (or first SRV if no PTR),
+     * and correlate A strictly by SRV target_host. */
+    bool matched_srv = false;
+    for (size_t i = 0u; i < srv_count; ++i) {
+        if (!saw_ptr || dns_names_equal_ci(srvs[i].owner, out->service.instance_name)) {
+            if (!saw_ptr) {
+                (void)snprintf(out->service.instance_name, sizeof(out->service.instance_name),
+                               "%s", srvs[i].owner);
+            }
+            out->service.priority = srvs[i].priority;
+            out->service.weight = srvs[i].weight;
+            out->service.port = srvs[i].port;
+            out->service.ttl_sec = srvs[i].ttl;
+            (void)snprintf(out->service.target_host, sizeof(out->service.target_host),
+                           "%s", srvs[i].target);
+            matched_srv = true;
+            break;
+        }
+    }
+
+    if (out->service.instance_name[0] != '\0') {
+        for (size_t i = 0u; i < txt_count; ++i) {
+            if (dns_names_equal_ci(txts[i].owner, out->service.instance_name)) {
+                out->service.txt_count = txts[i].count;
+                for (size_t j = 0u; j < txts[i].count; ++j) {
+                    (void)snprintf(out->service.txt[j], sizeof(out->service.txt[j]),
+                                   "%s", txts[i].entries[j]);
+                }
+                break;
+            }
+        }
+    }
+
+    if (matched_srv && out->service.target_host[0] != '\0') {
+        for (size_t i = 0u; i < a_count; ++i) {
+            if (dns_names_equal_ci(arecs[i].owner, out->service.target_host)) {
+                out->service.ipv4_host_order = arecs[i].ipv4_host_order;
+                out->service.has_ipv4 = true;
+                break;
+            }
+        }
+    }
+
+    out->has_service = saw_ptr || matched_srv;
     return 0;
 }
 

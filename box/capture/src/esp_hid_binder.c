@@ -39,6 +39,40 @@ static bool has_prefix(const char* s, const char* prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
+static bool is_strict_digits_1_to_4(const char* s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    size_t n = 0u;
+    for (const char* p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        n++;
+        if (n > 4u) {
+            return false;
+        }
+    }
+    return n >= 1u;
+}
+
+static bool is_single_nonempty_segment(const char* s) {
+    return s != NULL && s[0] != '\0' && strchr(s, '/') == NULL;
+}
+
+static bool is_linux_usb_tty_node(const char* path) {
+    if (!path) {
+        return false;
+    }
+    if (has_prefix(path, "/dev/ttyACM")) {
+        return is_strict_digits_1_to_4(path + strlen("/dev/ttyACM"));
+    }
+    if (has_prefix(path, "/dev/ttyUSB")) {
+        return is_strict_digits_1_to_4(path + strlen("/dev/ttyUSB"));
+    }
+    return false;
+}
+
 bool lume_capture_esp_hid_validate_path(const char* path, bool allow_pty_paths) {
     if (!path || path[0] != '/') {
         return false;
@@ -69,22 +103,30 @@ bool lume_capture_esp_hid_validate_path(const char* path, bool allow_pty_paths) 
         }
     }
 
-    bool valid_prefix = has_prefix(path, "/dev/ttyACM") ||
-                        has_prefix(path, "/dev/ttyUSB") ||
-                        has_prefix(path, "/dev/serial/by-id/") ||
-                        has_prefix(path, "/dev/cu.usbmodem") ||
-                        has_prefix(path, "/dev/cu.usbserial");
-    if (!valid_prefix && allow_pty_paths) {
-        valid_prefix = has_prefix(path, "/dev/pts/") || has_prefix(path, "/dev/ttys");
+    if (has_prefix(path, "/dev/ttyACM")) {
+        return is_strict_digits_1_to_4(path + strlen("/dev/ttyACM"));
     }
-    if (!valid_prefix) {
-        return false;
+    if (has_prefix(path, "/dev/ttyUSB")) {
+        return is_strict_digits_1_to_4(path + strlen("/dev/ttyUSB"));
     }
-    /* Ensure there is a non-empty suffix after directory prefix. */
-    if (path[len - 1u] == '/') {
-        return false;
+    if (has_prefix(path, "/dev/serial/by-id/")) {
+        return is_single_nonempty_segment(path + strlen("/dev/serial/by-id/"));
     }
-    return true;
+    if (has_prefix(path, "/dev/cu.usbmodem")) {
+        return is_single_nonempty_segment(path + strlen("/dev/cu.usbmodem"));
+    }
+    if (has_prefix(path, "/dev/cu.usbserial")) {
+        return is_single_nonempty_segment(path + strlen("/dev/cu.usbserial"));
+    }
+    if (allow_pty_paths) {
+        if (has_prefix(path, "/dev/pts/")) {
+            return is_strict_digits_1_to_4(path + strlen("/dev/pts/"));
+        }
+        if (has_prefix(path, "/dev/ttys")) {
+            return is_single_nonempty_segment(path + strlen("/dev/ttys"));
+        }
+    }
+    return false;
 }
 
 /* ---- Small Sysfs / Directory Helpers ---- */
@@ -228,34 +270,43 @@ static void scan_linux_sysfs_tty(const char* sysfs_tty_dir,
         for (size_t lvl = 0u; lvl < 4u; ++lvl) {
             char attr_path[512];
             char buf[64];
+            int an;
             if (vid == 0u) {
-                (void)snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/idVendor",
-                               sysfs_tty_dir, name, k_rel_parents[lvl]);
-                if (read_small_text_file(attr_path, buf, sizeof(buf))) {
+                an = snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/idVendor",
+                              sysfs_tty_dir, name, k_rel_parents[lvl]);
+                if (an > 0 && (size_t)an < sizeof(attr_path) &&
+                    read_small_text_file(attr_path, buf, sizeof(buf))) {
                     (void)parse_hex_u16(buf, &vid);
                 }
             }
             if (pid == 0u) {
-                (void)snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/idProduct",
-                               sysfs_tty_dir, name, k_rel_parents[lvl]);
-                if (read_small_text_file(attr_path, buf, sizeof(buf))) {
+                an = snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/idProduct",
+                              sysfs_tty_dir, name, k_rel_parents[lvl]);
+                if (an > 0 && (size_t)an < sizeof(attr_path) &&
+                    read_small_text_file(attr_path, buf, sizeof(buf))) {
                     (void)parse_hex_u16(buf, &pid);
                 }
             }
             if (mfg[0] == '\0') {
-                (void)snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/manufacturer",
-                               sysfs_tty_dir, name, k_rel_parents[lvl]);
-                (void)read_small_text_file(attr_path, mfg, sizeof(mfg));
+                an = snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/manufacturer",
+                              sysfs_tty_dir, name, k_rel_parents[lvl]);
+                if (an > 0 && (size_t)an < sizeof(attr_path)) {
+                    (void)read_small_text_file(attr_path, mfg, sizeof(mfg));
+                }
             }
             if (prod[0] == '\0') {
-                (void)snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/product",
-                               sysfs_tty_dir, name, k_rel_parents[lvl]);
-                (void)read_small_text_file(attr_path, prod, sizeof(prod));
+                an = snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/product",
+                              sysfs_tty_dir, name, k_rel_parents[lvl]);
+                if (an > 0 && (size_t)an < sizeof(attr_path)) {
+                    (void)read_small_text_file(attr_path, prod, sizeof(prod));
+                }
             }
             if (itf[0] == '\0') {
-                (void)snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/interface",
-                               sysfs_tty_dir, name, k_rel_parents[lvl]);
-                (void)read_small_text_file(attr_path, itf, sizeof(itf));
+                an = snprintf(attr_path, sizeof(attr_path), "%s/%s/%s/interface",
+                              sysfs_tty_dir, name, k_rel_parents[lvl]);
+                if (an > 0 && (size_t)an < sizeof(attr_path)) {
+                    (void)read_small_text_file(attr_path, itf, sizeof(itf));
+                }
             }
         }
 
@@ -446,23 +497,47 @@ int lume_capture_esp_hid_discover(const LumeEspHidHooks* hooks,
 /* ---- Raw Serial Transport Helpers ---- */
 
 static int open_serial_tty_raw(const char* path, int* out_fd) {
-    int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    char resolved[PATH_MAX];
+    const char* open_path = path;
+    if (has_prefix(path, "/dev/serial/by-id/")) {
+        if (!realpath(path, resolved)) {
+            return -errno;
+        }
+        if (!is_linux_usb_tty_node(resolved)) {
+            return -EACCES;
+        }
+        open_path = resolved;
+    }
+
+    int fd = open(open_path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return -errno;
     }
 
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode) || isatty(fd) != 1) {
+        close(fd);
+        return -ENOTTY;
+    }
+
     struct termios tio;
-    if (tcgetattr(fd, &tio) == 0) {
-        tio.c_iflag &= ~(unsigned long)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-        tio.c_oflag &= ~(unsigned long)OPOST;
-        tio.c_lflag &= ~(unsigned long)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-        tio.c_cflag &= ~(unsigned long)(CSIZE | PARENB);
-        tio.c_cflag |= (CS8 | CLOCAL | CREAD);
-        tio.c_cc[VMIN] = 1;
-        tio.c_cc[VTIME] = 0;
-        (void)cfsetispeed(&tio, B115200);
-        (void)cfsetospeed(&tio, B115200);
-        (void)tcsetattr(fd, TCSANOW, &tio);
+    if (tcgetattr(fd, &tio) != 0) {
+        close(fd);
+        return -ENOTTY;
+    }
+    tio.c_iflag &= ~(unsigned long)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    tio.c_oflag &= ~(unsigned long)OPOST;
+    tio.c_lflag &= ~(unsigned long)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    tio.c_cflag &= ~(unsigned long)(CSIZE | PARENB);
+    tio.c_cflag |= (CS8 | CLOCAL | CREAD);
+    tio.c_cc[VMIN] = 1;
+    tio.c_cc[VTIME] = 0;
+    (void)cfsetispeed(&tio, B115200);
+    (void)cfsetospeed(&tio, B115200);
+    if (tcsetattr(fd, TCSANOW, &tio) != 0) {
+        int err = -errno;
+        close(fd);
+        return err;
     }
 
     *out_fd = fd;
@@ -471,12 +546,20 @@ static int open_serial_tty_raw(const char* path, int* out_fd) {
 
 static int write_fd_exact(int fd, const uint8_t* data, size_t len) {
     size_t sent = 0u;
+    uint64_t deadline = lume_capture_now_ms() + 500u;
     while (sent < len) {
+        uint64_t now = lume_capture_now_ms();
+        if (now >= deadline) {
+            return -ETIMEDOUT;
+        }
+        uint64_t rem_u64 = deadline - now;
+        int rem = (rem_u64 > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_u64;
+
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        int prc = poll(&pfd, 1, 500);
+        int prc = poll(&pfd, 1, rem);
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -485,6 +568,9 @@ static int write_fd_exact(int fd, const uint8_t* data, size_t len) {
         }
         if (prc == 0) {
             return -ETIMEDOUT;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return -EIO;
         }
         ssize_t n = write(fd, data + sent, len - sent);
         if (n < 0) {
@@ -700,11 +786,37 @@ static const char* skip_ws(const char* p) {
     return p;
 }
 
-/* Locates a top-level JSON key value pointer in a flat NDJSON object. */
+static bool is_json_value_end(char c) {
+    return c == '\0' || c == ',' || c == '}' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* Locates a top-level (depth-1) JSON key value pointer in a JSON object.
+ * Tracks {} / [] nesting depth and skips string contents so nested objects or
+ * quoted payloads can never spoof top-level fields. */
 static const char* find_json_value(const char* json, const char* key) {
+    if (!json || !key) {
+        return NULL;
+    }
     size_t klen = strlen(key);
-    const char* p = json;
+    const char* p = skip_ws(json);
+    if (*p != '{') {
+        return NULL;
+    }
+    int depth = 0;
     while (*p != '\0') {
+        if (*p == '{' || *p == '[') {
+            depth++;
+            p++;
+            continue;
+        }
+        if (*p == '}' || *p == ']') {
+            depth--;
+            if (depth <= 0) {
+                break;
+            }
+            p++;
+            continue;
+        }
         if (*p == '"') {
             p++;
             const char* start = p;
@@ -715,16 +827,19 @@ static const char* find_json_value(const char* json, const char* key) {
                 }
                 p++;
             }
-            size_t len = (size_t)(p - start);
-            if (*p == '"') {
-                p++;
+            if (*p != '"') {
+                return NULL;
             }
-            p = skip_ws(p);
-            if (*p == ':') {
-                p = skip_ws(p + 1);
+            size_t len = (size_t)(p - start);
+            p++;
+            const char* after = skip_ws(p);
+            if (depth == 1 && *after == ':') {
+                const char* val = skip_ws(after + 1);
                 if (len == klen && memcmp(start, key, klen) == 0) {
-                    return p;
+                    return val;
                 }
+                p = val;
+                continue;
             }
             continue;
         }
@@ -749,7 +864,7 @@ static bool extract_json_string(const char* json, const char* key, char* out, si
         }
         out[n++] = *v++;
     }
-    if (*v != '"') {
+    if (*v != '"' || !is_json_value_end(v[1])) {
         return false;
     }
     out[n] = '\0';
@@ -764,7 +879,7 @@ static bool extract_json_u32(const char* json, const char* key, uint32_t* out) {
     char* end = NULL;
     errno = 0;
     unsigned long val = strtoul(v, &end, 10);
-    if (errno != 0 || end == v || val > UINT32_MAX) {
+    if (errno != 0 || end == v || val > UINT32_MAX || !is_json_value_end(*end)) {
         return false;
     }
     *out = (uint32_t)val;
@@ -776,10 +891,21 @@ static bool extract_json_double(const char* json, const char* key, double* out) 
     if (!v || !out) {
         return false;
     }
+    /* Strict JSON number start: optional '-' followed by ASCII digit (rejects NaN/Inf/hex). */
+    const char* chk = v;
+    if (*chk == '-') {
+        chk++;
+    }
+    if (!isdigit((unsigned char)*chk)) {
+        return false;
+    }
+    if (chk[0] == '0' && (chk[1] == 'x' || chk[1] == 'X')) {
+        return false;
+    }
     char* end = NULL;
     errno = 0;
     double val = strtod(v, &end);
-    if (errno != 0 || end == v || !isfinite(val)) {
+    if (errno != 0 || end == v || !isfinite(val) || !is_json_value_end(*end)) {
         return false;
     }
     *out = val;
@@ -791,15 +917,37 @@ static bool extract_json_bool(const char* json, const char* key, bool* out) {
     if (!v || !out) {
         return false;
     }
-    if (strncmp(v, "true", 4u) == 0) {
+    if (strncmp(v, "true", 4u) == 0 && is_json_value_end(v[4])) {
         *out = true;
         return true;
     }
-    if (strncmp(v, "false", 5u) == 0) {
+    if (strncmp(v, "false", 5u) == 0 && is_json_value_end(v[5])) {
         *out = false;
         return true;
     }
     return false;
+}
+
+bool lume_capture_bus_is_evict_for_tile(const char* ndjson_line, uint32_t target_tile_id) {
+    if (!ndjson_line || target_tile_id == 0u) {
+        return false;
+    }
+    uint32_t ver = 0u;
+    if (!extract_json_u32(ndjson_line, "v", &ver) || ver != 1u) {
+        return false;
+    }
+    char msg_type[48];
+    if (!extract_json_string(ndjson_line, "type", msg_type, sizeof(msg_type))) {
+        return false;
+    }
+    if (strcmp(msg_type, "source.evict") != 0) {
+        return false;
+    }
+    uint32_t evict_tile = 0u;
+    if (!extract_json_u32(ndjson_line, "tile_id", &evict_tile)) {
+        return false;
+    }
+    return evict_tile == target_tile_id;
 }
 
 int lume_capture_esp_hid_handle_bus_line(LumeCaptureEspHidBinder* binder, const char* ndjson_line) {
@@ -850,10 +998,12 @@ int lume_capture_esp_hid_handle_bus_line(LumeCaptureEspHidBinder* binder, const 
         LumeBusInputEvent ev;
         memset(&ev, 0, sizeof(ev));
         ev.tile_id = tile_id;
-        (void)extract_json_double(ndjson_line, "nx", &ev.nx);
-        (void)extract_json_double(ndjson_line, "ny", &ev.ny);
-        (void)extract_json_u32(ndjson_line, "code", &ev.code);
-        (void)extract_json_bool(ndjson_line, "down", &ev.down);
+        if (!extract_json_double(ndjson_line, "nx", &ev.nx) ||
+            !extract_json_double(ndjson_line, "ny", &ev.ny) ||
+            !extract_json_u32(ndjson_line, "code", &ev.code) ||
+            !extract_json_bool(ndjson_line, "down", &ev.down)) {
+            return -EBADMSG;
+        }
 
         if (strcmp(kind_str, "pointer_abs") == 0) {
             ev.kind = LUME_INPUT_POINTER_ABS;

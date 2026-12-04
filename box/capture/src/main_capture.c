@@ -406,7 +406,10 @@ int main(int argc, char** argv) {
 
     LumeCaptureSession* sess = NULL;
     int rc = lume_capture_session_create(&scfg, pool, &sess);
-    if (rc != 0 || lume_capture_session_start(sess) != 0) {
+    if (rc == 0) {
+        rc = lume_capture_session_start(sess);
+    }
+    if (rc != 0) {
         fprintf(stderr, "lume-capture: failed starting capture session (%d)\n", rc);
         if (sess) {
             lume_capture_session_mark_bus_evicted(sess);
@@ -423,8 +426,17 @@ int main(int argc, char** argv) {
     emit_heartbeat(&lc, now_ms);
 
     bool stdin_open = !isatty(STDIN_FILENO);
-    char line_buf[4096];
+    const size_t line_cap = 65536u; /* Contract 3 MaxLineBytes */
+    char* line_buf = (char*)malloc(line_cap);
+    if (!line_buf) {
+        lume_capture_esp_hid_close(&hid_binder);
+        lume_capture_session_mark_bus_evicted(sess);
+        lume_frame_pool_destroy(pool);
+        (void)lume_capture_session_destroy(sess);
+        return 1;
+    }
     size_t line_used = 0u;
+    bool discard_until_nl = false;
     uint64_t last_hid_hb_ms = now_ms;
 
     while (!g_stop_flag) {
@@ -443,44 +455,77 @@ int main(int argc, char** argv) {
         }
 
         if (backend != LUME_CAPTURE_BACKEND_VIRTUAL) {
-            int prc = lume_capture_session_poll_once(sess, 50);
-            if (prc < 0 && prc != -EAGAIN) {
+            int prc = lume_capture_session_poll_once(sess, stdin_open ? 20 : 50);
+            if (prc < 0 && prc != -EAGAIN && prc != -EBUSY) {
                 break;
             }
-        } else if (stdin_open) {
+        }
+
+        if (stdin_open) {
             struct pollfd pfd;
             pfd.fd = STDIN_FILENO;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int prc = poll(&pfd, 1, 50);
-            if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0) {
-                ssize_t got = read(STDIN_FILENO, line_buf + line_used, sizeof(line_buf) - 1u - line_used);
-                if (got <= 0) {
+            int stdin_timeout = (backend == LUME_CAPTURE_BACKEND_VIRTUAL) ? 50 : 0;
+            int prc;
+            do {
+                prc = poll(&pfd, 1, stdin_timeout);
+            } while (prc < 0 && errno == EINTR && !g_stop_flag);
+            if (prc > 0) {
+                if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
                     stdin_open = false;
                     (void)lume_capture_lifecycle_tile_detached(&lc, lume_capture_now_ms());
-                } else {
-                    line_used += (size_t)got;
-                    char* nl;
-                    while ((nl = (char*)memchr(line_buf, '\n', line_used)) != NULL) {
-                        *nl = '\0';
-                        (void)lume_capture_esp_hid_handle_bus_line(&hid_binder, line_buf);
-                        if (strstr(line_buf, "\"source.evict\"") != NULL) {
-                            g_stop_flag = 1;
+                } else if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+                    ssize_t got;
+                    do {
+                        got = read(STDIN_FILENO, line_buf + line_used, line_cap - 1u - line_used);
+                    } while (got < 0 && errno == EINTR);
+                    if (got <= 0) {
+                        if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                            stdin_open = false;
+                            (void)lume_capture_lifecycle_tile_detached(&lc, lume_capture_now_ms());
                         }
-                        size_t rem = line_used - (size_t)(nl - line_buf + 1);
-                        if (rem > 0u) {
-                            memmove(line_buf, nl + 1, rem);
+                    } else {
+                        line_used += (size_t)got;
+                        while (line_used > 0u) {
+                            char* nl = (char*)memchr(line_buf, '\n', line_used);
+                            if (!nl) {
+                                if (line_used >= line_cap - 1u) {
+                                    /* Oversized Contract 3 line: discard remainder until '\n'. */
+                                    discard_until_nl = true;
+                                    line_used = 0u;
+                                }
+                                break;
+                            }
+                            size_t line_len = (size_t)(nl - line_buf);
+                            if (!discard_until_nl) {
+                                if (memchr(line_buf, '\0', line_len) == NULL) {
+                                    *nl = '\0';
+                                    (void)lume_capture_esp_hid_handle_bus_line(&hid_binder, line_buf);
+                                    if (lume_capture_bus_is_evict_for_tile(line_buf, tile_id)) {
+                                        g_stop_flag = 1;
+                                    }
+                                }
+                            } else {
+                                discard_until_nl = false;
+                            }
+                            size_t consumed = line_len + 1u;
+                            line_used -= consumed;
+                            if (line_used > 0u) {
+                                memmove(line_buf, nl + 1, line_used);
+                            }
                         }
-                        line_used = rem;
                     }
                 }
             }
-        } else {
+        } else if (backend == LUME_CAPTURE_BACKEND_VIRTUAL) {
             struct pollfd dummy;
             memset(&dummy, 0, sizeof(dummy));
             (void)poll(&dummy, 0, 50);
         }
     }
+
+    free(line_buf);
 
     now_ms = lume_capture_now_ms();
     (void)lume_capture_lifecycle_begin_drain(&lc, now_ms);

@@ -551,12 +551,286 @@ static void test_encoded_egress_local_shm_and_lau1_tcp(void) {
     CHECK(lume_capture_session_destroy(fsess) == 0);
 }
 
+/* ---- P0/P1/P2 Audit Regression Tests ---- */
+
+typedef struct SlowReclaimCtx {
+    LumeCaptureSession* sess;
+    atomic_bool in_callback;
+    atomic_bool allow_return;
+    atomic_uint destroy_busy_observed;
+    atomic_uint cb_calls;
+} SlowReclaimCtx;
+
+static void slow_on_reclaimed(void* ctx, uint32_t tile_id) {
+    (void)tile_id;
+    SlowReclaimCtx* c = (SlowReclaimCtx*)ctx;
+    atomic_store(&c->in_callback, true);
+    /* Wait briefly for destroy() probe thread to observe -EBUSY during reclaim_in_progress. */
+    for (unsigned i = 0u; i < 500u && !atomic_load(&c->allow_return); ++i) {
+        sleep_us(200u);
+    }
+    atomic_fetch_add(&c->cb_calls, 1u);
+}
+
+static void fast_on_reclaimed(void* ctx, uint32_t tile_id) {
+    (void)tile_id;
+    atomic_uint* calls = (atomic_uint*)ctx;
+    atomic_fetch_add(calls, 1u);
+}
+
+typedef struct DestroyRaceArg {
+    LumeCaptureSession* sess;
+    SlowReclaimCtx* sctx;
+    LumeFramePool* pool;
+    LumeFrameToken tok;
+    unsigned iter;
+    int role;
+} DestroyRaceArg;
+
+static void* destroy_race_worker(void* arg) {
+    DestroyRaceArg* a = (DestroyRaceArg*)arg;
+    if (a->role == 0) {
+        /* Evictor + reclaimer (sole thread calling try_reclaim in sub-test 1a) */
+        lume_capture_session_mark_bus_evicted(a->sess);
+        for (unsigned i = 0u; i < 2000u; ++i) {
+            int rc = lume_capture_session_try_reclaim(a->sess);
+            if (rc == 0 || rc == -EALREADY) {
+                break;
+            }
+            sleep_us(100u);
+        }
+    } else if (a->role == 1) {
+        /* Renderer releasing frame concurrently */
+        sleep_us(300u);
+        (void)lume_frame_pool_release(a->pool, a->tok);
+    } else {
+        /* Wait until role 0 enters slow_on_reclaimed (reclaim_in_progress == true),
+         * then hammer destroy() and assert -EBUSY on every attempt (never UAF!). */
+        while (!atomic_load(&a->sctx->in_callback)) {
+            sleep_us(50u);
+        }
+        for (unsigned i = 0u; i < 5u; ++i) {
+            int mid_rc = lume_capture_session_destroy(a->sess);
+            CHECK(mid_rc == -EBUSY);
+            if (mid_rc == -EBUSY) {
+                atomic_fetch_add(&a->sctx->destroy_busy_observed, 1u);
+            }
+        }
+        atomic_store(&a->sctx->allow_return, true);
+    }
+    return NULL;
+}
+
+static void* full_destroy_race_worker(void* arg) {
+    DestroyRaceArg* a = (DestroyRaceArg*)arg;
+    if (a->role == 0) {
+        /* Evictor: sets BUS_EVICTED and never touches sess afterward. */
+        sleep_us((a->iter % 3u) * 100u);
+        lume_capture_session_mark_bus_evicted(a->sess);
+    } else if (a->role == 1) {
+        /* Renderer: releases last in-flight frame (invokes release_cb) and stops. */
+        sleep_us(((a->iter + 1u) % 3u) * 100u);
+        (void)lume_frame_pool_release(a->pool, a->tok);
+    } else {
+        /* Destroyer: races destroy() concurrently with mark_bus_evicted() and release_cb()
+         * until destroy() legally claims reclaim and frees sess with zero UAF / mutex UB. */
+        for (unsigned i = 0u; i < 5000u; ++i) {
+            int rc = lume_capture_session_destroy(a->sess);
+            if (rc == 0) {
+                return NULL;
+            }
+            CHECK(rc == -EBUSY);
+            sleep_us(50u);
+        }
+        CHECK(0 && "destroy() did not complete within timeout");
+    }
+    return NULL;
+}
+
+typedef struct SourceChangeRaceArg {
+    LumeCaptureSession* sess;
+    int role;
+} SourceChangeRaceArg;
+
+static void* source_change_evict_worker(void* arg) {
+    SourceChangeRaceArg* a = (SourceChangeRaceArg*)arg;
+    if (a->role == 0) {
+        int rc = lume_capture_virtual_trigger_source_change(a->sess, 1280u, 720u, true);
+        CHECK(rc == 0 || rc == -EPIPE || rc == -EBUSY);
+    } else {
+        sleep_us(50u);
+        lume_capture_session_mark_bus_evicted(a->sess);
+    }
+    return NULL;
+}
+
+static void test_audit_regressions_p0_p1_p2(void) {
+    /* 1a. P0 #1: destroy() MUST return -EBUSY while frames are in flight AND while finish_destroy runs */
+    for (unsigned iter = 0u; iter < 20u; ++iter) {
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(300u + iter, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+        SlowReclaimCtx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        LumeCaptureSessionConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.tile_id = 300u + iter;
+        cfg.backend = LUME_CAPTURE_BACKEND_VIRTUAL;
+        cfg.width = 640u;
+        cfg.height = 360u;
+        cfg.pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+        cfg.on_reclaimed = slow_on_reclaimed;
+        cfg.on_reclaimed_ctx = &sctx;
+
+        LumeCaptureSession* sess = NULL;
+        CHECK(lume_capture_session_create(&cfg, pool, &sess) == 0);
+        sctx.sess = sess;
+        CHECK(lume_capture_session_start(sess) == 0);
+        CHECK(lume_capture_virtual_produce_frame(sess, 1000u + iter) == 0);
+        LumeFrameDescriptor d;
+        LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
+        CHECK(lume_frame_pool_consume_latest(pool, &d, &tok) == LUME_POOL_OK);
+
+        /* While renderer holds a frame in flight, destroy() MUST fail with -EBUSY. */
+        CHECK(lume_capture_session_destroy(sess) == -EBUSY);
+
+        pthread_t th[3];
+        DestroyRaceArg args[3];
+        for (int i = 0; i < 3; ++i) {
+            args[i] = (DestroyRaceArg){
+                .sess = sess, .sctx = &sctx, .pool = pool, .tok = tok, .iter = iter, .role = i
+            };
+            CHECK(pthread_create(&th[i], NULL, destroy_race_worker, &args[i]) == 0);
+        }
+        for (int i = 0; i < 3; ++i) {
+            pthread_join(th[i], NULL);
+        }
+
+        CHECK(atomic_load(&sctx.cb_calls) == 1u);
+        CHECK(atomic_load(&sctx.destroy_busy_observed) == 5u);
+        CHECK(lume_capture_session_destroy(sess) == 0);
+        lume_frame_pool_destroy(pool);
+    }
+
+    /* 1b. P0 #1: Full concurrent race of mark_bus_evicted() + release_cb() + destroy() */
+    for (unsigned iter = 0u; iter < 40u; ++iter) {
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(340u + iter, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+        atomic_uint cb_calls = 0u;
+        LumeCaptureSessionConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.tile_id = 340u + iter;
+        cfg.backend = LUME_CAPTURE_BACKEND_VIRTUAL;
+        cfg.width = 640u;
+        cfg.height = 360u;
+        cfg.pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+        cfg.on_reclaimed = fast_on_reclaimed;
+        cfg.on_reclaimed_ctx = &cb_calls;
+
+        LumeCaptureSession* sess = NULL;
+        CHECK(lume_capture_session_create(&cfg, pool, &sess) == 0);
+        CHECK(lume_capture_session_start(sess) == 0);
+        CHECK(lume_capture_virtual_produce_frame(sess, 2000u + iter) == 0);
+        LumeFrameDescriptor d;
+        LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
+        CHECK(lume_frame_pool_consume_latest(pool, &d, &tok) == LUME_POOL_OK);
+
+        pthread_t th[3];
+        DestroyRaceArg args[3];
+        for (int i = 0; i < 3; ++i) {
+            args[i] = (DestroyRaceArg){
+                .sess = sess, .sctx = NULL, .pool = pool, .tok = tok, .iter = iter, .role = i
+            };
+            CHECK(pthread_create(&th[i], NULL, full_destroy_race_worker, &args[i]) == 0);
+        }
+        for (int i = 0; i < 3; ++i) {
+            pthread_join(th[i], NULL);
+        }
+        CHECK(atomic_load(&cb_calls) == 1u);
+        lume_frame_pool_destroy(pool);
+    }
+
+    /* 2. P0 #2 & P2 #13: Dimension bounds (<=8192, even NV12/YUYV) and pixfmt validation */
+    {
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(400u, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+        LumeCaptureSession* bad = NULL;
+        LumeCaptureSessionConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.tile_id = 400u;
+        cfg.backend = LUME_CAPTURE_BACKEND_VIRTUAL;
+
+        /* Odd height for NV12 rejected */
+        cfg.width = 1920u; cfg.height = 1081u; cfg.pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+        CHECK(lume_capture_session_create(&cfg, pool, &bad) == -EINVAL && bad == NULL);
+        /* Odd width for YUYV rejected */
+        cfg.width = 1921u; cfg.height = 1080u; cfg.pixfmt = LUME_CAPTURE_PIXFMT_YUYV;
+        CHECK(lume_capture_session_create(&cfg, pool, &bad) == -EINVAL && bad == NULL);
+        /* Oversize > 8192 rejected */
+        cfg.width = 8194u; cfg.height = 1080u; cfg.pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+        CHECK(lume_capture_session_create(&cfg, pool, &bad) == -EINVAL && bad == NULL);
+        /* Invalid pixfmt enum rejected */
+        cfg.width = 1920u; cfg.height = 1080u; cfg.pixfmt = (LumeCapturePixFmt)99;
+        CHECK(lume_capture_session_create(&cfg, pool, &bad) == -EINVAL && bad == NULL);
+
+        /* Valid NV12 session rejects odd/oversize SOURCE_CHANGE */
+        cfg.width = 1920u; cfg.height = 1080u; cfg.pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+        LumeCaptureSession* sess = NULL;
+        CHECK(lume_capture_session_create(&cfg, pool, &sess) == 0);
+        CHECK(lume_capture_session_start(sess) == 0);
+        CHECK(lume_capture_virtual_trigger_source_change(sess, 1920u, 1081u, true) == -EINVAL);
+        CHECK(lume_capture_virtual_trigger_source_change(sess, 9000u, 1080u, true) == -EINVAL);
+
+        /* P1 #5: Failed submit while paused/evicted must rollback cleanly & set fence */
+        CHECK(lume_frame_pool_pause(pool, NULL) == LUME_POOL_OK);
+        CHECK(lume_capture_virtual_produce_frame(sess, 5555u) == -EPIPE);
+        lume_capture_session_mark_bus_evicted(sess);
+        CHECK(lume_capture_session_try_reclaim(sess) == 0);
+        CHECK(lume_capture_session_destroy(sess) == 0);
+        lume_frame_pool_destroy(pool);
+    }
+
+    /* 3. P1 #4: Concurrent SOURCE_CHANGE vs BUS_EVICTED TOCTOU race */
+    for (unsigned iter = 0u; iter < 20u; ++iter) {
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(450u + iter, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+        LumeCaptureSessionConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.tile_id = 450u + iter;
+        cfg.backend = LUME_CAPTURE_BACKEND_VIRTUAL;
+        cfg.width = 1920u;
+        cfg.height = 1080u;
+        cfg.pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+
+        LumeCaptureSession* sess = NULL;
+        CHECK(lume_capture_session_create(&cfg, pool, &sess) == 0);
+        CHECK(lume_capture_session_start(sess) == 0);
+        CHECK(lume_capture_virtual_produce_frame(sess, 7777u) == 0);
+
+        pthread_t th[2];
+        SourceChangeRaceArg args[2] = {{sess, 0}, {sess, 1}};
+        CHECK(pthread_create(&th[0], NULL, source_change_evict_worker, &args[0]) == 0);
+        CHECK(pthread_create(&th[1], NULL, source_change_evict_worker, &args[1]) == 0);
+        pthread_join(th[0], NULL);
+        pthread_join(th[1], NULL);
+
+        /* Post-eviction SOURCE_CHANGE MUST return -EPIPE and allocate zero handles. */
+        CHECK(lume_capture_virtual_trigger_source_change(sess, 640u, 360u, true) == -EPIPE);
+        CHECK(lume_capture_session_try_reclaim(sess) == 0);
+        LumeCaptureStats st;
+        CHECK(lume_capture_session_get_stats(sess, &st) == 0);
+        CHECK(st.open_handles == 0u && st.handles_closed);
+        CHECK(lume_capture_session_destroy(sess) == 0);
+        lume_frame_pool_destroy(pool);
+    }
+}
+
 int main(void) {
     test_contract1_abi_and_dev_path_validation();
     test_virtual_capture_backpressure_and_hdmirx_hotplug();
     test_dual_fence_order_a_and_order_b();
     test_dual_fence_multithreaded_race();
     test_encoded_egress_local_shm_and_lau1_tcp();
+    test_audit_regressions_p0_p1_p2();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_capture_backend_fence: %d failure(s)\n", g_failures);

@@ -23,6 +23,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -86,6 +87,10 @@ static int connect_tcp_lau1(const char* host, uint16_t port, int* out_fd) {
             last_err = -errno;
             continue;
         }
+        int fd_flags = fcntl(fd, F_GETFD);
+        if (fd_flags >= 0) {
+            (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+        }
 #if defined(SO_NOSIGPIPE)
         int one = 1;
         (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -125,7 +130,7 @@ int lume_capture_open_egress_locked(LumeCaptureSession* s) {
         txcfg.tile_id = s->cfg.tile_id;
         txcfg.codec = LUME_CODEC_H264;
         txcfg.ring_slots = LUME_LOCAL_MEDIA_DEFAULT_SLOTS;
-        txcfg.slot_bytes = 256u * 1024u;
+        txcfg.slot_bytes = LUME_LOCAL_MEDIA_DEFAULT_MAX_AU;
         int rc = lume_local_media_sender_connect(&txcfg, &s->local_tx);
         if (rc == 0) {
             s->active_egress = LUME_CAPTURE_EGRESS_LOCAL_SHM;
@@ -217,8 +222,7 @@ void lume_capture_frame_release_cb(void* ctx, uint64_t frame_seq) {
         return;
     }
 
-    bool mark_render_released = false;
-
+    __atomic_add_fetch(&s->active_ops, 1u, __ATOMIC_RELAXED);
     pthread_mutex_lock(&s->mu);
     for (uint32_t i = 0u; i < s->buffer_count; ++i) {
         LumeCaptureBuffer* b = &s->bufs[i];
@@ -244,14 +248,13 @@ void lume_capture_frame_release_cb(void* ctx, uint64_t frame_seq) {
         }
     }
 
+    /* Mark RENDER_FRAMES_RELEASED strictly before unlocking s->mu so concurrent
+     * reclaim/destroy can never free s before this atomic update completes. */
     if ((s->bus_evicted || !s->running) && s->buffers_in_flight == 0u) {
-        mark_render_released = true;
-    }
-    pthread_mutex_unlock(&s->mu);
-
-    if (mark_render_released) {
         (void)lume_tile_fence_mark_render_released(&s->fence);
     }
+    pthread_mutex_unlock(&s->mu);
+    __atomic_sub_fetch(&s->active_ops, 1u, __ATOMIC_RELEASE);
 }
 
 int lume_capture_session_create(const LumeCaptureSessionConfig* cfg,
@@ -262,7 +265,25 @@ int lume_capture_session_create(const LumeCaptureSessionConfig* cfg,
     }
     *out_session = NULL;
 
-    if (cfg->pixfmt != LUME_CAPTURE_PIXFMT_H264 && pool == NULL) {
+    if (cfg->pixfmt != 0 &&
+        cfg->pixfmt != LUME_CAPTURE_PIXFMT_NV12 &&
+        cfg->pixfmt != LUME_CAPTURE_PIXFMT_YUYV &&
+        cfg->pixfmt != LUME_CAPTURE_PIXFMT_RGBA8 &&
+        cfg->pixfmt != LUME_CAPTURE_PIXFMT_H264) {
+        return -EINVAL;
+    }
+    uint32_t eff_w = cfg->width ? cfg->width : 1920u;
+    uint32_t eff_h = cfg->height ? cfg->height : 1080u;
+    LumeCapturePixFmt eff_fmt = cfg->pixfmt ? cfg->pixfmt : LUME_CAPTURE_PIXFMT_NV12;
+    if (eff_w > LUME_CAPTURE_MAX_DIM || eff_h > LUME_CAPTURE_MAX_DIM) {
+        return -EINVAL;
+    }
+    if ((eff_fmt == LUME_CAPTURE_PIXFMT_NV12 || eff_fmt == LUME_CAPTURE_PIXFMT_YUYV) &&
+        ((eff_w & 1u) != 0u || (eff_h & 1u) != 0u)) {
+        return -EINVAL;
+    }
+
+    if (eff_fmt != LUME_CAPTURE_PIXFMT_H264 && pool == NULL) {
         return -EINVAL;
     }
     if (cfg->backend != LUME_CAPTURE_BACKEND_VIRTUAL &&
@@ -410,6 +431,7 @@ uint32_t lume_capture_session_mark_bus_evicted(LumeCaptureSession* session) {
     if (!session) {
         return 0u;
     }
+    __atomic_add_fetch(&session->active_ops, 1u, __ATOMIC_RELAXED);
     pthread_mutex_lock(&session->mu);
     session->bus_evicted = true;
     session->running = false;
@@ -425,16 +447,15 @@ uint32_t lume_capture_session_mark_bus_evicted(LumeCaptureSession* session) {
         (void)lume_frame_pool_pause(pool, NULL);
     }
 
-    (void)lume_tile_fence_mark_bus_evicted(&session->fence);
-
     pthread_mutex_lock(&session->mu);
-    bool zero_in_flight = (session->buffers_in_flight == 0u);
-    pthread_mutex_unlock(&session->mu);
-
-    if (zero_in_flight) {
+    (void)lume_tile_fence_mark_bus_evicted(&session->fence);
+    if (session->buffers_in_flight == 0u) {
         (void)lume_tile_fence_mark_render_released(&session->fence);
     }
-    return lume_tile_fence_mask(&session->fence);
+    uint32_t mask = lume_tile_fence_mask(&session->fence);
+    pthread_mutex_unlock(&session->mu);
+    __atomic_sub_fetch(&session->active_ops, 1u, __ATOMIC_RELEASE);
+    return mask;
 }
 
 uint32_t lume_capture_session_mark_render_released(LumeCaptureSession* session) {
@@ -449,20 +470,29 @@ int lume_capture_session_try_reclaim(LumeCaptureSession* session) {
         return -EINVAL;
     }
 
-    /* Atomic D2 dual-fence claim: requires BUS_EVICTED && RENDER_FRAMES_RELEASED. */
-    int rc = lume_tile_fence_claim_destroy(&session->fence);
-    if (rc != 0) {
-        return rc;
-    }
-
+    __atomic_add_fetch(&session->active_ops, 1u, __ATOMIC_RELAXED);
     pthread_mutex_lock(&session->mu);
-    if (session->buffers_in_flight != 0u) {
-        /* Hard safety invariant: never close native handles while any frame is in flight. */
+    if (session->reclaim_in_progress || session->reclaim_done) {
         pthread_mutex_unlock(&session->mu);
-        lume_tile_fence_abort_destroy(&session->fence);
+        __atomic_sub_fetch(&session->active_ops, 1u, __ATOMIC_RELEASE);
+        return -EALREADY;
+    }
+    if (session->buffers_in_flight != 0u) {
+        /* Hard safety invariant: never claim destroy or close handles while frames are in flight. */
+        pthread_mutex_unlock(&session->mu);
+        __atomic_sub_fetch(&session->active_ops, 1u, __ATOMIC_RELEASE);
         return -EBUSY;
     }
 
+    /* Atomic D2 dual-fence claim under session->mu: requires BUS_EVICTED && RENDER_FRAMES_RELEASED. */
+    int rc = lume_tile_fence_claim_destroy(&session->fence);
+    if (rc != 0) {
+        pthread_mutex_unlock(&session->mu);
+        __atomic_sub_fetch(&session->active_ops, 1u, __ATOMIC_RELEASE);
+        return rc;
+    }
+
+    session->reclaim_in_progress = true;
     session->running = false;
     lume_capture_close_egress_locked(session);
     if (session->ops && session->ops->close_handles) {
@@ -473,6 +503,12 @@ int lume_capture_session_try_reclaim(LumeCaptureSession* session) {
 
     /* Notify caller strictly AFTER all native handles are closed and unmapped. */
     lume_tile_fence_finish_destroy(&session->fence);
+
+    pthread_mutex_lock(&session->mu);
+    session->reclaim_done = true;
+    session->reclaim_in_progress = false;
+    pthread_mutex_unlock(&session->mu);
+    __atomic_sub_fetch(&session->active_ops, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -480,12 +516,23 @@ int lume_capture_session_destroy(LumeCaptureSession* session) {
     if (!session) {
         return 0;
     }
-    if (!lume_tile_fence_is_destroyed(&session->fence)) {
-        int rc = lume_capture_session_try_reclaim(session);
-        if (rc != 0 && rc != -EALREADY) {
-            return rc;
-        }
+    int rc = lume_capture_session_try_reclaim(session);
+    if (rc != 0 && rc != -EALREADY) {
+        return rc;
     }
+
+    pthread_mutex_lock(&session->mu);
+    bool ready_to_free = session->reclaim_done &&
+                         !session->reclaim_in_progress &&
+                         session->handles_closed &&
+                         session->buffers_in_flight == 0u;
+    pthread_mutex_unlock(&session->mu);
+
+    if (!ready_to_free ||
+        __atomic_load_n(&session->active_ops, __ATOMIC_ACQUIRE) != 0u) {
+        return -EBUSY;
+    }
+
     pthread_mutex_destroy(&session->mu);
     free(session);
     return 0;
@@ -518,7 +565,7 @@ int lume_capture_session_get_stats(LumeCaptureSession* session, LumeCaptureStats
     out_stats->signal_present = session->signal_present;
     out_stats->bus_evicted = session->bus_evicted;
     out_stats->handles_closed = session->handles_closed;
-    pthread_mutex_unlock(&session->mu);
     out_stats->fence_mask = lume_tile_fence_mask(&session->fence);
+    pthread_mutex_unlock(&session->mu);
     return 0;
 }

@@ -431,11 +431,175 @@ static void test_honest_platform_guidance_matrix(void) {
     CHECK(strstr(json, "ADB") != NULL);
 }
 
+typedef struct BadUsbmuxSrv {
+    int listen_fd;
+    int mode; /* 0 = immediate close (SIGPIPE check), 1 = bad version/tag, 2 = non-plist body */
+} BadUsbmuxSrv;
+
+static void* bad_usbmux_thread(void* arg) {
+    BadUsbmuxSrv* s = (BadUsbmuxSrv*)arg;
+    int cfd = accept(s->listen_fd, NULL, NULL);
+    if (cfd < 0) {
+        return NULL;
+    }
+    if (s->mode == 0) {
+        /* Immediate close to exercise broken-pipe handling without SIGPIPE crash. */
+        close(cfd);
+        return NULL;
+    }
+    uint8_t req[512];
+    (void)recv(cfd, req, sizeof(req), 0);
+    static const char k_fake[] = "<key>DeviceID</key><integer>9</integer>";
+    size_t blen = sizeof(k_fake) - 1u;
+    uint8_t hdr[16];
+    put_le32_test(hdr + 0, (uint32_t)(16u + blen));
+    put_le32_test(hdr + 4, (s->mode == 1) ? 99u : 1u); /* bad version in mode 1 */
+    put_le32_test(hdr + 8, 8u);
+    put_le32_test(hdr + 12, (s->mode == 1) ? 7u : 1u); /* bad tag in mode 1 */
+    (void)send(cfd, hdr, sizeof(hdr), 0);
+    (void)send(cfd, k_fake, blen, 0);
+    close(cfd);
+    return NULL;
+}
+
+static void test_audit_regressions_usbmux_json_and_mdns(void) {
+    /* 1. P1 #7 & P2 #10: usbmuxd immediate disconnect (no SIGPIPE) + bad header / non-plist rejection */
+    for (int mode = 0; mode < 3; ++mode) {
+        char root[] = "/tmp/lcap_badmux_XXXXXX";
+        CHECK(mkdtemp(root) != NULL);
+        char sock_path[96];
+        (void)snprintf(sock_path, sizeof(sock_path), "%s/mux", root);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(lfd >= 0);
+        struct sockaddr_un un;
+        memset(&un, 0, sizeof(un));
+        un.sun_family = AF_UNIX;
+        (void)snprintf(un.sun_path, sizeof(un.sun_path), "%s", sock_path);
+        CHECK(bind(lfd, (struct sockaddr*)&un, (socklen_t)sizeof(un)) == 0);
+        CHECK(listen(lfd, 2) == 0);
+
+        BadUsbmuxSrv srv = {.listen_fd = lfd, .mode = mode};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, bad_usbmux_thread, &srv) == 0);
+
+        LumeIphoneProbeConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.sysfs_net_dir = "/tmp/lcap_no_sysfs";
+        cfg.usbmuxd_socket_path = sock_path;
+        cfg.probe_usbmuxd_plist = true;
+        cfg.socket_timeout_ms = 300u;
+
+        LumeIphoneUsbStatus st;
+        CHECK(lume_offline_probe_iphone_usb(&cfg, &st) == 0);
+        pthread_join(th, NULL);
+        close(lfd);
+        (void)unlink(sock_path);
+        (void)rmdir(root);
+
+        CHECK(st.usbmuxd_socket_present && st.usbmuxd_reachable);
+        CHECK(st.usbmuxd_device_count == 0u && !st.ready);
+    }
+
+    /* 2. P2 #11: JSON escaping in iphone_usb formatter */
+    LumeIphoneUsbStatus esc_st;
+    memset(&esc_st, 0, sizeof(esc_st));
+    esc_st.iface_count = 1u;
+    (void)snprintf(esc_st.ifaces[0].ifname, sizeof(esc_st.ifaces[0].ifname), "eth0");
+    (void)snprintf(esc_st.ifaces[0].mac, sizeof(esc_st.ifaces[0].mac), "02:aa\"\\bb");
+    (void)snprintf(esc_st.ifaces[0].ipv4, sizeof(esc_st.ifaces[0].ipv4), "169.254.1.2");
+    char jbuf[512];
+    CHECK(lume_offline_format_iphone_usb_json(&esc_st, jbuf, sizeof(jbuf), NULL) == 0);
+    CHECK(strstr(jbuf, "02:aa\\\"\\\\bb") != NULL);
+
+    /* 3. P2 #9: mDNS header pointer (<12), monotonic min_ptr_bound loop, UTF-8 labels, RR correlation */
+    LumeMdnsParsedPacket parsed;
+
+    /* 3a. Pointer into 12-byte header (ptr = 4) MUST fail */
+    uint8_t ptr_hdr[18] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x04, 0, 12, 0, 1};
+    CHECK(lume_mdns_parse_packet(ptr_hdr, sizeof(ptr_hdr), &parsed) == -EBADMSG);
+
+    /* 3b. Subtle monotonic pointer loop:
+     * offset 12: [1,'a', 1,'b', 0xC0, 0x0E] (ptr at 16 -> 14, i.e. back into same label chain!)
+     * offset 18: [0xC0, 0x0C] (jumps 18 -> 12, sets min_ptr_bound = 12; then at 16 sees ptr=14 >= 12 -> REJECT!) */
+    uint8_t mono_loop[24] = {
+        0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0,
+        1, 'a', 1, 'b', 0xC0, 0x0E,
+        0xC0, 0x0C, 0, 12, 0, 1
+    };
+    CHECK(lume_mdns_parse_packet(mono_loop, sizeof(mono_loop), &parsed) == -EBADMSG);
+
+    /* 3c. Valid RFC 6763 UTF-8 instance label round-trip (U+00E9 = 0xC3 0xA9) */
+    LumeMdnsServiceRecord urec;
+    memset(&urec, 0, sizeof(urec));
+    (void)snprintf(urec.service_type, sizeof(urec.service_type), "%s", LUME_MDNS_SERVICE_HUB);
+    (void)snprintf(urec.instance_name, sizeof(urec.instance_name), "Caf\xC3\xA9 Box._lumehub._tcp.local.");
+    (void)snprintf(urec.target_host, sizeof(urec.target_host), "cafebox.local.");
+    urec.port = 7443u;
+    urec.has_ipv4 = true;
+    urec.ipv4_host_order = 0xA9FE0506u;
+    uint8_t ubuf[512];
+    size_t ulen = 0u;
+    CHECK(lume_mdns_build_service_response(&urec, ubuf, sizeof(ubuf), &ulen) == 0);
+    CHECK(lume_mdns_parse_packet(ubuf, ulen, &parsed) == 0);
+    CHECK(strcmp(parsed.service.instance_name, "Caf\xC3\xA9 Box._lumehub._tcp.local.") == 0);
+
+    /* 3d. Invalid UTF-8 byte (0xFF) in label rejected */
+    uint8_t bad_utf8[20] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 'a', 0xFF, 0, 0, 12, 0, 1};
+    CHECK(lume_mdns_parse_packet(bad_utf8, sizeof(bad_utf8), &parsed) == -EBADMSG);
+
+    /* 3e. RR owner correlation: decoy SRV/TXT/A for another service/host MUST be ignored */
+    uint8_t corr_pkt[512];
+    size_t cpos = 12u;
+    memset(corr_pkt, 0, sizeof(corr_pkt));
+    lume_cap_put_be16(corr_pkt + 2u, 0x8400u);
+    lume_cap_put_be16(corr_pkt + 6u, 7u); /* 1 PTR + 2 SRV + 2 TXT + 2 A */
+
+    /* Helper inline manual wire build for correlation verification */
+    /* RR1: PTR _lumehub._tcp.local -> box1._lumehub._tcp.local */
+    static const uint8_t k_rrs_prefix[] = {
+        /* owner: _lumehub._tcp.local. */
+        8,'_','l','u','m','e','h','u','b', 4,'_','t','c','p', 5,'l','o','c','a','l', 0,
+        0,12, 0,1, 0,0,0,120, 0,26,
+        4,'b','o','x','1', 8,'_','l','u','m','e','h','u','b', 4,'_','t','c','p', 5,'l','o','c','a','l', 0,
+        /* RR2 (DECOY SRV): other._lumehub._tcp.local -> other.local:9999 */
+        5,'o','t','h','e','r', 8,'_','l','u','m','e','h','u','b', 4,'_','t','c','p', 5,'l','o','c','a','l', 0,
+        0,33, 0x80,1, 0,0,0,120, 0,19,
+        0,0, 0,0, 0x27,0x0F, 5,'o','t','h','e','r', 5,'l','o','c','a','l', 0,
+        /* RR3 (DECOY TXT): other._lumehub._tcp.local -> "bad=1" */
+        5,'o','t','h','e','r', 8,'_','l','u','m','e','h','u','b', 4,'_','t','c','p', 5,'l','o','c','a','l', 0,
+        0,16, 0x80,1, 0,0,0,120, 0,6, 5,'b','a','d','=','1',
+        /* RR4 (DECOY A): other.local -> 169.254.99.99 */
+        5,'o','t','h','e','r', 5,'l','o','c','a','l', 0,
+        0,1, 0x80,1, 0,0,0,120, 0,4, 169,254,99,99,
+        /* RR5 (REAL SRV): box1._lumehub._tcp.local -> box1.local:7443 */
+        4,'b','o','x','1', 8,'_','l','u','m','e','h','u','b', 4,'_','t','c','p', 5,'l','o','c','a','l', 0,
+        0,33, 0x80,1, 0,0,0,120, 0,18,
+        0,0, 0,0, 0x1D,0x13, 4,'b','o','x','1', 5,'l','o','c','a','l', 0,
+        /* RR6 (REAL TXT): box1._lumehub._tcp.local -> "ok=1" */
+        4,'b','o','x','1', 8,'_','l','u','m','e','h','u','b', 4,'_','t','c','p', 5,'l','o','c','a','l', 0,
+        0,16, 0x80,1, 0,0,0,120, 0,5, 4,'o','k','=','1',
+        /* RR7 (REAL A): box1.local -> 169.254.42.7 */
+        4,'b','o','x','1', 5,'l','o','c','a','l', 0,
+        0,1, 0x80,1, 0,0,0,120, 0,4, 169,254,42,7
+    };
+    memcpy(corr_pkt + cpos, k_rrs_prefix, sizeof(k_rrs_prefix));
+    cpos += sizeof(k_rrs_prefix);
+
+    CHECK(lume_mdns_parse_packet(corr_pkt, cpos, &parsed) == 0);
+    CHECK(parsed.has_service);
+    CHECK(strcmp(parsed.service.instance_name, "box1._lumehub._tcp.local.") == 0);
+    CHECK(strcmp(parsed.service.target_host, "box1.local.") == 0);
+    CHECK(parsed.service.port == 7443u);
+    CHECK(parsed.service.txt_count == 1u && strcmp(parsed.service.txt[0], "ok=1") == 0);
+    CHECK(parsed.service.has_ipv4 && parsed.service.ipv4_host_order == 0xA9FE2A07u);
+}
+
 int main(void) {
     test_iphone_ipheth_and_usbmuxd_probe();
     test_rfc3927_ipv4ll_state_machine();
     test_rfc6762_mdns_roundtrip_and_malformed_rejection();
     test_honest_platform_guidance_matrix();
+    test_audit_regressions_usbmux_json_and_mdns();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_offline_net: %d failure(s)\n", g_failures);

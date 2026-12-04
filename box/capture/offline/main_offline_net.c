@@ -8,6 +8,7 @@
 #include "capture_internal.h"
 #include "lume_offline_net.h"
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -124,10 +125,14 @@ static int cmd_probe_ipv4ll(const char* sysfs_net, bool as_json) {
                 (void)lume_ipv4ll_init(&sm, ifaces[i].mac, 0u);
                 (void)lume_ipv4ll_format_ip(sm.candidate_ip, cand_ip, sizeof(cand_ip));
             }
+            char e_if[LUME_OFFLINE_IFNAME_MAX * 2u];
+            char e_mac[LUME_OFFLINE_MAC_STR_MAX * 2u];
+            (void)lume_capture_json_escape(e_if, sizeof(e_if), ifaces[i].ifname, strlen(ifaces[i].ifname));
+            (void)lume_capture_json_escape(e_mac, sizeof(e_mac), ifaces[i].mac_str, strlen(ifaces[i].mac_str));
             printf("%s{\"ifname\":\"%s\",\"mac\":\"%s\",\"carrier_up\":%s,"
                    "\"speed_mbps\":%d,\"ipv4ll_candidate\":\"%s\"}",
                    i ? "," : "",
-                   ifaces[i].ifname, ifaces[i].mac_str,
+                   e_if, e_mac,
                    ifaces[i].carrier_up ? "true" : "false",
                    (int)ifaces[i].speed_mbps, cand_ip);
         }
@@ -187,6 +192,7 @@ static int cmd_mdns_probe(bool as_json) {
 }
 
 int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);
     const char* guide_plat = NULL;
     const char* sysfs_net = NULL;
     const char* usbmuxd_path = NULL;

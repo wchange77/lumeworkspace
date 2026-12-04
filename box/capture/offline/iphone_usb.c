@@ -24,7 +24,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <netinet/in.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +114,45 @@ static int probe_os_iface_addrs(const char* ifname,
     return 0;
 }
 
+static uint32_t clamp_timeout_ms(uint32_t timeout_ms) {
+    if (timeout_ms == 0u) {
+        return 200u;
+    }
+    if (timeout_ms > (uint32_t)INT_MAX) {
+        return (uint32_t)INT_MAX;
+    }
+    return timeout_ms;
+}
+
+static int poll_fd_until(int fd, short events, uint64_t deadline_ms, short* out_revents) {
+    for (;;) {
+        uint64_t now = lume_capture_now_ms();
+        if (now >= deadline_ms) {
+            return -ETIMEDOUT;
+        }
+        uint64_t rem_u64 = deadline_ms - now;
+        int rem = (rem_u64 > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_u64;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = events;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, rem);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (prc == 0) {
+            return -ETIMEDOUT;
+        }
+        if (out_revents) {
+            *out_revents = pfd.revents;
+        }
+        return 0;
+    }
+}
+
 static int connect_unix_timeout(const char* sock_path, uint32_t timeout_ms, int* out_fd) {
     if (!sock_path || !out_fd) {
         return -EINVAL;
@@ -126,6 +170,10 @@ static int connect_unix_timeout(const char* sock_path, uint32_t timeout_ms, int*
     if (fd < 0) {
         return -errno;
     }
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0) {
         (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -142,14 +190,11 @@ static int connect_unix_timeout(const char* sock_path, uint32_t timeout_ms, int*
         return err;
     }
     if (rc != 0) {
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        int prc = poll(&pfd, 1, (int)(timeout_ms ? timeout_ms : 200u));
-        if (prc <= 0) {
+        uint64_t deadline = lume_capture_now_ms() + (uint64_t)clamp_timeout_ms(timeout_ms);
+        int prc = poll_fd_until(fd, POLLOUT, deadline, NULL);
+        if (prc != 0) {
             close(fd);
-            return (prc == 0) ? -ETIMEDOUT : -errno;
+            return prc;
         }
         int so_err = 0;
         socklen_t slen = sizeof(so_err);
@@ -177,19 +222,12 @@ static uint32_t get_le32(const uint8_t p[4]) {
            ((uint32_t)p[3] << 24);
 }
 
-static int read_exact_timeout(int fd, uint8_t* dst, size_t len, uint32_t timeout_ms) {
+static int read_exact_deadline(int fd, uint8_t* dst, size_t len, uint64_t deadline_ms) {
     size_t got = 0u;
-    uint64_t deadline = lume_capture_now_ms() + (uint64_t)(timeout_ms ? timeout_ms : 200u);
     while (got < len) {
-        uint64_t now = lume_capture_now_ms();
-        int rem = (now < deadline) ? (int)(deadline - now) : 0;
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int prc = poll(&pfd, 1, rem);
-        if (prc <= 0) {
-            return (prc == 0) ? -ETIMEDOUT : -errno;
+        int prc = poll_fd_until(fd, POLLIN, deadline_ms, NULL);
+        if (prc != 0) {
+            return prc;
         }
         ssize_t n = recv(fd, dst + got, len - got, 0);
         if (n < 0) {
@@ -233,33 +271,33 @@ static int probe_usbmuxd_list_devices(int fd, uint32_t timeout_ms, uint32_t* out
     memcpy(pkt, hdr, 16u);
     memcpy(pkt + 16u, k_req_plist, body_len);
 
+    uint64_t deadline = lume_capture_now_ms() + (uint64_t)clamp_timeout_ms(timeout_ms);
     size_t sent = 0u;
     while (sent < total_len) {
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        int prc = poll(&pfd, 1, (int)(timeout_ms ? timeout_ms : 200u));
-        if (prc <= 0) {
-            return -ETIMEDOUT;
+        int prc = poll_fd_until(fd, POLLOUT, deadline, NULL);
+        if (prc != 0) {
+            return prc;
         }
-        ssize_t n = send(fd, pkt + sent, total_len - sent, 0);
+        ssize_t n = send(fd, pkt + sent, total_len - sent, MSG_NOSIGNAL);
         if (n <= 0) {
             if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
                 continue;
             }
-            return -EIO;
+            return (n < 0) ? -errno : -EIO;
         }
         sent += (size_t)n;
     }
 
     uint8_t rhdr[16];
-    int rrc = read_exact_timeout(fd, rhdr, sizeof(rhdr), timeout_ms);
+    int rrc = read_exact_deadline(fd, rhdr, sizeof(rhdr), deadline);
     if (rrc != 0) {
         return rrc;
     }
     uint32_t rlen = get_le32(rhdr + 0);
-    if (rlen < 16u || rlen > 16384u) {
+    uint32_t rver = get_le32(rhdr + 4);
+    uint32_t rtype = get_le32(rhdr + 8);
+    uint32_t rtag = get_le32(rhdr + 12);
+    if (rlen < 16u || rlen > 16384u || rver != 1u || rtype != 8u || rtag != 1u) {
         return -EBADMSG;
     }
     size_t payload_len = (size_t)(rlen - 16u);
@@ -267,12 +305,17 @@ static int probe_usbmuxd_list_devices(int fd, uint32_t timeout_ms, uint32_t* out
     if (!body) {
         return -ENOMEM;
     }
-    rrc = read_exact_timeout(fd, (uint8_t*)body, payload_len, timeout_ms);
+    rrc = read_exact_deadline(fd, (uint8_t*)body, payload_len, deadline);
     if (rrc != 0) {
         free(body);
         return rrc;
     }
     body[payload_len] = '\0';
+
+    if (strstr(body, "<plist") == NULL) {
+        free(body);
+        return -EBADMSG;
+    }
 
     uint32_t count = 0u;
     const char* p = body;
@@ -316,12 +359,14 @@ int lume_offline_probe_iphone_usb(const LumeIphoneProbeConfig* cfg, LumeIphoneUs
 
             char pbuf[512];
             char val[64];
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/carrier", sysfs_dir, ent->d_name);
-            if (read_sysfs_line(pbuf, val, sizeof(val))) {
+            int pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/carrier", sysfs_dir, ent->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(pbuf) && read_sysfs_line(pbuf, val, sizeof(val))) {
                 item->carrier_up = (strcmp(val, "1") == 0);
             }
-            (void)snprintf(pbuf, sizeof(pbuf), "%s/%s/address", sysfs_dir, ent->d_name);
-            (void)read_sysfs_line(pbuf, item->mac, sizeof(item->mac));
+            pn = snprintf(pbuf, sizeof(pbuf), "%s/%s/address", sysfs_dir, ent->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(pbuf)) {
+                (void)read_sysfs_line(pbuf, item->mac, sizeof(item->mac));
+            }
 
             if (cfg && cfg->addr_fn) {
                 (void)cfg->addr_fn(cfg->addr_ctx, item->ifname,
@@ -387,13 +432,21 @@ int lume_offline_format_iphone_usb_json(const LumeIphoneUsbStatus* st,
 
     for (size_t i = 0u; i < st->iface_count; ++i) {
         const LumeIphoneIphethIface* f = &st->ifaces[i];
+        char e_if[LUME_OFFLINE_IFNAME_MAX * 2u];
+        char e_mac[LUME_OFFLINE_MAC_STR_MAX * 2u];
+        char e_v4[LUME_OFFLINE_ADDR_STR_MAX * 2u];
+        char e_v6[LUME_OFFLINE_ADDR_STR_MAX * 2u];
+        (void)lume_capture_json_escape(e_if, sizeof(e_if), f->ifname, strlen(f->ifname));
+        (void)lume_capture_json_escape(e_mac, sizeof(e_mac), f->mac, strlen(f->mac));
+        (void)lume_capture_json_escape(e_v4, sizeof(e_v4), f->ipv4, strlen(f->ipv4));
+        (void)lume_capture_json_escape(e_v6, sizeof(e_v6), f->ipv6, strlen(f->ipv6));
         n = snprintf(out + pos, out_cap - pos,
                      "%s{\"ifname\":\"%s\",\"mac\":\"%s\",\"carrier_up\":%s,"
                      "\"ipv4\":\"%s\",\"ipv6\":\"%s\",\"link_ready\":%s}",
                      i ? "," : "",
-                     f->ifname, f->mac,
+                     e_if, e_mac,
                      f->carrier_up ? "true" : "false",
-                     f->ipv4, f->ipv6,
+                     e_v4, e_v6,
                      f->link_ready ? "true" : "false");
         if (n < 0 || (size_t)n >= out_cap - pos) {
             return -ENOBUFS;

@@ -20,6 +20,8 @@ typedef enum LumeCaptureBufState {
     LUME_CAP_BUF_FREE      = 3
 } LumeCaptureBufState;
 
+#define LUME_CAPTURE_MAX_DIM 8192u
+
 typedef struct LumeCaptureBuffer {
     uint32_t index;
     LumeCaptureBufState state;
@@ -28,6 +30,7 @@ typedef struct LumeCaptureBuffer {
     int dmabuf_fd;
     void* mmap_ptr;
     size_t mmap_len;
+    uint32_t src_stride;
     /* Optional secondary staging fd/map for YUYV -> NV12 conversion on UVC */
     int conv_fd;
     void* conv_ptr;
@@ -74,9 +77,13 @@ struct LumeCaptureSession {
     bool started;
     bool running;
     bool renegotiating;
+    bool pending_source_change;
     bool signal_present;
     bool bus_evicted;
     bool handles_closed;
+    bool reclaim_in_progress;
+    bool reclaim_done;
+    uint32_t active_ops;
 
     LumeCaptureBuffer bufs[LUME_CAPTURE_MAX_BUFFERS];
 

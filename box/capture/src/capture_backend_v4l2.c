@@ -28,11 +28,13 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -65,17 +67,21 @@ static bool detect_h264_irap(const uint8_t* data, size_t len) {
     return false;
 }
 
-/* Converts packed YUYV (4:2:2) into planar NV12 (4:2:0) for UVC dongles without native NV12. */
+/* Converts packed YUYV (4:2:2) into planar NV12 (4:2:0) for UVC dongles without native NV12.
+ * Caller guarantees even width/height and verified buffer lengths via size_t bounds checks. */
 static void convert_yuyv_to_nv12(const uint8_t* yuyv,
-                                 uint32_t yuyv_stride,
+                                 size_t yuyv_stride,
                                  uint8_t* nv12_y,
                                  uint8_t* nv12_uv,
                                  uint32_t width,
                                  uint32_t height) {
+    uint32_t uv_rows = height / 2u;
     for (uint32_t y = 0u; y < height; ++y) {
         const uint8_t* row = yuyv + (size_t)y * yuyv_stride;
-        uint8_t* dst_y = nv12_y + (size_t)y * width;
-        uint8_t* dst_uv = ((y & 1u) == 0u) ? (nv12_uv + (size_t)(y / 2u) * width) : NULL;
+        uint8_t* dst_y = nv12_y + (size_t)y * (size_t)width;
+        uint8_t* dst_uv = (((y & 1u) == 0u) && ((y / 2u) < uv_rows))
+                              ? (nv12_uv + (size_t)(y / 2u) * (size_t)width)
+                              : NULL;
         for (uint32_t x = 0u; x + 1u < width; x += 2u) {
             const uint8_t* px = row + (size_t)x * 2u;
             dst_y[x] = px[0];
@@ -134,8 +140,13 @@ int lume_capture_enumerate_devices(LumeCaptureDeviceInfo* out_devices,
             continue;
         }
 
-        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+            close(fd);
             continue;
         }
         struct v4l2_capability cap;
@@ -314,27 +325,75 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
 
     uint32_t actual_fourcc = s->is_mplane ? fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
     uint32_t stride0 = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t nplanes = 1u;
     if (s->is_mplane) {
-        s->width = fmt.fmt.pix_mp.width;
-        s->height = fmt.fmt.pix_mp.height;
-        s->num_planes = fmt.fmt.pix_mp.num_planes ? fmt.fmt.pix_mp.num_planes : 1u;
+        width = fmt.fmt.pix_mp.width;
+        height = fmt.fmt.pix_mp.height;
+        nplanes = fmt.fmt.pix_mp.num_planes;
+        if (nplanes == 0u || nplanes > VIDEO_MAX_PLANES) {
+            return -EINVAL;
+        }
         stride0 = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
     } else {
-        s->width = fmt.fmt.pix.width;
-        s->height = fmt.fmt.pix.height;
-        s->num_planes = 1u;
+        width = fmt.fmt.pix.width;
+        height = fmt.fmt.pix.height;
+        nplanes = 1u;
         stride0 = fmt.fmt.pix.bytesperline;
     }
-    if (actual_fourcc == V4L2_PIX_FMT_YUYV) {
-        s->active_pixfmt = LUME_CAPTURE_PIXFMT_YUYV;
+
+    if (width == 0u || height == 0u || width > LUME_CAPTURE_MAX_DIM || height > LUME_CAPTURE_MAX_DIM) {
+        return -ERANGE;
+    }
+
+    LumeCapturePixFmt resolved_fmt;
+    if (actual_fourcc == V4L2_PIX_FMT_NV12) {
+        if (nplanes != 1u) {
+            return -ENOTSUP;
+        }
+        resolved_fmt = LUME_CAPTURE_PIXFMT_NV12;
+    } else if (actual_fourcc == V4L2_PIX_FMT_YUYV) {
+        if (nplanes != 1u) {
+            return -ENOTSUP;
+        }
+        resolved_fmt = LUME_CAPTURE_PIXFMT_YUYV;
     } else if (actual_fourcc == V4L2_PIX_FMT_H264) {
-        s->active_pixfmt = LUME_CAPTURE_PIXFMT_H264;
+        if (nplanes != 1u) {
+            return -ENOTSUP;
+        }
+        resolved_fmt = LUME_CAPTURE_PIXFMT_H264;
     } else {
-        s->active_pixfmt = LUME_CAPTURE_PIXFMT_NV12;
+        /* Reject unknown or non-contiguous multi-fd formats cleanly (fail-closed). */
+        return -ENOTSUP;
     }
+
+    if ((resolved_fmt == LUME_CAPTURE_PIXFMT_NV12 || resolved_fmt == LUME_CAPTURE_PIXFMT_YUYV) &&
+        ((width & 1u) != 0u || (height & 1u) != 0u)) {
+        return -EINVAL;
+    }
+
     if (stride0 == 0u) {
-        stride0 = (s->active_pixfmt == LUME_CAPTURE_PIXFMT_YUYV) ? (s->width * 2u) : s->width;
+        stride0 = (resolved_fmt == LUME_CAPTURE_PIXFMT_YUYV) ? (width * 2u) : width;
     }
+    if (resolved_fmt == LUME_CAPTURE_PIXFMT_YUYV && (size_t)stride0 < (size_t)width * 2u) {
+        return -EINVAL;
+    }
+    if (resolved_fmt == LUME_CAPTURE_PIXFMT_NV12 && (size_t)stride0 < (size_t)width) {
+        return -EINVAL;
+    }
+    if ((size_t)stride0 > (size_t)LUME_CAPTURE_MAX_DIM * 4u) {
+        return -ERANGE;
+    }
+    size_t plane_y_bytes = (size_t)stride0 * (size_t)height;
+    if (plane_y_bytes > (size_t)UINT32_MAX) {
+        return -ERANGE;
+    }
+
+    s->width = width;
+    s->height = height;
+    s->num_planes = nplanes;
+    s->active_pixfmt = resolved_fmt;
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
@@ -392,16 +451,21 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
                 return err;
             }
             cb->dmabuf_fd = exp.fd;
+            cb->src_stride = stride0;
             cb->stride[0] = stride0;
             cb->stride[1] = stride0;
             cb->offset[0] = 0u;
-            cb->offset[1] = stride0 * s->height;
+            cb->offset[1] = (uint32_t)plane_y_bytes;
             s->open_handles++;
         }
 
         if (need_mmap) {
             size_t mlen = s->is_mplane ? (size_t)planes[0].length : (size_t)buf.length;
             off_t moff = s->is_mplane ? (off_t)planes[0].m.mem_offset : (off_t)buf.m.offset;
+            if (mlen == 0u || (need_conv && mlen < (size_t)s->height * (size_t)stride0)) {
+                v4l2_release_buffers_locked(s);
+                return -EINVAL;
+            }
             void* ptr = mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, s->video_fd, moff);
             if (ptr == MAP_FAILED) {
                 int err = -errno;
@@ -410,11 +474,13 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
             }
             cb->mmap_ptr = ptr;
             cb->mmap_len = mlen;
-            cb->stride[0] = stride0;
+            cb->src_stride = stride0;
         }
 
         if (need_conv) {
-            size_t nv12_sz = (size_t)s->width * (size_t)s->height * 3u / 2u;
+            size_t y_bytes = (size_t)s->width * (size_t)s->height;
+            size_t uv_bytes = (size_t)s->width * (((size_t)s->height + 1u) / 2u);
+            size_t nv12_sz = y_bytes + uv_bytes;
             int cfd = -1;
             void* cptr = NULL;
             int crc = lume_capture_create_anon_shm(nv12_sz, &cfd, &cptr);
@@ -428,7 +494,7 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
             cb->stride[0] = s->width;
             cb->stride[1] = s->width;
             cb->offset[0] = 0u;
-            cb->offset[1] = s->width * s->height;
+            cb->offset[1] = (uint32_t)y_bytes;
             s->open_handles++;
         }
 
@@ -451,9 +517,14 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
 }
 
 static int v4l2_start(LumeCaptureSession* s) {
-    int fd = open(s->device_path_buf, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    int fd = open(s->device_path_buf, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return -errno;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        close(fd);
+        return -ENOTTY;
     }
 
     struct v4l2_capability cap;
@@ -509,26 +580,29 @@ static int v4l2_start(LumeCaptureSession* s) {
     return 0;
 }
 
-static int v4l2_handle_source_change(LumeCaptureSession* s) {
-    struct v4l2_event ev;
-    memset(&ev, 0, sizeof(ev));
-
+static int v4l2_handle_source_change(LumeCaptureSession* s, bool from_pending) {
     pthread_mutex_lock(&s->mu);
-    if (s->video_fd < 0) {
+    if (s->bus_evicted || s->handles_closed || !s->started || s->video_fd < 0) {
+        s->pending_source_change = false;
         pthread_mutex_unlock(&s->mu);
-        return -EBADF;
+        return -EPIPE;
     }
-    if (xioctl(s->video_fd, VIDIOC_DQEVENT, &ev) != 0) {
-        int err = -errno;
-        pthread_mutex_unlock(&s->mu);
-        return err;
-    }
-    if (ev.type != V4L2_EVENT_SOURCE_CHANGE ||
-        (ev.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION) == 0u) {
-        pthread_mutex_unlock(&s->mu);
-        return 0;
+    if (!from_pending) {
+        struct v4l2_event ev;
+        memset(&ev, 0, sizeof(ev));
+        if (xioctl(s->video_fd, VIDIOC_DQEVENT, &ev) != 0) {
+            int err = -errno;
+            pthread_mutex_unlock(&s->mu);
+            return err;
+        }
+        if (ev.type != V4L2_EVENT_SOURCE_CHANGE ||
+            (ev.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION) == 0u) {
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
     }
 
+    s->pending_source_change = true;
     s->renegotiating = true;
     LumeFramePool* pool = s->pool;
     pthread_mutex_unlock(&s->mu);
@@ -541,6 +615,12 @@ static int v4l2_handle_source_change(LumeCaptureSession* s) {
     uint64_t deadline = lume_capture_now_ms() + 1000u;
     for (;;) {
         pthread_mutex_lock(&s->mu);
+        if (s->bus_evicted || s->handles_closed || !s->started || s->video_fd < 0) {
+            s->renegotiating = false;
+            s->pending_source_change = false;
+            pthread_mutex_unlock(&s->mu);
+            return -EPIPE;
+        }
         uint32_t inflight = s->buffers_in_flight;
         pthread_mutex_unlock(&s->mu);
         if (inflight == 0u || lume_capture_now_ms() >= deadline) {
@@ -556,12 +636,20 @@ static int v4l2_handle_source_change(LumeCaptureSession* s) {
     memset(&scev, 0, sizeof(scev));
 
     pthread_mutex_lock(&s->mu);
+    if (s->bus_evicted || s->handles_closed || !s->started || s->video_fd < 0) {
+        s->renegotiating = false;
+        s->pending_source_change = false;
+        pthread_mutex_unlock(&s->mu);
+        return -EPIPE;
+    }
     if (s->buffers_in_flight != 0u) {
+        /* Keep pending_source_change = true so next poll retries once renderer releases. */
         s->renegotiating = false;
         pthread_mutex_unlock(&s->mu);
         return -EBUSY;
     }
 
+    s->pending_source_change = false;
     v4l2_release_buffers_locked(s);
     s->generation++;
     s->source_changes++;
@@ -595,10 +683,14 @@ static int v4l2_poll_once(LumeCaptureSession* s, int timeout_ms) {
     pthread_mutex_lock(&s->mu);
     int fd = s->video_fd;
     bool running = s->running && !s->bus_evicted && !s->handles_closed;
+    bool pending_sc = s->pending_source_change;
     pthread_mutex_unlock(&s->mu);
 
     if (fd < 0 || !running) {
         return -EPIPE;
+    }
+    if (pending_sc) {
+        return v4l2_handle_source_change(s, true);
     }
 
     struct pollfd pfd;
@@ -618,7 +710,7 @@ static int v4l2_poll_once(LumeCaptureSession* s, int timeout_ms) {
     }
 
     if ((pfd.revents & POLLPRI) != 0) {
-        return v4l2_handle_source_change(s);
+        return v4l2_handle_source_change(s, false);
     }
     if ((pfd.revents & POLLIN) == 0) {
         return ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) ? -EIO : 0;
@@ -662,30 +754,42 @@ static int v4l2_poll_once(LumeCaptureSession* s, int timeout_ms) {
     LumeCaptureBuffer* cb = &s->bufs[dq_idx];
     uint64_t now_us = lume_capture_now_us();
     uint64_t media_pts_us = now_us;
-    if ((buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
+    if ((buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
+        buf.timestamp.tv_sec >= 0 && buf.timestamp.tv_usec >= 0) {
         media_pts_us = (uint64_t)buf.timestamp.tv_sec * 1000000u + (uint64_t)buf.timestamp.tv_usec;
     }
     s->frames_captured++;
 
+    size_t bytesused = s->is_mplane ? (size_t)planes[0].bytesused : (size_t)buf.bytesused;
+
     if (s->active_pixfmt == LUME_CAPTURE_PIXFMT_H264) {
-        size_t bytes = s->is_mplane ? (size_t)planes[0].bytesused : (size_t)buf.bytesused;
-        if (cb->mmap_ptr && bytes > 0u && bytes <= cb->mmap_len) {
+        if (cb->mmap_ptr && bytesused > 0u && bytesused <= cb->mmap_len) {
             bool is_key = ((buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0u) ||
-                          detect_h264_irap((const uint8_t*)cb->mmap_ptr, bytes);
+                          detect_h264_irap((const uint8_t*)cb->mmap_ptr, bytesused);
             (void)lume_capture_egress_send_au_locked(
-                s, (const uint8_t*)cb->mmap_ptr, bytes, now_us, media_pts_us, is_key);
+                s, (const uint8_t*)cb->mmap_ptr, bytesused, now_us, media_pts_us, is_key);
         }
-        (void)v4l2_qbuf_locked(s, dq_idx);
-        cb->state = LUME_CAP_BUF_QUEUED;
+        cb->state = (v4l2_qbuf_locked(s, dq_idx) == 0) ? LUME_CAP_BUF_QUEUED : LUME_CAP_BUF_FREE;
         pthread_mutex_unlock(&s->mu);
         return 1;
     }
 
     int out_fd = cb->dmabuf_fd;
     LumeHandleKind out_kind = LUME_HANDLE_DMABUF_FD;
-    if (s->active_pixfmt == LUME_CAPTURE_PIXFMT_YUYV && cb->mmap_ptr && cb->conv_ptr && cb->conv_fd >= 0) {
+    if (s->active_pixfmt == LUME_CAPTURE_PIXFMT_YUYV) {
+        size_t req_src = (size_t)s->height * (size_t)cb->src_stride;
+        size_t req_dst = (size_t)s->width * (size_t)s->height +
+                         (size_t)s->width * (((size_t)s->height + 1u) / 2u);
+        if (!cb->mmap_ptr || !cb->conv_ptr || cb->conv_fd < 0 ||
+            (size_t)cb->src_stride < (size_t)s->width * 2u ||
+            req_src > bytesused || req_src > cb->mmap_len || cb->conv_len < req_dst) {
+            s->frames_dropped_backpressure++;
+            cb->state = (v4l2_qbuf_locked(s, dq_idx) == 0) ? LUME_CAP_BUF_QUEUED : LUME_CAP_BUF_FREE;
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
         uint8_t* dst = (uint8_t*)cb->conv_ptr;
-        convert_yuyv_to_nv12((const uint8_t*)cb->mmap_ptr, cb->stride[0],
+        convert_yuyv_to_nv12((const uint8_t*)cb->mmap_ptr, (size_t)cb->src_stride,
                              dst, dst + (size_t)s->width * (size_t)s->height,
                              s->width, s->height);
         out_fd = cb->conv_fd;
@@ -732,11 +836,15 @@ static int v4l2_poll_once(LumeCaptureSession* s, int timeout_ms) {
             if (s->buffers_in_flight > 0u) {
                 s->buffers_in_flight--;
             }
-            if (s->running && !s->bus_evicted && v4l2_qbuf_locked(s, dq_idx) == 0) {
+            if (s->running && !s->bus_evicted && !s->renegotiating && !s->handles_closed &&
+                cb->generation == s->generation && v4l2_qbuf_locked(s, dq_idx) == 0) {
                 cb->state = LUME_CAP_BUF_QUEUED;
             } else {
                 cb->state = LUME_CAP_BUF_FREE;
             }
+        }
+        if ((s->bus_evicted || !s->running) && s->buffers_in_flight == 0u) {
+            (void)lume_tile_fence_mark_render_released(&s->fence);
         }
         pthread_mutex_unlock(&s->mu);
         return 0;

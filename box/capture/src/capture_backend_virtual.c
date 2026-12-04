@@ -232,6 +232,9 @@ int lume_capture_virtual_produce_frame(LumeCaptureSession* session, uint64_t med
             }
         }
         session->frames_dropped_backpressure++;
+        if ((session->bus_evicted || !session->running) && session->buffers_in_flight == 0u) {
+            (void)lume_tile_fence_mark_render_released(&session->fence);
+        }
         pthread_mutex_unlock(&session->mu);
         return (st == LUME_POOL_ERR_PAUSED) ? -EPIPE : -EAGAIN;
     }
@@ -249,14 +252,22 @@ int lume_capture_virtual_trigger_source_change(LumeCaptureSession* session,
     if (!session || session->cfg.backend != LUME_CAPTURE_BACKEND_VIRTUAL) {
         return -EINVAL;
     }
-    if (signal_present && (new_width == 0u || new_height == 0u)) {
-        return -EINVAL;
+    if (signal_present) {
+        if (new_width == 0u || new_height == 0u ||
+            new_width > LUME_CAPTURE_MAX_DIM || new_height > LUME_CAPTURE_MAX_DIM) {
+            return -EINVAL;
+        }
+        if ((session->active_pixfmt == LUME_CAPTURE_PIXFMT_NV12 ||
+             session->active_pixfmt == LUME_CAPTURE_PIXFMT_YUYV) &&
+            ((new_width & 1u) != 0u || (new_height & 1u) != 0u)) {
+            return -EINVAL;
+        }
     }
 
     pthread_mutex_lock(&session->mu);
     if (!session->started || session->bus_evicted || session->handles_closed) {
         pthread_mutex_unlock(&session->mu);
-        return -EINVAL;
+        return -EPIPE;
     }
     session->renegotiating = true;
     LumeFramePool* pool = session->pool;
@@ -273,6 +284,11 @@ int lume_capture_virtual_trigger_source_change(LumeCaptureSession* session,
     memset(&ev, 0, sizeof(ev));
 
     pthread_mutex_lock(&session->mu);
+    if (session->bus_evicted || session->handles_closed || !session->started) {
+        session->renegotiating = false;
+        pthread_mutex_unlock(&session->mu);
+        return -EPIPE;
+    }
     if (session->buffers_in_flight != 0u) {
         /* Refuse to close/reallocate native handles while renderer holds old-generation frames! */
         session->renegotiating = false;

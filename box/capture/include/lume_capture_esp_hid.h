@@ -119,6 +119,10 @@ int lume_capture_esp_hid_send_heartbeat(LumeCaptureEspHidBinder* binder);
  * and unbinds the tile. */
 int lume_capture_esp_hid_handle_bus_line(LumeCaptureEspHidBinder* binder, const char* ndjson_line);
 
+/* Returns true iff ndjson_line is a strictly valid Contract 3 v1 "source.evict"
+ * object targeting target_tile_id (checks top-level JSON fields only). */
+bool lume_capture_bus_is_evict_for_tile(const char* ndjson_line, uint32_t target_tile_id);
+
 /* Capture hotplug signal-loss hook: guarantees RELEASE_ALL while keeping tile handle safe. */
 int lume_capture_esp_hid_on_capture_signal_lost(LumeCaptureEspHidBinder* binder);
 

@@ -330,10 +330,86 @@ static void test_bind_translate_and_anti_stuck_key_invariant(void) {
     CHECK(!mock.is_open && mock.close_count == 1u);
 }
 
+static void test_audit_regressions_strict_paths_and_json(void) {
+    /* P1 #6: Strict numeric/single-segment serial path validation */
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttyACM", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttyACMfoo", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttyACM12345", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttyACM0/sub", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttyUSB", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttyUSBx", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/pts/abc", true));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/pts/0/sub", true));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/serial/by-id/a/b", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/cu.usbmodem", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/cu.usbmodem1/sub", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/cu.usbserial", false));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttys", true));
+    CHECK(!lume_capture_esp_hid_validate_path("/dev/ttys0/sub", true));
+
+    /* P1 #3 & #8: Strict depth-1 Contract 3 JSON parsing & false-positive evict immunity */
+    MockEspTransport mock;
+    memset(&mock, 0, sizeof(mock));
+    LumeEspHidHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.scan_fn = mock_scan;
+    hooks.open_fn = mock_open;
+    hooks.write_fn = mock_write;
+    hooks.close_fn = mock_close;
+    hooks.ctx = &mock;
+
+    LumeCaptureEspHidBinder binder;
+    lume_capture_esp_hid_init(&binder, &hooks);
+    CHECK(lume_capture_esp_hid_auto_bind(&binder, 3u, NULL) == 0);
+
+    /* Missing required input.event fields MUST return -EBADMSG (never synthesize zeros) */
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"key\",\"ny\":0,\"code\":4,\"down\":true}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"key\",\"nx\":0,\"code\":4,\"down\":true}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"down\":true}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4}") == -EBADMSG);
+
+    /* Malformed trailing delimiters / NaN / hex numbers MUST return -EBADMSG */
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3.5,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":true}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3abc,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":true}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":trueXYZ}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"pointer_abs\",\"nx\":NaN,\"ny\":0.5,\"code\":0,\"down\":false}") == -EBADMSG);
+    CHECK(lume_capture_esp_hid_handle_bus_line(
+              &binder, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"pointer_abs\",\"nx\":0x10,\"ny\":0.5,\"code\":0,\"down\":false}") == -EBADMSG);
+
+    /* Depth-1 enforcement: nested object / quoted string cannot spoof top-level source.evict */
+    const char* nested_evict =
+        "{\"v\":1,\"meta\":{\"type\":\"source.evict\",\"tile_id\":3},\"type\":\"input.event\","
+        "\"tile_id\":3,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":true}";
+    CHECK(!lume_capture_bus_is_evict_for_tile(nested_evict, 3u));
+    CHECK(lume_capture_esp_hid_handle_bus_line(&binder, nested_evict) == 0);
+    CHECK(binder.bound && binder.bound_tile_id == 3u);
+
+    const char* quoted_evict =
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"text\","
+        "\"text\":\"\\\"source.evict\\\"\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false}";
+    CHECK(!lume_capture_bus_is_evict_for_tile(quoted_evict, 3u));
+
+    const char* real_evict_3 =
+        "{\"v\":1,\"type\":\"source.evict\",\"tile_id\":3,\"reason\":\"fifo_capacity\",\"replaced_by_tile_id\":9}";
+    CHECK(lume_capture_bus_is_evict_for_tile(real_evict_3, 3u));
+    CHECK(!lume_capture_bus_is_evict_for_tile(real_evict_3, 4u));
+
+    lume_capture_esp_hid_close(&binder);
+}
+
 int main(void) {
     test_path_validation_security();
     test_sysfs_byid_and_macos_discovery();
     test_bind_translate_and_anti_stuck_key_invariant();
+    test_audit_regressions_strict_paths_and_json();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_esp_hid_binder: %d failure(s)\n", g_failures);

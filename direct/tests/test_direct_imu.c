@@ -81,6 +81,43 @@ static void test_contract2_layout_and_profile_parsing(void)
     assert(lume_direct_imu_profile_parse(bad_axis, strlen(bad_axis), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
     const char* bad_sign = "{\"axis_sign\": [1, 2, -1]}";
     assert(lume_direct_imu_profile_parse(bad_sign, strlen(bad_sign), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+
+    /* Reject negative unsigned fields, ERANGE overflows, and byte-0 (report_id) overlap. */
+    const char* bad_neg_report = "{\"report_id\": -1}";
+    assert(lume_direct_imu_profile_parse(bad_neg_report, strlen(bad_neg_report), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_neg_off = "{\"accel_offset\": -4}";
+    assert(lume_direct_imu_profile_parse(bad_neg_off, strlen(bad_neg_off), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_neg_tick = "{\"timestamp_tick_ns\": -1000}";
+    assert(lume_direct_imu_profile_parse(bad_neg_tick, strlen(bad_neg_tick), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_erange_u32 = "{\"timestamp_tick_ns\": 999999999999999999999999999999}";
+    assert(lume_direct_imu_profile_parse(bad_erange_u32, strlen(bad_erange_u32), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_erange_f32 = "{\"accel_scale\": 1e999}";
+    assert(lume_direct_imu_profile_parse(bad_erange_f32, strlen(bad_erange_f32), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_erange_triple = "{\"axis_sign\": [999999999999999999999999, 1, -1]}";
+    assert(lume_direct_imu_profile_parse(bad_erange_triple, strlen(bad_erange_triple), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_byte0_accel = "{\"accel_offset\": 0}";
+    assert(lume_direct_imu_profile_parse(bad_byte0_accel, strlen(bad_byte0_accel), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_byte0_gyro = "{\"gyro_offset\": 0}";
+    assert(lume_direct_imu_profile_parse(bad_byte0_gyro, strlen(bad_byte0_gyro), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+    const char* bad_byte0_csum = "{\"checksum_mode\": \"sum8\", \"checksum_offset\": 0}";
+    assert(lume_direct_imu_profile_parse(bad_byte0_csum, strlen(bad_byte0_csum), &parsed) == LUME_IMU_ERR_INVALID_PROFILE);
+
+    /* i16 report encoding rejects NaN/Inf and clamps out-of-range floats to [-32768, 32767]. */
+    LumeDirectImuProfile i16_prof;
+    assert(lume_direct_imu_profile_parse(kv_profile, strlen(kv_profile), &i16_prof) == LUME_IMU_OK);
+    uint8_t enc_buf[LUME_IMU_MAX_PACKET_BYTES];
+    size_t enc_len = 0u;
+    const float nan_vec[3] = {NAN, 0.0f, 0.0f};
+    const float zero_vec[3] = {0.0f, 0.0f, 0.0f};
+    assert(lume_direct_imu_encode_report(&i16_prof, nan_vec, zero_vec, 100u, enc_buf, sizeof(enc_buf), &enc_len) == LUME_IMU_ERR_INVALID_ARG);
+    const float sat_a[3] = {50000.0f, -50000.0f, 1234.0f};
+    const float sat_g[3] = {-40000.0f, 40000.0f, -42.0f};
+    assert(lume_direct_imu_encode_report(&i16_prof, sat_a, sat_g, 100u, enc_buf, sizeof(enc_buf), &enc_len) == LUME_IMU_OK);
+    int16_t a0 = (int16_t)((uint16_t)enc_buf[1] | ((uint16_t)enc_buf[2] << 8));
+    int16_t a1 = (int16_t)((uint16_t)enc_buf[3] | ((uint16_t)enc_buf[4] << 8));
+    int16_t g0 = (int16_t)((uint16_t)enc_buf[7] | ((uint16_t)enc_buf[8] << 8));
+    int16_t g1 = (int16_t)((uint16_t)enc_buf[9] | ((uint16_t)enc_buf[10] << 8));
+    assert(a0 == 32767 && a1 == -32768 && g0 == -32768 && g1 == 32767);
     printf("  [PASS] Contract 2 LumePoseSample layout & JSON/KV profile validation\n");
 }
 
@@ -193,15 +230,15 @@ static void test_500hz_fusion_bias_recenter_and_prediction(void)
     LumeDirectImu* imu = NULL;
     assert(lume_direct_imu_create(&profile, NULL, &imu) == LUME_IMU_OK);
 
-    /* Phase 1: 400 samples @ 500 Hz (0.8 s) stationary with constant 2.0 deg/s yaw bias. */
-    const float bias_z_dps = 2.0f;
+    /* Phase 1: 2000 samples @ 500 Hz (4.0 s) stationary with constant 1.0 deg/s (~0.01745 rad/s) yaw bias. */
+    const float bias_z_dps = 1.0f;
     const float accel_enu_g[3] = {0.0f, 0.0f, 1.0f}; /* +Z up in ENU -> +Y up in head RUB */
     const float gyro_bias_enu_dps[3] = {0.0f, 0.0f, bias_z_dps};
     uint32_t ts_us = 1000000u;
     LumePoseSample pose;
     memset(&pose, 0, sizeof(pose));
 
-    for (int i = 0; i < 400; ++i) {
+    for (int i = 0; i < 2000; ++i) {
         uint8_t pkt[LUME_IMU_MAX_PACKET_BYTES];
         size_t pkt_len = 0u;
         assert(lume_direct_imu_encode_report(&profile, accel_enu_g, gyro_bias_enu_dps, ts_us, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
@@ -213,7 +250,7 @@ static void test_500hz_fusion_bias_recenter_and_prediction(void)
     assert(lume_direct_imu_get_stats(imu, &stats) == LUME_IMU_OK);
     float expected_bias_rad = bias_z_dps * (TEST_PI_F / 180.0f);
     /* Bias estimator must converge close to injected +Y head bias. */
-    assert(fabsf(stats.gyro_bias_rad_s[1] - expected_bias_rad) < 0.005f);
+    assert(fabsf(stats.gyro_bias_rad_s[1] - expected_bias_rad) < 0.004f);
 
     /* Phase 2: Rotate yaw +90 deg left over 0.5 s (250 samples @ 500 Hz -> 180 deg/s). */
     const float yaw_rate_dps = 180.0f;
@@ -349,12 +386,105 @@ static void test_bad_packets_and_unplug_recovery(void)
     printf("  [PASS] corrupt packet rejection & USB unplug/replug disconnect recovery\n");
 }
 
+static void test_slow_smooth_turn_does_not_corrupt_bias(void)
+{
+    LumeDirectImuProfile profile;
+    lume_direct_imu_profile_default(&profile);
+
+    /* Test both 20 deg/s and 3 deg/s constant smooth yaw turns (zero jitter). */
+    const float rates_dps[2] = {20.0f, 3.0f};
+    const float accel_enu_g[3] = {0.0f, 0.0f, 1.0f};
+    const float id_q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+    for (int r = 0; r < 2; ++r) {
+        LumeDirectImu* imu = NULL;
+        assert(lume_direct_imu_create(&profile, NULL, &imu) == LUME_IMU_OK);
+        const float gyro_enu_dps[3] = {0.0f, 0.0f, rates_dps[r]};
+        uint32_t ts_us = 1000000u;
+        LumePoseSample pose;
+        memset(&pose, 0, sizeof(pose));
+
+        /* 500 samples @ 500 Hz = 1.0 s of smooth constant rotation. */
+        for (int i = 0; i < 500; ++i) {
+            uint8_t pkt[LUME_IMU_MAX_PACKET_BYTES];
+            size_t pkt_len = 0u;
+            assert(lume_direct_imu_encode_report(&profile, accel_enu_g, gyro_enu_dps, ts_us, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+            assert(lume_direct_imu_push_report(imu, pkt, pkt_len, (uint64_t)ts_us * 1000ull, &pose) == LUME_IMU_OK);
+            assert((pose.flags & LUME_POSE_FLAG_STATIONARY) == 0u);
+            ts_us += 2000u;
+        }
+        LumeDirectImuStats stats;
+        assert(lume_direct_imu_get_stats(imu, &stats) == LUME_IMU_OK);
+        assert(!stats.stationary);
+        assert(stats.gyro_bias_rad_s[0] == 0.0f &&
+               stats.gyro_bias_rad_s[1] == 0.0f &&
+               stats.gyro_bias_rad_s[2] == 0.0f);
+        float expected_rad = rates_dps[r] * (TEST_PI_F / 180.0f);
+        float actual_rad = quat_angle_rad(pose.quat_xyzw, id_q);
+        assert(fabsf(actual_rad - expected_rad) < 0.02f);
+        lume_direct_imu_destroy(imu);
+    }
+    printf("  [PASS] smooth slow turn (20 deg/s & 3 deg/s) never triggers stationary or pollutes bias\n");
+}
+
+static void test_bad_sample_preserves_timestamp_unwrap_and_overflow_guard(void)
+{
+    LumeDirectImuProfile profile;
+    lume_direct_imu_profile_default(&profile);
+
+    LumeDirectImu* imu = NULL;
+    assert(lume_direct_imu_create(&profile, NULL, &imu) == LUME_IMU_OK);
+
+    const float accel_ok[3] = {0.0f, 0.0f, 1.0f};
+    const float accel_zero[3] = {0.0f, 0.0f, 0.0f};
+    const float gyro_ok[3] = {0.0f, 0.0f, 0.0f};
+    const float gyro_nan[3] = {NAN, 0.0f, 0.0f};
+    uint8_t pkt[LUME_IMU_MAX_PACKET_BYTES];
+    size_t pkt_len = 0u;
+    LumePoseSample p1, p2, p_bad;
+
+    /* Valid packet 1 at raw_ts = 10000 us. */
+    assert(lume_direct_imu_encode_report(&profile, accel_ok, gyro_ok, 10000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu, pkt, pkt_len, 10000000ull, &p1) == LUME_IMU_OK);
+
+    /* Out-of-order backwards packet (raw_ts = 8000 us) must fail without corrupting prev_raw_ts. */
+    assert(lume_direct_imu_encode_report(&profile, accel_ok, gyro_ok, 8000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu, pkt, pkt_len, 11000000ull, &p_bad) == LUME_IMU_ERR_BAD_PACKET);
+
+    /* Valid checksum + advanced raw_ts = 12000 us, but NaN gyro -> push_sample rejects without committing ts! */
+    assert(lume_direct_imu_encode_report(&profile, accel_ok, gyro_nan, 12000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu, pkt, pkt_len, 12000000ull, &p_bad) == LUME_IMU_ERR_BAD_PACKET);
+
+    /* Valid checksum + advanced raw_ts = 14000 us, but zero accel -> push_sample rejects without committing ts! */
+    assert(lume_direct_imu_encode_report(&profile, accel_zero, gyro_ok, 14000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu, pkt, pkt_len, 14000000ull, &p_bad) == LUME_IMU_ERR_BAD_PACKET);
+
+    /* Next valid packet at raw_ts = 12000 us MUST succeed (delta = 2000 us from p1, NOT poisoned by 12000/14000). */
+    assert(lume_direct_imu_encode_report(&profile, accel_ok, gyro_ok, 12000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu, pkt, pkt_len, 12000000ull, &p2) == LUME_IMU_OK);
+    assert(p2.seq == 2u);
+    assert(p2.sensor_ts_ns == p1.sensor_ts_ns + 2000000ull);
+    lume_direct_imu_destroy(imu);
+
+    /* uint64_t timestamp addition overflow guard near UINT64_MAX. */
+    LumeDirectImu* imu_ovf = NULL;
+    assert(lume_direct_imu_create(&profile, NULL, &imu_ovf) == LUME_IMU_OK);
+    assert(lume_direct_imu_encode_report(&profile, accel_ok, gyro_ok, 10000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu_ovf, pkt, pkt_len, UINT64_MAX - 1000ull, &p1) == LUME_IMU_OK);
+    assert(lume_direct_imu_encode_report(&profile, accel_ok, gyro_ok, 12000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(imu_ovf, pkt, pkt_len, UINT64_MAX, &p_bad) == LUME_IMU_ERR_BAD_PACKET);
+    lume_direct_imu_destroy(imu_ovf);
+    printf("  [PASS] bad-sample rollback preserves timestamp unwrap state & UINT64_MAX overflow guard\n");
+}
+
 int main(void)
 {
     test_contract2_layout_and_profile_parsing();
     test_generic_hid_endpoint_matching();
     test_500hz_fusion_bias_recenter_and_prediction();
     test_bad_packets_and_unplug_recovery();
+    test_slow_smooth_turn_does_not_corrupt_bias();
+    test_bad_sample_preserves_timestamp_unwrap_and_overflow_guard();
     printf("[direct] ALL Direct-Plug 3DoF HID IMU tests passed.\n");
     return 0;
 }

@@ -1,26 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#include "branding/lume_branding.h"
-#include "lume_ext/vdd_mit_win.h"
 #include "lume_ext/vdisplay_count.h"
-#include "lume_ext/windows_driver_acl.h"
 #include "platform/windows/service/named_pipe_deadline.h"
 #include "platform/windows/service/session_helper_shared.h"
 
 #include <nlohmann/json.hpp>
+
+#include <string>
+#include <string_view>
+
+#ifdef LUME_MIT_VDD_HELPER
+#include "branding/lume_branding.h"
+#include "lume_ext/vdd_mit_win.h"
+#include "lume_ext/windows_driver_acl.h"
+
 #include <shlobj.h>
 
 #include <array>
 #include <filesystem>
 #include <fstream>
-#include <string>
-#include <string_view>
+#endif
 
 namespace lume {
 
 inline constexpr char kSetDisplayCount[] = "lume-vdisplay-count:";
 
+#ifdef LUME_MIT_VDD_HELPER
 namespace vdisplay_detail {
 
 inline std::filesystem::path ProgramFilesRoot() {
@@ -92,7 +98,7 @@ inline const char* VirtualDisplayBindingError() {
 inline bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
                                  bool clear_orphans = false) {
   if (const char* invalid = VirtualDisplayBindingError()) {
-    *error = invalid;
+    if (error) *error = invalid;
     return false;
   }
   const auto& provider = vdisplay_detail::ConfiguredProvider();
@@ -113,6 +119,7 @@ inline nlohmann::json VirtualDisplayProviderStatus() {
           {"driver_installed", status.has_value()},
           {"plugged_monitors", status ? status->attached : -1}};
 }
+#endif  // LUME_MIT_VDD_HELPER
 
 inline nlohmann::json DisplayCountRequest(std::string_view value) {
   using namespace crossdesk;

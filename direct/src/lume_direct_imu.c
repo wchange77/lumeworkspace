@@ -6,6 +6,8 @@
 #include "lume_direct_imu.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,11 +35,15 @@
 
 #define IMU_MAHONY_KP 2.0f
 #define IMU_MAHONY_KI 0.05f
-#define IMU_STATIONARY_GYRO_THRESH 0.06f /* rad/s */
-#define IMU_STATIONARY_DELTA_THRESH 0.015f /* rad/s sample-to-sample */
-#define IMU_STATIONARY_WINDOW_NS 200000000ull /* 200 ms */
-#define IMU_BIAS_ALPHA 0.025f
-#define IMU_BIAS_CLAMP 0.5f
+/* Stationary zero-bias thresholds aligned with box/crates/pose DriftConfig. */
+#define IMU_ENTER_SPEED_RAD_S 0.025f
+#define IMU_EXIT_SPEED_RAD_S 0.035f
+#define IMU_JITTER_ENTER_RAD_S 0.008f
+#define IMU_JITTER_EXIT_RAD_S 0.015f
+#define IMU_STATIONARY_HOLD_NS 250000000ull /* 250 ms */
+#define IMU_MEAN_TAU_S 0.10f
+#define IMU_BIAS_TAU_S 2.0f
+#define IMU_BIAS_CLAMP 0.10f /* rad/s */
 
 typedef struct QuatF {
     float x, y, z, w;
@@ -301,7 +307,8 @@ LumeImuStatus lume_direct_imu_profile_validate(const LumeDirectImuProfile* p)
     } else {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
-    if ((size_t)p->accel_offset + vec_bytes > p->packet_bytes ||
+    if (p->accel_offset < 1u || p->gyro_offset < 1u ||
+        (size_t)p->accel_offset + vec_bytes > p->packet_bytes ||
         (size_t)p->gyro_offset + vec_bytes > p->packet_bytes) {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
@@ -328,7 +335,8 @@ LumeImuStatus lume_direct_imu_profile_validate(const LumeDirectImuProfile* p)
         p->checksum_mode != LUME_IMU_CHECKSUM_XOR8) {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
-    if (p->checksum_mode != LUME_IMU_CHECKSUM_NONE && p->checksum_offset >= p->packet_bytes) {
+    if (p->checksum_mode != LUME_IMU_CHECKSUM_NONE &&
+        (p->checksum_offset < 1u || p->checksum_offset >= p->packet_bytes)) {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
     return LUME_IMU_OK;
@@ -349,6 +357,36 @@ static void trim_token(const char** s, size_t* len)
     }
 }
 
+static bool parse_u32_strict(const char* s, uint32_t max_val, uint32_t* out)
+{
+    if (s == NULL || s[0] == '\0' || s[0] == '-' || s[0] == '+' || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    errno = 0;
+    char* end = NULL;
+    unsigned long v = strtoul(s, &end, 0);
+    if (end == s || *end != '\0' || errno == ERANGE || v > (unsigned long)max_val) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool parse_float_strict(const char* s, float* out)
+{
+    if (s == NULL || s[0] == '\0' || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    errno = 0;
+    char* end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || *end != '\0' || errno == ERANGE || !isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
 static bool parse_int_triple(const char* val, size_t len, int out[3])
 {
     char buf[64];
@@ -365,9 +403,10 @@ static bool parse_int_triple(const char* val, size_t len, int out[3])
         while (*p != '\0' && (isspace((unsigned char)*p) || *p == ',')) {
             ++p;
         }
+        errno = 0;
         char* end = NULL;
         long v = strtol(p, &end, 10);
-        if (end == p) {
+        if (end == p || errno == ERANGE || v < (long)INT_MIN || v > (long)INT_MAX) {
             return false;
         }
         out[i] = (int)v;
@@ -397,23 +436,21 @@ static bool apply_profile_kv(LumeDirectImuProfile* p,
     memcpy(vbuf, val, val_len);
     vbuf[val_len] = '\0';
 
-    char* end = NULL;
+    uint32_t u32 = 0u;
+    float f32 = 0.0f;
     if (strcmp(kbuf, "report_id") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 255ul) return false;
-        p->report_id = (uint8_t)v;
+        if (!parse_u32_strict(vbuf, 255u, &u32)) return false;
+        p->report_id = (uint8_t)u32;
         return true;
     }
     if (strcmp(kbuf, "packet_bytes") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 65535ul) return false;
-        p->packet_bytes = (uint16_t)v;
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->packet_bytes = (uint16_t)u32;
         return true;
     }
     if (strcmp(kbuf, "sample_rate_hz") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 65535ul) return false;
-        p->sample_rate_hz = (uint16_t)v;
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->sample_rate_hz = (uint16_t)u32;
         return true;
     }
     if (strcmp(kbuf, "byte_order") == 0) {
@@ -439,39 +476,33 @@ static bool apply_profile_kv(LumeDirectImuProfile* p,
         return false;
     }
     if (strcmp(kbuf, "accel_offset") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 65535ul) return false;
-        p->accel_offset = (uint16_t)v;
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->accel_offset = (uint16_t)u32;
         return true;
     }
     if (strcmp(kbuf, "accel_scale") == 0) {
-        float v = strtof(vbuf, &end);
-        if (end == vbuf || *end != '\0') return false;
-        p->accel_scale = v;
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->accel_scale = f32;
         return true;
     }
     if (strcmp(kbuf, "gyro_offset") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 65535ul) return false;
-        p->gyro_offset = (uint16_t)v;
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->gyro_offset = (uint16_t)u32;
         return true;
     }
     if (strcmp(kbuf, "gyro_scale") == 0) {
-        float v = strtof(vbuf, &end);
-        if (end == vbuf || *end != '\0') return false;
-        p->gyro_scale = v;
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->gyro_scale = f32;
         return true;
     }
     if (strcmp(kbuf, "timestamp_offset") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 65535ul) return false;
-        p->timestamp_offset = (uint16_t)v;
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->timestamp_offset = (uint16_t)u32;
         return true;
     }
     if (strcmp(kbuf, "timestamp_tick_ns") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 0xFFFFFFFFul) return false;
-        p->timestamp_tick_ns = (uint32_t)v;
+        if (!parse_u32_strict(vbuf, 0xFFFFFFFFu, &u32)) return false;
+        p->timestamp_tick_ns = u32;
         return true;
     }
     if (strcmp(kbuf, "axis_map") == 0) {
@@ -508,9 +539,8 @@ static bool apply_profile_kv(LumeDirectImuProfile* p,
         return false;
     }
     if (strcmp(kbuf, "checksum_offset") == 0) {
-        unsigned long v = strtoul(vbuf, &end, 0);
-        if (end == vbuf || *end != '\0' || v > 65535ul) return false;
-        p->checksum_offset = (uint16_t)v;
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->checksum_offset = (uint16_t)u32;
         return true;
     }
     return false;
@@ -738,8 +768,17 @@ LumeImuStatus lume_direct_imu_encode_report(const LumeDirectImuProfile* profile,
         }
     } else {
         for (int i = 0; i < 3; ++i) {
-            int16_t a = (int16_t)llroundf(accel_sensor[i]);
-            int16_t g = (int16_t)llroundf(gyro_sensor[i]);
+            if (!isfinite(accel_sensor[i]) || !isfinite(gyro_sensor[i])) {
+                return LUME_IMU_ERR_INVALID_ARG;
+            }
+            float af = accel_sensor[i];
+            float gf = gyro_sensor[i];
+            if (af < -32768.0f) af = -32768.0f;
+            if (af > 32767.0f) af = 32767.0f;
+            if (gf < -32768.0f) gf = -32768.0f;
+            if (gf > 32767.0f) gf = 32767.0f;
+            int16_t a = (int16_t)llroundf(af);
+            int16_t g = (int16_t)llroundf(gf);
             write_u16_bo(out_buf + profile->accel_offset + (size_t)i * 2u, (uint16_t)a, profile->byte_order);
             write_u16_bo(out_buf + profile->gyro_offset + (size_t)i * 2u, (uint16_t)g, profile->byte_order);
         }
@@ -758,7 +797,7 @@ LumeImuStatus lume_direct_imu_encode_report(const LumeDirectImuProfile* profile,
 }
 
 /* ============================================================================
- * Runtime Dynamic hidapi Loader (Windows LoadLibraryA / macOS & Linux dlopen)
+ * Runtime Dynamic hidapi Loader (Windows LoadLibraryExA / macOS & Linux dlopen)
  * ============================================================================ */
 
 typedef int (*hid_init_fn)(void);
@@ -786,7 +825,7 @@ static void* load_hidapi_library(char out_name[96])
 {
     out_name[0] = '\0';
 #ifdef _WIN32
-    HMODULE mod = LoadLibraryA("hidapi.dll");
+    HMODULE mod = LoadLibraryExA("hidapi.dll", NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (mod != NULL) {
         snprintf(out_name, 96u, "hidapi.dll");
         return (void*)mod;
@@ -854,6 +893,7 @@ void lume_direct_hidapi_probe(LumeDirectHidapiProbe* out_probe)
     void* lib = load_hidapi_library(out_probe->library_name);
     if (lib != NULL) {
         bool ok = resolve_sym(lib, "hid_init") != NULL &&
+                  resolve_sym(lib, "hid_exit") != NULL &&
                   resolve_sym(lib, "hid_open_path") != NULL &&
                   resolve_sym(lib, "hid_read_timeout") != NULL &&
                   resolve_sym(lib, "hid_close") != NULL;
@@ -888,7 +928,8 @@ static int hidapi_ops_read(void* ctx,
                            uint64_t* out_recv_ns)
 {
     LumeDirectHidapiHandle* h = (LumeDirectHidapiHandle*)ctx;
-    if (h == NULL || h->device == NULL || h->fn_read_timeout == NULL) {
+    if (h == NULL || h->device == NULL || h->fn_read_timeout == NULL ||
+        out_buf == NULL || buf_cap == 0u || out_len == NULL || out_recv_ns == NULL) {
         return -1;
     }
     int n = h->fn_read_timeout(h->device, out_buf, buf_cap, timeout_ms);
@@ -1006,11 +1047,11 @@ struct LumeDirectImu {
     QuatF raw_orientation;
     float integral_fb[3];
 
-    /* Stationary zero-bias calibration */
+    /* Stationary zero-bias calibration (aligned with box/crates/pose DriftConfig) */
     float gyro_bias[3];
-    float prev_raw_gyro[3];
-    bool has_prev_gyro;
-    uint64_t stationary_since_ns;
+    float mean_gyro[3];
+    bool has_mean_gyro;
+    uint64_t stationary_accum_ns;
     bool is_stationary;
 
     /* Smooth <= 1 frame 3DoF recenter */
@@ -1178,62 +1219,77 @@ LumeImuStatus lume_direct_imu_push_sample(LumeDirectImu* imu,
         return LUME_IMU_ERR_BAD_PACKET;
     }
 
+    uint64_t dt_ns = 0u;
     float dt_s = 0.0f;
     if (imu->has_pose) {
-        uint64_t dt_ns = sensor_ts_ns - imu->latest.sensor_ts_ns;
+        dt_ns = sensor_ts_ns - imu->latest.sensor_ts_ns;
         if (dt_ns > LUME_IMU_MAX_PREDICT_NS) {
             dt_ns = LUME_IMU_MAX_PREDICT_NS;
         }
         dt_s = (float)dt_ns * 1e-9f;
     }
 
-    /* 1. Stationary detection & zero-bias calibration. */
-    float raw_mag = sqrtf(gyro_rad_s[0] * gyro_rad_s[0] +
-                          gyro_rad_s[1] * gyro_rad_s[1] +
-                          gyro_rad_s[2] * gyro_rad_s[2]);
-    float delta_mag = 0.0f;
-    if (imu->has_prev_gyro) {
-        float dx = gyro_rad_s[0] - imu->prev_raw_gyro[0];
-        float dy = gyro_rad_s[1] - imu->prev_raw_gyro[1];
-        float dz = gyro_rad_s[2] - imu->prev_raw_gyro[2];
-        delta_mag = sqrtf(dx * dx + dy * dy + dz * dz);
-    }
-    imu->prev_raw_gyro[0] = gyro_rad_s[0];
-    imu->prev_raw_gyro[1] = gyro_rad_s[1];
-    imu->prev_raw_gyro[2] = gyro_rad_s[2];
-    imu->has_prev_gyro = true;
-
-    bool still_now = (raw_mag < (IMU_STATIONARY_GYRO_THRESH + 0.5f)) &&
-                     (delta_mag < IMU_STATIONARY_DELTA_THRESH) &&
-                     (accel_mag >= IMU_GRAVITY_GATE_LO && accel_mag <= IMU_GRAVITY_GATE_HI);
-    /* Also check bias-corrected residual so a constant static bias still detects stationary. */
-    float corr_mag = sqrtf((gyro_rad_s[0] - imu->gyro_bias[0]) * (gyro_rad_s[0] - imu->gyro_bias[0]) +
-                           (gyro_rad_s[1] - imu->gyro_bias[1]) * (gyro_rad_s[1] - imu->gyro_bias[1]) +
-                           (gyro_rad_s[2] - imu->gyro_bias[2]) * (gyro_rad_s[2] - imu->gyro_bias[2]));
-    if (still_now && (corr_mag < IMU_STATIONARY_GYRO_THRESH || delta_mag < 0.005f)) {
-        if (imu->stationary_since_ns == 0u) {
-            imu->stationary_since_ns = sensor_ts_ns;
-        }
-        if (sensor_ts_ns - imu->stationary_since_ns >= IMU_STATIONARY_WINDOW_NS) {
-            imu->is_stationary = true;
-            for (int i = 0; i < 3; ++i) {
-                float updated = imu->gyro_bias[i] * (1.0f - IMU_BIAS_ALPHA) +
-                                gyro_rad_s[i] * IMU_BIAS_ALPHA;
-                if (updated > IMU_BIAS_CLAMP) updated = IMU_BIAS_CLAMP;
-                if (updated < -IMU_BIAS_CLAMP) updated = -IMU_BIAS_CLAMP;
-                imu->gyro_bias[i] = updated;
-            }
-        }
-    } else {
-        imu->stationary_since_ns = 0u;
-        imu->is_stationary = false;
-    }
-
+    /* 1. Stationary detection & zero-bias calibration (aligned with box/crates/pose).
+     * Strictly requires BOTH low residual speed AND low jitter (no delta-only bypass),
+     * preventing slow smooth turns from contaminating gyro bias. */
+    bool gravity_ok = (accel_mag >= IMU_GRAVITY_GATE_LO && accel_mag <= IMU_GRAVITY_GATE_HI);
     float omega[3] = {
         gyro_rad_s[0] - imu->gyro_bias[0],
         gyro_rad_s[1] - imu->gyro_bias[1],
         gyro_rad_s[2] - imu->gyro_bias[2],
     };
+    if (!imu->has_mean_gyro) {
+        imu->mean_gyro[0] = gyro_rad_s[0];
+        imu->mean_gyro[1] = gyro_rad_s[1];
+        imu->mean_gyro[2] = gyro_rad_s[2];
+        imu->has_mean_gyro = true;
+        imu->stationary_accum_ns = 0u;
+        imu->is_stationary = false;
+    } else {
+        /* Measure sudden motion onset before adapting the local mean. */
+        float jx = gyro_rad_s[0] - imu->mean_gyro[0];
+        float jy = gyro_rad_s[1] - imu->mean_gyro[1];
+        float jz = gyro_rad_s[2] - imu->mean_gyro[2];
+        float jitter = sqrtf(jx * jx + jy * jy + jz * jz);
+        float speed = sqrtf(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]);
+
+        float alpha_mean = (dt_s > 0.0f) ? (1.0f - expf(-dt_s / IMU_MEAN_TAU_S)) : 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            imu->mean_gyro[i] += (gyro_rad_s[i] - imu->mean_gyro[i]) * alpha_mean;
+        }
+
+        if (imu->is_stationary) {
+            if (!gravity_ok || speed > IMU_EXIT_SPEED_RAD_S || jitter > IMU_JITTER_EXIT_RAD_S) {
+                imu->is_stationary = false;
+                imu->stationary_accum_ns = 0u;
+            }
+        } else if (gravity_ok && speed <= IMU_ENTER_SPEED_RAD_S && jitter <= IMU_JITTER_ENTER_RAD_S) {
+            if (UINT64_MAX - imu->stationary_accum_ns < dt_ns) {
+                imu->stationary_accum_ns = UINT64_MAX;
+            } else {
+                imu->stationary_accum_ns += dt_ns;
+            }
+            if (imu->stationary_accum_ns >= IMU_STATIONARY_HOLD_NS) {
+                imu->is_stationary = true;
+            }
+        } else {
+            imu->stationary_accum_ns = 0u;
+        }
+
+        if (imu->is_stationary) {
+            float alpha_bias = (dt_s > 0.0f) ? (1.0f - expf(-dt_s / IMU_BIAS_TAU_S)) : 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                float updated = imu->gyro_bias[i] + (gyro_rad_s[i] - imu->gyro_bias[i]) * alpha_bias;
+                if (updated > IMU_BIAS_CLAMP) updated = IMU_BIAS_CLAMP;
+                if (updated < -IMU_BIAS_CLAMP) updated = -IMU_BIAS_CLAMP;
+                imu->gyro_bias[i] = updated;
+            }
+            /* Clamp residual noise while confirmed stationary so yaw stays anchored. */
+            omega[0] = 0.0f;
+            omega[1] = 0.0f;
+            omega[2] = 0.0f;
+        }
+    }
 
     /* 2. 6-axis Mahony PI attitude fusion (gravity-gated around 1g). */
     float corr[3] = {0.0f, 0.0f, 0.0f};
@@ -1369,32 +1425,63 @@ LumeImuStatus lume_direct_imu_push_report(LumeDirectImu* imu,
     }
 
     uint64_t ts_ns = recv_ns;
+    bool next_has_raw_ts = imu->has_raw_ts;
+    uint32_t next_prev_raw_ts = imu->prev_raw_ts;
+    uint64_t next_unwrapped_ns = imu->unwrapped_sensor_ns;
     if (p->timestamp_offset != 0u) {
         uint32_t raw_ts = read_u32_bo(report + p->timestamp_offset, p->byte_order);
         if (!imu->has_raw_ts) {
-            imu->has_raw_ts = true;
-            imu->prev_raw_ts = raw_ts;
+            next_has_raw_ts = true;
+            next_prev_raw_ts = raw_ts;
             if (imu->has_pose) {
                 /* Preserve monotonicity across reconnects. */
                 uint64_t nominal_step = 1000000000ull / (uint64_t)p->sample_rate_hz;
-                imu->unwrapped_sensor_ns = imu->latest.sensor_ts_ns + nominal_step;
+                if (UINT64_MAX - imu->latest.sensor_ts_ns < nominal_step) {
+                    imu->stats.packets_malformed += 1u;
+                    return LUME_IMU_ERR_BAD_PACKET;
+                }
+                next_unwrapped_ns = imu->latest.sensor_ts_ns + nominal_step;
+            } else if (recv_ns > 0u) {
+                next_unwrapped_ns = recv_ns;
             } else {
-                imu->unwrapped_sensor_ns = (recv_ns > 0u) ? recv_ns : (uint64_t)raw_ts * (uint64_t)p->timestamp_tick_ns;
+                uint64_t raw64 = (uint64_t)raw_ts;
+                uint64_t tick64 = (uint64_t)p->timestamp_tick_ns;
+                if (tick64 != 0u && raw64 > UINT64_MAX / tick64) {
+                    imu->stats.packets_malformed += 1u;
+                    return LUME_IMU_ERR_BAD_PACKET;
+                }
+                next_unwrapped_ns = raw64 * tick64;
             }
         } else {
             uint32_t delta = raw_ts - imu->prev_raw_ts;
-            imu->prev_raw_ts = raw_ts;
             if (delta == 0u || delta > 250000000u) {
                 imu->stats.packets_malformed += 1u;
                 return LUME_IMU_ERR_BAD_PACKET;
             }
-            imu->unwrapped_sensor_ns += (uint64_t)delta * (uint64_t)p->timestamp_tick_ns;
+            uint64_t delta64 = (uint64_t)delta;
+            uint64_t tick64 = (uint64_t)p->timestamp_tick_ns;
+            if (tick64 != 0u && delta64 > UINT64_MAX / tick64) {
+                imu->stats.packets_malformed += 1u;
+                return LUME_IMU_ERR_BAD_PACKET;
+            }
+            uint64_t delta_ns = delta64 * tick64;
+            if (UINT64_MAX - imu->unwrapped_sensor_ns < delta_ns) {
+                imu->stats.packets_malformed += 1u;
+                return LUME_IMU_ERR_BAD_PACKET;
+            }
+            next_prev_raw_ts = raw_ts;
+            next_unwrapped_ns = imu->unwrapped_sensor_ns + delta_ns;
         }
-        ts_ns = imu->unwrapped_sensor_ns;
+        ts_ns = next_unwrapped_ns;
     }
 
     LumeImuStatus st = lume_direct_imu_push_sample(imu, head_g, head_a, ts_ns, out_pose);
     if (st == LUME_IMU_OK) {
+        if (p->timestamp_offset != 0u) {
+            imu->has_raw_ts = next_has_raw_ts;
+            imu->prev_raw_ts = next_prev_raw_ts;
+            imu->unwrapped_sensor_ns = next_unwrapped_ns;
+        }
         imu->stats.packets_valid += 1u;
     } else {
         imu->stats.packets_malformed += 1u;

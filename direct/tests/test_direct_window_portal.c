@@ -437,11 +437,202 @@ static void test_linux_portal_pipewire_dmabuf_lifecycle(void)
     printf("  [PASS] Linux xdg-desktop-portal ScreenCast + PipeWire DMA-BUF zero-copy lifecycle\n");
 }
 
+static bool is_valid_utf8(const char* s)
+{
+    const unsigned char* p = (const unsigned char*)s;
+    while (*p != '\0') {
+        if ((*p & 0x80u) == 0u) {
+            p += 1;
+        } else if ((*p & 0xE0u) == 0xC0u) {
+            if ((p[1] & 0xC0u) != 0x80u) return false;
+            p += 2;
+        } else if ((*p & 0xF0u) == 0xE0u) {
+            if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return false;
+            p += 3;
+        } else if ((*p & 0xF8u) == 0xF0u) {
+            if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u || (p[3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_multibyte_utf8_window_label_truncation(void)
+{
+    LumeDirectSession* session = NULL;
+    assert(lume_direct_session_create(&session) == LUME_DIRECT_OK);
+
+    /* Construct an overlong Chinese + Emoji title (> 128 UTF-8 bytes) so naive truncation would split UTF-8. */
+    char long_utf8_title[256];
+    long_utf8_title[0] = '\0';
+    for (int i = 0; i < 16; ++i) {
+        strncat(long_utf8_title, "\xE6\xB5\x8B\xE8\xAF\x95\xF0\x9F\x9A\x80",
+                sizeof(long_utf8_title) - strlen(long_utf8_title) - 1u);
+    }
+    assert(strlen(long_utf8_title) > LUME_DIRECT_MAX_LABEL);
+
+    LumeWindowDescriptor win = make_win(
+        888u, 5151u, long_utf8_title, "Lume\xE7\xAA\x97\xE5\x8F\xA3",
+        0, 0, 1280u, 720u, 144u, true, false, false, LUME_WIN_PLAT_LINUX);
+    LumeDirectSurfaceHooks no_hooks = {0};
+    LumeDirectWindowTracker wt;
+    assert(lume_direct_window_attach(
+               &wt, session, 9u, &win, LUME_FMT_BGRA8, LUME_HANDLE_DMABUF_FD, 2u, no_hooks) == LUME_DIRECT_OK);
+    assert(strlen(wt.label) <= LUME_DIRECT_MAX_LABEL);
+    assert(strlen(wt.label) > 0u);
+    assert(is_valid_utf8(wt.label));
+
+    char upsert[1024];
+    size_t upsert_len = 0u;
+    assert(lume_direct_window_on_close(&wt, upsert, sizeof(upsert), &upsert_len) == LUME_DIRECT_OK);
+    assert(is_valid_utf8(upsert));
+    assert(strstr(upsert, "\"online\":false") != NULL);
+
+    lume_direct_session_destroy(session);
+    printf("  [PASS] multibyte UTF-8 window label boundary truncation (Chinese + Emoji)\n");
+}
+
+#ifndef _WIN32
+typedef struct RealFdPortalEnv {
+    int pw_fd;
+    int fail_connect;
+} RealFdPortalEnv;
+
+static int realfd_create_session(void* ctx, char* out_handle, size_t cap)
+{
+    (void)ctx;
+    snprintf(out_handle, cap, "/org/freedesktop/portal/desktop/session/realfd");
+    return 0;
+}
+
+static int realfd_select_sources(void* ctx, const char* h, uint32_t st, uint32_t cm, bool m)
+{
+    (void)ctx; (void)h; (void)st; (void)cm; (void)m;
+    return 0;
+}
+
+static int realfd_start(void* ctx, const char* h, const char* pw, LumePortalStreamInfo* out_stream)
+{
+    (void)ctx; (void)h; (void)pw;
+    out_stream->node_id = 91u;
+    out_stream->width = 800u;
+    out_stream->height = 600u;
+    out_stream->format = LUME_FMT_BGRA8;
+    out_stream->is_window = true;
+    snprintf(out_stream->label, sizeof(out_stream->label), "NullCloseSessionWindow");
+    return 0;
+}
+
+static int realfd_open_pw(void* ctx, const char* h, int* out_pw_fd)
+{
+    RealFdPortalEnv* e = (RealFdPortalEnv*)ctx;
+    (void)h;
+    *out_pw_fd = e->pw_fd;
+    return 0;
+}
+
+static int realfd_connect_pw(void* ctx, int pw_fd, const LumePortalStreamInfo* s)
+{
+    RealFdPortalEnv* e = (RealFdPortalEnv*)ctx;
+    (void)pw_fd; (void)s;
+    return e->fail_connect ? -1 : 0;
+}
+#endif
+
+static void test_linux_portal_stream_closed_idempotence_and_fd_fallback(void)
+{
+    LumeDirectSession* session = NULL;
+    assert(lume_direct_session_create(&session) == LUME_DIRECT_OK);
+
+    /* 1. on_stream_closed on never-attached IDLE portal returns NOT_FOUND and NUL-terminates buffer. */
+    MockPortalEnv idle_env;
+    memset(&idle_env, 0, sizeof(idle_env));
+    LumePortalOps idle_ops = {
+        .ctx = &idle_env,
+        .create_session = mock_create_session,
+        .select_sources = mock_select_sources,
+        .start = mock_start,
+        .open_pipewire_remote = mock_open_pw,
+        .connect_pipewire_stream = mock_connect_pw,
+        .close_session = mock_close_session,
+        .dmabuf_hooks = {&idle_env.dmabuf, mock_dmabuf_retain, mock_dmabuf_release},
+    };
+    LumePortalSession* idle_portal = NULL;
+    assert(lume_portal_session_create(session, 11u, &idle_ops, &idle_portal) == LUME_DIRECT_OK);
+    char dirty_buf[128];
+    memset(dirty_buf, 'X', sizeof(dirty_buf));
+    size_t out_len = 999u;
+    assert(lume_portal_session_on_stream_closed(idle_portal, dirty_buf, sizeof(dirty_buf), &out_len) ==
+           LUME_DIRECT_ERR_NOT_FOUND);
+    assert(dirty_buf[0] == '\0' && out_len == 0u);
+    lume_portal_session_destroy(idle_portal);
+
+    /* 2. Repeated on_stream_closed on active portal is idempotent and returns cached offline upsert. */
+    MockPortalEnv env;
+    memset(&env, 0, sizeof(env));
+    LumePortalOps ops = {
+        .ctx = &env,
+        .create_session = mock_create_session,
+        .select_sources = mock_select_sources,
+        .start = mock_start,
+        .open_pipewire_remote = mock_open_pw,
+        .connect_pipewire_stream = mock_connect_pw,
+        .close_session = mock_close_session,
+        .dmabuf_hooks = {&env.dmabuf, mock_dmabuf_retain, mock_dmabuf_release},
+    };
+    LumePortalSession* portal = NULL;
+    assert(lume_portal_session_create(session, 12u, &ops, &portal) == LUME_DIRECT_OK);
+    assert(lume_portal_session_start_window(portal, "", LUME_PORTAL_CURSOR_MODE_EMBEDDED) == LUME_DIRECT_OK);
+    char first_upsert[512];
+    char second_upsert[512];
+    size_t first_len = 0u, second_len = 0u;
+    assert(lume_portal_session_on_stream_closed(portal, first_upsert, sizeof(first_upsert), &first_len) ==
+           LUME_DIRECT_OK);
+    assert(lume_portal_session_on_stream_closed(portal, second_upsert, sizeof(second_upsert), &second_len) ==
+           LUME_DIRECT_OK);
+    assert(first_len > 0u && first_len == second_len && strcmp(first_upsert, second_upsert) == 0);
+    assert(strstr(second_upsert, "\"online\":false") != NULL && strstr(second_upsert, "\"tile_id\":12") != NULL);
+    lume_portal_session_destroy(portal);
+
+#ifndef _WIN32
+    /* 3. When ops.close_session == NULL, portal cleanup still closes pw_fd via POSIX close() (no FD leak). */
+    int pw_pipe[2] = {-1, -1};
+    assert(pipe(pw_pipe) == 0);
+    RealFdPortalEnv rfe = {.pw_fd = pw_pipe[0], .fail_connect = 1};
+    LumePortalOps null_close_ops = {
+        .ctx = &rfe,
+        .create_session = realfd_create_session,
+        .select_sources = realfd_select_sources,
+        .start = realfd_start,
+        .open_pipewire_remote = realfd_open_pw,
+        .connect_pipewire_stream = realfd_connect_pw,
+        .close_session = NULL,
+        .dmabuf_hooks = {0},
+    };
+    LumePortalSession* fd_portal = NULL;
+    assert(lume_portal_session_create(session, 13u, &null_close_ops, &fd_portal) == LUME_DIRECT_OK);
+    assert(lume_portal_session_start_window(fd_portal, "", LUME_PORTAL_CURSOR_MODE_EMBEDDED) != LUME_DIRECT_OK);
+    /* pw_pipe[0] MUST have been closed by fallback close() during rollback cleanup. */
+    assert(close(pw_pipe[0]) == -1);
+    assert(close(pw_pipe[1]) == 0);
+    lume_portal_session_destroy(fd_portal);
+#endif
+
+    lume_direct_session_destroy(session);
+    printf("  [PASS] Linux portal on_stream_closed idempotence/NOT_FOUND & pw_fd fallback close\n");
+}
+
 int main(void)
 {
     test_window_catalog_filter_select_and_dpi_mapping();
     test_window_lifecycle_state_machine();
+    test_multibyte_utf8_window_label_truncation();
     test_linux_portal_pipewire_dmabuf_lifecycle();
+    test_linux_portal_stream_closed_idempotence_and_fd_fallback();
     printf("[direct] ALL single-window & Linux portal/PipeWire tests passed.\n");
     return 0;
 }

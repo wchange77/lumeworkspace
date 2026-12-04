@@ -273,8 +273,13 @@ class DesktopLayersTest(unittest.TestCase):
 
             self.assertEqual(snapshots[0], snapshots[1])
             self.assertIn("set_default(true)", snapshots[0]["apps/desktop/xmake/options.lua"])
+            self.assertIn('add_defines("LUME_ENABLE_MIT_VDD", "LUME_MIT_VDD_HELPER")',
+                          snapshots[0]["apps/desktop/xmake/targets.lua"])
             self.assertIn('add_syslinks("Cfgmgr32", "Uuid", "Shell32")',
                           snapshots[0]["apps/desktop/xmake/targets.lua"])
+            self.assertNotIn("LUME_MIT_VDD_HELPER", snapshots[0][SRC + "app/main.cpp"])
+            vdisplay_hdr = (root / SRC / "lume_ext" / "vdisplay_win.h").read_text(encoding="utf-8")
+            self.assertIn("#ifdef LUME_MIT_VDD_HELPER", vdisplay_hdr)
             helper_out = snapshots[0][SRC + WIN + "service/session_helper_main.cpp"]
             self.assertIn("lume::VirtualDisplayProviderStatus()", helper_out)
             self.assertNotIn("UsesLegacyVirtualDisplays", helper_out)

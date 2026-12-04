@@ -213,6 +213,9 @@ int main() {
           "idempotent request reloaded the driver");
   Require(!backend.SetOwnedDisplayCount(5, owned, &error) && device.commands.size() == calls,
           "invalid count reached the driver");
+  Require(!backend.SetOwnedDisplayCount(5, owned, nullptr) &&
+          backend.SetOwnedDisplayCount(4, owned, nullptr),
+          "nullptr error pointer caused failure or crash");
 
   owned = 0;  // Session helper restarted while the driver kept its displays.
   Require(!backend.SetOwnedDisplayCount(2, owned, &error) &&

@@ -150,12 +150,15 @@ func run(ctx context.Context, c config, stderr, statsOut io.Writer) error {
 		stats.RetryInMS = 0
 		stats.publish()
 		p, err := startBackend(c.Command, stderr)
+		var windowClosed bool
 		if err == nil {
 			err = runSource(ctx, c, p, &stats)
+			cleanSelfExit := c.SingleWindow && ctx.Err() == nil && p.exitedCleanly()
 			p.close()
 			stats.Reaped++
+			windowClosed = errors.Is(err, errWindowClosed) || cleanSelfExit
 		}
-		if errors.Is(err, errWindowClosed) {
+		if windowClosed {
 			stats.WindowClosed = true
 			_ = stats.offline()
 			stats.publish()

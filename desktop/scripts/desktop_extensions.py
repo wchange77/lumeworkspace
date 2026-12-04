@@ -288,7 +288,7 @@ def virtual_displays(p: Seams) -> None:
 ''')
     p.after("apps/desktop/xmake/targets.lua",
             '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n',
-            '            add_defines("LUME_ENABLE_MIT_VDD")\n'
+            '            add_defines("LUME_ENABLE_MIT_VDD", "LUME_MIT_VDD_HELPER")\n'
             '            add_syslinks("Cfgmgr32", "Uuid", "Shell32")\n')
     app = SRC + "app/main.cpp"
     p.after(app, '#include "lume_ext/window_capture_win.h"\n#endif\n',

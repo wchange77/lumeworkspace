@@ -35,8 +35,8 @@ if [[ ! -f "desktop/extensions/VDD_MIT_PIN.txt" ]]; then
   echo "  FAIL: missing MIT Virtual-Display-Driver pin file desktop/extensions/VDD_MIT_PIN.txt"
   FAIL=1
 fi
-if grep -rniE "usbmmidd" THIRD_PARTY_NOTICES.md desktop/extensions/ docs/BRINGUP_GUIDE.md docs/DIRECT_PLUG_ARCHITECTURE.md 2>/dev/null; then
-  echo "  FAIL: found closed-source usbmmidd residue in cleared notices, extensions, or bringup/direct docs"
+if grep -rniE "usbmmidd" THIRD_PARTY_NOTICES.md desktop/extensions/ desktop/README.md desktop/ENHANCEMENTS.md desktop/direct_win/ desktop/hubbridge/ direct/ docs/BRINGUP_GUIDE.md docs/DIRECT_PLUG_ARCHITECTURE.md 2>/dev/null; then
+  echo "  FAIL: found closed-source usbmmidd residue in cleared notices, extensions, desktop/direct docs, or runtime trees"
   FAIL=1
 fi
 for pkg_dir in desktop/dist dist release-out; do

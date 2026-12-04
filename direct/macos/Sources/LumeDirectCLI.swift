@@ -759,6 +759,97 @@ struct LumeDirectMacOSCLI {
         let resAfter = withExtendedLifetime(sbResized) { CFGetRetainCount(surfResized) }
         try expect(initAfter == initBase && resAfter == resBase,
                    "single-window resize/close leaked IOSurface retains")
+
+        // 13e. Invalid/non-finite/null/out-of-range CGRect bounds must not trap and are filtered out.
+        let badRects: [CGRect] = [
+            .null,
+            .infinite,
+            CGRect(x: CGFloat.nan, y: 0, width: 100, height: 100),
+            CGRect(x: 0, y: CGFloat.infinity, width: 100, height: 100),
+            CGRect(x: 0, y: 0, width: -10, height: 100),
+            CGRect(x: 1e20, y: -1e20, width: 1e20, height: 100),
+        ]
+        for (idx, rect) in badRects.enumerated() {
+            let info = LumeMacWindowCatalog.makeWindowInfo(
+                windowId: UInt32(900 + idx),
+                pid: 99,
+                title: "BadRect \(idx)",
+                appName: "TestApp",
+                frame: rect,
+                isOnScreen: true,
+                windowLayer: 0,
+                scaleFactor: 2.0
+            )
+            try expect(!LumeMacWindowCatalog.isCapturable(info) && info.width == 0 && info.height == 0,
+                       "bad CGRect[\(idx)] was not rejected safely")
+        }
+        let scaledInfo = LumeMacWindowCatalog.makeWindowInfo(
+            windowId: 950,
+            pid: 99,
+            title: "Retina Window",
+            appName: "Xcode",
+            frame: CGRect(x: 10, y: 20, width: 800, height: 600),
+            isOnScreen: true,
+            windowLayer: 0,
+            scaleFactor: 2.0
+        )
+        try expect(scaledInfo.width == 1600 && scaledInfo.height == 1200 && scaledInfo.dpi == 144 && !scaledInfo.minimized,
+                   "scaled window info geometry/DPI mismatch")
+
+        // 13f. >128-byte UTF-8 Chinese/Emoji & worst-case JSON-escaped 128-byte labels + paused resize guard + lock safety.
+        let longCnTitle = String(repeating: "中文窗口标题🚀", count: 20)
+        let longWin = LumeMacWindowInfo(
+            window_id: 951, pid: 100, title: longCnTitle, app_name: "LumeIDE",
+            x: 0, y: 0, width: 1280, height: 720
+        )
+        let truncatedLabel = LumeMacWindowCatalog.tileLabel(for: longWin)
+        try expect(!truncatedLabel.isEmpty && truncatedLabel.utf8.count <= Int(LUME_DIRECT_MAX_LABEL),
+                   "UTF-8 tileLabel exceeded 128 bytes: \(truncatedLabel.utf8.count)")
+        let longBridge = try LumeDirectTileBridge(
+            tileId: 8, width: 1280, height: 720, label: truncatedLabel, singleWindow: true
+        )
+        let longUpsert = try longBridge.formatTileUpsertNDJSON(online: true)
+        try expect(longUpsert.contains("\"tile_id\":8") && longUpsert.contains("\"single_window\":true"),
+                   "truncated UTF-8 label tile.upsert failed")
+        longBridge.close()
+
+        // Worst-case 128-byte label with quotes/backslashes/control chars needs >512B buffer (now 1024B).
+        let worstCaseLabel = String(repeating: "\u{0001}\"\\A", count: 32) // 128 bytes -> ~384+ escaped bytes
+        try expect(worstCaseLabel.utf8.count == 128, "worst-case label setup mismatch")
+        let escBridge = try LumeDirectTileBridge(
+            tileId: 9, width: 800, height: 600, label: worstCaseLabel, singleWindow: true
+        )
+        let escResizeEvents = LockedArray<String>()
+        escBridge.setResizeHandler { _, _, u in escResizeEvents.append(u) }
+        // Paused bridge must return .paused without reconfiguring or invoking onResize.
+        try escBridge.setVisibility(.hidden)
+        let (sbWhilePaused, surfWhilePaused) = try makeIOSurfaceSampleBuffer(
+            width: 1024, height: 768, frameStatus: .complete, ptsSeconds: 21.0
+        )
+        let pausedRetainBefore = withExtendedLifetime(sbWhilePaused) { CFGetRetainCount(surfWhilePaused) }
+        let pausedRes = try escBridge.submitSampleBuffer(sbWhilePaused)
+        try expect(pausedRes == .paused, "paused submit with different size must return .paused")
+        try expect(escBridge.currentDimensions().width == 800 && escBridge.currentDimensions().resizeCount == 0 &&
+                   escResizeEvents.snapshot().isEmpty,
+                   "paused submit must not trigger reconfigure or onResize")
+        let pausedRetainAfter = withExtendedLifetime(sbWhilePaused) { CFGetRetainCount(surfWhilePaused) }
+        try expect(pausedRetainAfter == pausedRetainBefore, "paused submit leaked IOSurface retain")
+
+        // Resume + reconfigure with worst-case escaped label succeeds and leaves lock unlocked.
+        try escBridge.setVisibility(.focus)
+        let escUpsert = try escBridge.reconfigure(width: 1024, height: 768)
+        try expect(escUpsert.contains("\\u0001") && escUpsert.contains("\"width\":1024"),
+                   "worst-case escaped label reconfigure failed")
+        escBridge.close()
+        // Throwing reconfigure after close must not leak NSLock (subsequent calls must not deadlock).
+        var threwClosed = false
+        do {
+            _ = try escBridge.reconfigure(width: 640, height: 480)
+        } catch LumeDirectMacError.closed {
+            threwClosed = true
+        }
+        try expect(threwClosed, "reconfigure after close must throw .closed")
+        _ = escBridge.currentDimensions() // Proves lock was released on throw.
     }
 
     private final class LockedArray<T: Sendable>: @unchecked Sendable {
@@ -905,7 +996,7 @@ struct LumeDirectMacOSCLI {
             filter = SCContentFilter(desktopIndependentWindow: win)
             width = max(1, Int(selected.width))
             height = max(1, Int(selected.height))
-            label = selected.app_name.isEmpty ? selected.title : "\(selected.app_name): \(selected.title)"
+            label = LumeMacWindowCatalog.tileLabel(for: selected)
             singleWindow = true
         } else {
             guard displayIndex >= 0 && displayIndex < content.displays.count else {

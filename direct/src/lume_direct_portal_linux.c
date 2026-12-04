@@ -27,6 +27,9 @@ struct LumePortalSession {
     LumePortalStreamInfo stream;
     int pw_fd;
     bool tile_attached;
+    char cached_offline_upsert[1024];
+    size_t cached_offline_len;
+    bool has_cached_offline;
     uint64_t frames_submitted;
     uint64_t resize_count;
 };
@@ -139,9 +142,14 @@ static void portal_cleanup_resources(LumePortalSession* portal)
         (void)lume_direct_tile_detach(portal->direct, portal->tile_id);
         portal->tile_attached = false;
     }
-    if (portal->ops.close_session != NULL &&
-        (portal->session_handle[0] != '\0' || portal->pw_fd >= 0)) {
-        portal->ops.close_session(portal->ops.ctx, portal->session_handle, portal->pw_fd);
+    if (portal->ops.close_session != NULL) {
+        if (portal->session_handle[0] != '\0' || portal->pw_fd >= 0) {
+            portal->ops.close_session(portal->ops.ctx, portal->session_handle, portal->pw_fd);
+        }
+    } else if (portal->pw_fd >= 0) {
+#ifndef _WIN32
+        (void)close(portal->pw_fd);
+#endif
     }
     portal->session_handle[0] = '\0';
     portal->pw_fd = -1;
@@ -326,16 +334,75 @@ LumeDirectStatus lume_portal_session_on_stream_closed(LumePortalSession* portal,
     if (portal == NULL) {
         return LUME_DIRECT_ERR_INVALID_ARG;
     }
-    if (portal->tile_attached && out_upsert_buf != NULL) {
+    if (portal->tile_attached) {
+        size_t cached_len = 0u;
         LumeDirectStatus fmt = lume_direct_format_tile_upsert_ndjson(
-            portal->direct, portal->tile_id, false, out_upsert_buf, out_cap, out_len);
+            portal->direct,
+            portal->tile_id,
+            false,
+            portal->cached_offline_upsert,
+            sizeof(portal->cached_offline_upsert),
+            &cached_len);
         if (fmt != LUME_DIRECT_OK) {
+            if (out_upsert_buf != NULL && out_cap > 0u) {
+                out_upsert_buf[0] = '\0';
+            }
+            if (out_len != NULL) {
+                *out_len = 0u;
+            }
             return fmt;
         }
+        portal->cached_offline_len = cached_len;
+        portal->has_cached_offline = true;
+        if (out_upsert_buf != NULL) {
+            if (out_cap <= cached_len) {
+                if (out_cap > 0u) {
+                    out_upsert_buf[0] = '\0';
+                }
+                if (out_len != NULL) {
+                    *out_len = 0u;
+                }
+                return LUME_DIRECT_ERR_BUFFER_SMALL;
+            }
+            memcpy(out_upsert_buf, portal->cached_offline_upsert, cached_len + 1u);
+        }
+        if (out_len != NULL) {
+            *out_len = cached_len;
+        }
+        portal_cleanup_resources(portal);
+        portal->state = LUME_PORTAL_STATE_CLOSED;
+        return LUME_DIRECT_OK;
+    }
+    if (portal->has_cached_offline) {
+        if (out_upsert_buf != NULL) {
+            if (out_cap <= portal->cached_offline_len) {
+                if (out_cap > 0u) {
+                    out_upsert_buf[0] = '\0';
+                }
+                if (out_len != NULL) {
+                    *out_len = 0u;
+                }
+                return LUME_DIRECT_ERR_BUFFER_SMALL;
+            }
+            memcpy(out_upsert_buf, portal->cached_offline_upsert, portal->cached_offline_len + 1u);
+        }
+        if (out_len != NULL) {
+            *out_len = portal->cached_offline_len;
+        }
+        portal_cleanup_resources(portal);
+        portal->state = LUME_PORTAL_STATE_CLOSED;
+        return LUME_DIRECT_OK;
+    }
+
+    if (out_upsert_buf != NULL && out_cap > 0u) {
+        out_upsert_buf[0] = '\0';
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
     }
     portal_cleanup_resources(portal);
     portal->state = LUME_PORTAL_STATE_CLOSED;
-    return LUME_DIRECT_OK;
+    return LUME_DIRECT_ERR_NOT_FOUND;
 }
 
 LumeDirectStatus lume_portal_session_get_stats(const LumePortalSession* portal,

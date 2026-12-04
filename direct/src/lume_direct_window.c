@@ -339,32 +339,66 @@ LumeDirectStatus lume_window_format_catalog_json(const LumeWindowDescriptor* lis
     return LUME_DIRECT_OK;
 }
 
+static size_t utf8_truncate_len(const char* s, size_t max_bytes)
+{
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return len;
+    }
+    size_t n = max_bytes;
+    /* Back off past any continuation bytes so we never split a multibyte UTF-8 scalar. */
+    while (n > 0u && (((unsigned char)s[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    /* Drop any incomplete trailing multibyte sequence at the end of the slice. */
+    if (n > 0u) {
+        size_t lead = n;
+        while (lead > 0u && (((unsigned char)s[lead - 1u]) & 0xC0u) == 0x80u) {
+            --lead;
+        }
+        if (lead > 0u) {
+            unsigned char b = (unsigned char)s[lead - 1u];
+            size_t seq_len = 1u;
+            if ((b & 0x80u) == 0u) {
+                seq_len = 1u;
+            } else if ((b & 0xE0u) == 0xC0u) {
+                seq_len = 2u;
+            } else if ((b & 0xF0u) == 0xE0u) {
+                seq_len = 3u;
+            } else if ((b & 0xF8u) == 0xF0u) {
+                seq_len = 4u;
+            }
+            if (lead - 1u + seq_len > n) {
+                n = lead - 1u;
+            }
+        }
+    }
+    return n;
+}
+
 static void build_window_label(const LumeWindowDescriptor* win, char out[LUME_DIRECT_MAX_LABEL + 1u])
 {
     size_t pos = 0u;
     if (!is_blank_string(win->app_name)) {
-        size_t app_len = strlen(win->app_name);
-        if (app_len > LUME_DIRECT_MAX_LABEL) {
-            app_len = LUME_DIRECT_MAX_LABEL;
-        }
+        size_t app_len = utf8_truncate_len(win->app_name, LUME_DIRECT_MAX_LABEL);
         memcpy(out, win->app_name, app_len);
         pos = app_len;
         if (pos + 2u < LUME_DIRECT_MAX_LABEL) {
-            out[pos++] = ':';
-            out[pos++] = ' ';
-        } else {
-            out[pos] = '\0';
-            return;
+            size_t title_fit = utf8_truncate_len(win->title, LUME_DIRECT_MAX_LABEL - pos - 2u);
+            if (title_fit > 0u) {
+                out[pos++] = ':';
+                out[pos++] = ' ';
+                memcpy(out + pos, win->title, title_fit);
+                pos += title_fit;
+            }
         }
+        out[pos] = '\0';
+        return;
     }
-    size_t remain = LUME_DIRECT_MAX_LABEL - pos;
-    size_t title_len = strlen(win->title);
-    if (title_len > remain) {
-        title_len = remain;
-    }
+    size_t title_len = utf8_truncate_len(win->title, LUME_DIRECT_MAX_LABEL);
     if (title_len > 0u) {
-        memcpy(out + pos, win->title, title_len);
-        pos += title_len;
+        memcpy(out, win->title, title_len);
+        pos = title_len;
     }
     out[pos] = '\0';
 }

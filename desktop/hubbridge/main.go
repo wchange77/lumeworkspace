@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -152,16 +151,19 @@ func (a *adapter) Reset() {
 func runSource(ctx context.Context, c config, p *backend, stats *bridgeStats) error {
 	parentCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var backendExited atomic.Bool
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-p.exited:
-			backendExited.Store(true)
 			cancel()
 		case <-ctx.Done():
 		}
 	}()
+	finishWatch := func() {
+		cancel()
+		<-watchDone
+	}
 
 	// Ask the provider to confirm the media session is ready and paused
 	// before publishing an online tile. Attached QoS then comes from Hub.
@@ -171,16 +173,18 @@ func runSource(ctx context.Context, c config, p *backend, stats *bridgeStats) er
 	}})
 	stop()
 	if err != nil {
-		if errors.Is(err, errWindowClosed) || (c.SingleWindow && backendExited.Load() && parentCtx.Err() == nil && p.exitErr == nil) {
+		finishWatch()
+		if errors.Is(err, errWindowClosed) || (c.SingleWindow && parentCtx.Err() == nil && p.exitedCleanly()) {
 			return errWindowClosed
 		}
 		return fmt.Errorf("prepare desktop source: %w", err)
 	}
 	a := &adapter{exchange: p.exchange, cancel: cancel, stats: stats}
 	err = source.RunLocal(ctx, c.Socket, c.KeyFile, c.DeviceID, c.tile(), a)
+	finishWatch()
 	joined := errors.Join(err, a.resetErr)
 	if errors.Is(joined, errWindowClosed) ||
-		(c.SingleWindow && backendExited.Load() && parentCtx.Err() == nil && p.exitErr == nil) {
+		(c.SingleWindow && parentCtx.Err() == nil && p.exitedCleanly()) {
 		return errWindowClosed
 	}
 	return joined

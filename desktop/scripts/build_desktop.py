@@ -82,7 +82,7 @@ DESK_XMAKE_CONFIGURE_ATTEMPTS = 3
 
 
 def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
-          mit_vdd: bool = False) -> Path:
+          mit_vdd: bool = True) -> Path:
     xmake = shutil.which("xmake")
     if not xmake:
         raise ValueError("Install the pinned Xmake version and add it to PATH")
@@ -92,7 +92,9 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
     if os_tag == "macosx":
         flags += ["--target_minver=14.0"]
     if os_tag == "windows":
-        flags += [f"--LUME_ENABLE_MIT_VDD={'true' if mit_vdd else 'false'}"]
+        if not mit_vdd:
+            raise ValueError("MIT Virtual-Display-Driver is the sole supported Windows virtual display provider")
+        flags += ["--LUME_ENABLE_MIT_VDD=true"]
     for attempt in range(1, DESK_XMAKE_CONFIGURE_ATTEMPTS + 1):
         try:
             run(xmake, "f", "-p", os_tag, "-m", "release", "-a", arch, "-vy", *root,
@@ -200,7 +202,7 @@ def main() -> int:
     parser.add_argument("--wayland", action="store_true", help="Build PipeWire portal support on Linux")
     parser.add_argument("--adhoc-mac-test", action="store_true", help="Create a CI-only ad-hoc DMG")
     parser.add_argument("--mit-vdd", action="store_true",
-                        help="Compile the opt-in MIT virtual display provider (Windows only)")
+                        help="Compatibility flag (MIT Virtual-Display-Driver is always enabled by default on Windows)")
     parser.add_argument("--bundle-hubbridge", action="store_true",
                         help="Include the manual-start local lume-hubbridge CLI")
     args = parser.parse_args()
@@ -225,7 +227,7 @@ def main() -> int:
         scratch.mkdir(exist_ok=True)
         for variable in ("TMP", "TEMP") if sys.platform == "win32" else ("TMPDIR",):
             os.environ[variable] = str(scratch)
-        binaries = build(source, args.version, arch, args.jobs, args.wayland, mit_vdd=args.mit_vdd)
+        binaries = build(source, args.version, arch, args.jobs, args.wayland, mit_vdd=True)
         output.mkdir(parents=True, exist_ok=True)
         from smoke_desktop import smoke
         with tempfile.TemporaryDirectory(prefix="release-stage-", dir=output) as temp:

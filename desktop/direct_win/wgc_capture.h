@@ -86,6 +86,9 @@ class WgcSource {
   void WaitForFrame(DWORD timeout_ms) const;
   bool Capturing() const { return static_cast<bool>(session_); }
   bool SingleWindow() const { return window_ != nullptr; }
+  bool Closed() const { return closed_->load() || (window_ && !IsWindow(window_)); }
+  bool Minimized() const { return window_ && (IsIconic(window_) || !IsWindowVisible(window_)); }
+  winrt::Windows::Graphics::SizeInt32 ContentSize() const { return size_; }
   DxgiTile& tile() { return tile_; }
   WgcStats Stats() const { return stats_; }
 

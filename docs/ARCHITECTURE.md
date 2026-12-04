@@ -20,15 +20,14 @@
 
 - **Remote Desktop → AR Box (Flagship Primary: Linux RK3588 / NUC)**: `LumeWorkspace Desktop` / `MiniRTC` → hardware decoder (`RKMPP` `librockchip_mpp.so` dynamic-only on RK3588, `VA-API` on NUC) → `DMA-BUF` (`LUME_HANDLE_DMABUF_FD`) → `box/crates/render` Vulkan (`VK_KHR_sampler_ycbcr_conversion`) → direct `DRM/KMS` scanout.
 - **Remote Desktop → AR Box (Lightweight Compatible: RK3566 Android ARM64)**: `LumeWorkspace Desktop` encodes H.265/H.264/AV1 via hardware encoder → `MiniRTC` SRTP transport → Android `MediaCodec` hardware decoder → `AHardwareBuffer` (`LUME_HANDLE_AHARDWAREBUFFER`) → `box/crates/render` Vulkan external memory texture (`VK_ANDROID_external_memory_android_hardware_buffer`) → `ANativeWindow` (`VK_KHR_android_surface`).
-- **Local PC/Mac → Direct-Plug Glasses (Parallel Form Factor)**: Windows Graphics Capture (`WGC` / `DXGI`) or macOS `ScreenCaptureKit` (`IOSurface`) → zero-copy texture import into `box/crates/render` (no loopback encode/decode).
+- **Local PC/Mac/Linux → Direct-Plug Glasses (Parallel Form Factor)**: Windows Graphics Capture (`WGC` / `DXGI`), macOS `ScreenCaptureKit` (`IOSurface`), or Linux `xdg-desktop-portal` + `PipeWire` (`DMA-BUF`) — supporting full displays, MIT `Virtual-Display-Driver` virtual monitors, and single-window capture (`direct/`) → zero-copy texture import into `box/crates/render` (no loopback encode/decode).
 - **Mobile → AR Box / Desktop**:
-  - Android: encrypted LAN H.264 stream + Accessibility/ADB control channel.
-  - iPhone: ReplayKit Broadcast Extension stream + BLE/ESP32 physical HID control.
-  - Fallback: zero-install Miracast sink (`box/crates/miracast`).
+  - Primary zero-install / off-screen paths: `box/scrcpy` (Android single-app virtual display + UHID without Accessibility), `box/airplay` (iOS AirPlay Mirroring + Video URL + AAC/ALAC audio), and `box/miracast` / `box/stream` (DLNA).
+  - Lightweight **Lume Companion App** (`mobile/android`, `ios/LumeCast`): QR/6-digit pairing, wireless touchpad/keyboard remote, stream URL & Wi-Fi credential push, and lightweight fallback `MediaProjection` / `ReplayKit` broadcast when ADB/AirPlay is unavailable (no overlapping heavy virtual-display/recording features).
 
 ### 2.2 Spatial 3DoF & Rendering Plane
 
-- `box/crates/glasses` ingests high-frequency USB HID IMU packets (`hidraw`/HID on flagship Linux RK3588/NUC boxes and Win/Mac direct-plug; Android USB Host API on lightweight RK3566 Android boxes), applies calibration and drift-compensated sensor fusion, and publishes predicted `PoseSample` frames at display refresh cadence.
+- `box/crates/glasses` and `direct/include/lume_direct_imu.h` ingest high-frequency (>= 200 Hz, 500 Hz default) USB HID IMU packets (`hidraw` / dynamically loaded `hidapi` across flagship Linux RK3588/NUC boxes and Windows/macOS/Linux direct-plug; Android USB Host API on lightweight RK3566 Android boxes) using generic profile-driven parsers (zero hardcoded VID/PIDs), apply stationary zero-bias calibration and 6-axis Mahony fusion, and publish predicted Contract 2 `LumePoseSample` frames with smooth <= 1 frame recenter.
 - `box/crates/scene` (pure Rust, `#![forbid(unsafe_code)]`) computes curved arc tile transforms, gaze/pointer ray intersection, smooth focus zoom, and per-tile visibility flags.
 - `box/crates/render` composites all active tile textures onto curved quads using Vulkan and commits directly to the glasses display with strict frame pacing.
 

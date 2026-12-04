@@ -173,6 +173,9 @@ int main() {
           !ParseDeviceBinding("ROOT\\DISPLAY\\0000\nunknown\n") &&
           !ParseDeviceBinding("ROOT\\DISPLAY\\0000\nrequire-pipe-dacl\nextra"),
           "pipe DACL selection did not require an explicit valid binding");
+  Require(lume::IsMitVddSoleProvider() && lume::kMaxVirtualDisplays == 4 &&
+          kPipe == LR"(\\.\pipe\MTTVirtualDisplayPipe)",
+          "MIT VDD sole provider invariants changed");
   Require(lume::ParseDisplayCount("4") == 4 && lume::ParseDisplayCount("0") == 0 &&
           lume::ParseDisplayCount("00") == -1 && lume::ParseDisplayCount("-1") == -1 &&
           lume::ParseDisplayCount("5") == -1, "display CLI range changed");

@@ -21,10 +21,32 @@ if ! grep -q "GNU GENERAL PUBLIC LICENSE" LICENSE 2>/dev/null; then
   FAIL=1
 fi
 
-if ! grep -q "usbmmidd_v2" THIRD_PARTY_NOTICES.md 2>/dev/null; then
-  echo "  FAIL: THIRD_PARTY_NOTICES.md is missing Amyuni usbmmidd_v2 attribution"
+if ! grep -Eq "Virtual-Display-Driver.*MIT" THIRD_PARTY_NOTICES.md 2>/dev/null; then
+  echo "  FAIL: THIRD_PARTY_NOTICES.md must document Virtual-Display-Driver under MIT license"
   FAIL=1
 fi
+
+echo "[audit] Verifying commercial clearance (zero closed-source usbmmidd virtual display residue)..."
+if [[ -e "desktop/extensions/usbmmidd_package_win.h" ]]; then
+  echo "  FAIL: closed-source wrapper desktop/extensions/usbmmidd_package_win.h must be removed"
+  FAIL=1
+fi
+if [[ ! -f "desktop/extensions/VDD_MIT_PIN.txt" ]]; then
+  echo "  FAIL: missing MIT Virtual-Display-Driver pin file desktop/extensions/VDD_MIT_PIN.txt"
+  FAIL=1
+fi
+if grep -rniE "usbmmidd" THIRD_PARTY_NOTICES.md desktop/extensions/ docs/BRINGUP_GUIDE.md docs/DIRECT_PLUG_ARCHITECTURE.md 2>/dev/null; then
+  echo "  FAIL: found closed-source usbmmidd residue in cleared notices, extensions, or bringup/direct docs"
+  FAIL=1
+fi
+for pkg_dir in desktop/dist dist release-out; do
+  if [[ -d "$pkg_dir" ]]; then
+    if find "$pkg_dir" -iname '*usbmmidd*' -print -quit 2>/dev/null | grep -q .; then
+      echo "  FAIL: found closed-source usbmmidd payload inside packaging directory $pkg_dir"
+      FAIL=1
+    fi
+  fi
+done
 
 echo "[audit] Scanning tracked/non-ignored files for sensitive leaks..."
 FILES=$(find . -type f \

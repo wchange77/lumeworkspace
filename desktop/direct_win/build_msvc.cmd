@@ -22,7 +22,7 @@ rem C++/WinRT source locations would embed absolute checkout paths in C++20 buil
 cl /nologo /utf-8 /std:%STD% /O2 /MT /W4 /WX /EHsc /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
   /DWINRT_NO_SOURCE_LOCATION /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS /I"%REPO%\rtc\include" ^
   /I"%REPO%\direct\include" "%SRC%wgc_capture.cpp" "%SRC%frame_ingress_self_test.cpp" "%SRC%main.cpp" ^
-  lume_frame_pool.obj D3D11.lib Dxgi.lib WindowsApp.lib User32.lib /Fe:lume-direct-win.exe
+  lume_frame_pool.obj D3D11.lib Dxgi.lib Dwmapi.lib WindowsApp.lib User32.lib /Fe:lume-direct-win.exe
 if errorlevel 1 goto fail
 popd
 exit /b 0

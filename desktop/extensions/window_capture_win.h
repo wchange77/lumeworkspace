@@ -3,7 +3,10 @@
 #include <Windows.h>
 #include <dwmapi.h>
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -108,6 +111,91 @@ inline bool SelectCaptureWindow(std::string_view text) {
   const auto selection = std::to_wstring(reinterpret_cast<uintptr_t>(target->handle)) +
                          L":" + std::to_wstring(target->pid);
   return SetEnvironmentVariableW(kWindowTargetEnv, selection.c_str()) != FALSE;
+}
+
+enum class WindowLifecycleState {
+  kActive,
+  kResized,
+  kMinimized,
+  kClosed,
+};
+
+inline bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool ContainsIgnoreCaseAscii(std::string_view haystack, std::string_view needle) {
+  if (needle.empty() || needle.size() > haystack.size()) return false;
+  for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    if (EqualsIgnoreCaseAscii(haystack.substr(i, needle.size()), needle)) return true;
+  }
+  return false;
+}
+
+inline bool SelectCaptureWindowByTitle(std::string_view query) {
+  if (query.empty()) return false;
+  const auto windows = ListCapturableWindows();
+  const WindowTarget* partial = nullptr;
+  for (const auto& win : windows) {
+    if (EqualsIgnoreCaseAscii(win.title, query)) {
+      const auto selection = std::to_wstring(reinterpret_cast<uintptr_t>(win.handle)) +
+                             L":" + std::to_wstring(win.pid);
+      return SetEnvironmentVariableW(kWindowTargetEnv, selection.c_str()) != FALSE;
+    }
+    if (!partial && (ContainsIgnoreCaseAscii(win.title, query) ||
+                     ContainsIgnoreCaseAscii(win.process_name, query))) {
+      partial = &win;
+    }
+  }
+  if (!partial) return false;
+  const auto selection = std::to_wstring(reinterpret_cast<uintptr_t>(partial->handle)) +
+                         L":" + std::to_wstring(partial->pid);
+  return SetEnvironmentVariableW(kWindowTargetEnv, selection.c_str()) != FALSE;
+}
+
+inline bool MapWindowNormalizedPoint(const WindowTarget& target, double nx, double ny,
+                                     POINT* out_screen_point) {
+  if (!out_screen_point || !std::isfinite(nx) || !std::isfinite(ny)) return false;
+  const RECT& rect = (target.client_bounds.right > target.client_bounds.left &&
+                      target.client_bounds.bottom > target.client_bounds.top)
+                         ? target.client_bounds
+                         : target.bounds;
+  const LONG width = rect.right - rect.left;
+  const LONG height = rect.bottom - rect.top;
+  if (width <= 0 || height <= 0) return false;
+  const double clamped_x = std::clamp(nx, 0.0, 1.0);
+  const double clamped_y = std::clamp(ny, 0.0, 1.0);
+  out_screen_point->x = rect.left + static_cast<LONG>(std::llround(clamped_x * (width - 1)));
+  out_screen_point->y = rect.top + static_cast<LONG>(std::llround(clamped_y * (height - 1)));
+  return true;
+}
+
+inline WindowLifecycleState ObserveWindowLifecycle(HWND handle, DWORD expected_pid,
+                                                   LONG last_width, LONG last_height,
+                                                   WindowTarget* out_target = nullptr) {
+  if (!handle || !IsWindow(handle)) return WindowLifecycleState::kClosed;
+  DWORD current_pid = 0;
+  if (!GetWindowThreadProcessId(handle, &current_pid) ||
+      (expected_pid != 0 && current_pid != expected_pid)) {
+    return WindowLifecycleState::kClosed;
+  }
+  if (IsIconic(handle) || !IsWindowVisible(handle)) return WindowLifecycleState::kMinimized;
+  auto current = DescribeWindow(handle, expected_pid, false);
+  if (!current) return WindowLifecycleState::kClosed;
+  const LONG width = current->bounds.right - current->bounds.left;
+  const LONG height = current->bounds.bottom - current->bounds.top;
+  if (out_target) *out_target = *current;
+  if (last_width > 0 && last_height > 0 && (width != last_width || height != last_height)) {
+    return WindowLifecycleState::kResized;
+  }
+  return WindowLifecycleState::kActive;
 }
 
 inline bool WindowCaptureRequested() {

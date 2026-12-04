@@ -281,18 +281,15 @@ def virtual_displays(p: Seams) -> None:
     options = "apps/desktop/xmake/options.lua"
     p.after(options, "function setup_options_and_dependencies(enable_dependencies)\n", '''
     option("LUME_ENABLE_MIT_VDD")
-        set_default(false)
+        set_default(true)
         set_showmenu(true)
-        set_description("Compile the opt-in MIT virtual display provider on Windows")
+        set_description("MIT Virtual-Display-Driver (MttVDD) is the sole Windows virtual display provider")
     option_end()
 ''')
     p.after("apps/desktop/xmake/targets.lua",
             '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n',
-            '''            if is_config("LUME_ENABLE_MIT_VDD", true) then
-                add_defines("LUME_ENABLE_MIT_VDD")
-                add_syslinks("Cfgmgr32", "Uuid")
-            end
-''')
+            '            add_defines("LUME_ENABLE_MIT_VDD")\n'
+            '            add_syslinks("Cfgmgr32", "Uuid", "Shell32")\n')
     app = SRC + "app/main.cpp"
     p.after(app, '#include "lume_ext/window_capture_win.h"\n#endif\n',
             '#ifdef _WIN32\n#include "lume_ext/vdisplay_win.h"\n#endif\n')
@@ -314,10 +311,10 @@ def virtual_displays(p: Seams) -> None:
     helper = WIN + "service/session_helper_main.cpp"
     p.header(helper, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_win.h")
     driver = WIN + "virtual_display/usbmmidd_virtual_display.cpp"
-    p.header(driver, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/usbmmidd_package_win.h")
+    p.header(driver, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_count.h")
     p.replace(SRC + driver, "  std::wstring command_line =\n",
-              "  if (!lume::IsProtectedUsbmmiddPackage(package)) {\n"
-              '    SetError(error, "usbmmidd_package_untrusted");\n'
+              "  if (lume::IsMitVddSoleProvider()) {\n"
+              '    SetError(error, "mit_vdd_sole_provider_required");\n'
               "    return false;\n"
               "  }\n"
               "  std::wstring command_line =\n")
@@ -382,7 +379,7 @@ def virtual_displays(p: Seams) -> None:
   }
 ''')
     unplug = "  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n"
-    p.replace(SRC + helper, unplug, '''  if (mutating && !lume::UsesLegacyVirtualDisplays()) {
+    p.replace(SRC + helper, unplug, '''  if (mutating) {
     return BuildErrorJson("virtual_display_provider_manual_only");
   }
 ''' + unplug)

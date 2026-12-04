@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -35,6 +36,8 @@ func retryDelay(ceiling time.Duration) time.Duration {
 type qosSnapshot struct {
 	TileID         uint32 `json:"tile_id"`
 	Online         bool   `json:"online"`
+	SingleWindow   bool   `json:"single_window,omitempty"`
+	WindowClosed   bool   `json:"window_closed,omitempty"`
 	Visibility     string `json:"visibility"`
 	TargetFPS      int    `json:"target_fps"`
 	MaxWidth       int    `json:"max_width"`
@@ -106,7 +109,9 @@ func run(ctx context.Context, c config, stderr, statsOut io.Writer) error {
 	if err := c.validate(); err != nil {
 		return err
 	}
-	stats := bridgeStats{qosSnapshot: qosSnapshot{TileID: c.TileID, Visibility: "hidden"}}
+	stats := bridgeStats{qosSnapshot: qosSnapshot{
+		TileID: c.TileID, SingleWindow: c.SingleWindow, Visibility: "hidden",
+	}}
 	if statsOut != nil {
 		stats.updates = make(chan qosSnapshot, 1)
 		done := make(chan struct{})
@@ -149,6 +154,12 @@ func run(ctx context.Context, c config, stderr, statsOut io.Writer) error {
 			err = runSource(ctx, c, p, &stats)
 			p.close()
 			stats.Reaped++
+		}
+		if errors.Is(err, errWindowClosed) {
+			stats.WindowClosed = true
+			_ = stats.offline()
+			stats.publish()
+			return nil
 		}
 		onlineFor := stats.offline()
 		stats.publish()

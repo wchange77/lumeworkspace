@@ -13,12 +13,15 @@ import (
 	"time"
 )
 
+var errWindowClosed = errors.New("captured window closed")
+
 type backend struct {
 	cmd       *exec.Cmd
 	input     *os.File
 	output    *os.File
 	responses *bufio.Reader
 	exited    chan struct{}
+	exitErr   error
 	failed    error
 }
 
@@ -45,7 +48,7 @@ func startBackend(command []string, stderr io.Writer) (*backend, error) {
 	p := &backend{cmd: cmd, input: input, output: output,
 		responses: bufio.NewReaderSize(output, 4096), exited: make(chan struct{})}
 	go func() {
-		_ = cmd.Wait()
+		p.exitErr = cmd.Wait()
 		close(p.exited)
 	}()
 	return p, nil
@@ -73,11 +76,20 @@ func (p *backend) exchange(ctx context.Context, message any) error {
 			return
 		}
 		var ack struct {
-			V    int    `json:"v"`
-			Type string `json:"type"`
-			OK   bool   `json:"ok"`
+			V      int    `json:"v"`
+			Type   string `json:"type"`
+			OK     bool   `json:"ok"`
+			Reason string `json:"reason,omitempty"`
 		}
-		if decodeObject(line, &ack) != nil || ack.V != 1 || ack.Type != "ack" || !ack.OK {
+		if decodeObject(line, &ack) != nil || ack.V != 1 || ack.Type != "ack" {
+			result <- errors.New("desktop backend rejected the command or returned an invalid acknowledgment")
+			return
+		}
+		if !ack.OK {
+			if ack.Reason == "window_closed" {
+				result <- errWindowClosed
+				return
+			}
 			result <- errors.New("desktop backend rejected the command or returned an invalid acknowledgment")
 			return
 		}

@@ -58,7 +58,8 @@ static void direct_release_cb(void* ctx, uint64_t frame_seq)
 
 static bool valid_direct_handle_kind(LumeHandleKind kind)
 {
-    return kind == LUME_HANDLE_DXGI_SHARED ||
+    return kind == LUME_HANDLE_DMABUF_FD ||
+           kind == LUME_HANDLE_DXGI_SHARED ||
            kind == LUME_HANDLE_IOSURFACE ||
            kind == LUME_HANDLE_CPU_SHM;
 }

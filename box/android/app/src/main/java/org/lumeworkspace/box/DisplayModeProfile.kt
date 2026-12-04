@@ -13,8 +13,26 @@ internal enum class BoxDisplayMode(val prefValue: String) {
     fun toggled(): BoxDisplayMode = if (this == STEREO_SBS) MONO_2D else STEREO_SBS
 
     companion object {
-        fun fromPref(value: String?): BoxDisplayMode =
-            entries.firstOrNull { it.prefValue == value } ?: STEREO_SBS
+        /**
+         * Uses full-res 2D Mirror (`MONO_2D`) by default on 16:9 / 1080p outputs so glasses in
+         * standard 2D mode get full horizontal clarity, and automatically selects `STEREO_SBS`
+         * on native dual-eye wide outputs (e.g. 3840x1080).
+         */
+        fun defaultForSurface(surfaceWidth: Int, surfaceHeight: Int): BoxDisplayMode =
+            if (surfaceWidth > 0 && surfaceHeight > 0 &&
+                surfaceWidth.toDouble() / surfaceHeight.toDouble() >= FULL_SBS_ASPECT_THRESHOLD
+            ) {
+                STEREO_SBS
+            } else {
+                MONO_2D
+            }
+
+        fun fromPref(
+            value: String?,
+            surfaceWidth: Int = 0,
+            surfaceHeight: Int = 0,
+        ): BoxDisplayMode =
+            entries.firstOrNull { it.prefValue == value } ?: defaultForSurface(surfaceWidth, surfaceHeight)
     }
 }
 

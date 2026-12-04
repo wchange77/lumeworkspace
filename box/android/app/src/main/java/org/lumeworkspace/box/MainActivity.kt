@@ -100,7 +100,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var airplayPinRequired = false
     private var updatingAirPlaySwitches = false
     private var airplayPinActive = false
-    private var displayMode = BoxDisplayMode.STEREO_SBS
+    private var displayMode = BoxDisplayMode.MONO_2D
+    private var hasExplicitDisplayModePref = false
     private var workspaceZoom = WorkspaceZoomController()
     private var canvasDownX = 0f
     private var canvasDownY = 0f
@@ -171,7 +172,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        displayMode = BoxDisplayMode.fromPref(prefs.getString(PREF_DISPLAY_MODE, null))
+        val savedDisplayMode = prefs.getString(PREF_DISPLAY_MODE, null)
+        hasExplicitDisplayModePref = BoxDisplayMode.entries.any { it.prefValue == savedDisplayMode }
+        displayMode = BoxDisplayMode.fromPref(
+            savedDisplayMode,
+            resources.displayMetrics.widthPixels,
+            resources.displayMetrics.heightPixels,
+        )
         workspaceZoom = WorkspaceZoomController(WorkspaceZoomController.fromPref(prefs.getString(PREF_CANVAS_SCALE, null)))
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
@@ -375,6 +382,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         displayModeButton.isEnabled = true
         resetProfileButton.isEnabled = true
         if (!externalProfileActive) {
+            if (!hasExplicitDisplayModePref) {
+                val resolvedMode = BoxDisplayMode.defaultForSurface(width, height)
+                if (resolvedMode != displayMode) {
+                    displayMode = resolvedMode
+                    displayModeButton.text = displayModeLabel(displayMode)
+                }
+            }
+            showDisplayModeHelp(error = null)
             val builtIn = resolveBuiltInProfile(displayMode, width, height, display.refreshRate)
             stereoOverlay.stereoMode = builtIn.overlayMode
             setProfileStatus(profileSummary(builtIn), isError = false)
@@ -1199,12 +1214,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 displayModeButton.isEnabled = true
                 resetProfileButton.isEnabled = true
                 if (ok) {
+                    displayMode = targetMode
+                    displayModeButton.text = displayModeLabel(targetMode)
                     if (commitDisplayMode) {
-                        displayMode = targetMode
+                        hasExplicitDisplayModePref = true
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                             .putString(PREF_DISPLAY_MODE, targetMode.prefValue)
                             .apply()
-                        displayModeButton.text = displayModeLabel(targetMode)
                     }
                     externalProfileActive = false
                     externalProfileJson = null
@@ -1222,7 +1238,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun resetProfile() {
         if (!resetProfileButton.isEnabled) return
-        applyBuiltInDisplayMode(displayMode, commitDisplayMode = false)
+        val targetMode = if (hasExplicitDisplayModePref) {
+            displayMode
+        } else {
+            val w = if (surfaceWidth > 0) surfaceWidth else resources.displayMetrics.widthPixels
+            val h = if (surfaceHeight > 0) surfaceHeight else resources.displayMetrics.heightPixels
+            BoxDisplayMode.defaultForSurface(w, h)
+        }
+        applyBuiltInDisplayMode(targetMode, commitDisplayMode = false)
     }
 
     @Suppress("DEPRECATION")
@@ -1796,9 +1819,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
-    /** LumeBox tokens: slate canvas, panel surface, hairline border, one blue accent. */
+    /** LumeBox tokens: pure black OLED canvas, panel surface, hairline border, one blue accent. */
     private object Palette {
-        val CANVAS_BG = Color.rgb(0x0B, 0x0F, 0x14)
+        val CANVAS_BG = Color.BLACK
         val PANEL_SURFACE = Color.rgb(0x14, 0x1A, 0x22)
         val PANEL_BORDER = Color.rgb(0x28, 0x33, 0x42)
 
@@ -1833,7 +1856,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val MAX_QR_VERSION = 10
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
-        private const val PREF_DISPLAY_MODE = "display_stereo_mode"
+        private const val PREF_DISPLAY_MODE = "display_mode_v2"
         private const val PREF_CANVAS_SCALE = "workspace_zoom_v2"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"

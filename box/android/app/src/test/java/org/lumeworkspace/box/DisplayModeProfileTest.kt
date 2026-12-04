@@ -68,11 +68,16 @@ class DisplayModeProfileTest {
         assertEquals(1500f, mapStereoTouchX(1920f + 1500f, 3840, OverlayStereoMode.SBS_FULL), 1e-4f)
     }
 
-    @Test fun displayModePrefRoundTripsAndDefaultsToStereo() {
-        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref(null))
-        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref("unknown"))
-        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref("sbs"))
-        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref("mono"))
+    @Test fun displayModePrefRoundTripsAndDefaultsBySurfaceGeometry() {
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref(null))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref("unknown"))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref(null, 1920, 1080))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref(null, 2560, 1080))
+        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref(null, 2700, 1080))
+        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref(null, 3840, 1080))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.defaultForSurface(-3840, -1080))
+        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref("sbs", 1920, 1080))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref("mono", 3840, 1080))
         assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.STEREO_SBS.toggled())
         assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.MONO_2D.toggled())
     }

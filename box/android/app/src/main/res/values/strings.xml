@@ -56,7 +56,19 @@
     <string name="source_kind_android">Android phone</string>
     <string name="source_kind_ios">iPhone</string>
     <string name="source_kind_miracast">Miracast</string>
+    <string name="source_kind_scrcpy">Android app (scrcpy)</string>
+    <string name="source_kind_stream">Video stream</string>
+    <string name="source_kind_dlna">DLNA cast</string>
+    <string name="source_kind_moonlight">Moonlight PC</string>
+    <string name="source_kind_capture">HDMI / UVC capture</string>
+    <string name="source_kind_rdp">Remote desktop (RDP)</string>
+    <string name="source_kind_vnc">Remote desktop (VNC)</string>
     <string name="source_kind_other">Screen</string>
+    <string name="source_slot_badge">Slot %1$d · %2$s</string>
+    <string name="source_focus_toast">Focused: %1$s</string>
+    <string name="slot_limit_3">Screen slots: 3-screen surround</string>
+    <string name="slot_limit_6">Screen slots: 6-screen expanded</string>
+    <string name="slot_limit_toast">Workspace slots: %1$d</string>
 
     <string name="section_display">Display</string>
     <string name="display_mode_sbs">Display mode: 3D side-by-side</string>
@@ -71,6 +83,17 @@
     <string name="layout_rows">Layout: two rows</string>
     <string name="recenter">Recenter</string>
     <string name="recenter_toast">View recentered</string>
+    <string name="audio_route_focus">Audio: Follow focus</string>
+    <string name="audio_route_mix_all">Audio: Mix all</string>
+    <string name="audio_route_lock">Audio: Lock (%1$s)</string>
+    <string name="audio_route_lock_unavailable">Connect a live screen first to lock audio.</string>
+    <string name="tile_control_banner">Controlling %1$s · Press Menu or hold Back 1s to return to Box</string>
+    <string name="tile_control_exited_toast">Returned to Box navigation</string>
+    <string name="home_workspace_toast">3-screen workspace overview</string>
+    <string name="volume_up_toast">Volume +</string>
+    <string name="volume_down_toast">Volume −</string>
+    <string name="fifo_eviction_toast">Slots full · Replaced “%1$s” with new screen</string>
+    <string name="fifo_eviction_toast_generic">Slots full · Replaced screen #%1$d</string>
     <string name="usb_imu_active">Glasses 3DoF head tracking active</string>
     <string name="usb_imu_permission_needed">Glasses sensor detected. Allow USB access for head tracking.</string>
     <string name="usb_imu_failed">Glasses head tracking could not start. Reconnect or retry.</string>
@@ -108,6 +131,50 @@
     <string name="airplay_streaming">Mirroring · %1$s · %2$d×%3$d</string>
     <string name="airplay_failed_start">AirPlay could not start.</string>
     <string name="airplay_stopped">AirPlay stopped.</string>
+
+    <string name="section_remembered_devices">Remembered casting devices</string>
+    <string name="remembered_devices_empty">No remembered devices yet.</string>
+    <string name="remembered_device_row">%1$s · %2$s</string>
+    <string name="remembered_device_forget">Forget</string>
+    <string name="remembered_device_forgotten_toast">Forgot %1$s</string>
+
+    <string name="consent_title">Allow incoming screen cast?</string>
+    <string name="consent_protocol_airplay">AirPlay</string>
+    <string name="consent_protocol_miracast">Miracast</string>
+    <string name="consent_protocol_dlna">DLNA</string>
+    <string name="consent_protocol_stream">Direct stream</string>
+    <string name="consent_protocol_scrcpy">Android app cast</string>
+    <string name="consent_protocol_moonlight">Moonlight</string>
+    <string name="consent_protocol_other">Zero-install cast</string>
+    <string name="consent_peer_line">%1$s · %2$s</string>
+    <plurals name="consent_queue_badge">
+        <item quantity="one">+%1$d more request waiting</item>
+        <item quantity="other">+%1$d more requests waiting</item>
+    </plurals>
+    <string name="consent_hint">D-pad ◀▶ choose · Confirm accept · Back reject</string>
+    <string name="consent_accept">Accept</string>
+    <string name="consent_remember">Remember device</string>
+    <string name="consent_reject">Reject</string>
+    <string name="consent_allowed_toast">Accepted %1$s</string>
+    <string name="consent_remembered_toast">Accepted and remembered %1$s</string>
+    <string name="consent_denied_toast">Rejected %1$s</string>
+
+    <string name="section_streams">Streams &amp; favorites</string>
+    <string name="streams_enter_url">Enter stream URL (D-pad keyboard)</string>
+    <string name="streams_empty">No saved streams yet. Use the on-screen keyboard to add RTSP, RTMP, SRT, or HTTP streams.</string>
+    <string name="stream_favorite_delete">Delete</string>
+    <string name="stream_favorite_saved_toast">Saved stream: %1$s</string>
+    <string name="stream_favorite_launched_toast">Opening stream: %1$s</string>
+    <string name="stream_favorite_removed_toast">Removed stream: %1$s</string>
+    <string name="stream_favorite_limit_toast">Favorite limit reached (32). Delete one first.</string>
+    <string name="stream_url_invalid">Enter a valid rtsp://, rtmp://, srt://, http://, or https:// URL.</string>
+    <string name="osk_title_stream_url">Enter stream URL</string>
+    <string name="osk_hint">D-pad move · Confirm type · Back cancel</string>
+    <string name="osk_placeholder">Select a protocol above or type a URL…</string>
+    <string name="osk_key_clear">Clear</string>
+    <string name="osk_key_cancel">Cancel</string>
+    <string name="osk_key_ok">OK</string>
+    <string name="osk_input_with_cursor">%1$s|</string>
 
     <string name="advanced_show">Show advanced options</string>
     <string name="advanced_hide">Hide advanced options</string>

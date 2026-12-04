@@ -51,7 +51,9 @@ internal class RenderHost(
     private var workspaceScale = DEFAULT_WORKSPACE_SCALE
     private var displayHFovDeg = DEFAULT_HORIZONTAL_FOV_DEG
     private var displayVFovDeg = 23.51
+    private var lastRawTiles = emptyList<HubTile>()
     private var connected = emptyList<HubTile>()
+    private var slotLimit = DEFAULT_SLOT_LIMIT
     private var diagnostics = false
     private var hubAttached = false
     private val activeStandbyIds = linkedSetOf<Int>()
@@ -235,7 +237,16 @@ internal class RenderHost(
     }
 
     fun setTiles(tiles: List<HubTile>) = handler.post {
-        connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(MAX_VIDEO_SOURCES)
+        lastRawTiles = tiles
+        connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(slotLimit)
+        safely { box?.let { syncTiles(it) } }
+    }
+
+    fun setSlotLimit(limit: Int) = handler.post {
+        val clamped = limit.coerceIn(1, MAX_VIDEO_SOURCES)
+        if (clamped == slotLimit) return@post
+        slotLimit = clamped
+        connected = lastRawTiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(slotLimit)
         safely { box?.let { syncTiles(it) } }
     }
 

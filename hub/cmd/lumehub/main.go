@@ -96,6 +96,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	backendName := fs.String("crossdesk-name", "", "expected TLS name of the private CrossDesk service")
 	backendCA := fs.String("crossdesk-ca", "", "trusted CrossDesk CA file or generated certificate directory")
 	discoveryIfaces := fs.String("discover", "", "comma-separated interfaces for paired LAN discovery (requires -listen)")
+	maxSlots := fs.Int("max-slots", bus.DefaultSurroundSlots, fmt.Sprintf("maximum concurrent online surround source slots (1-%d)", bus.MaxSurroundSlots))
 	showVersion := fs.Bool("version", false, "print version and exit")
 	var hidBindings []string
 	fs.Func("hid", "physical input: TILE_ID@DEVICE_ID=serial:DEVICE or tcp:LOOPBACK:PORT (repeatable)", func(spec string) error {
@@ -114,6 +115,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	if *showVersion {
 		_, err := fmt.Fprintf(stdout, "lumehub %s\n", version)
 		return err
+	}
+	if *maxSlots < 1 || *maxSlots > bus.MaxSurroundSlots {
+		return fmt.Errorf("-max-slots must be between 1 and %d", bus.MaxSurroundSlots)
 	}
 	store, err := pairing.OpenTrustStore(*trust)
 	if err != nil {
@@ -142,8 +146,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	}
 	events := &control.Events{}
 	b, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{
-		RequireSource: true, SourceProfile: store.SourceProfile,
-		OnTileUpsert: events.Tile, OnQoSDispatch: events.QoS, OnFocusChange: events.Focus, OnViewport: events.Viewport,
+		RequireSource: true, MaxActiveSlots: *maxSlots, SourceProfile: store.SourceProfile,
+		CanResolveConsent: func(id string) bool { return id == "scene" },
+		OnTileUpsert:      events.Tile, OnQoSDispatch: events.QoS, OnFocusChange: events.Focus,
+		OnViewport: events.Viewport, OnSourceEvict: events.Evict,
 	})
 	if err != nil {
 		return err

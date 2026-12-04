@@ -224,6 +224,13 @@ func printStatus(out io.Writer, status *control.OwnerStatus) {
 	} else {
 		fmt.Fprintln(out, "Network listener:", status.ListenAddress)
 	}
+	if status.SlotLimit > 0 {
+		fmt.Fprintf(out, "Surround slots: %d, audio route: %s", status.SlotLimit, status.AudioRoute.Mode)
+		if status.AudioRoute.Mode == bus.AudioRouteModeLock {
+			fmt.Fprintf(out, " (tile %d)", status.AudioRoute.TileID)
+		}
+		fmt.Fprintln(out)
+	}
 	if len(status.Tiles) == 0 {
 		fmt.Fprintln(out, "No tiles registered.")
 	}

@@ -17,32 +17,41 @@ import (
 )
 
 type OwnerRequest struct {
-	Action    string  `json:"action"`
-	DeviceID  string  `json:"device_id,omitempty"`
-	NewID     string  `json:"new_id,omitempty"`
-	Label     string  `json:"label,omitempty"`
-	PublicKey []byte  `json:"public_key,omitempty"`
-	TTL       string  `json:"ttl,omitempty"`
-	Alias     *string `json:"alias,omitempty"`
-	Slot      *uint32 `json:"slot,omitempty"`
-	Cursor    string  `json:"cursor,omitempty"`
-	Limit     int     `json:"limit,omitempty"`
-	File      string  `json:"file,omitempty"`
-	TileID    uint32  `json:"tile_id,omitempty"`
-	Port      *uint16 `json:"port,omitempty"`
+	Action    string              `json:"action"`
+	DeviceID  string              `json:"device_id,omitempty"`
+	NewID     string              `json:"new_id,omitempty"`
+	Label     string              `json:"label,omitempty"`
+	PublicKey []byte              `json:"public_key,omitempty"`
+	TTL       string              `json:"ttl,omitempty"`
+	Alias     *string             `json:"alias,omitempty"`
+	Slot      *uint32             `json:"slot,omitempty"`
+	Cursor    string              `json:"cursor,omitempty"`
+	Limit     int                 `json:"limit,omitempty"`
+	File      string              `json:"file,omitempty"`
+	TileID    uint32              `json:"tile_id,omitempty"`
+	Port      *uint16             `json:"port,omitempty"`
+	ReqID     string              `json:"req_id,omitempty"`
+	Protocol  bus.ConsentProtocol `json:"protocol,omitempty"`
+	PeerID    string              `json:"peer_id,omitempty"`
+	Decision  bus.ConsentAction   `json:"decision,omitempty"`
+	Mode      bus.AudioRouteMode  `json:"mode,omitempty"`
+	Slots     int                 `json:"slots,omitempty"`
+	BoxAction bus.BoxAction       `json:"box_action,omitempty"`
+	Down      bool                `json:"down,omitempty"`
 }
 
 type OwnerResponse struct {
-	OK         bool          `json:"ok"`
-	Error      string        `json:"error,omitempty"`
-	Code       string        `json:"code,omitempty"`
-	HubPin     string        `json:"hub_pin,omitempty"`
-	ExpiresAt  time.Time     `json:"expires_at,omitempty"`
-	Pair       *PairInfo     `json:"pair,omitempty"`
-	Status     *OwnerStatus  `json:"status,omitempty"`
-	Devices    []OwnerDevice `json:"devices,omitempty"`
-	NextCursor string        `json:"next_cursor,omitempty"`
-	DeviceID   string        `json:"device_id,omitempty"`
+	OK          bool          `json:"ok"`
+	Error       string        `json:"error,omitempty"`
+	Code        string        `json:"code,omitempty"`
+	HubPin      string        `json:"hub_pin,omitempty"`
+	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
+	Pair        *PairInfo     `json:"pair,omitempty"`
+	Status      *OwnerStatus  `json:"status,omitempty"`
+	Devices     []OwnerDevice `json:"devices,omitempty"`
+	NextCursor  string        `json:"next_cursor,omitempty"`
+	DeviceID    string        `json:"device_id,omitempty"`
+	AutoAllowed bool          `json:"auto_allowed,omitempty"`
 }
 
 type PairInfo struct {
@@ -54,10 +63,14 @@ type PairInfo struct {
 }
 
 type OwnerStatus struct {
-	ListenAddress string           `json:"listen_address,omitempty"`
-	PairingActive bool             `json:"pairing_active"`
-	Tiles         []bus.TileStatus `json:"tiles"`
-	PhysicalHID   []bus.HIDStatus  `json:"physical_hid"`
+	ListenAddress   string              `json:"listen_address,omitempty"`
+	PairingActive   bool                `json:"pairing_active"`
+	SlotLimit       int                 `json:"slot_limit"`
+	AudioRoute      bus.AudioRoute      `json:"audio_route"`
+	PendingRequests []bus.SourceRequest `json:"pending_requests,omitempty"`
+	LastEviction    *bus.EvictionRecord `json:"last_eviction,omitempty"`
+	Tiles           []bus.TileStatus    `json:"tiles"`
+	PhysicalHID     []bus.HIDStatus     `json:"physical_hid"`
 }
 
 type OwnerDevice struct {
@@ -108,7 +121,15 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		resp.Pair = p
 	case "status":
 		tiles, hid := g.bus.OperatorStatus()
-		resp.Status = &OwnerStatus{PairingActive: g.pairs.IsOpen(), Tiles: tiles, PhysicalHID: hid}
+		resp.Status = &OwnerStatus{
+			PairingActive:   g.pairs.IsOpen(),
+			SlotLimit:       g.bus.SlotLimit(),
+			AudioRoute:      g.bus.AudioRoute(),
+			PendingRequests: g.bus.PendingRequests(),
+			LastEviction:    g.bus.LastEviction(),
+			Tiles:           tiles,
+			PhysicalHID:     hid,
+		}
 		if listen != nil {
 			resp.Status.ListenAddress = listen.String()
 		}
@@ -182,6 +203,45 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 				g.disconnectDevice(id)
 			}
 		}
+	case "source-request":
+		resp.AutoAllowed, err = g.bus.SubmitSourceRequest(bus.SourceRequest{
+			V:        bus.ProtocolVersion,
+			Type:     bus.TypeSourceRequest,
+			ReqID:    req.ReqID,
+			Protocol: req.Protocol,
+			PeerID:   req.PeerID,
+			Label:    req.Label,
+		})
+	case "source-decision":
+		err = g.bus.ResolveSourceDecision(bus.SourceDecision{
+			V:      bus.ProtocolVersion,
+			Type:   bus.TypeSourceDecision,
+			ReqID:  req.ReqID,
+			Action: req.Decision,
+		})
+	case "source-forget":
+		if !req.Protocol.Valid() {
+			return OwnerResponse{Error: "invalid consent protocol"}
+		}
+		if err = bus.ValidatePeerID(req.PeerID); err != nil {
+			break
+		}
+		g.bus.ForgetRememberedPeer(req.Protocol, req.PeerID)
+	case "audio-route":
+		err = g.bus.SetAudioRoute(bus.AudioRoute{
+			V:      bus.ProtocolVersion,
+			Type:   bus.TypeAudioRoute,
+			Mode:   req.Mode,
+			TileID: req.TileID,
+		})
+	case "set-slots":
+		err = g.bus.SetSlotLimit(req.Slots)
+	case "release-all":
+		err = g.bus.ReleaseAll(req.TileID)
+	case "focus-tile":
+		err = g.bus.FocusTileOwner(req.TileID)
+	case "box-action":
+		err = g.bus.DispatchOwnerBoxAction(req.TileID, req.BoxAction, req.Down)
 	default:
 		return OwnerResponse{Error: "unknown owner action"}
 	}
@@ -195,6 +255,18 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		g.events.Publish(Event{Type: "trust", DeviceID: req.DeviceID, State: req.Action})
 	case "backup", "restore":
 		g.events.Publish(Event{Type: "trust", State: req.Action})
+	case "source-request":
+		g.events.Publish(Event{Type: "source.request", State: string(req.Protocol)})
+	case "source-decision":
+		g.events.Publish(Event{Type: "source.decision", State: string(req.Decision)})
+	case "source-forget":
+		g.events.Publish(Event{Type: "source.forget", State: string(req.Protocol)})
+	case "audio-route":
+		g.events.Publish(Event{Type: "audio.route", Tile: req.TileID, State: string(req.Mode)})
+	case "set-slots":
+		g.events.Publish(Event{Type: "slots", State: strconv.Itoa(req.Slots)})
+	case "release-all":
+		g.events.Publish(Event{Type: "input.release_all", Tile: req.TileID})
 	}
 	return resp
 }

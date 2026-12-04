@@ -26,7 +26,12 @@ internal data class AirPlayStatus(
     val phase: AirPlayPhase = AirPlayPhase.UNAVAILABLE,
     val displayName: String = "LumeBox",
     val pinCode: String? = null,
+    val clientDeviceId: String? = null,
     val clientName: String? = null,
+    val clientModel: String? = null,
+    val clientSeq: Long = 0L,
+    val clientEpoch: Long = 0L,
+    val clientRememberable: Boolean = false,
     val width: Int = 0,
     val height: Int = 0,
     val message: String = "AirPlay unavailable",
@@ -45,10 +50,200 @@ internal sealed interface AirPlayEvent {
     ) : AirPlayEvent
 
     data class Pin(val code: String) : AirPlayEvent
-    data class Client(val name: String, val model: String) : AirPlayEvent
-    data object Connected : AirPlayEvent
-    data class Resized(val width: Int, val height: Int, val codec: String) : AirPlayEvent
+    data class Client(val name: String, val model: String, val deviceId: String = "", val epoch: Long = 0L) : AirPlayEvent
+    data class Connected(val epoch: Long = 0L) : AirPlayEvent
+    data class Resized(val width: Int, val height: Int, val codec: String, val epoch: Long = 0L) : AirPlayEvent
     data object Disconnected : AirPlayEvent
+    data object Evicted : AirPlayEvent
+}
+
+internal data class AirPlayTransition(
+    val status: AirPlayStatus,
+    val clientSeq: Long,
+    val clientEpoch: Long,
+    val approved: Boolean,
+    val sendZeroPort: Boolean = false,
+    val refreshHub: Boolean = false,
+    val restartProcess: Boolean = false,
+)
+
+/**
+ * Pure-Kotlin AirPlay status reducer shared by [AirPlaySession] and JVM unit tests.
+ * Enforces fail-closed consent (`approved = false`, `sendZeroPort = true` when `!pinRequired`),
+ * preserves `CONNECTED`/`STREAMING` when `Client` arrives after `Connected`, and only synthesizes
+ * a non-rememberable prompt on `Resized` if a client never reported identity.
+ */
+internal fun reduceAirPlayEvent(
+    currentStatus: AirPlayStatus,
+    currentSeq: Long,
+    currentApproved: Boolean,
+    pinRequired: Boolean,
+    displayName: String,
+    event: AirPlayEvent,
+): AirPlayTransition = when (event) {
+    is AirPlayEvent.Ready -> {
+        val suffix = if (pinRequired) " · PIN on" else ""
+        val name = event.name.ifBlank { displayName }
+        AirPlayTransition(
+            status = AirPlayStatus(
+                available = true,
+                enabled = true,
+                pinRequired = pinRequired,
+                running = true,
+                phase = AirPlayPhase.READY,
+                displayName = name,
+                message = "AirPlay ready · $name$suffix",
+            ),
+            clientSeq = currentSeq,
+            clientEpoch = 0L,
+            approved = false,
+        )
+    }
+    is AirPlayEvent.Pin -> AirPlayTransition(
+        status = currentStatus.copy(
+            phase = AirPlayPhase.PIN_PROMPT,
+            pinCode = event.code,
+            message = "AirPlay PIN: ${event.code}",
+            failed = false,
+        ),
+        clientSeq = currentSeq,
+        clientEpoch = currentStatus.clientEpoch,
+        approved = currentApproved,
+    )
+    is AirPlayEvent.Client -> {
+        val nextSeq = currentSeq + 1L
+        val nextEpoch = if (event.epoch > 0L) event.epoch else nextSeq
+        val cleanDid = event.deviceId.trim().ifBlank { null }
+        val cleanName = event.name.trim().ifBlank { null }
+        val cleanModel = event.model.trim().ifBlank { null }
+        val label = cleanName ?: cleanModel ?: "iPhone"
+        val (_, rememberable) = ConsentGateController.airplayPeerIdentity(cleanDid, cleanName, cleanModel)
+        val nextPhase = when (currentStatus.phase) {
+            AirPlayPhase.CONNECTED, AirPlayPhase.STREAMING -> currentStatus.phase
+            else -> AirPlayPhase.CONNECTING
+        }
+        val nextMessage = when (nextPhase) {
+            AirPlayPhase.STREAMING -> "AirPlay · $label · ${currentStatus.width}×${currentStatus.height}"
+            AirPlayPhase.CONNECTED -> "AirPlay · $label"
+            else -> "AirPlay connecting · $label"
+        }
+        AirPlayTransition(
+            status = currentStatus.copy(
+                phase = nextPhase,
+                clientDeviceId = cleanDid,
+                clientName = label,
+                clientModel = cleanModel,
+                clientSeq = nextSeq,
+                clientEpoch = nextEpoch,
+                clientRememberable = rememberable,
+                message = nextMessage,
+                failed = false,
+            ),
+            clientSeq = nextSeq,
+            clientEpoch = nextEpoch,
+            approved = if (pinRequired) currentApproved else false,
+            sendZeroPort = !pinRequired,
+        )
+    }
+    is AirPlayEvent.Connected -> {
+        val label = currentStatus.clientName
+        val msg = if (label.isNullOrBlank()) "AirPlay connected" else "AirPlay · $label"
+        // If Client arrived before Connected, Connected resets consent in liblumeairplay.so with a
+        // fresh conn_epoch; advance clientSeq so MainActivity re-evaluates consent and re-issues
+        // ADMIT <newEpoch> instead of stalling on the prior clientSeq.
+        val hadClientPrompt = !pinRequired && currentStatus.clientSeq > 0L
+        val nextSeq = if (hadClientPrompt) currentSeq + 1L else currentSeq
+        val nextStatusSeq = if (hadClientPrompt) nextSeq else currentStatus.clientSeq
+        val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
+        AirPlayTransition(
+            status = currentStatus.copy(
+                connected = true,
+                phase = AirPlayPhase.CONNECTED,
+                pinCode = null,
+                clientSeq = nextStatusSeq,
+                clientEpoch = nextEpoch,
+                message = msg,
+                failed = false,
+            ),
+            clientSeq = nextSeq,
+            clientEpoch = nextEpoch,
+            approved = if (pinRequired) currentApproved else false,
+            sendZeroPort = !pinRequired,
+        )
+    }
+    is AirPlayEvent.Resized -> {
+        var nextSeq = currentSeq
+        var statusSeq = currentStatus.clientSeq
+        val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
+        var rememberable = currentStatus.clientRememberable
+        var zeroPort = false
+        if (!pinRequired && !currentApproved && statusSeq == 0L) {
+            nextSeq = currentSeq + 1L
+            statusSeq = nextSeq
+            rememberable = false
+            zeroPort = true
+        }
+        val label = currentStatus.clientName
+        val prefix = if (label.isNullOrBlank()) "AirPlay" else "AirPlay · $label"
+        AirPlayTransition(
+            status = currentStatus.copy(
+                connected = true,
+                phase = AirPlayPhase.STREAMING,
+                pinCode = null,
+                clientSeq = statusSeq,
+                clientEpoch = nextEpoch,
+                clientRememberable = rememberable,
+                width = event.width,
+                height = event.height,
+                message = "$prefix · ${event.width}×${event.height}",
+                failed = false,
+            ),
+            clientSeq = nextSeq,
+            clientEpoch = nextEpoch,
+            approved = currentApproved,
+            sendZeroPort = zeroPort,
+            refreshHub = true,
+        )
+    }
+    AirPlayEvent.Disconnected -> {
+        val suffix = if (pinRequired) " · PIN on" else ""
+        AirPlayTransition(
+            status = AirPlayStatus(
+                available = true,
+                enabled = true,
+                pinRequired = pinRequired,
+                running = true,
+                phase = AirPlayPhase.READY,
+                displayName = displayName,
+                message = "AirPlay ready · $displayName$suffix",
+            ),
+            clientSeq = currentSeq,
+            clientEpoch = 0L,
+            approved = false,
+            sendZeroPort = true,
+            refreshHub = true,
+        )
+    }
+    AirPlayEvent.Evicted -> {
+        val suffix = if (pinRequired) " · PIN on" else ""
+        AirPlayTransition(
+            status = AirPlayStatus(
+                available = true,
+                enabled = true,
+                pinRequired = pinRequired,
+                running = true,
+                phase = AirPlayPhase.READY,
+                displayName = displayName,
+                message = "AirPlay ready · $displayName$suffix",
+            ),
+            clientSeq = currentSeq,
+            clientEpoch = 0L,
+            approved = false,
+            sendZeroPort = true,
+            refreshHub = true,
+            restartProcess = true,
+        )
+    }
 }
 
 internal const val AIRPLAY_TILE_ID = 9001
@@ -98,15 +293,25 @@ internal fun parseAirPlayEvent(line: String): AirPlayEvent? {
         "client" -> AirPlayEvent.Client(
             name = extractJsonString(trimmed, "name").orEmpty(),
             model = extractJsonString(trimmed, "model").orEmpty(),
+            deviceId = extractJsonString(trimmed, "did").orEmpty(),
+            epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
         )
-        "connected" -> AirPlayEvent.Connected
+        "connected" -> AirPlayEvent.Connected(
+            epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
+        )
         "resized" -> {
             val w = extractJsonInt(trimmed, "width") ?: return null
             val h = extractJsonInt(trimmed, "height") ?: return null
             if (w <= 0 || h <= 0) return null
-            AirPlayEvent.Resized(w, h, extractJsonString(trimmed, "codec") ?: "h264")
+            AirPlayEvent.Resized(
+                width = w,
+                height = h,
+                codec = extractJsonString(trimmed, "codec") ?: "h264",
+                epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
+            )
         }
         "disconnected" -> AirPlayEvent.Disconnected
+        "evicted" -> AirPlayEvent.Evicted
         else -> null
     }
 }
@@ -121,7 +326,10 @@ private fun extractJsonString(json: String, key: String): String? {
     return parseJsonStringAt(json, i)?.first
 }
 
-private fun extractJsonInt(json: String, key: String): Int? {
+private fun extractJsonInt(json: String, key: String): Int? =
+    extractJsonLong(json, key)?.takeIf { it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong() }?.toInt()
+
+private fun extractJsonLong(json: String, key: String): Long? {
     val needle = "\"$key\":"
     val keyIdx = json.indexOf(needle)
     if (keyIdx < 0) return null
@@ -131,7 +339,7 @@ private fun extractJsonInt(json: String, key: String): Int? {
     if (i < json.length && json[i] == '-') i++
     while (i < json.length && json[i].isDigit()) i++
     if (i == start) return null
-    return json.substring(start, i).toIntOrNull()
+    return json.substring(start, i).toLongOrNull()
 }
 
 private fun extractJsonStringMap(json: String, key: String): Map<String, String> {

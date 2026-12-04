@@ -158,48 +158,71 @@ func (s *Server) updateGeometry(id uint32, link *sourceLink, viewport *mobile.Vi
 }
 
 func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
+	// Phase 1: Validate and perform transport handshake under tileLock(tile.TileID)
+	// before taking slotMu so a failing attach never evicts an existing active source.
 	unlock := s.lockTile(tile.TileID)
-	defer unlock()
 	s.stateMu.Lock()
 	prior := s.tiles[tile.TileID]
+	att := s.attaching[tile.TileID]
 	physical := s.physical[tile.TileID].sink != nil
-	if !s.canOwnPhysicalLocked(tile.TileID, id) || (prior != nil && (prior.owner != id || prior.Tile.Kind != tile.Kind)) {
+	if att != nil {
 		s.stateMu.Unlock()
+		unlock()
+		_ = writeAck(link.writer, errAck(ErrCodeSourceUnavailable, "tile attach already in progress"))
+		return false
+	}
+	if !s.canOwnPhysicalLocked(tile.TileID, id) ||
+		(prior != nil && (prior.owner != id || prior.Tile.Kind != tile.Kind)) {
+		s.stateMu.Unlock()
+		unlock()
 		_ = writeAck(link.writer, errAck(ErrCodeUnauthorized, "tile belongs to another source"))
 		return false
 	}
 	if prior == nil && s.tileCountLocked() >= maxTiles {
 		s.stateMu.Unlock()
+		unlock()
 		_ = writeAck(link.writer, errAck(ErrCodeInvalidPayload, "tile limit reached"))
 		return false
 	}
-	ts := TileState{owner: id, Visibility: VisibilityHidden, Paused: true}
+	ts := TileState{owner: id, Visibility: VisibilityHidden, Paused: true, SlotIndex: -1}
 	if prior != nil {
 		ts = *prior
 	}
-	s.attaching[tile.TileID] = id
+	s.attaching[tile.TileID] = &attachingSource{owner: id, link: link}
 	s.stateMu.Unlock()
-	defer func() {
+
+	clearAttaching := func() {
 		s.stateMu.Lock()
-		delete(s.attaching, tile.TileID)
+		if cur := s.attaching[tile.TileID]; cur != nil && cur.link == link {
+			delete(s.attaching, tile.TileID)
+		}
 		s.stateMu.Unlock()
-	}()
+	}
+
 	// Reserve before checking trust: revocation must see an in-flight attach.
 	if _, allowed := s.sourceProfile(id, tile.TileID); !link.allowed() || !allowed {
+		clearAttaching()
+		unlock()
 		_ = writeAck(link.writer, notAuthorized())
 		return false
 	}
 	ts.Tile = tile
 	// An unconfirmed attachment never owns a slot or changes the published tile.
 	if err := writeAck(link.writer, okAck()); err != nil {
+		clearAttaching()
+		unlock()
 		link.conn.Close()
 		return false
 	}
 	if _, err := link.exchange(ts.directive()); err != nil || !link.allowed() {
+		clearAttaching()
+		unlock()
 		link.conn.Close()
 		return false
 	}
 	if alias, allowed := s.sourceProfile(id, tile.TileID); !allowed {
+		clearAttaching()
+		unlock()
 		link.close()
 		return false
 	} else if alias != "" {
@@ -208,16 +231,117 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 	if tile.Kind == TileKindAndroid && link.viewport != nil && !physical {
 		link.touch, _ = mobile.New(*link.viewport)
 	}
+	// Release tileLock before acquiring slotMu (strict order: slotMu -> focusMu -> tileLock -> stateMu).
+	unlock()
+
+	// Phase 2: Acquire slotMu, run all fallible checks and any secondary QoS exchange BEFORE
+	// evicting healthy sources, then perform FIFO eviction (if needed) and pure in-memory commit.
+	s.slotMu.Lock()
+	prepUnlock := s.lockTile(tile.TileID)
+	s.stateMu.RLock()
+	stillAttaching := s.attaching[tile.TileID] != nil && s.attaching[tile.TileID].link == link
+	curPrior := s.tiles[tile.TileID]
+	canOwn := s.canOwnPhysicalLocked(tile.TileID, id) &&
+		(curPrior == nil || (curPrior.owner == id && curPrior.Tile.Kind == tile.Kind))
+	sameOnlineSlot := curPrior != nil && curPrior.Tile.Online && curPrior.Tile.Kind != TileKindLocal &&
+		curPrior.SlotIndex >= 0 && curPrior.SlotIndex < s.maxActiveSlots
+	priorSlot := -1
+	if sameOnlineSlot {
+		priorSlot = curPrior.SlotIndex
+	}
+	var latestDirective TileQoS
+	var curState TileState
+	hasPrior := curPrior != nil
+	if hasPrior {
+		curState = *curPrior
+		latestDirective = curState.directive()
+	}
+	s.stateMu.RUnlock()
+
+	alias, profileOK := s.sourceProfile(id, tile.TileID)
+	if !stillAttaching || !canOwn || !link.allowed() || !profileOK {
+		clearAttaching()
+		prepUnlock()
+		s.slotMu.Unlock()
+		link.close()
+		return false
+	}
+	if alias != "" {
+		tile.Label, ts.Tile.Label = alias, alias
+	}
+	if hasPrior && latestDirective != ts.directive() {
+		if _, err := link.exchange(latestDirective); err != nil || !link.allowed() {
+			clearAttaching()
+			prepUnlock()
+			s.slotMu.Unlock()
+			link.close()
+			return false
+		}
+		ts.Visibility = curState.Visibility
+		ts.Paused = curState.Paused
+		ts.TargetFPS = curState.TargetFPS
+		ts.MaxWidth = curState.MaxWidth
+		ts.MaxBitrateKbps = curState.MaxBitrateKbps
+		ts.peripheral = curState.peripheral
+	}
+
+	reclaimedSlot := priorSlot
+	var evictions []evictionNotice
+	commitUnlock := prepUnlock
+	if tile.Kind != TileKindLocal && !sameOnlineSlot {
+		// Release tileLock(tile.TileID) before evicting other tiles to hold at most one tileLock.
+		prepUnlock()
+		reclaimedSlot, evictions = s.evictForSlotLocked(tile.TileID, tile.TileID)
+		commitUnlock = s.lockTile(tile.TileID)
+		s.stateMu.RLock()
+		stillAttaching = s.attaching[tile.TileID] != nil && s.attaching[tile.TileID].link == link
+		curPrior = s.tiles[tile.TileID]
+		canOwn = s.canOwnPhysicalLocked(tile.TileID, id) &&
+			(curPrior == nil || (curPrior.owner == id && curPrior.Tile.Kind == tile.Kind))
+		s.stateMu.RUnlock()
+		if !stillAttaching || !canOwn || !link.allowed() {
+			clearAttaching()
+			commitUnlock()
+			s.slotMu.Unlock()
+			s.dispatchEvictions(evictions)
+			link.close()
+			return false
+		}
+	}
 
 	if old := s.source(tile.TileID); old != nil {
 		s.resetInput(tile.TileID)
 		old.close()
 	}
 	s.stateMu.Lock()
+	if curPrior = s.tiles[tile.TileID]; curPrior != nil && curPrior.Tile.Online &&
+		curPrior.Tile.Kind != TileKindLocal && curPrior.SlotIndex >= 0 && curPrior.SlotIndex < s.maxActiveSlots {
+		ts.SlotIndex = curPrior.SlotIndex
+		ts.AttachedSeq = curPrior.AttachedSeq
+		if ts.AttachedSeq == 0 {
+			s.attachSeq++
+			ts.AttachedSeq = s.attachSeq
+		}
+	} else if tile.Kind == TileKindLocal {
+		ts.SlotIndex = -1
+		ts.AttachedSeq = 0
+	} else {
+		ts.SlotIndex = s.allocateSlotLocked(reclaimedSlot, tile.TileID)
+		s.attachSeq++
+		ts.AttachedSeq = s.attachSeq
+	}
+	ts.Tile = tile
 	s.sources[tile.TileID] = link
 	s.tiles[tile.TileID] = &ts
+	if cur := s.attaching[tile.TileID]; cur != nil && cur.link == link {
+		delete(s.attaching, tile.TileID)
+	}
 	s.queueTileLocked(tile)
 	s.stateMu.Unlock()
+	commitUnlock()
+	s.slotMu.Unlock()
+
+	s.dispatchEvictions(evictions)
 	s.notifyTile(id, tile)
 	return true
 }
@@ -252,6 +376,8 @@ func (s *Server) detach(id uint32, link *sourceLink) {
 	delete(s.sources, id)
 	ts := s.tiles[id]
 	ts.Tile.Online = false
+	ts.SlotIndex = -1
+	ts.AttachedSeq = 0
 	tile, owner := ts.Tile, ts.owner
 	// Keep desired visibility/focus for reattachment. Offline tiles never get input.
 	s.clearTileInputLocked(id)
@@ -458,6 +584,10 @@ func RunAdapter(ctx context.Context, conn net.Conn, rd *bufio.Reader, tile TileU
 		err := applyAdapterCommand(cmdCtx, adapter, tile, env.Type, msg, &paused)
 		cancel()
 		_ = conn.SetWriteDeadline(time.Now().Add(commandTimeout))
+		if errors.Is(err, ErrSourceEvicted) {
+			_ = writeMessage(wr, sourceAck{Ack: okAck()})
+			return active, ErrSourceEvicted
+		}
 		if err != nil {
 			_ = writeAck(wr, errAck(ErrCodeSourceUnavailable, "adapter rejected command"))
 			return active, err
@@ -522,6 +652,21 @@ func applyAdapterCommand(ctx context.Context, a Adapter, tile TileUpsert, typ st
 				a.Reset()
 			}
 			return nil
+		}
+	case TypeInputReleaseAll:
+		var rel InputReleaseAll
+		if decodeStrict(raw, &rel) == nil && rel.Validate() == nil && (rel.TileID == 0 || rel.TileID == tile.TileID) {
+			a.Reset()
+			return nil
+		}
+	case TypeSourceEvict:
+		var ev SourceEvict
+		if decodeStrict(raw, &ev) == nil && ev.Validate() == nil && ev.TileID == tile.TileID {
+			a.Reset()
+			if handler, ok := a.(EvictionHandler); ok {
+				handler.OnEvict(ev)
+			}
+			return ErrSourceEvicted
 		}
 	}
 	return fmt.Errorf("bus: invalid adapter command %q", typ)

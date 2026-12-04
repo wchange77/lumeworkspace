@@ -15,6 +15,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.hardware.SensorManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,6 +28,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -39,6 +41,7 @@ import android.widget.Switch
 import android.widget.TextView
 import java.nio.ByteBuffer
 import java.time.Instant
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
@@ -64,15 +67,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var countdownText: TextView
     private lateinit var pairingFeedbackText: TextView
     private lateinit var screensList: LinearLayout
+    private lateinit var slotLimitButton: Button
     private lateinit var renderText: TextView
     private lateinit var displayModeButton: Button
     private lateinit var displayModeHelp: TextView
     private lateinit var zoomOutButton: Button
     private lateinit var zoomLabelButton: Button
     private lateinit var zoomInButton: Button
+    private lateinit var audioRouteButton: Button
     private lateinit var workspaceToast: TextView
+    private lateinit var tileControlBanner: TextView
     private lateinit var usbImuText: TextView
     private lateinit var usbImuButton: Button
+    private lateinit var openStreamOskButton: Button
+    private lateinit var streamFavoritesList: LinearLayout
+    private lateinit var rememberedDevicesList: LinearLayout
     private lateinit var advancedButton: Button
     private lateinit var advancedContent: LinearLayout
     private lateinit var diagnosticsText: TextView
@@ -84,10 +93,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var airplayPinSwitch: Switch
     private lateinit var airplayText: TextView
     private lateinit var licenseButton: Button
+    private lateinit var consentOverlay: FrameLayout
+    private lateinit var consentCard: LinearLayout
+    private lateinit var consentProtocolBadge: TextView
+    private lateinit var consentPeerText: TextView
+    private lateinit var consentQueueText: TextView
+    private lateinit var consentAcceptButton: Button
+    private lateinit var consentRememberButton: Button
+    private lateinit var consentRejectButton: Button
+    private lateinit var oskOverlay: FrameLayout
+    private lateinit var oskCard: LinearLayout
+    private lateinit var oskInputText: TextView
+    private lateinit var oskErrorText: TextView
 
     private val documents = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val buttonRows = mutableListOf<LinearLayout>()
+    private val oskKeyButtons = mutableListOf<List<Button>>()
+    private val inputStateMachine = BoxInputStateMachine()
+    private lateinit var consentGate: ConsentGateController
+    private val dpadKeyboard = DpadKeyboardModel()
+    private lateinit var streamFavorites: StreamFavoritesStore
+    private val evictionTracker = FifoEvictionTracker()
+    private var focusedSourceId: Int? = null
+    private var lastAirPlayPromptSeq = 0L
 
     private var buttonRowsStacked = false
     private var visible = false
@@ -123,7 +152,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var hubStatus = HubStatus(HubPhase.STARTING)
     private var render = RenderReport(RenderState.PREVIEW, emptyMap())
     private var renderReported = false
-    private var shownSources: Triple<List<SourceStatus>, Map<Int, Int>, Boolean>? = null
+    private var shownSources: Triple<List<SourceStatus>, Map<Int, Int>, Pair<Boolean, Int?>>? = null
     private var qrSource: String? = null
     private var qrCode: QrCode? = null
     private var licenseDialog: AlertDialog? = null
@@ -165,6 +194,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private val autoCollapse = Runnable { maybeAutoCollapse() }
 
+    private val backLongPressRunnable = Runnable {
+        if (visible && !isDestroyed) {
+            val effects = inputStateMachine.onTick(SystemClock.uptimeMillis())
+            syncBackLongPressTimer()
+            if (effects.isNotEmpty()) {
+                applyInputEffects(effects)
+            }
+        }
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -182,6 +221,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         workspaceZoom = WorkspaceZoomController(WorkspaceZoomController.fromPref(prefs.getString(PREF_CANVAS_SCALE, null)))
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
+        consentGate = ConsentGateController(decodeRememberedPeersJson(prefs.getString(PREF_REMEMBERED_PEERS, null)))
+        streamFavorites = StreamFavoritesStore(decodeStreamFavoritesJson(prefs.getString(PREF_STREAM_FAVORITES, null)))
         surfaceView = SurfaceView(this).apply {
             setOnGenericMotionListener { _, event ->
                 if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
@@ -203,6 +244,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
         }
         addControls(root)
+        inputStateMachine.syncHudPanelOpen(panelOpen)
+        renderStreamFavorites()
+        renderRememberedDevices()
+        updateSlotLimitButton()
+        updateAudioRouteButton()
         hub = HubSession(this) { update ->
             runOnUiThread {
                 if (visible && !isDestroyed) updateHub(update)
@@ -266,6 +312,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pairingInFlight = false
         hubRetryInFlight = false
         lastInteractionMs = SystemClock.uptimeMillis()
+        val syncEffects = inputStateMachine.syncHudPanelOpen(panelOpen)
+        if (syncEffects.isNotEmpty()) applyInputEffects(syncEffects)
+        updateModalFocusIsolation()
         updateHub(HubStatus(HubPhase.STARTING))
         updateUsbImuStatus(renderer.usbImuState)
         renderer.resume()
@@ -285,6 +334,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         stopPairingTicker()
+        releaseTransientInputFocus()
         super.onPause()
     }
 
@@ -292,6 +342,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         visible = false
         stopPairingTicker()
         mainHandler.removeCallbacks(autoCollapse)
+        mainHandler.removeCallbacks(backLongPressRunnable)
+        val resetEffects = inputStateMachine.reset()
+        if (resetEffects.isNotEmpty()) applyInputEffects(resetEffects)
+        hideOskOverlay(returnToHud = false)
+        updateTileControlBanner(null)
         clearWorkspaceToast()
         clearPairingFeedback()
         pairingRequestSeq++
@@ -324,7 +379,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) immerse()
+        if (hasFocus) {
+            immerse()
+        } else {
+            releaseTransientInputFocus()
+        }
     }
 
     // Any touch, key, remote or pointer input counts as activity and postpones the auto-fold.
@@ -335,7 +394,51 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         noteUserActivity()
-        if (handleWorkspaceKey(event)) return true
+        if (licenseDialog?.isShowing == true) {
+            return super.dispatchKeyEvent(event)
+        }
+        val layerBefore = inputStateMachine.layer
+        val isModalLayer = layerBefore == BoxInputLayer.CONSENT_CARD ||
+            layerBefore == BoxInputLayer.ON_SCREEN_KEYBOARD
+        if ((layerBefore == BoxInputLayer.BOX_NAV || layerBefore == BoxInputLayer.HUD_MENU) &&
+            handleDesktopShortcutKey(event)
+        ) {
+            return true
+        }
+        val boxAction = mapHardwareKey(event.keyCode, event.scanCode)
+        if (boxAction != null) {
+            val nowMs = SystemClock.uptimeMillis()
+            val result = when (event.action) {
+                KeyEvent.ACTION_DOWN -> inputStateMachine.onKeyDown(boxAction, nowMs, isRepeat = event.repeatCount > 0)
+                KeyEvent.ACTION_UP -> inputStateMachine.onKeyUp(boxAction, nowMs)
+                else -> KeyDispatchResult(consumed = false)
+            }
+            syncBackLongPressTimer()
+            if (result.effects.isNotEmpty()) {
+                applyInputEffects(result.effects)
+            }
+            if (result.consumed) return true
+            if (inputStateMachine.layer == BoxInputLayer.HUD_MENU && !isStandardAndroidNavKeyCode(event.keyCode)) {
+                val standardKeyCode = toStandardAndroidNavKeyCode(boxAction)
+                if (standardKeyCode != null) {
+                    val remapped = KeyEvent(
+                        event.downTime,
+                        event.eventTime,
+                        event.action,
+                        standardKeyCode,
+                        event.repeatCount,
+                        event.metaState,
+                    )
+                    return super.dispatchKeyEvent(remapped)
+                }
+            }
+        }
+        if (isModalLayer ||
+            inputStateMachine.layer == BoxInputLayer.CONSENT_CARD ||
+            inputStateMachine.layer == BoxInputLayer.ON_SCREEN_KEYBOARD
+        ) {
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -479,6 +582,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             isFocusable = false
             isClickable = false
         }
+        tileControlBanner = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = roundedRect(Palette.CAPSULE_FOCUSED, Palette.ACCENT_BRIGHT, 1, 18)
+            visibility = View.GONE
+            isFocusable = false
+            isClickable = false
+        }
+        consentOverlay = buildConsentOverlay()
+        oskOverlay = buildOskOverlay()
         val overlayFrame = FrameLayout(this).apply {
             setPadding(dp(10), dp(8), dp(10), dp(10))
             addView(
@@ -495,6 +610,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+                ),
+            )
+            addView(
+                tileControlBanner,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                ).apply {
+                    bottomMargin = dp(8)
+                },
+            )
+            addView(
+                oskOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            addView(
+                consentOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
         }
@@ -580,6 +719,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         content.addView(sectionHeader(getString(R.string.section_screens)))
         screensList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(screensList)
+        slotLimitButton = button(getString(R.string.slot_limit_3)) { toggleSlotLimit() }
+        content.addView(slotLimitButton, fullWidth(top = 6, bottom = 2))
+
+        content.addView(sectionHeader(getString(R.string.section_streams)))
+        openStreamOskButton = button(getString(R.string.streams_enter_url), emphasized = true) {
+            openStreamOsk()
+        }
+        content.addView(openStreamOskButton, fullWidth(top = 4, bottom = 4))
+        streamFavoritesList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(streamFavoritesList)
 
         content.addView(sectionHeader(getString(R.string.section_display)))
         renderText = label(getString(R.string.render_preparing), size = 13, color = Palette.TEXT_SECONDARY).apply {
@@ -626,6 +775,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             layoutButton.text = getString(if (dualRow) R.string.layout_rows else R.string.layout_arc)
         }
         content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { performRecenter() }))
+        audioRouteButton = button(getString(R.string.audio_route_focus)) { cycleAudioRoute() }
+        content.addView(audioRouteButton, fullWidth(top = 4, bottom = 2))
         usbImuText = label("", size = 13, color = Palette.TEXT_SECONDARY).apply {
             visibility = View.GONE
         }
@@ -650,6 +801,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             fontFeatureSettings = "tnum"
         }
         content.addView(airplayText)
+        content.addView(label(getString(R.string.section_remembered_devices), size = 13, bold = true, color = Palette.TEXT_SECONDARY).apply {
+            setPadding(0, dp(8), 0, dp(2))
+        })
+        rememberedDevicesList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(rememberedDevicesList)
 
         content.addView(sectionHeader(""))
         advancedButton = button(getString(R.string.advanced_show)) { setAdvancedOpen(!advancedOpen) }
@@ -752,6 +908,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 applyButtonRowOrientation(row, shouldStack)
             }
         }
+        if (::consentCard.isInitialized && availableWidth > 0) {
+            val targetConsentW = minOf(dp(500), (availableWidth - dp(24)).coerceAtLeast(dp(240)))
+            val lp = consentCard.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != targetConsentW) {
+                lp.width = targetConsentW
+                consentCard.layoutParams = lp
+            }
+        }
+        if (::oskCard.isInitialized && availableWidth > 0) {
+            val targetOskW = minOf(dp(640), (availableWidth - dp(24)).coerceAtLeast(dp(260)))
+            val lp = oskCard.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != targetOskW) {
+                lp.width = targetOskW
+                oskCard.layoutParams = lp
+            }
+        }
     }
 
     private fun updateHub(state: HubStatus) {
@@ -759,6 +931,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val pairingEnded = hubStatus.pairing != null && state.pairing == null
         val newlyFailed = state.failed && !hubStatus.failed
         hubStatus = state
+        if (!state.ready && wasReady) {
+            evictionTracker.reset()
+        }
         // Give the new screen a full idle period on show before the panel folds.
         if (pairingEnded) lastInteractionMs = SystemClock.uptimeMillis()
         // A folded panel hides the Hub error and its retry button.
@@ -778,13 +953,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 else -> Palette.TEXT_SECONDARY
             },
         )
+        reconcileFocusedSource(if (state.ready) state.sources else emptyList())
+        updateSlotLimitButton()
+        updateAudioRouteButton()
         updateRetryControls()
         updatePairingControls(clearFeedback = pairingEnded)
         if (pairingFailure) showPairingFeedback(getString(hubPhaseText(state.phase)), isError = true)
         showSources()
         updateHudToggle()
         scheduleAutoCollapse()
+        renderer.setSlotLimit(state.slotLimit)
         renderer.setTiles(if (state.ready) state.tiles else emptyList())
+        if (state.ready) {
+            val eviction = evictionTracker.accept(state.lastEviction)
+            if (eviction != null) {
+                val detachEffects = inputStateMachine.onTileDetached(eviction.tileId)
+                if (detachEffects.isNotEmpty()) applyInputEffects(detachEffects)
+                val toastMessage = if (eviction.label.isNotEmpty()) {
+                    getString(R.string.fifo_eviction_toast, eviction.label)
+                } else {
+                    getString(R.string.fifo_eviction_toast_generic, eviction.tileId)
+                }
+                showWorkspaceToast(toastMessage, FIFO_EVICTION_TOAST_MS)
+            }
+        }
+        val hadPendingConsent = consentGate.hasPending
+        val autoAllowed = consentGate.reconcileHubPending(if (state.ready) state.pendingRequests else emptyList())
+        for (req in autoAllowed) {
+            hub.sendSourceDecision(req.reqId, ConsentDecisionAction.ALLOW)
+        }
+        syncConsentOverlay(hadPendingConsent)
         if (state.ready && !wasReady) {
             airplay.onHubReady()
         } else if (!state.ready && wasReady) {
@@ -818,6 +1016,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         } else if (hadPin && !airplayPinActive) {
             lastInteractionMs = SystemClock.uptimeMillis()
         }
+        handleAirPlayConsent(status)
         updateAirPlayControls(status)
         scheduleAutoCollapse()
     }
@@ -1020,7 +1219,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun showSources() {
         val sources = if (hubStatus.ready) hubStatus.sources else emptyList()
         // The Hub reports every second; rebuild the rows only when what they show has changed.
-        val key = Triple(sources, render.ports, localVideo)
+        val key = Triple(sources, render.ports, localVideo to focusedSourceId)
         if (key == shownSources) return
         shownSources = key
         screensList.removeAllViews()
@@ -1030,17 +1229,39 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         for (source in sources) {
             val port = render.ports[source.id]
-            val canReceive = !render.state.isError && render.ports.size < MAX_VIDEO_SOURCES
+            val canReceive = !render.state.isError && render.ports.size < hubStatus.slotLimit
             val state = sourceState(source, receiving = port != null, canReceive = canReceive)
-            val name = source.label.ifEmpty { getString(sourceKindText(source.kind)) }
+            val baseName = source.label.ifEmpty { getString(sourceKindText(source.kind)) }
+            val name = if (source.slotIndex >= 0) {
+                getString(R.string.source_slot_badge, source.slotIndex + 1, baseName)
+            } else {
+                baseName
+            }
             var stateText = getString(sourceStateText(state))
             if (localVideo && port != null) stateText = getString(R.string.source_port, stateText, port)
+            val isFocusedSlot = source.online && source.id == focusedSourceId
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 minimumHeight = dp(48)
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(4), 0, dp(4))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                isFocusable = source.online
+                isClickable = source.online
+                background = if (isFocusedSlot) {
+                    roundedRect(Palette.BUTTON_PRESSED, Palette.ACCENT_BRIGHT, 1, 8)
+                } else {
+                    focusRingBackground()
+                }
                 contentDescription = getString(R.string.source_row, name, stateText)
+                if (source.online) {
+                    setOnClickListener {
+                        focusedSourceId = source.id
+                        inputStateMachine.updateFocusedTile(source.id)
+                        hub.focusTile(source.id)
+                        showSources()
+                        showWorkspaceToast(getString(R.string.source_focus_toast, baseName))
+                    }
+                }
             }
             row.addView(label(name, color = Palette.TEXT_PRIMARY).apply {
                 maxLines = 2
@@ -1110,9 +1331,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         !hubStatus.failed && !render.state.isError &&
             (streamingCount() > 0 || (::renderer.isInitialized && renderer.usbImuState == UsbImuState.ACTIVE))
 
+    private fun isModalOverlayActive(): Boolean =
+        (::consentGate.isInitialized && consentGate.hasPending) ||
+            inputStateMachine.layer == BoxInputLayer.CONSENT_CARD ||
+            inputStateMachine.layer == BoxInputLayer.ON_SCREEN_KEYBOARD ||
+            inputStateMachine.layer == BoxInputLayer.TILE_CONTROL
+
     private fun scheduleAutoCollapse() {
         mainHandler.removeCallbacks(autoCollapse)
-        if (!visible || !panelOpen || !workspaceOverlayActive() || hubStatus.pairing != null || airplayPinActive) return
+        if (!visible || !panelOpen || !workspaceOverlayActive() || hubStatus.pairing != null || airplayPinActive || isModalOverlayActive()) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
         mainHandler.postDelayed(autoCollapse, (HUD_AUTO_COLLAPSE_MS - idle).coerceAtLeast(MIN_COLLAPSE_CHECK_MS))
     }
@@ -1120,7 +1347,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun maybeAutoCollapse() {
         if (!visible || isDestroyed) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
-        if (shouldAutoCollapse(panelOpen, workspaceOverlayActive(), hubStatus.pairing != null || airplayPinActive, idle) &&
+        if (shouldAutoCollapse(
+                panelOpen = panelOpen,
+                streaming = workspaceOverlayActive(),
+                pairingActive = hubStatus.pairing != null || airplayPinActive,
+                idleMs = idle,
+                modalActive = isModalOverlayActive(),
+            ) &&
             licenseDialog?.isShowing != true
         ) {
             setPanelOpen(false)
@@ -1129,16 +1362,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun setPanelOpen(open: Boolean) {
+    private fun setPanelOpen(open: Boolean, fromStateMachine: Boolean = false) {
         val focusInside = panel.hasFocus()
         // Hiding a focused view clears its focus, so read it before the capsule goes away.
         val capsuleFocused = hudCapsule.hasFocus()
         panelOpen = open
+        if (!fromStateMachine) {
+            val effects = inputStateMachine.syncHudPanelOpen(open)
+            if (effects.isNotEmpty()) applyInputEffects(effects)
+        }
         updateHudToggle()
         panel.visibility = if (open) View.VISIBLE else View.GONE
         // Keep a remote or keyboard user on a control they can press to bring the panel back.
         if (!open && focusInside) hudCapsule.requestFocus()
-        if (open && capsuleFocused) hideButton.requestFocus()
+        if (open && (capsuleFocused || !focusInside)) hideButton.requestFocus()
         if (open) noteUserActivity()
     }
 
@@ -1370,6 +1607,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun presentLicenseDialog(body: String) {
         if (isDestroyed || isFinishing) return
+        releaseTransientInputFocus()
         val notice = label(body).apply {
             setPadding(dp(18), dp(8), dp(18), dp(8))
             setTextIsSelectable(true)
@@ -1441,7 +1679,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         "android" -> R.string.source_kind_android
         "ios" -> R.string.source_kind_ios
         "miracast" -> R.string.source_kind_miracast
+        "scrcpy" -> R.string.source_kind_scrcpy
+        "stream" -> R.string.source_kind_stream
+        "dlna" -> R.string.source_kind_dlna
+        "moonlight" -> R.string.source_kind_moonlight
+        "capture" -> R.string.source_kind_capture
+        "rdp" -> R.string.source_kind_rdp
+        "vnc" -> R.string.source_kind_vnc
         else -> R.string.source_kind_other
+    }
+
+    private fun consentProtocolText(protocol: String): Int = when (protocol.lowercase(Locale.US)) {
+        "airplay" -> R.string.consent_protocol_airplay
+        "miracast" -> R.string.consent_protocol_miracast
+        "dlna" -> R.string.consent_protocol_dlna
+        "stream" -> R.string.consent_protocol_stream
+        "scrcpy" -> R.string.consent_protocol_scrcpy
+        "moonlight" -> R.string.consent_protocol_moonlight
+        else -> R.string.consent_protocol_other
     }
 
     private fun displayModeLabel(mode: BoxDisplayMode): String = getString(
@@ -1454,10 +1709,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun currentLayout(): Int = if (dualRow) LumeBox.DUAL_ROW else LumeBox.THEATER_ARC
 
-    private fun handleWorkspaceKey(event: KeyEvent): Boolean {
+    private fun handleDesktopShortcutKey(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return false
         val chord = event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
         val firstPress = event.repeatCount == 0
+        val inBoxNav = inputStateMachine.layer == BoxInputLayer.BOX_NAV && !panelOpen
         return when {
             chord && event.keyCode == KeyEvent.KEYCODE_9 -> {
                 if (firstPress) performRecenter()
@@ -1472,11 +1728,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 true
             }
             chord && event.keyCode == KeyEvent.KEYCODE_0 -> {
-                if (firstPress) setPanelOpen(!panelOpen)
-                true
-            }
-            event.keyCode == KeyEvent.KEYCODE_MOVE_HOME -> {
-                if (firstPress) performRecenter()
+                if (firstPress && !isModalOverlayActive()) setPanelOpen(!panelOpen)
                 true
             }
             event.keyCode == KeyEvent.KEYCODE_ZOOM_IN -> {
@@ -1487,24 +1739,758 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 stepWorkspaceZoom(-1)
                 true
             }
-            event.keyCode == KeyEvent.KEYCODE_MENU -> {
-                if (firstPress) setPanelOpen(!panelOpen)
-                true
-            }
-            !panelOpen && event.keyCode == KeyEvent.KEYCODE_SPACE -> {
+            inBoxNav && event.keyCode == KeyEvent.KEYCODE_SPACE -> {
                 if (firstPress) performRecenter()
                 true
             }
-            !panelOpen && (event.keyCode == KeyEvent.KEYCODE_EQUALS || event.keyCode == KeyEvent.KEYCODE_PLUS || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ADD) -> {
+            inBoxNav && (event.keyCode == KeyEvent.KEYCODE_EQUALS || event.keyCode == KeyEvent.KEYCODE_PLUS || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ADD) -> {
                 stepWorkspaceZoom(1)
                 true
             }
-            !panelOpen && (event.keyCode == KeyEvent.KEYCODE_MINUS || event.keyCode == KeyEvent.KEYCODE_NUMPAD_SUBTRACT) -> {
+            inBoxNav && (event.keyCode == KeyEvent.KEYCODE_MINUS || event.keyCode == KeyEvent.KEYCODE_NUMPAD_SUBTRACT) -> {
                 stepWorkspaceZoom(-1)
                 true
             }
             else -> false
         }
+    }
+
+    private fun syncBackLongPressTimer() {
+        mainHandler.removeCallbacks(backLongPressRunnable)
+        val deadline = inputStateMachine.nextBackLongDeadlineMs() ?: return
+        val delayMs = (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        mainHandler.postDelayed(backLongPressRunnable, delayMs)
+    }
+
+    private fun releaseTransientInputFocus() {
+        mainHandler.removeCallbacks(backLongPressRunnable)
+        val effects = inputStateMachine.onFocusLost()
+        if (effects.isNotEmpty()) {
+            applyInputEffects(effects)
+        }
+    }
+
+    private fun updateModalFocusIsolation() {
+        if (!::overlayColumn.isInitialized || !::consentOverlay.isInitialized || !::oskOverlay.isInitialized) return
+        val modalVisible = consentOverlay.visibility == View.VISIBLE || oskOverlay.visibility == View.VISIBLE
+        overlayColumn.descendantFocusability = if (modalVisible) {
+            ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        } else {
+            ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        if (modalVisible && overlayColumn.hasFocus()) {
+            overlayColumn.clearFocus()
+        }
+    }
+
+    private fun isTileControlAbortReason(reason: String?): Boolean {
+        val text = reason?.lowercase(Locale.US) ?: return false
+        return text.contains("tile_not_focused") ||
+            text.contains("tile_offline") ||
+            text.contains("tile_not_found")
+    }
+
+    private fun applyInputEffects(effects: List<BoxEffect>) {
+        for (effect in effects) {
+            when (effect) {
+                is BoxEffect.ReleaseAll -> {
+                    hub.sendReleaseAll(effect.tileId)
+                }
+                is BoxEffect.FocusSlotStep -> {
+                    stepFocusedSource(effect.delta)
+                }
+                is BoxEffect.ZoomStep -> {
+                    stepWorkspaceZoom(effect.delta)
+                }
+                is BoxEffect.VolumeStep -> {
+                    adjustBoxVolume(effect.delta)
+                }
+                BoxEffect.Recenter3Dof -> {
+                    performRecenter()
+                }
+                is BoxEffect.SetHudMenuOpen -> {
+                    setPanelOpen(effect.open, fromStateMachine = true)
+                }
+                is BoxEffect.ForwardToTile -> {
+                    hub.sendTileAction(effect.tileId, effect.action, effect.down) { ok, reason ->
+                        if (!ok && isTileControlAbortReason(reason)) {
+                            runOnUiThread {
+                                if (visible && !isDestroyed &&
+                                    inputStateMachine.layer == BoxInputLayer.TILE_CONTROL &&
+                                    inputStateMachine.controlledTileId == effect.tileId
+                                ) {
+                                    val detach = inputStateMachine.onTileDetached(effect.tileId)
+                                    syncBackLongPressTimer()
+                                    if (detach.isNotEmpty()) applyInputEffects(detach)
+                                }
+                            }
+                        }
+                    }
+                }
+                is BoxEffect.ConsentAction -> {
+                    handleConsentKeyAction(effect.action)
+                }
+                is BoxEffect.OskAction -> {
+                    handleOskKeyAction(effect.action)
+                }
+                BoxEffect.CloseOnScreenKeyboard -> {
+                    hideOskOverlay(returnToHud = false)
+                }
+                is BoxEffect.TileControlChanged -> {
+                    val wasControlling = tileControlBanner.visibility == View.VISIBLE
+                    if (effect.activeTileId != null) {
+                        hub.focusTile(effect.activeTileId)
+                    }
+                    updateTileControlBanner(effect.activeTileId)
+                    if (effect.activeTileId == null && wasControlling) {
+                        showWorkspaceToast(getString(R.string.tile_control_exited_toast))
+                    }
+                    scheduleAutoCollapse()
+                }
+                BoxEffect.ReturnHomeWorkspace -> {
+                    if (oskOverlay.visibility == View.VISIBLE) {
+                        hideOskOverlay(returnToHud = false)
+                    }
+                    if (panelOpen) {
+                        setPanelOpen(false, fromStateMachine = true)
+                    }
+                    reconcileFocusedSource(if (hubStatus.ready) hubStatus.sources else emptyList())
+                    showWorkspaceToast(getString(R.string.home_workspace_toast))
+                }
+            }
+        }
+    }
+
+    private fun reconcileFocusedSource(sources: List<SourceStatus>) {
+        val online = sources.filter { it.online }
+        val controlled = inputStateMachine.controlledTileId
+        if (controlled != null && online.none { it.id == controlled }) {
+            val detachEffects = inputStateMachine.onTileDetached(controlled)
+            if (detachEffects.isNotEmpty()) applyInputEffects(detachEffects)
+        }
+        focusedSourceId = when {
+            online.isEmpty() -> null
+            focusedSourceId != null && online.any { it.id == focusedSourceId } -> focusedSourceId
+            else -> (online.firstOrNull { it.focused } ?: online.first()).id
+        }
+        inputStateMachine.updateFocusedTile(focusedSourceId)
+    }
+
+    private fun stepFocusedSource(delta: Int) {
+        val online = if (hubStatus.ready) hubStatus.sources.filter { it.online } else emptyList()
+        if (online.isEmpty()) return
+        val currentIdx = online.indexOfFirst { it.id == focusedSourceId }.let { if (it < 0) 0 else it }
+        val nextIdx = Math.floorMod(currentIdx + delta, online.size)
+        val chosen = online[nextIdx]
+        focusedSourceId = chosen.id
+        inputStateMachine.updateFocusedTile(chosen.id)
+        hub.focusTile(chosen.id)
+        showSources()
+        val label = chosen.label.ifEmpty { getString(sourceKindText(chosen.kind)) }
+        showWorkspaceToast(getString(R.string.source_focus_toast, label))
+    }
+
+    private fun adjustBoxVolume(delta: Int) {
+        val direction = if (delta >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        runCatching {
+            getSystemService(AudioManager::class.java)
+                ?.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        }
+        showWorkspaceToast(getString(if (delta >= 0) R.string.volume_up_toast else R.string.volume_down_toast))
+    }
+
+    private fun updateTileControlBanner(activeTileId: Int?) {
+        if (activeTileId == null) {
+            tileControlBanner.visibility = View.GONE
+            tileControlBanner.text = ""
+            return
+        }
+        val source = hubStatus.sources.firstOrNull { it.id == activeTileId }
+        val label = source?.label?.ifEmpty { null }
+            ?: source?.let { getString(sourceKindText(it.kind)) }
+            ?: getString(R.string.source_kind_other)
+        tileControlBanner.text = getString(R.string.tile_control_banner, label)
+        tileControlBanner.visibility = View.VISIBLE
+    }
+
+    private fun toggleSlotLimit() {
+        val nextLimit = if (hubStatus.slotLimit >= MAX_VIDEO_SOURCES) DEFAULT_SLOT_LIMIT else MAX_VIDEO_SOURCES
+        hub.setSlotLimit(nextLimit)
+        renderer.setSlotLimit(nextLimit)
+        showWorkspaceToast(getString(R.string.slot_limit_toast, nextLimit))
+    }
+
+    private fun updateSlotLimitButton() {
+        val expanded = hubStatus.slotLimit >= MAX_VIDEO_SOURCES
+        slotLimitButton.text = getString(if (expanded) R.string.slot_limit_6 else R.string.slot_limit_3)
+    }
+
+    private fun cycleAudioRoute() {
+        val nextMode = hubStatus.audioRoute.mode.next()
+        if (nextMode == AudioRouteMode.LOCK) {
+            val targetId = focusedSourceId ?: hubStatus.sources.firstOrNull { it.online }?.id ?: 0
+            if (targetId == 0) {
+                hub.setAudioRoute(AudioRouteMode.FOCUS, 0)
+                showWorkspaceToast(getString(R.string.audio_route_lock_unavailable))
+                return
+            }
+            hub.setAudioRoute(AudioRouteMode.LOCK, targetId)
+            showWorkspaceToast(audioRouteLabel(AudioRouteState(AudioRouteMode.LOCK, targetId)))
+        } else {
+            hub.setAudioRoute(nextMode, 0)
+            showWorkspaceToast(audioRouteLabel(AudioRouteState(nextMode, 0)))
+        }
+    }
+
+    private fun updateAudioRouteButton() {
+        audioRouteButton.text = audioRouteLabel(hubStatus.audioRoute)
+    }
+
+    private fun audioRouteLabel(route: AudioRouteState): String = when (route.mode) {
+        AudioRouteMode.FOCUS -> getString(R.string.audio_route_focus)
+        AudioRouteMode.MIX_ALL -> getString(R.string.audio_route_mix_all)
+        AudioRouteMode.LOCK -> {
+            val source = hubStatus.sources.firstOrNull { it.id == route.tileId }
+            val label = source?.label?.ifEmpty { null }
+                ?: source?.let { getString(sourceKindText(it.kind)) }
+                ?: getString(R.string.source_kind_other)
+            getString(R.string.audio_route_lock, label)
+        }
+    }
+
+    private fun buildConsentOverlay(): FrameLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(18), dp(22), dp(18))
+            background = roundedRect(Palette.MODAL_CARD_BG, Palette.ACCENT_BRIGHT, 2, 16)
+        }
+        consentCard = card
+        consentProtocolBadge = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Palette.ACCENT_BRIGHT)
+            setPadding(0, 0, 0, dp(4))
+        }
+        card.addView(consentProtocolBadge)
+        card.addView(label(getString(R.string.consent_title), size = 18, bold = true))
+        consentPeerText = label("", size = 15, bold = true, color = Palette.TEXT_PRIMARY)
+        card.addView(consentPeerText, fullWidth(top = 4, bottom = 2))
+        consentQueueText = label("", size = 13, color = Palette.TEXT_WARNING).apply {
+            visibility = View.GONE
+        }
+        card.addView(consentQueueText)
+        card.addView(label(getString(R.string.consent_hint), size = 13, color = Palette.TEXT_SECONDARY), fullWidth(top = 4, bottom = 10))
+
+        consentAcceptButton = button(getString(R.string.consent_accept), emphasized = true) {
+            consentGate.decide(ConsentDecisionAction.ALLOW)?.let(::applyConsentResolution)
+        }.apply {
+            minHeight = dp(52)
+            minimumHeight = dp(52)
+        }
+        consentRememberButton = button(getString(R.string.consent_remember)) {
+            consentGate.decide(ConsentDecisionAction.ALLOW_REMEMBER)?.let(::applyConsentResolution)
+        }.apply {
+            minHeight = dp(52)
+            minimumHeight = dp(52)
+        }
+        consentRejectButton = button(getString(R.string.consent_reject)) {
+            consentGate.decide(ConsentDecisionAction.DENY)?.let(::applyConsentResolution)
+        }.apply {
+            minHeight = dp(52)
+            minimumHeight = dp(52)
+        }
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
+            addView(
+                consentAcceptButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+            )
+            addView(
+                consentRememberButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+            )
+            addView(
+                consentRejectButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+        }
+        card.addView(actionsRow, fullWidth(top = 4))
+
+        return FrameLayout(this).apply {
+            setBackgroundColor(Palette.MODAL_SCRIM)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            addView(
+                card,
+                FrameLayout.LayoutParams(dp(500), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                    marginStart = dp(20)
+                    marginEnd = dp(20)
+                },
+            )
+        }
+    }
+
+    private fun handleAirPlayConsent(status: AirPlayStatus) {
+        val connectingOrActive = status.phase == AirPlayPhase.CONNECTING ||
+            status.phase == AirPlayPhase.CONNECTED ||
+            status.phase == AirPlayPhase.STREAMING
+        if (!connectingOrActive) {
+            val hadPending = consentGate.hasPending
+            if (consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)) {
+                syncConsentOverlay(hadPending)
+            }
+            return
+        }
+        if (status.pinRequired || status.clientSeq <= 0L || status.clientSeq == lastAirPlayPromptSeq) {
+            return
+        }
+        lastAirPlayPromptSeq = status.clientSeq
+        val hadPending = consentGate.hasPending
+        // Replace any superseded local AirPlay fallback/earlier card on the same channel so a
+        // newly identified remembered peer never leaves an outdated prompt lingering on screen.
+        consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)
+        val (peerId, identityRememberable) = ConsentGateController.airplayPeerIdentity(
+            deviceId = status.clientDeviceId,
+            clientName = status.clientName,
+            clientModel = status.clientModel,
+        )
+        val canRemember = status.clientRememberable && identityRememberable
+        val displayLabel = status.clientName?.ifBlank { null } ?: getString(R.string.source_kind_ios)
+        val request = ConsentRequest(
+            reqId = "${ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX}${status.clientSeq}",
+            protocol = "airplay",
+            peerId = peerId,
+            label = displayLabel,
+            rememberable = canRemember,
+        )
+        when (consentGate.enqueue(request)) {
+            is ConsentEnqueueResult.AutoAllowed -> {
+                airplay.approveCurrentClient(status.clientSeq)
+                syncConsentOverlay(hadPending)
+            }
+            is ConsentEnqueueResult.Queued -> {
+                syncConsentOverlay(hadPending)
+            }
+            ConsentEnqueueResult.Ignored -> {
+                syncConsentOverlay(hadPending)
+            }
+        }
+    }
+
+    private fun syncConsentOverlay(hadPendingBefore: Boolean) {
+        val active = consentGate.activeRequest
+        if (active == null) {
+            consentOverlay.visibility = View.GONE
+            updateModalFocusIsolation()
+            if (hadPendingBefore || inputStateMachine.layer == BoxInputLayer.CONSENT_CARD) {
+                inputStateMachine.onConsentQueueDrained()
+                scheduleAutoCollapse()
+            }
+            return
+        }
+        if (inputStateMachine.layer != BoxInputLayer.CONSENT_CARD) {
+            val effects = inputStateMachine.onConsentRequested()
+            if (effects.isNotEmpty()) applyInputEffects(effects)
+        }
+        renderConsentCard()
+        consentOverlay.visibility = View.VISIBLE
+        updateModalFocusIsolation()
+        scheduleAutoCollapse()
+    }
+
+    private fun renderConsentCard() {
+        val active = consentGate.activeRequest ?: return
+        val protocolName = getString(consentProtocolText(active.protocol))
+        consentProtocolBadge.text = protocolName
+        consentPeerText.text = if (active.rememberable) {
+            getString(R.string.consent_peer_line, active.label, active.peerId)
+        } else {
+            active.label
+        }
+        val extraWaiting = (consentGate.pendingCount - 1).coerceAtLeast(0)
+        if (extraWaiting > 0) {
+            consentQueueText.text = resources.getQuantityString(R.plurals.consent_queue_badge, extraWaiting, extraWaiting)
+            consentQueueText.visibility = View.VISIBLE
+        } else {
+            consentQueueText.visibility = View.GONE
+        }
+        consentRememberButton.visibility = if (active.rememberable) View.VISIBLE else View.GONE
+        val selected = consentGate.selectedAction
+        consentAcceptButton.background = consentOptionBackground(
+            selected = selected == ConsentDecisionAction.ALLOW,
+            emphasized = true,
+            danger = false,
+        )
+        consentRememberButton.background = consentOptionBackground(
+            selected = selected == ConsentDecisionAction.ALLOW_REMEMBER,
+            emphasized = false,
+            danger = false,
+        )
+        consentRejectButton.background = consentOptionBackground(
+            selected = selected == ConsentDecisionAction.DENY,
+            emphasized = false,
+            danger = true,
+        )
+    }
+
+    private fun handleConsentKeyAction(action: BoxAction) {
+        when (action) {
+            BoxAction.NAV_LEFT, BoxAction.NAV_UP -> {
+                consentGate.moveSelection(-1)
+                renderConsentCard()
+            }
+            BoxAction.NAV_RIGHT, BoxAction.NAV_DOWN -> {
+                consentGate.moveSelection(1)
+                renderConsentCard()
+            }
+            BoxAction.CONFIRM -> {
+                consentGate.confirmSelected()?.let(::applyConsentResolution)
+            }
+            BoxAction.BACK -> {
+                consentGate.denyActive()?.let(::applyConsentResolution)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun applyConsentResolution(resolution: ConsentResolution) {
+        if (resolution.rememberedChanged) {
+            persistRememberedPeers()
+            renderRememberedDevices()
+        }
+        val req = resolution.request
+        if (req.reqId.startsWith(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)) {
+            val seq = req.reqId.removePrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX).toLongOrNull() ?: 0L
+            if (resolution.action == ConsentDecisionAction.DENY) {
+                airplay.rejectCurrentClient()
+            } else {
+                airplay.approveCurrentClient(seq)
+            }
+        } else {
+            hub.sendSourceDecision(req.reqId, resolution.action)
+        }
+        val toastRes = when (resolution.action) {
+            ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
+            ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
+            ConsentDecisionAction.DENY -> R.string.consent_denied_toast
+        }
+        showWorkspaceToast(getString(toastRes, req.label))
+        syncConsentOverlay(hadPendingBefore = true)
+    }
+
+    private fun persistRememberedPeers() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(PREF_REMEMBERED_PEERS, consentGate.encodeRememberedJson())
+            .apply()
+    }
+
+    private fun renderRememberedDevices() {
+        rememberedDevicesList.removeAllViews()
+        val peers = consentGate.rememberedPeers()
+        if (peers.isEmpty()) {
+            rememberedDevicesList.addView(label(getString(R.string.remembered_devices_empty), size = 13, color = Palette.TEXT_SECONDARY))
+            return
+        }
+        for (peer in peers) {
+            val protocolName = getString(consentProtocolText(peer.protocol))
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            row.addView(
+                label(getString(R.string.remembered_device_row, peer.label, protocolName), size = 13, color = Palette.TEXT_PRIMARY).apply {
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, 0, 0, 0)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
+            )
+            val forgetBtn = button(getString(R.string.remembered_device_forget)) {
+                if (consentGate.forget(peer.protocol, peer.peerId)) {
+                    persistRememberedPeers()
+                    hub.forgetRememberedPeer(peer.protocol, peer.peerId)
+                    renderRememberedDevices()
+                    showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+                }
+            }
+            row.addView(
+                forgetBtn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+            rememberedDevicesList.addView(row, fullWidth())
+        }
+    }
+
+    private fun buildOskOverlay(): FrameLayout {
+        oskKeyButtons.clear()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(16))
+            background = roundedRect(Palette.MODAL_CARD_BG, Palette.ACCENT_BRIGHT, 2, 16)
+        }
+        oskCard = card
+        card.addView(label(getString(R.string.osk_title_stream_url), size = 17, bold = true))
+        card.addView(label(getString(R.string.osk_hint), size = 12, color = Palette.TEXT_SECONDARY))
+        oskInputText = TextView(this).apply {
+            textSize = 15f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Palette.TEXT_PRIMARY)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedRect(Palette.CANVAS_BG, Palette.PANEL_BORDER, 1, 10)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.START
+        }
+        card.addView(oskInputText, fullWidth(top = 6, bottom = 4))
+        oskErrorText = label("", size = 13, color = Palette.TEXT_ERROR).apply {
+            visibility = View.GONE
+        }
+        card.addView(oskErrorText)
+
+        for ((rowIdx, rowSpec) in dpadKeyboard.rows.withIndex()) {
+            val rowView = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                isBaselineAligned = false
+            }
+            val rowBtns = ArrayList<Button>(rowSpec.size)
+            for ((colIdx, keySpec) in rowSpec.withIndex()) {
+                val weight = when (keySpec.kind) {
+                    DpadKeyKind.QUICK_PREFIX, DpadKeyKind.QUICK_TOKEN -> 1.25f
+                    DpadKeyKind.CLEAR, DpadKeyKind.CANCEL, DpadKeyKind.CONFIRM -> 1.45f
+                    else -> 1f
+                }
+                val keyBtn = Button(this).apply {
+                    text = oskKeyLabel(keySpec)
+                    textSize = if (rowIdx == 0) 12f else 13f
+                    isAllCaps = false
+                    isFocusable = false
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    minHeight = dp(42)
+                    minimumHeight = dp(42)
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                    setTextColor(Palette.TEXT_PRIMARY)
+                    stateListAnimator = null
+                    setOnClickListener {
+                        handleOskOutcome(dpadKeyboard.activateKey(rowIdx, colIdx))
+                    }
+                }
+                rowBtns.add(keyBtn)
+                rowView.addView(
+                    keyBtn,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight).apply {
+                        if (colIdx < rowSpec.lastIndex) marginEnd = dp(4)
+                    },
+                )
+            }
+            oskKeyButtons.add(rowBtns)
+            card.addView(rowView, fullWidth(top = 5))
+        }
+
+        return FrameLayout(this).apply {
+            setBackgroundColor(Palette.MODAL_SCRIM)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            addView(
+                card,
+                FrameLayout.LayoutParams(dp(640), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                    marginStart = dp(16)
+                    marginEnd = dp(16)
+                },
+            )
+        }
+    }
+
+    private fun oskKeyLabel(spec: DpadKeySpec): String = when (spec.kind) {
+        DpadKeyKind.CLEAR -> getString(R.string.osk_key_clear)
+        DpadKeyKind.CANCEL -> getString(R.string.osk_key_cancel)
+        DpadKeyKind.CONFIRM -> getString(R.string.osk_key_ok)
+        else -> dpadKeyboard.displayLabel(spec)
+    }
+
+    private fun openStreamOsk(initialText: String = "") {
+        dpadKeyboard.reset(initialText)
+        oskErrorText.visibility = View.GONE
+        val effects = inputStateMachine.openOnScreenKeyboard()
+        if (effects.isNotEmpty()) applyInputEffects(effects)
+        oskOverlay.visibility = View.VISIBLE
+        updateModalFocusIsolation()
+        renderOskOverlay()
+        scheduleAutoCollapse()
+    }
+
+    private fun hideOskOverlay(returnToHud: Boolean) {
+        if (oskOverlay.visibility != View.VISIBLE && inputStateMachine.layer != BoxInputLayer.ON_SCREEN_KEYBOARD) {
+            return
+        }
+        oskOverlay.visibility = View.GONE
+        oskErrorText.visibility = View.GONE
+        updateModalFocusIsolation()
+        inputStateMachine.closeOnScreenKeyboard(returnToHud = returnToHud)
+        if (returnToHud && panelOpen) {
+            openStreamOskButton.requestFocus()
+        }
+        scheduleAutoCollapse()
+    }
+
+    private fun renderOskOverlay() {
+        val current = dpadKeyboard.text
+        if (current.isEmpty()) {
+            oskInputText.text = getString(R.string.osk_placeholder)
+            oskInputText.setTextColor(Palette.TEXT_SECONDARY)
+        } else {
+            oskInputText.text = getString(R.string.osk_input_with_cursor, current)
+            oskInputText.setTextColor(Palette.TEXT_PRIMARY)
+        }
+        for ((rowIdx, rowSpec) in dpadKeyboard.rows.withIndex()) {
+            val btns = oskKeyButtons.getOrNull(rowIdx) ?: continue
+            for ((colIdx, spec) in rowSpec.withIndex()) {
+                val btn = btns.getOrNull(colIdx) ?: continue
+                btn.text = oskKeyLabel(spec)
+                val focused = rowIdx == dpadKeyboard.cursorRow && colIdx == dpadKeyboard.cursorCol
+                val shiftLit = spec.kind == DpadKeyKind.SHIFT && dpadKeyboard.uppercase
+                val fill = when {
+                    focused -> Palette.ACCENT
+                    spec.kind == DpadKeyKind.CONFIRM -> Palette.ACCENT_PRESSED
+                    shiftLit -> Palette.BUTTON_PRESSED
+                    else -> Palette.BUTTON_DEFAULT
+                }
+                val stroke = if (focused) Palette.FOCUS_RING else Palette.PANEL_BORDER
+                val strokeWidth = if (focused) 2 else 1
+                btn.background = roundedRect(fill, stroke, strokeWidth, 8)
+            }
+        }
+    }
+
+    private fun handleOskKeyAction(action: BoxAction) {
+        when (action) {
+            BoxAction.NAV_UP -> {
+                dpadKeyboard.move(-1, 0)
+                renderOskOverlay()
+            }
+            BoxAction.NAV_DOWN -> {
+                dpadKeyboard.move(1, 0)
+                renderOskOverlay()
+            }
+            BoxAction.NAV_LEFT -> {
+                dpadKeyboard.move(0, -1)
+                renderOskOverlay()
+            }
+            BoxAction.NAV_RIGHT -> {
+                dpadKeyboard.move(0, 1)
+                renderOskOverlay()
+            }
+            BoxAction.CONFIRM -> {
+                handleOskOutcome(dpadKeyboard.pressConfirm())
+            }
+            BoxAction.BACK -> {
+                handleOskOutcome(dpadKeyboard.pressBack())
+            }
+            else -> Unit
+        }
+    }
+
+    private fun handleOskOutcome(outcome: DpadKeyboardOutcome) {
+        when (outcome) {
+            DpadKeyboardOutcome.Continue -> {
+                oskErrorText.visibility = View.GONE
+                renderOskOverlay()
+            }
+            DpadKeyboardOutcome.Cancelled -> {
+                hideOskOverlay(returnToHud = true)
+            }
+            is DpadKeyboardOutcome.Submitted -> {
+                val validUrl = validateStreamUrl(outcome.text)
+                if (validUrl == null) {
+                    oskErrorText.text = getString(R.string.stream_url_invalid)
+                    oskErrorText.visibility = View.VISIBLE
+                    renderOskOverlay()
+                    return
+                }
+                when (val result = streamFavorites.add(validUrl)) {
+                    is StreamFavoriteAddResult.Added -> {
+                        persistStreamFavorites()
+                        renderStreamFavorites()
+                        hideOskOverlay(returnToHud = true)
+                        showWorkspaceToast(getString(R.string.stream_favorite_saved_toast, result.favorite.title))
+                    }
+                    is StreamFavoriteAddResult.Updated -> {
+                        persistStreamFavorites()
+                        renderStreamFavorites()
+                        hideOskOverlay(returnToHud = true)
+                        showWorkspaceToast(getString(R.string.stream_favorite_saved_toast, result.favorite.title))
+                    }
+                    StreamFavoriteAddResult.LimitReached -> {
+                        hideOskOverlay(returnToHud = true)
+                        showWorkspaceToast(getString(R.string.stream_favorite_limit_toast))
+                    }
+                    StreamFavoriteAddResult.InvalidUrl -> {
+                        oskErrorText.text = getString(R.string.stream_url_invalid)
+                        oskErrorText.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistStreamFavorites() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(PREF_STREAM_FAVORITES, streamFavorites.encodeJson())
+            .apply()
+    }
+
+    private fun renderStreamFavorites() {
+        streamFavoritesList.removeAllViews()
+        val favorites = streamFavorites.list()
+        if (favorites.isEmpty()) {
+            streamFavoritesList.addView(label(getString(R.string.streams_empty), size = 13, color = Palette.TEXT_SECONDARY))
+            return
+        }
+        for (fav in favorites) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            val openBtn = button(fav.title) {
+                showWorkspaceToast(getString(R.string.stream_favorite_launched_toast, fav.title))
+            }.apply {
+                contentDescription = fav.url
+            }
+            val deleteBtn = button(getString(R.string.stream_favorite_delete)) {
+                if (streamFavorites.remove(fav.id)) {
+                    persistStreamFavorites()
+                    renderStreamFavorites()
+                    showWorkspaceToast(getString(R.string.stream_favorite_removed_toast, fav.title))
+                }
+            }
+            row.addView(
+                openBtn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) },
+            )
+            row.addView(
+                deleteBtn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+            streamFavoritesList.addView(row, fullWidth())
+        }
+    }
+
+    private fun consentOptionBackground(selected: Boolean, emphasized: Boolean, danger: Boolean): GradientDrawable {
+        val fill = when {
+            selected && danger -> Palette.DANGER_SELECTED
+            selected && emphasized -> Palette.ACCENT_PRESSED
+            selected -> Palette.BUTTON_PRESSED
+            emphasized -> Palette.ACCENT
+            else -> Palette.BUTTON_DEFAULT
+        }
+        val stroke = if (selected) Palette.FOCUS_RING else Palette.PANEL_BORDER
+        return roundedRect(fill, stroke, if (selected) 2 else 1, 10)
     }
 
     private fun handleCanvasTouch(view: View, event: MotionEvent): Boolean {
@@ -1588,11 +2574,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun zoomLabelText(): String = getString(R.string.canvas_zoom_label, workspaceZoom.percent)
 
-    private fun showWorkspaceToast(message: String) {
+    private fun showWorkspaceToast(message: String, durationMs: Long = WORKSPACE_TOAST_MS) {
         mainHandler.removeCallbacks(clearWorkspaceToastRunnable)
         workspaceToast.text = message
         workspaceToast.visibility = View.VISIBLE
-        mainHandler.postDelayed(clearWorkspaceToastRunnable, WORKSPACE_TOAST_MS)
+        mainHandler.postDelayed(clearWorkspaceToastRunnable, durationMs)
     }
 
     private fun clearWorkspaceToast() {
@@ -1843,6 +2829,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         val CAPSULE = Color.argb(0xCC, 0x14, 0x1A, 0x22)
         val CAPSULE_FOCUSED = Color.argb(0xE6, 0x24, 0x2F, 0x3D)
+        val MODAL_SCRIM = Color.argb(0xC8, 0x00, 0x00, 0x00)
+        val MODAL_CARD_BG = Color.rgb(0x0E, 0x14, 0x1B)
+        val DANGER_SELECTED = Color.rgb(0x7A, 0x28, 0x28)
     }
 
     companion object {
@@ -1860,5 +2849,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val PREF_CANVAS_SCALE = "workspace_zoom_v3"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
+        private const val PREF_REMEMBERED_PEERS = "consent_remembered_peers_v1"
+        private const val PREF_STREAM_FAVORITES = "stream_favorites_v1"
     }
 }

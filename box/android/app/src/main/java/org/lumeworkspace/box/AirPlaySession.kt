@@ -54,9 +54,13 @@ internal class AirPlaySession(
     private var processStdin: BufferedWriter? = null
     private var readerThread: Thread? = null
     private var generation = 0L
+    private var clientSeq = 0L
+    private var clientEpoch = 0L
+    private var currentClientApproved = false
     private var lastHubPublicKey: String? = null
     private var hubEnrolled = false
     private var lastMediaPort = 0
+    private var lastSentMediaPort = -1
     private var activeAirPlayListener: NsdManager.RegistrationListener? = null
     private var activeRaopListener: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -113,15 +117,64 @@ internal class AirPlaySession(
         }
     }
 
+    private fun canForwardMediaLocked(): Boolean = desiredPinRequired || currentClientApproved
+
     fun setMediaPort(port: Int) = post {
         val clamped = if (port in 1..65535) port else 0
-        if (clamped == lastMediaPort && activeProcess?.isAlive == true) return@post
+        val effectivePort = if (canForwardMediaLocked()) clamped else 0
+        if (clamped == lastMediaPort && effectivePort == lastSentMediaPort && activeProcess?.isAlive == true) return@post
         lastMediaPort = clamped
-        sendCommandLocked("PORT $clamped")
+        lastSentMediaPort = effectivePort
+        sendCommandLocked("PORT $effectivePort")
+    }
+
+    /** Admits the active AirPlay client in fail-closed `--consent` mode using its connection epoch. */
+    fun approveCurrentClient(expectedSeq: Long = 0L) = post {
+        if (expectedSeq != 0L && expectedSeq != clientSeq) return@post
+        val epoch = clientEpoch
+        if (!desiredPinRequired && epoch <= 0L) return@post
+        currentClientApproved = true
+        if (activeProcess?.isAlive == true) {
+            if (epoch > 0L) {
+                sendCommandLocked("ADMIT $epoch")
+            }
+            if (lastMediaPort in 1..65535) {
+                lastSentMediaPort = lastMediaPort
+                sendCommandLocked("PORT $lastMediaPort")
+            }
+        }
+    }
+
+    /**
+     * Cleanly disconnects an unapproved AirPlay client by zeroing the media port, sending `REJECT`,
+     * tearing down the receiver process, and restarting discovery.
+     */
+    fun rejectCurrentClient() = post {
+        currentClientApproved = false
+        clientEpoch = 0L
+        lastMediaPort = 0
+        lastSentMediaPort = 0
+        sendCommandLocked("PORT 0")
+        sendCommandLocked("REJECT")
+        stopProcessLocked()
+        if (desiredEnabled && isAvailable) {
+            startProcessLocked()
+        } else {
+            publish(
+                AirPlayStatus(
+                    available = isAvailable,
+                    enabled = false,
+                    pinRequired = desiredPinRequired,
+                    phase = if (isAvailable) AirPlayPhase.OFF else AirPlayPhase.UNAVAILABLE,
+                    message = if (isAvailable) "AirPlay off" else "AirPlay unavailable",
+                ),
+            )
+        }
     }
 
     fun stop() = post {
         lastMediaPort = 0
+        lastSentMediaPort = 0
         stopProcessLocked()
         publish(
             AirPlayStatus(
@@ -157,10 +210,13 @@ internal class AirPlaySession(
             return
         }
         val gen = ++generation
+        currentClientApproved = false
+        clientEpoch = 0L
+        lastSentMediaPort = -1
         val keyfile = File(stateDir, "airplay.key").path
         val hubKeyfile = File(stateDir, "hub.key").path
         val pinMode = if (desiredPinRequired) "1" else "0"
-        val args = listOf(
+        val args = mutableListOf(
             executable.path,
             "--name", DISPLAY_NAME,
             "--mac", macAddress,
@@ -171,6 +227,9 @@ internal class AirPlaySession(
             "--pin-mode", pinMode,
             "--no-mdns",
         )
+        if (!desiredPinRequired) {
+            args.add("--consent")
+        }
         publish(
             AirPlayStatus(
                 available = true,
@@ -200,8 +259,12 @@ internal class AirPlaySession(
         }
         activeProcess = proc
         processStdin = BufferedWriter(OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8))
-        if (lastMediaPort in 1..65535) {
+        if (lastMediaPort in 1..65535 && canForwardMediaLocked()) {
+            lastSentMediaPort = lastMediaPort
             sendCommandLocked("PORT $lastMediaPort")
+        } else {
+            lastSentMediaPort = 0
+            sendCommandLocked("PORT 0")
         }
 
         Thread({
@@ -265,91 +328,44 @@ internal class AirPlaySession(
     }
 
     private fun handleEventLocked(event: AirPlayEvent) {
-        when (event) {
-            is AirPlayEvent.Ready -> {
-                lastHubPublicKey = event.hubPublicKey.ifBlank { null }
-                hubEnrolled = false
-                lastHubPublicKey?.let(::enrollLocked)
-                registerNsdLocked(event)
-                val suffix = if (desiredPinRequired) " · PIN on" else ""
-                publish(
-                    AirPlayStatus(
-                        available = true,
-                        enabled = true,
-                        pinRequired = desiredPinRequired,
-                        running = true,
-                        phase = AirPlayPhase.READY,
-                        displayName = event.name.ifBlank { DISPLAY_NAME },
-                        message = "AirPlay ready · ${event.name}$suffix",
-                    ),
-                )
-            }
-            is AirPlayEvent.Pin -> {
-                publish(
-                    currentStatus.copy(
-                        phase = AirPlayPhase.PIN_PROMPT,
-                        pinCode = event.code,
-                        message = "AirPlay PIN: ${event.code}",
-                        failed = false,
-                    ),
-                )
-            }
-            is AirPlayEvent.Client -> {
-                val label = event.name.ifBlank { event.model }.ifBlank { "iPhone" }
-                publish(
-                    currentStatus.copy(
-                        phase = AirPlayPhase.CONNECTING,
-                        clientName = label,
-                        message = "AirPlay connecting · $label",
-                        failed = false,
-                    ),
-                )
-            }
-            AirPlayEvent.Connected -> {
-                val label = currentStatus.clientName
-                val msg = if (label.isNullOrBlank()) "AirPlay connected" else "AirPlay · $label"
-                publish(
-                    currentStatus.copy(
-                        connected = true,
-                        phase = AirPlayPhase.CONNECTED,
-                        pinCode = null,
-                        message = msg,
-                        failed = false,
-                    ),
-                )
-            }
-            is AirPlayEvent.Resized -> {
-                hub.refreshNow()
-                val label = currentStatus.clientName
-                val prefix = if (label.isNullOrBlank()) "AirPlay" else "AirPlay · $label"
-                publish(
-                    currentStatus.copy(
-                        connected = true,
-                        phase = AirPlayPhase.STREAMING,
-                        pinCode = null,
-                        width = event.width,
-                        height = event.height,
-                        message = "$prefix · ${event.width}×${event.height}",
-                        failed = false,
-                    ),
-                )
-            }
-            AirPlayEvent.Disconnected -> {
-                hub.refreshNow()
-                val suffix = if (desiredPinRequired) " · PIN on" else ""
-                publish(
-                    AirPlayStatus(
-                        available = true,
-                        enabled = true,
-                        pinRequired = desiredPinRequired,
-                        running = true,
-                        phase = AirPlayPhase.READY,
-                        displayName = DISPLAY_NAME,
-                        message = "AirPlay ready · $DISPLAY_NAME$suffix",
-                    ),
-                )
-            }
+        if (event is AirPlayEvent.Ready) {
+            lastHubPublicKey = event.hubPublicKey.ifBlank { null }
+            hubEnrolled = false
+            lastHubPublicKey?.let(::enrollLocked)
+            registerNsdLocked(event)
         }
+        val transition = reduceAirPlayEvent(
+            currentStatus = currentStatus,
+            currentSeq = clientSeq,
+            currentApproved = currentClientApproved,
+            pinRequired = desiredPinRequired,
+            displayName = DISPLAY_NAME,
+            event = event,
+        )
+        clientSeq = transition.clientSeq
+        clientEpoch = transition.clientEpoch
+        currentClientApproved = transition.approved
+        if (transition.sendZeroPort) {
+            lastSentMediaPort = 0
+            sendCommandLocked("PORT 0")
+        }
+        if (transition.refreshHub) {
+            hub.refreshNow()
+        }
+        if (transition.restartProcess) {
+            // Tear down the evicted RAOP/RTSP session completely and restart discovery so
+            // the displaced iOS peer cannot trigger a FIFO re-attach storm.
+            lastMediaPort = 0
+            lastSentMediaPort = 0
+            stopProcessLocked()
+            if (desiredEnabled && isAvailable) {
+                startProcessLocked()
+            } else {
+                publish(transition.status)
+            }
+            return
+        }
+        publish(transition.status)
     }
 
     private fun registerNsdLocked(ready: AirPlayEvent.Ready) {
@@ -422,7 +438,11 @@ internal class AirPlaySession(
 
     private fun stopProcessLocked() {
         generation++
+        currentClientApproved = false
+        clientEpoch = 0L
+        lastSentMediaPort = 0
         unregisterNsdLocked()
+        sendCommandLocked("PORT 0")
         sendCommandLocked("QUIT")
         runCatching { processStdin?.close() }
         processStdin = null

@@ -14,7 +14,8 @@ type tileLock struct {
 
 // A tile lock owns transport exchanges and gesture/HID transitions. stateMu
 // protects metadata only: never wait for a tile or perform I/O under it.
-// A focus handoff takes focusMu first, and holds at most one tile lock at a time.
+// Strict lock order: slotMu -> focusMu -> tileLock(id) -> stateMu (connMu is independent).
+// Hold at most one tile lock at a time.
 // Include waiters in users so a tile never acquires two locks during detach/reattach.
 func (s *Server) lockTile(id uint32) func() {
 	s.stateMu.Lock()
@@ -51,13 +52,13 @@ func (s *Server) ownedTiles(deviceID string, touchOnly bool) []uint32 {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
 	ids := make([]uint32, 0)
-	for id, owner := range s.attaching {
-		if deviceID == "" || owner == deviceID {
+	for id, att := range s.attaching {
+		if deviceID == "" || att.owner == deviceID {
 			ids = append(ids, id)
 		}
 	}
 	for id, tile := range s.tiles {
-		if s.attaching[id] != "" || (deviceID != "" && tile.owner != deviceID) {
+		if s.attaching[id] != nil || (deviceID != "" && tile.owner != deviceID) {
 			continue
 		}
 		link := s.sources[id]

@@ -125,3 +125,7 @@ func (e *Events) Focus(f bus.FocusChange) {
 func (e *Events) Viewport(tile uint32, v mobile.Viewport) {
 	e.Publish(Event{Type: "mobile.viewport", Tile: tile, Rotation: &v.Rotation})
 }
+
+func (e *Events) Evict(ev bus.SourceEvict, _ string) {
+	e.Publish(Event{Type: "source.evict", Tile: ev.TileID, Previous: ev.ReplacedByTileID, State: string(ev.Reason)})
+}

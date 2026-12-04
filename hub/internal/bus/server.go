@@ -68,6 +68,16 @@ type Hooks struct {
 	SourceProfile func(deviceID string, tileID uint32) (alias string, allowed bool)
 	// RequireSource makes success mean the owning adapter acknowledged delivery.
 	RequireSource bool
+
+	// MaxActiveSlots caps concurrent online remote surround sources (<= 0 defaults to DefaultSurroundSlots = 3, max MaxSurroundSlots = 6).
+	MaxActiveSlots    int
+	CanResolveConsent func(deviceID string) bool
+	OnInputReleaseAll func(tileID uint32)
+	OnSourceEvict     func(evict SourceEvict, label string)
+	OnSourceRequest   func(req SourceRequest)
+	OnSourceDecision  func(dec SourceDecision)
+	OnAudioRoute      func(route AudioRoute)
+	OnBoxAction       func(deviceID string, action BoxAction)
 }
 
 // TileState captures the server's tracked state for a single tile.
@@ -78,8 +88,15 @@ type TileState struct {
 	TargetFPS      int
 	MaxWidth       int
 	MaxBitrateKbps int
+	SlotIndex      int
+	AttachedSeq    uint64
 	owner          string
 	peripheral     TileQoS
+}
+
+type attachingSource struct {
+	owner string
+	link  *sourceLink
 }
 
 // Server serves TileControlBus v1 NDJSON over a Unix domain socket with
@@ -88,18 +105,30 @@ type Server struct {
 	authorizer pairing.Authorizer
 	hooks      Hooks
 
+	// Strict lock order: slotMu -> focusMu -> tileLock(id) -> stateMu (connMu is independent).
+	slotMu  sync.Mutex // serializes surround-slot admission, FIFO eviction, and slot limit changes
 	focusMu sync.Mutex // only focus handoffs; never acquired while holding a tile lock
 
-	stateMu       sync.RWMutex
-	tileLocks     map[uint32]*tileLock
-	attaching     map[uint32]string
-	tiles         map[uint32]*TileState
-	focusedTileID uint32
-	sources       map[uint32]*sourceLink
-	physical      map[uint32]physicalBinding
-	watchers      map[*tileWatcher]struct{}
-	inputOwner    *connSession
-	inputDevice   string
+	stateMu         sync.RWMutex
+	maxActiveSlots  int
+	attachSeq       uint64
+	evictSeq        uint64
+	lastEviction    *EvictionRecord
+	audioRoute      AudioRoute
+	reqSeq          uint64
+	rememberSeq     uint64
+	pendingRequests map[string]pendingRequest
+	rememberedPeers map[RememberedPeer]uint64
+	tileLocks       map[uint32]*tileLock
+	attaching       map[uint32]*attachingSource
+	tiles           map[uint32]*TileState
+	focusedTileID   uint32
+	sources         map[uint32]*sourceLink
+	physical        map[uint32]physicalBinding
+	watchers        map[*tileWatcher]struct{}
+	ownerSession    *connSession
+	inputOwner      *connSession
+	inputDevice     string
 
 	connMu   sync.Mutex
 	listener net.Listener
@@ -114,16 +143,33 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 	if authorizer == nil {
 		return nil, errors.New("bus: authorizer must not be nil")
 	}
+	maxSlots := hooks.MaxActiveSlots
+	if maxSlots <= 0 {
+		maxSlots = DefaultSurroundSlots
+	}
+	if maxSlots > MaxSurroundSlots {
+		return nil, fmt.Errorf("bus: max active slots %d exceeds maximum %d", maxSlots, MaxSurroundSlots)
+	}
 	return &Server{
-		authorizer: authorizer,
-		hooks:      hooks,
-		tileLocks:  make(map[uint32]*tileLock),
-		attaching:  make(map[uint32]string),
-		tiles:      make(map[uint32]*TileState),
-		sources:    make(map[uint32]*sourceLink),
-		physical:   make(map[uint32]physicalBinding),
-		watchers:   make(map[*tileWatcher]struct{}),
-		conns:      make(map[net.Conn]string),
+		authorizer:     authorizer,
+		hooks:          hooks,
+		maxActiveSlots: maxSlots,
+		audioRoute: AudioRoute{
+			V:      ProtocolVersion,
+			Type:   TypeAudioRoute,
+			Mode:   AudioRouteModeFocus,
+			TileID: 0,
+		},
+		pendingRequests: make(map[string]pendingRequest),
+		rememberedPeers: make(map[RememberedPeer]uint64),
+		tileLocks:       make(map[uint32]*tileLock),
+		attaching:       make(map[uint32]*attachingSource),
+		tiles:           make(map[uint32]*TileState),
+		sources:         make(map[uint32]*sourceLink),
+		physical:        make(map[uint32]physicalBinding),
+		watchers:        make(map[*tileWatcher]struct{}),
+		ownerSession:    &connSession{authenticatedID: "owner"},
+		conns:           make(map[net.Conn]string),
 	}, nil
 }
 
@@ -351,7 +397,8 @@ func (s *Server) processFrame(sess *connSession, line []byte) Ack {
 		return s.handleAuthChallenge(sess, line)
 	case TypeAuthVerify:
 		return s.handleAuthVerify(sess, line)
-	case TypeTileUpsert, TypeTileQoS, TypeInputEvent:
+	case TypeTileUpsert, TypeTileQoS, TypeInputEvent,
+		TypeInputReleaseAll, TypeSourceRequest, TypeSourceDecision, TypeAudioRoute, TypeBoxAction:
 		if !s.authorized(sess.authenticatedID) {
 			s.releaseController(sess)
 			sess.authenticatedID = ""
@@ -364,6 +411,16 @@ func (s *Server) processFrame(sess *connSession, line []byte) Ack {
 			return s.handleTileQoS(sess.authenticatedID, line)
 		case TypeInputEvent:
 			return s.handleInputEvent(sess, line)
+		case TypeInputReleaseAll:
+			return s.handleInputReleaseAll(sess.authenticatedID, line)
+		case TypeSourceRequest:
+			return s.handleSourceRequest(sess.authenticatedID, line)
+		case TypeSourceDecision:
+			return s.handleSourceDecision(sess.authenticatedID, line)
+		case TypeAudioRoute:
+			return s.handleAudioRoute(sess.authenticatedID, line)
+		case TypeBoxAction:
+			return s.handleBoxAction(sess.authenticatedID, line)
 		}
 	default:
 		return errAck(ErrCodeUnknownType, fmt.Sprintf("unknown message type %q", env.Type))
@@ -443,16 +500,135 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 		return errAck(ErrCodeInvalidPayload, err.Error())
 	}
 
+	if msg.Online && msg.Kind != TileKindLocal {
+		s.slotMu.Lock()
+		if !s.authorized(deviceID) {
+			s.slotMu.Unlock()
+			return notAuthorized()
+		}
+		// Atomically validate and reserve tileCountLocked() capacity before evicting any healthy source.
+		s.stateMu.Lock()
+		adapterOwns := s.hooks.RequireSource || s.sources[msg.TileID] != nil || !s.canOwnPhysicalLocked(msg.TileID, deviceID)
+		att := s.attaching[msg.TileID]
+		prior := s.tiles[msg.TileID]
+		atMaxTiles := prior == nil && s.tileCountLocked() >= maxTiles
+		sameOnlineSlot := prior != nil && prior.Tile.Online && prior.Tile.Kind != TileKindLocal &&
+			prior.SlotIndex >= 0 && prior.SlotIndex < s.maxActiveSlots
+		priorSlot := -1
+		if sameOnlineSlot {
+			priorSlot = prior.SlotIndex
+		}
+		if adapterOwns {
+			s.stateMu.Unlock()
+			s.slotMu.Unlock()
+			return errAck(ErrCodeUnauthorized, "tile updates must come from its source adapter")
+		}
+		if att != nil {
+			s.stateMu.Unlock()
+			s.slotMu.Unlock()
+			return errAck(ErrCodeSourceUnavailable, "tile attach already in progress")
+		}
+		if atMaxTiles {
+			s.stateMu.Unlock()
+			s.slotMu.Unlock()
+			return errAck(ErrCodeInvalidPayload, "tile limit reached")
+		}
+		reserve := &attachingSource{owner: deviceID}
+		s.attaching[msg.TileID] = reserve
+		s.stateMu.Unlock()
+
+		clearReserve := func() {
+			s.stateMu.Lock()
+			if s.attaching[msg.TileID] == reserve {
+				delete(s.attaching, msg.TileID)
+			}
+			s.stateMu.Unlock()
+		}
+
+		reclaimedSlot := priorSlot
+		var evictions []evictionNotice
+		if !sameOnlineSlot {
+			reclaimedSlot, evictions = s.evictForSlotLocked(msg.TileID, msg.TileID)
+		}
+
+		unlock := s.lockTile(msg.TileID)
+		if !s.authorized(deviceID) {
+			clearReserve()
+			unlock()
+			s.slotMu.Unlock()
+			s.dispatchEvictions(evictions)
+			return notAuthorized()
+		}
+		s.stateMu.Lock()
+		adapterOwns = s.hooks.RequireSource || s.sources[msg.TileID] != nil || !s.canOwnPhysicalLocked(msg.TileID, deviceID)
+		if adapterOwns {
+			if s.attaching[msg.TileID] == reserve {
+				delete(s.attaching, msg.TileID)
+			}
+			s.stateMu.Unlock()
+			unlock()
+			s.slotMu.Unlock()
+			s.dispatchEvictions(evictions)
+			return errAck(ErrCodeUnauthorized, "tile updates must come from its source adapter")
+		}
+		ts, exists := s.tiles[msg.TileID]
+		if !exists {
+			ts = &TileState{
+				Tile:       msg,
+				Visibility: VisibilityPeripheral,
+				SlotIndex:  -1,
+			}
+			s.tiles[msg.TileID] = ts
+		} else {
+			ts.Tile = msg
+		}
+		if s.attaching[msg.TileID] == reserve {
+			delete(s.attaching, msg.TileID)
+		}
+		if ts.SlotIndex < 0 || ts.SlotIndex >= s.maxActiveSlots {
+			ts.SlotIndex = s.allocateSlotLocked(reclaimedSlot, msg.TileID)
+		}
+		if ts.AttachedSeq == 0 {
+			s.attachSeq++
+			ts.AttachedSeq = s.attachSeq
+		}
+		s.queueTileLocked(msg)
+		s.stateMu.Unlock()
+		unlock()
+		s.slotMu.Unlock()
+
+		s.dispatchEvictions(evictions)
+		s.notifyTile(deviceID, msg)
+		return okAck()
+	}
+
+	if !msg.Online {
+		s.focusMu.Lock()
+	}
+	releaseLocks := func() {
+		if !msg.Online {
+			s.focusMu.Unlock()
+		}
+	}
 	unlock := s.lockTile(msg.TileID)
-	defer unlock()
 	if !s.authorized(deviceID) {
+		unlock()
+		releaseLocks()
 		return notAuthorized()
 	}
 	s.stateMu.RLock()
 	adapterOwns := s.hooks.RequireSource || s.sources[msg.TileID] != nil || !s.canOwnPhysicalLocked(msg.TileID, deviceID)
+	inFlight := s.attaching[msg.TileID] != nil
 	s.stateMu.RUnlock()
 	if adapterOwns {
+		unlock()
+		releaseLocks()
 		return errAck(ErrCodeUnauthorized, "tile updates must come from its source adapter")
+	}
+	if inFlight {
+		unlock()
+		releaseLocks()
+		return errAck(ErrCodeSourceUnavailable, "tile attach already in progress")
 	}
 
 	var focusChange *FocusChange
@@ -465,15 +641,22 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 	if !exists {
 		if s.tileCountLocked() >= maxTiles {
 			s.stateMu.Unlock()
+			unlock()
+			releaseLocks()
 			return errAck(ErrCodeInvalidPayload, "tile limit reached")
 		}
 		ts = &TileState{
 			Tile:       msg,
 			Visibility: VisibilityPeripheral,
+			SlotIndex:  -1,
 		}
 		s.tiles[msg.TileID] = ts
 	} else {
 		ts.Tile = msg
+		if !msg.Online || msg.Kind == TileKindLocal {
+			ts.SlotIndex = -1
+			ts.AttachedSeq = 0
+		}
 	}
 	// If the currently focused tile goes offline, immediately release focus.
 	if !msg.Online && s.focusedTileID == msg.TileID {
@@ -489,6 +672,8 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 	}
 	s.queueTileLocked(msg)
 	s.stateMu.Unlock()
+	unlock()
+	releaseLocks()
 
 	s.notifyTile(deviceID, msg)
 	if focusChange != nil && s.hooks.OnFocusChange != nil {
@@ -512,7 +697,7 @@ func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
 	unlock := s.lockTile(msg.TileID)
 	if (s.FocusedTileID() == msg.TileID) == (msg.Visibility == VisibilityFocus) {
 		defer unlock()
-		ts, ack := s.qosTarget(deviceID, msg)
+		ts, ack := s.qosTarget(deviceID, true, msg)
 		if !ack.OK {
 			return ack
 		}
@@ -522,8 +707,8 @@ func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
 	return s.changeFocus(deviceID, msg)
 }
 
-func (s *Server) qosTarget(deviceID string, msg TileQoS) (TileState, Ack) {
-	if !s.authorized(deviceID) {
+func (s *Server) qosTarget(deviceID string, requireAuth bool, msg TileQoS) (TileState, Ack) {
+	if requireAuth && !s.authorized(deviceID) {
 		return TileState{}, notAuthorized()
 	}
 	ts, exists := s.Tile(msg.TileID)
@@ -537,16 +722,20 @@ func (s *Server) qosTarget(deviceID string, msg TileQoS) (TileState, Ack) {
 }
 
 func (s *Server) changeFocus(deviceID string, msg TileQoS) Ack {
+	return s.changeFocusInternal(deviceID, true, msg)
+}
+
+func (s *Server) changeFocusInternal(deviceID string, requireAuth bool, msg TileQoS) Ack {
 	s.focusMu.Lock()
 	defer s.focusMu.Unlock()
-	if _, ack := s.qosTarget(deviceID, msg); !ack.OK {
+	if _, ack := s.qosTarget(deviceID, requireAuth, msg); !ack.OK {
 		return ack
 	}
 	start := s.FocusedTileID()
 	desired := msg.Visibility == VisibilityFocus
 	if desired && start != 0 && start != msg.TileID {
 		unlock := s.lockTile(start)
-		if s.FocusedTileID() == start && s.authorized(deviceID) {
+		if s.FocusedTileID() == start && (!requireAuth || s.authorized(deviceID)) {
 			s.resetInput(start)
 			s.setFocus(0)
 			prior, _ := s.Tile(start)
@@ -566,13 +755,13 @@ func (s *Server) changeFocus(deviceID string, msg TileQoS) Ack {
 	}
 	unlock := s.lockTile(msg.TileID)
 	defer unlock()
-	ack := s.finishFocus(deviceID, msg, desired)
+	ack := s.finishFocus(deviceID, requireAuth, msg, desired)
 	s.notifyFocus(start, s.FocusedTileID())
 	return ack
 }
 
-func (s *Server) finishFocus(deviceID string, msg TileQoS, desired bool) Ack {
-	ts, ack := s.qosTarget(deviceID, msg)
+func (s *Server) finishFocus(deviceID string, requireAuth bool, msg TileQoS, desired bool) Ack {
+	ts, ack := s.qosTarget(deviceID, requireAuth, msg)
 	if !ack.OK {
 		return ack
 	}

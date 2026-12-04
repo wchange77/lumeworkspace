@@ -12,6 +12,8 @@ import (
 	"io"
 	"math"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -20,22 +22,35 @@ const (
 	// MaxLineBytes bounds a single NDJSON message frame to prevent unbounded reads.
 	MaxLineBytes = 64 * 1024
 
+	// DefaultSurroundSlots is the default 3-screen surround capacity (Left / Center / Right).
+	DefaultSurroundSlots = 3
+	// MaxSurroundSlots is the upper bound on active surround source slots.
+	MaxSurroundSlots = 6
+
 	maxTileLabelLen = 128
+	maxRequestIDLen = 64
+	maxPeerIDLen    = 128
 	maxInputTextLen = 1024
 )
 
-// Message types defined by TileControlBus v1.
+// Message types defined by TileControlBus v1 (v0.1 + additive v0.2).
 const (
-	TypeAuthChallenge = "auth.challenge"
-	TypeAuthVerify    = "auth.verify"
-	TypeTileUpsert    = "tile.upsert"
-	TypeTileQoS       = "tile.qos"
-	TypeInputEvent    = "input.event"
-	TypeTileWatch     = "tile.watch"
-	TypeSourceAttach  = "source.attach"
-	TypeSourcePing    = "source.ping"
-	TypeSourceReset   = "source.reset"
-	TypeAck           = "ack"
+	TypeAuthChallenge   = "auth.challenge"
+	TypeAuthVerify      = "auth.verify"
+	TypeTileUpsert      = "tile.upsert"
+	TypeTileQoS         = "tile.qos"
+	TypeInputEvent      = "input.event"
+	TypeInputReleaseAll = "input.release_all"
+	TypeTileWatch       = "tile.watch"
+	TypeSourceAttach    = "source.attach"
+	TypeSourcePing      = "source.ping"
+	TypeSourceReset     = "source.reset"
+	TypeSourceRequest   = "source.request"
+	TypeSourceDecision  = "source.decision"
+	TypeSourceEvict     = "source.evict"
+	TypeAudioRoute      = "audio.route"
+	TypeBoxAction       = "box.action"
+	TypeAck             = "ack"
 )
 
 // Machine-readable rejection codes returned in Ack responses.
@@ -49,23 +64,34 @@ const (
 	ErrCodeTileOffline        = "tile_offline"
 	ErrCodeTileNotFocused     = "tile_not_focused"
 	ErrCodeSourceUnavailable  = "source_unavailable"
+	ErrCodeRequestNotFound    = "request_not_found"
+	ErrCodeTooManyRequests    = "too_many_requests"
 )
 
 // TileKind identifies the capture/streaming source class for a tile.
 type TileKind string
 
 const (
-	TileKindDesktop  TileKind = "desktop"
-	TileKindAndroid  TileKind = "android"
-	TileKindIOS      TileKind = "ios"
-	TileKindMiracast TileKind = "miracast"
-	TileKindLocal    TileKind = "local"
+	TileKindDesktop   TileKind = "desktop"
+	TileKindAndroid   TileKind = "android"
+	TileKindIOS       TileKind = "ios"
+	TileKindMiracast  TileKind = "miracast"
+	TileKindLocal     TileKind = "local"
+	TileKindScrcpy    TileKind = "scrcpy"
+	TileKindStream    TileKind = "stream"
+	TileKindDLNA      TileKind = "dlna"
+	TileKindMoonlight TileKind = "moonlight"
+	TileKindCapture   TileKind = "capture"
+	TileKindRDP       TileKind = "rdp"
+	TileKindVNC       TileKind = "vnc"
 )
 
 // Valid reports whether k is a Contract 3 tile source kind.
 func (k TileKind) Valid() bool {
 	switch k {
-	case TileKindDesktop, TileKindAndroid, TileKindIOS, TileKindMiracast, TileKindLocal:
+	case TileKindDesktop, TileKindAndroid, TileKindIOS, TileKindMiracast, TileKindLocal,
+		TileKindScrcpy, TileKindStream, TileKindDLNA, TileKindMoonlight, TileKindCapture,
+		TileKindRDP, TileKindVNC:
 		return true
 	default:
 		return false
@@ -107,6 +133,116 @@ const (
 func (k InputKind) Valid() bool {
 	switch k {
 	case InputKindPointerAbs, InputKindPointerRel, InputKindMouseBtn, InputKindWheel, InputKindKey, InputKindText:
+		return true
+	default:
+		return false
+	}
+}
+
+// ConsentProtocol identifies the zero-install casting/streaming protocol requesting consent.
+type ConsentProtocol string
+
+const (
+	ConsentProtocolAirPlay   ConsentProtocol = "airplay"
+	ConsentProtocolMiracast  ConsentProtocol = "miracast"
+	ConsentProtocolDLNA      ConsentProtocol = "dlna"
+	ConsentProtocolStream    ConsentProtocol = "stream"
+	ConsentProtocolScrcpy    ConsentProtocol = "scrcpy"
+	ConsentProtocolMoonlight ConsentProtocol = "moonlight"
+)
+
+// Valid reports whether p is a Contract 3 v0.2 consent protocol.
+func (p ConsentProtocol) Valid() bool {
+	switch p {
+	case ConsentProtocolAirPlay, ConsentProtocolMiracast, ConsentProtocolDLNA,
+		ConsentProtocolStream, ConsentProtocolScrcpy, ConsentProtocolMoonlight:
+		return true
+	default:
+		return false
+	}
+}
+
+// ConsentAction identifies the operator's decision for a pending source consent request.
+type ConsentAction string
+
+const (
+	ConsentActionAllow         ConsentAction = "allow"
+	ConsentActionAllowRemember ConsentAction = "allow_remember"
+	ConsentActionDeny          ConsentAction = "deny"
+)
+
+// Valid reports whether a is a Contract 3 v0.2 consent decision action.
+func (a ConsentAction) Valid() bool {
+	switch a {
+	case ConsentActionAllow, ConsentActionAllowRemember, ConsentActionDeny:
+		return true
+	default:
+		return false
+	}
+}
+
+// EvictReason identifies why an active source tile was evicted by the hub.
+type EvictReason string
+
+const (
+	EvictReasonFifoCapacity  EvictReason = "fifo_capacity"
+	EvictReasonOperatorClose EvictReason = "operator_close"
+	EvictReasonRevoked       EvictReason = "revoked"
+)
+
+// Valid reports whether r is a Contract 3 v0.2 eviction reason.
+func (r EvictReason) Valid() bool {
+	switch r {
+	case EvictReasonFifoCapacity, EvictReasonOperatorClose, EvictReasonRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// AudioRouteMode identifies the multi-screen audio routing policy.
+type AudioRouteMode string
+
+const (
+	AudioRouteModeFocus  AudioRouteMode = "focus"
+	AudioRouteModeMixAll AudioRouteMode = "mix_all"
+	AudioRouteModeLock   AudioRouteMode = "lock"
+)
+
+// Valid reports whether m is a Contract 3 v0.2 audio route mode.
+func (m AudioRouteMode) Valid() bool {
+	switch m {
+	case AudioRouteModeFocus, AudioRouteModeMixAll, AudioRouteModeLock:
+		return true
+	default:
+		return false
+	}
+}
+
+// BoxAction identifies a logical hardware/remote navigation button event.
+type BoxAction string
+
+const (
+	BoxActionNavUp         BoxAction = "nav_up"
+	BoxActionNavDown       BoxAction = "nav_down"
+	BoxActionNavLeft       BoxAction = "nav_left"
+	BoxActionNavRight      BoxAction = "nav_right"
+	BoxActionConfirm       BoxAction = "confirm"
+	BoxActionBack          BoxAction = "back"
+	BoxActionBackLong      BoxAction = "back_long"
+	BoxActionMenuToggle    BoxAction = "menu_toggle"
+	BoxActionHomeWorkspace BoxAction = "home_workspace"
+	BoxActionVolumeUp      BoxAction = "volume_up"
+	BoxActionVolumeDown    BoxAction = "volume_down"
+	BoxActionRecenter3Dof  BoxAction = "recenter_3dof"
+)
+
+// Valid reports whether a is a Contract 3 v0.2 logical box button action.
+func (a BoxAction) Valid() bool {
+	switch a {
+	case BoxActionNavUp, BoxActionNavDown, BoxActionNavLeft, BoxActionNavRight,
+		BoxActionConfirm, BoxActionBack, BoxActionBackLong, BoxActionMenuToggle,
+		BoxActionHomeWorkspace, BoxActionVolumeUp, BoxActionVolumeDown, BoxActionRecenter3Dof:
 		return true
 	default:
 		return false
@@ -252,6 +388,193 @@ func (m InputEvent) Validate() error {
 }
 
 func (m InputEvent) isButton() bool { return m.Kind == InputKindKey || m.Kind == InputKindMouseBtn }
+
+// InputReleaseAll is Contract 3 v0.2 message #4 (explicit release of all held inputs).
+// TileID == 0 targets the currently focused tile.
+type InputReleaseAll struct {
+	V      int    `json:"v"`
+	Type   string `json:"type"`
+	TileID uint32 `json:"tile_id"`
+}
+
+// Validate checks Contract 3 invariants for input.release_all.
+func (m InputReleaseAll) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeInputReleaseAll {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	return nil
+}
+
+// SourceRequest is Contract 3 v0.2 message #6 (zero-install source consent request).
+type SourceRequest struct {
+	V        int             `json:"v"`
+	Type     string          `json:"type"`
+	ReqID    string          `json:"req_id"`
+	Protocol ConsentProtocol `json:"protocol"`
+	PeerID   string          `json:"peer_id"`
+	Label    string          `json:"label"`
+}
+
+// Validate checks Contract 3 invariants for source.request.
+func (m SourceRequest) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeSourceRequest {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if err := validateRequestID(m.ReqID); err != nil {
+		return err
+	}
+	if !m.Protocol.Valid() {
+		return fmt.Errorf("invalid consent protocol %q", m.Protocol)
+	}
+	if err := validateTextField("peer_id", m.PeerID, maxPeerIDLen); err != nil {
+		return err
+	}
+	if err := validateTextField("label", m.Label, maxTileLabelLen); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SourceDecision is Contract 3 v0.2 message #7 (operator consent decision).
+type SourceDecision struct {
+	V      int           `json:"v"`
+	Type   string        `json:"type"`
+	ReqID  string        `json:"req_id"`
+	Action ConsentAction `json:"action"`
+}
+
+// Validate checks Contract 3 invariants for source.decision.
+func (m SourceDecision) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeSourceDecision {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if err := validateRequestID(m.ReqID); err != nil {
+		return err
+	}
+	if !m.Action.Valid() {
+		return fmt.Errorf("invalid consent action %q", m.Action)
+	}
+	return nil
+}
+
+// SourceEvict is Contract 3 v0.2 message #8 (FIFO / capacity eviction notice).
+type SourceEvict struct {
+	V                int         `json:"v"`
+	Type             string      `json:"type"`
+	TileID           uint32      `json:"tile_id"`
+	Reason           EvictReason `json:"reason"`
+	ReplacedByTileID uint32      `json:"replaced_by_tile_id"`
+}
+
+// Validate checks Contract 3 invariants for source.evict.
+func (m SourceEvict) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeSourceEvict {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if m.TileID == 0 {
+		return errors.New("tile_id must be > 0")
+	}
+	if !m.Reason.Valid() {
+		return fmt.Errorf("invalid eviction reason %q", m.Reason)
+	}
+	if m.ReplacedByTileID != 0 && m.ReplacedByTileID == m.TileID {
+		return errors.New("replaced_by_tile_id must differ from tile_id")
+	}
+	return nil
+}
+
+// AudioRoute is Contract 3 v0.2 message #9 (multi-screen audio routing directive).
+type AudioRoute struct {
+	V      int            `json:"v"`
+	Type   string         `json:"type"`
+	Mode   AudioRouteMode `json:"mode"`
+	TileID uint32         `json:"tile_id"`
+}
+
+// Validate checks Contract 3 invariants for audio.route.
+func (m AudioRoute) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeAudioRoute {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if !m.Mode.Valid() {
+		return fmt.Errorf("invalid audio route mode %q", m.Mode)
+	}
+	if m.Mode == AudioRouteModeLock && m.TileID == 0 {
+		return errors.New("audio route mode lock requires tile_id > 0")
+	}
+	if (m.Mode == AudioRouteModeFocus || m.Mode == AudioRouteModeMixAll) && m.TileID != 0 {
+		return errors.New("audio route modes focus and mix_all require tile_id == 0")
+	}
+	return nil
+}
+
+// BoxActionEvent is Contract 3 v0.2 message #10 (logical box button abstraction).
+type BoxActionEvent struct {
+	V      int       `json:"v"`
+	Type   string    `json:"type"`
+	Action BoxAction `json:"action"`
+}
+
+// Validate checks Contract 3 invariants for box.action.
+func (m BoxActionEvent) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeBoxAction {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if !m.Action.Valid() {
+		return fmt.Errorf("invalid box action %q", m.Action)
+	}
+	return nil
+}
+
+func validateRequestID(id string) error {
+	if len(id) == 0 || len(id) > maxRequestIDLen {
+		return fmt.Errorf("req_id must be 1..%d printable ASCII graphic bytes", maxRequestIDLen)
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x21 || id[i] > 0x7e {
+			return errors.New("req_id must contain only printable ASCII non-space bytes")
+		}
+	}
+	return nil
+}
+
+// ValidatePeerID validates a Contract 3 v0.2 consent peer_id field.
+func ValidatePeerID(peerID string) error {
+	return validateTextField("peer_id", peerID, maxPeerIDLen)
+}
+
+func validateTextField(name, val string, maxLen int) error {
+	if len(val) == 0 || len(val) > maxLen || strings.TrimSpace(val) == "" {
+		return fmt.Errorf("%s must be 1..%d bytes", name, maxLen)
+	}
+	if !utf8.ValidString(val) {
+		return fmt.Errorf("%s must be valid UTF-8", name)
+	}
+	for _, r := range val {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("%s must not contain control characters", name)
+		}
+	}
+	return nil
+}
 
 type button struct {
 	kind InputKind

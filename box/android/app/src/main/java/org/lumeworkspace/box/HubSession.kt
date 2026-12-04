@@ -18,6 +18,7 @@ import java.net.Inet4Address
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
@@ -34,6 +35,10 @@ internal data class HubStatus(
     val pairing: Pairing? = null,
     val ready: Boolean = false,
     val failed: Boolean = false,
+    val slotLimit: Int = DEFAULT_SLOT_LIMIT,
+    val audioRoute: AudioRouteState = AudioRouteState(),
+    val pendingRequests: List<ConsentRequest> = emptyList(),
+    val lastEviction: EvictionNotice? = null,
 )
 
 internal class HubSession(context: Context, private val statusChanged: (HubStatus) -> Unit) {
@@ -78,6 +83,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private var pairingMulticastLock: WifiManager.MulticastLock? = null
     private var tiles = emptyList<HubTile>()
     private var sources = emptyList<SourceStatus>()
+    private var slotLimit = DEFAULT_SLOT_LIMIT
+    private var audioRoute = AudioRouteState()
+    private var pendingRequests = emptyList<ConsentRequest>()
+    private var lastEviction: EvictionNotice? = null
     private var ready = false
     private var everReady = false
     private var port = 0
@@ -98,13 +107,15 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             pairingBusy = false
             tiles = emptyList()
             sources = emptyList()
+            pendingRequests = emptyList()
+            lastEviction = null
             ready = false
             syncPairingNsdLocked()
-            statusChanged(HubStatus(HubPhase.STARTING))
+            statusChanged(currentStatus(HubPhase.STARTING))
             if (daemon?.isAlive == true || launch(listenAddress)) {
                 poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
             } else {
-                statusChanged(HubStatus(HubPhase.START_FAILED, failed = true))
+                statusChanged(currentStatus(HubPhase.START_FAILED, failed = true))
             }
         } finally {
             onComplete()
@@ -165,7 +176,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             syncPairingNsdLocked()
             refresh()
         } catch (_: Exception) {
-            statusChanged(HubStatus(HubPhase.PAIRING_UNAVAILABLE, tiles, sources, pairing, ready))
+            statusChanged(currentStatus(HubPhase.PAIRING_UNAVAILABLE))
         } finally {
             pairingBusy = false
             onComplete()
@@ -182,7 +193,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             syncPairingNsdLocked()
             refresh()
         } catch (_: Exception) {
-            statusChanged(HubStatus(HubPhase.PAIRING_CLOSE_FAILED, tiles, sources, pairing, ready))
+            statusChanged(currentStatus(HubPhase.PAIRING_CLOSE_FAILED))
         } finally {
             pairingBusy = false
             onComplete()
@@ -204,17 +215,19 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             syncPairingNsdLocked()
             tiles = emptyList()
             sources = emptyList()
+            pendingRequests = emptyList()
+            lastEviction = null
             if (canRestart) {
                 canRestart = false
                 listenAddress = nextHubListenAddress(listenAddress, boundBeforeExit)
                 if (launch(listenAddress)) {
-                    statusChanged(HubStatus(HubPhase.RESTARTING))
+                    statusChanged(currentStatus(HubPhase.RESTARTING))
                     return
                 }
             }
             poll?.cancel(false)
             poll = null
-            statusChanged(HubStatus(HubPhase.STOPPED, failed = true))
+            statusChanged(currentStatus(HubPhase.STOPPED, failed = true))
             return
         }
         try {
@@ -223,6 +236,55 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             if (pairing != null && status.has("pairing_active") && !status.optBoolean("pairing_active", false)) {
                 pairing = null
                 pairingPinPrefix = null
+            }
+            if (status.has("slot_limit") && !status.isNull("slot_limit")) {
+                val parsedLimit = status.optInt("slot_limit", slotLimit)
+                if (parsedLimit in 1..MAX_VIDEO_SOURCES) {
+                    slotLimit = parsedLimit
+                }
+            }
+            status.optJSONObject("audio_route")?.let { audioObj ->
+                val mode = AudioRouteMode.fromWire(audioObj.optString("mode"))
+                val rawTileId = audioObj.optLong("tile_id", 0L).coerceIn(0L, 0xffff_ffffL).toInt()
+                audioRoute = AudioRouteState(mode, rawTileId).normalized()
+            }
+            val parsedPending = ArrayList<ConsentRequest>()
+            val pendingArray = status.optJSONArray("pending_requests")
+            if (pendingArray != null) {
+                val count = pendingArray.length().coerceAtMost(ConsentGateController.MAX_PENDING_REQUESTS)
+                for (index in 0 until count) {
+                    val reqObj = pendingArray.optJSONObject(index) ?: continue
+                    val reqId = reqObj.optString("req_id").trim()
+                    val protocol = reqObj.optString("protocol").trim()
+                    val peerId = reqObj.optString("peer_id").trim()
+                    val label = truncateLabel(reqObj.optString("label").trim(), MAX_LABEL_CHARS)
+                    if (reqId.isNotEmpty() && protocol.isNotEmpty() && peerId.isNotEmpty()) {
+                        parsedPending.add(
+                            ConsentRequest(
+                                reqId = reqId,
+                                protocol = protocol,
+                                peerId = peerId,
+                                label = label.ifEmpty { peerId },
+                            ),
+                        )
+                    }
+                }
+            }
+            val parsedEviction = status.optJSONObject("last_eviction")?.let { evictObj ->
+                val seq = evictObj.optLong("seq", 0L)
+                val evTileId = evictObj.optLong("tile_id", 0L)
+                if (seq > 0L && evTileId in 1L..0xffff_ffffL) {
+                    EvictionNotice(
+                        seq = seq,
+                        tileId = evTileId.toInt(),
+                        label = truncateLabel(evictObj.optString("label").trim(), MAX_LABEL_CHARS),
+                        replacedByTileId = evictObj.optLong("replaced_by_tile_id", 0L)
+                            .coerceIn(0L, 0xffff_ffffL).toInt(),
+                        reason = evictObj.optString("reason", "fifo_capacity").trim(),
+                    )
+                } else {
+                    null
+                }
             }
             val entries = status.optJSONArray("tiles")
             val parsedTiles = ArrayList<HubTile>()
@@ -233,27 +295,43 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
                 if (id !in 1L..0xffff_ffffL) continue
                 val kind = tile.optString("kind")
                 val online = tile.getBoolean("online")
+                val slotIndex = if (tile.has("slot_index") && !tile.isNull("slot_index")) {
+                    tile.optInt("slot_index", -1)
+                } else {
+                    -1
+                }
                 parsedTiles.add(HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), online, kind in SOURCE_KINDS))
                 if (kind in SOURCE_KINDS) {
                     parsedSources.add(
-                        SourceStatus(id.toInt(), truncateLabel(tile.optString("label").trim(), MAX_LABEL_CHARS), kind, online,
-                            tile.optBoolean("focused"), tile.optString("qos")),
+                        SourceStatus(
+                            id = id.toInt(),
+                            label = truncateLabel(tile.optString("label").trim(), MAX_LABEL_CHARS),
+                            kind = kind,
+                            online = online,
+                            focused = tile.optBoolean("focused"),
+                            qos = tile.optString("qos"),
+                            slotIndex = slotIndex,
+                        ),
                     )
                 }
             }
             tiles = parsedTiles
             sources = parsedSources
+            pendingRequests = parsedPending
+            lastEviction = parsedEviction
             ready = true
             everReady = true
             syncPairingNsdLocked()
-            statusChanged(HubStatus(HubPhase.RUNNING, tiles, sources, pairing, true))
+            statusChanged(currentStatus(HubPhase.RUNNING))
             if (!sceneEnrolled) enrollScene()
         } catch (_: Exception) {
             ready = false
             syncPairingNsdLocked()
             tiles = emptyList()
             sources = emptyList()
-            statusChanged(HubStatus(HubPhase.WAITING, tiles, sources, pairing))
+            pendingRequests = emptyList()
+            lastEviction = null
+            statusChanged(currentStatus(HubPhase.WAITING))
         }
     }
 
@@ -387,6 +465,205 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         if (poll != null && !executor.isShutdown) refresh()
     }
 
+    fun sendSourceDecision(
+        reqId: String,
+        action: ConsentDecisionAction,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        val cleanId = reqId.trim()
+        if (!ready || cleanId.isEmpty()) {
+            onResult(false)
+            return@post
+        }
+        val ok = try {
+            request(
+                "source-decision",
+                JSONObject()
+                    .put("req_id", cleanId)
+                    .put("decision", action.wireName),
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (ok) refresh()
+        onResult(ok)
+    }
+
+    fun setAudioRoute(
+        mode: AudioRouteMode,
+        tileId: Int = 0,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        val effectiveTileId = if (mode == AudioRouteMode.LOCK) tileId else 0
+        if (mode == AudioRouteMode.LOCK && effectiveTileId == 0) {
+            onResult(false)
+            return@post
+        }
+        val desired = AudioRouteState(mode, effectiveTileId).normalized()
+        var accepted = false
+        var unsupportedByOlderHub = false
+        if (ready) {
+            try {
+                request(
+                    "audio-route",
+                    JSONObject()
+                        .put("mode", desired.mode.wireName)
+                        .put("tile_id", desired.tileId.toUInt().toLong()),
+                )
+                accepted = true
+            } catch (rejected: OwnerRejection) {
+                unsupportedByOlderHub = isUnsupportedOwnerAction(rejected.reason)
+            } catch (_: Exception) {
+                accepted = false
+            }
+        }
+        if (accepted || unsupportedByOlderHub || !ready) {
+            audioRoute = desired
+            if (ready) {
+                if (accepted) refresh() else statusChanged(currentStatus(HubPhase.RUNNING))
+            }
+        }
+        onResult(accepted || unsupportedByOlderHub)
+    }
+
+    fun setSlotLimit(
+        limit: Int,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        if (limit !in 1..MAX_VIDEO_SOURCES) {
+            onResult(false)
+            return@post
+        }
+        var accepted = false
+        var unsupportedByOlderHub = false
+        if (ready) {
+            try {
+                request("set-slots", JSONObject().put("slots", limit))
+                accepted = true
+            } catch (rejected: OwnerRejection) {
+                unsupportedByOlderHub = isUnsupportedOwnerAction(rejected.reason)
+            } catch (_: Exception) {
+                accepted = false
+            }
+        }
+        if (accepted || unsupportedByOlderHub || !ready) {
+            slotLimit = limit
+            if (ready) {
+                if (accepted) refresh() else statusChanged(currentStatus(HubPhase.RUNNING))
+            }
+        }
+        onResult(accepted || unsupportedByOlderHub)
+    }
+
+    fun sendReleaseAll(
+        tileId: Int = 0,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        if (!ready) {
+            onResult(false)
+            return@post
+        }
+        val ok = try {
+            request("release-all", JSONObject().put("tile_id", tileId.toUInt().toLong()), 250)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        onResult(ok)
+    }
+
+    fun sendTileAction(
+        tileId: Int,
+        action: BoxAction,
+        down: Boolean,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) = post(onRejected = { onResult(false, null) }) {
+        if (!ready || tileId == 0) {
+            onResult(false, "tile_offline")
+            return@post
+        }
+        var errorReason: String? = null
+        val ok = try {
+            request(
+                "box-action",
+                JSONObject()
+                    .put("tile_id", tileId.toUInt().toLong())
+                    .put("box_action", action.wireName)
+                    .put("down", down),
+                200,
+            )
+            true
+        } catch (rejected: OwnerRejection) {
+            errorReason = rejected.reason
+            false
+        } catch (_: Exception) {
+            false
+        }
+        onResult(ok, errorReason)
+    }
+
+    fun forgetRememberedPeer(
+        protocol: String,
+        peerId: String,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        val cleanProto = protocol.trim().lowercase(Locale.US)
+        val cleanPeer = peerId.trim()
+        if (!ready || cleanProto.isEmpty() || cleanPeer.isEmpty()) {
+            onResult(false)
+            return@post
+        }
+        val ok = try {
+            request(
+                "source-forget",
+                JSONObject()
+                    .put("protocol", cleanProto)
+                    .put("peer_id", cleanPeer),
+            )
+            true
+        } catch (rejected: OwnerRejection) {
+            isUnsupportedOwnerAction(rejected.reason)
+        } catch (_: Exception) {
+            false
+        }
+        onResult(ok)
+    }
+
+    fun focusTile(
+        tileId: Int,
+        onResult: (Boolean) -> Unit = {},
+    ) = post(onRejected = { onResult(false) }) {
+        if (!ready || tileId == 0) {
+            onResult(false)
+            return@post
+        }
+        val ok = try {
+            request("focus-tile", JSONObject().put("tile_id", tileId.toUInt().toLong()), 250)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (ok) refresh()
+        onResult(ok)
+    }
+
+    private fun currentStatus(phase: HubPhase, failed: Boolean = false): HubStatus = HubStatus(
+        phase = phase,
+        tiles = tiles,
+        sources = sources,
+        pairing = pairing,
+        ready = ready,
+        failed = failed,
+        slotLimit = slotLimit,
+        audioRoute = audioRoute,
+        pendingRequests = pendingRequests,
+        lastEviction = lastEviction,
+    )
+
+    private fun isUnsupportedOwnerAction(reason: String): Boolean =
+        reason == "unknown owner action" || reason == "invalid owner request"
+
     fun enrollLocalSource(
         deviceId: String,
         label: String,
@@ -491,6 +768,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }
         tiles = emptyList()
         sources = emptyList()
+        pendingRequests = emptyList()
+        lastEviction = null
     }
 
     fun close() {
@@ -512,7 +791,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
 
     companion object {
         private val SCENE_KEY_LOCK = Any()
-        private val SOURCE_KINDS = setOf("desktop", "android", "ios", "miracast")
+        private val SOURCE_KINDS = HUB_SOURCE_KINDS
         private const val MAX_LABEL_CHARS = 64
         const val DEFAULT_LISTEN_ADDRESS = ":8443"
         const val EPHEMERAL_LISTEN_ADDRESS = ":0"

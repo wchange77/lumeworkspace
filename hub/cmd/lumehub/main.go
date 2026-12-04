@@ -74,6 +74,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return ownerCommand(ctx, args[1:], stdout, stderr)
 		case "identity":
 			return identityCommand(args[1:], stdout, stderr)
+		case "netmode":
+			return netmodeCommand(ctx, args[1:], stdout, stderr)
 		case "relay":
 			return relayCommand(ctx, args[1:], stderr)
 		}
@@ -85,7 +87,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke|device-config|rotate|backup|restore|watch [--help]")
 		fmt.Fprintln(stderr, "Pair from a client with 6-digit code: lumehub scan-pair|enroll-code [--help]")
 		fmt.Fprintln(stderr, "Check local deployment without starting Hub: lumehub doctor [--help]")
-		fmt.Fprintln(stderr, "Other commands: admin, identity, relay")
+		fmt.Fprintln(stderr, "Other commands: admin, identity, netmode, relay")
 		fs.PrintDefaults()
 	}
 	socket := fs.String("socket", defaultSocketPath(), "path to the local TileControlBus socket or named pipe")

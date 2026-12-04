@@ -98,7 +98,10 @@ jobs:
 
       - name: Run cargo test (all features)
         working-directory: box
-        run: cargo test --workspace --all-features
+        run: |
+          cargo test --workspace --all-features
+          cargo run --locked -p lume-box-linux -- --target nuc --self-test
+          cargo run --locked -p lume-box-linux -- --target rk3588 --self-test
 
   hub-go:
     name: Hub Control Plane (Go race tests)

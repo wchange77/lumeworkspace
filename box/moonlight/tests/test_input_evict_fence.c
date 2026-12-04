@@ -13,9 +13,11 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(cond)                                                                   \
@@ -413,6 +415,8 @@ typedef struct {
     LumeMlVideoPipeline *vp;
     uint32_t video_frames_emitted;
     uint32_t audio_frames_emitted;
+    uint32_t video_done;
+    uint32_t audio_done;
 } StressCtx;
 
 static int stress_video_sink(void *ctx,
@@ -431,14 +435,14 @@ static int stress_video_sink(void *ctx,
     (void)is_key;
     (void)au;
     (void)au_len;
-    __atomic_add_fetch(&sc->video_frames_emitted, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&sc->video_frames_emitted, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
 static int stress_audio_sink(void *ctx, const LumeAudioFrame *frame) {
     StressCtx *sc = (StressCtx *)ctx;
     (void)frame;
-    __atomic_add_fetch(&sc->audio_frames_emitted, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&sc->audio_frames_emitted, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -468,11 +472,12 @@ static void *video_stress_thread(void *arg) {
             du.full_length = sizeof(pfr);
         }
         (void)lume_ml_mock_inject_video(sc->mock, &du);
-        if (i % 10 == 5) {
+        if (i == 0 || i % 10 == 5) {
             (void)lume_ml_video_flush(sc->vp, 0u);
         }
     }
     (void)lume_ml_video_flush(sc->vp, 0u);
+    __atomic_store_n(&sc->video_done, 1u, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -483,6 +488,7 @@ static void *audio_stress_thread(void *arg) {
     for (int i = 0; i < 200; i++) {
         (void)lume_ml_mock_inject_audio(sc->mock, (const uint8_t *)pcm, sizeof(pcm), false);
     }
+    __atomic_store_n(&sc->audio_done, 1u, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -505,6 +511,18 @@ static void *control_stress_thread(void *arg) {
             (void)lume_ml_adapter_handle_bus_line(sc->ad, rel, strlen(rel), 5000ULL + (uint64_t)i);
         }
         if (i == 75) {
+            /* Ensure evict occurs while video & audio streams have genuinely started emitting
+             * (prevents premature disconnect before producer threads get scheduled on 2-vCPU CI). */
+            for (int wait = 0; wait < 2000; wait++) {
+                bool v_ready = __atomic_load_n(&sc->video_frames_emitted, __ATOMIC_ACQUIRE) > 0u ||
+                               __atomic_load_n(&sc->video_done, __ATOMIC_ACQUIRE) != 0u;
+                bool a_ready = __atomic_load_n(&sc->audio_frames_emitted, __ATOMIC_ACQUIRE) > 0u ||
+                               __atomic_load_n(&sc->audio_done, __ATOMIC_ACQUIRE) != 0u;
+                if (v_ready && a_ready) break;
+                sched_yield();
+                struct timespec ts = { 0, 1000000L }; /* 1 ms */
+                (void)nanosleep(&ts, NULL);
+            }
             (void)lume_ml_adapter_handle_bus_line(sc->ad, evict, strlen(evict), 5100ULL);
         }
     }
@@ -537,7 +555,7 @@ static int test_concurrent_video_audio_input_evict(void) {
     acfg_au.tile_id = 33u;
     acfg_au.frame_sink_cb = stress_audio_sink;
     acfg_au.frame_sink_ctx = &sc;
-    LumeMlAudioPipeline ap;
+    LumeMlAudioPipeline ap = {0};
     CHECK(lume_ml_audio_init(&ap, &acfg_au) == 0);
 
     LumeMlAdapterConfig acfg = {0};

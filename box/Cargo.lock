@@ -143,6 +143,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-box-linux"
+version = "0.1.0"
+dependencies = [
+ "lume-box",
+ "lume-glasses",
+ "lume-pose",
+ "lume-render",
+ "lume-scene",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lume-glasses"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "lume-box-linux"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Linux AR box runtime for NUC (x86_64 VA-API) and RK3588 (ARM64 RKMPP)"
+
+[lib]
+name = "lume_box_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lume-box-linux"
+path = "src/main.rs"
+
+[features]
+default = []
+native-vulkan = ["lume-box/native-vulkan", "lume-render/native-vulkan"]
+
+[dependencies]
+lume-box = { path = "../crates/runtime" }
+lume-glasses = { path = "../crates/glasses" }
+lume-pose = { path = "../crates/pose" }
+lume-render = { path = "../crates/render" }
+lume-scene = { path = "../crates/scene" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

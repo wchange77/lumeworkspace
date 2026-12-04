@@ -40,6 +40,12 @@ enum LumeCastCoreTestRunner {
         run("LumeCryptoIdentity Ed25519 DER round-trip and strict pinning", testCryptoIdentityPinning)
         run("LumeCryptoIdentity Go crypto/x509 bidirectional cross-check", testCryptoIdentityGoInterop)
         run("LumeCryptoIdentity P-256 client cert and bound Hub cert Go cross-check", testP256ClientAndBoundHubCertInterop)
+        run("Spake2P256 golden vector 1 (rfc9382_p256_ed25519_client)", testSpake2GoldenVector1)
+        run("Spake2P256 golden vector 2 (leading_zero_code_p256_client)", testSpake2GoldenVector2)
+        run("Spake2P256 off-curve, compressed, infinity, wrong-code, MITM, and single-use", testSpake2SecurityEdgeCases)
+        run("LanHubDiscoveryCodec strict UDP/mDNS validation and BiDi/control sanitization", testLanDiscoveryCodec)
+        run("LanHubDiscoveryStore dual-stack IPv6+IPv4 and mDNS+UDP deduplication", testLanDiscoveryStoreDedup)
+        run("LumePakeWire schema validation, chunked overflow/framing, and redirect rejection", testPakeWireAndHTTP)
 
         print("\nLumeCastCoreTests summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
@@ -1587,9 +1593,10 @@ func main() {
         let unboundDER = try Data(contentsOf: hubUnboundURL)
         let tamperedDER = try Data(contentsOf: hubTamperedURL)
 
-        // Valid bound P-256 Hub cert verifies against Ed25519 Hub pin!
+        // Valid bound P-256 Hub cert verifies against Ed25519 Hub pin AND extracts exact pin without pre-known pin!
         try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: validDER, expectedPinHex: hubPin)
         try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: validDER, expectedPinHex: hubPin.uppercased())
+        try expectEqual(try LumeCryptoIdentity.verifyAndExtractHubPin(fromX509DER: validDER), hubPin)
 
         // Wrong pin, unbound P-256 cert, and tampered Ed25519 binding signature MUST fail closed!
         try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
@@ -1599,7 +1606,313 @@ func main() {
             try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: unboundDER, expectedPinHex: hubPin)
         }
         try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
+            _ = try LumeCryptoIdentity.verifyAndExtractHubPin(fromX509DER: unboundDER)
+        }
+        try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
             try LumeCryptoIdentity.verifyPinnedHubCertificate(certDER: tamperedDER, expectedPinHex: hubPin)
+        }
+        try expectThrows(LumeCryptoIdentity.CryptoError.pinMismatch) {
+            _ = try LumeCryptoIdentity.verifyAndExtractHubPin(fromX509DER: tamperedDER)
+        }
+    }
+
+    // MARK: - 7. SPAKE2-P256 Golden Vectors, Security Edge Cases, Discovery & PAKE Wire Tests
+
+    private static func decodeHex(_ hex: String) -> Data {
+        var out = Data()
+        out.reserveCapacity(hex.count / 2)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            out.append(UInt8(hex[idx..<next], radix: 16)!)
+            idx = next
+        }
+        return out
+    }
+
+    private static func encodeHex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func testSpake2GoldenVector1() throws {
+        let code = "293782"
+        let clientID = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+        let hubPin = "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"
+        let xHex = "1111111111111111111111111111111111111111111111111111111111111111"
+        let yHex = "2222222222222222222222222222222222222222222222222222222222222222"
+
+        let expectedW32 = "66ba7f373b305d14f5308450a5a32c0458d69ff45dd844175e7aea74db5e52ce"
+        let expectedPA = "04a232945701ba00b45082443e9dbdc8bd6d125bfe937fa162b76450856e88bfc424e3552a67ba885130c4667b68aac1b22a15d7c986dc49aebbc9ced217366252"
+        let expectedPB = "04d15274cf7a0c6c99ebaec036d9b1cfe095078ca8b34ca83ca9621f776545b2599b73eabf032a0b6f03935111e251eaaf80ed99a4c7d1f3df71a00e7818c83b3d"
+        let expectedK = "04ccfc261f58193c98ca4ad4a53bbac6f0ee29bc4d48438090446908622ca79af621d4c088f30a3527103b969ed229ee6372b316e85a4b348ec7c1f043c8ff7095"
+        let expectedTT = "11000000000000006c756d652d706169722d70616b652d7631400000000000000030313032303330343035303630373038303930613062306330643065306631303131313231333134313531363137313831393161316231633164316531663230400000000000000061316132613361346135613661376138613961616162616361646165616662306231623262336234623562366237623862396261626262636264626562666330410000000000000004886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f5ff355163e43ce224e0b0e65ff02ac8e5c7be09419c785e0ca547d55a12e2d20410000000000000004d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b4907d60aa6bfade45008a636337f5168c64d9bd36034808cd564490b1e656edbe7410000000000000004a232945701ba00b45082443e9dbdc8bd6d125bfe937fa162b76450856e88bfc424e3552a67ba885130c4667b68aac1b22a15d7c986dc49aebbc9ced217366252410000000000000004d15274cf7a0c6c99ebaec036d9b1cfe095078ca8b34ca83ca9621f776545b2599b73eabf032a0b6f03935111e251eaaf80ed99a4c7d1f3df71a00e7818c83b3d410000000000000004ccfc261f58193c98ca4ad4a53bbac6f0ee29bc4d48438090446908622ca79af621d4c088f30a3527103b969ed229ee6372b316e85a4b348ec7c1f043c8ff7095200000000000000066ba7f373b305d14f5308450a5a32c0458d69ff45dd844175e7aea74db5e52ce"
+        let expectedHashTT = "08424cdda695cacd6cd7648f473ab547950fe190570fc8bf30dc491195c7f40d"
+        let expectedPRK = "9e687b68b2f417c6f960abc14ba84e6b079378272c06299c27723629fdce4600"
+        let expectedKcA = "30ccc18443ee44d5876b8fcbca2471c7241256cf84d86ea5a46a4cd0800b903e"
+        let expectedKcB = "8d84a1b38353563da5fddb150b95e39b9d9a75c16959bf8d0c297703ea175518"
+        let expectedCA = "2eedd875f066d073d28402ca93d6f55696f52c18ca54e863611447c393c39022"
+        let expectedCB = "f6c9f427897fe6aac3e9aac289c0a38e14131875b7b2bcdc203318dd0388e730"
+
+        try expectEqual(encodeHex(try Spake2P256.derivePasswordScalarBytes(code: code)), expectedW32)
+        let client = try Spake2P256.ClientSession(code: code, clientDeviceIdHex: clientID, ephemeralScalarXBytes: decodeHex(xHex))
+        try expectEqual(encodeHex(client.clientSharePA), expectedPA)
+        try expectEqual(client.clientShareBase64, "BKIylFcBugC0UIJEPp29yL1tElv+k3+hYrdkUIVuiL/EJONVKme6iFEwxGZ7aKrBsioV18mG3Emuu8nO0hc2YlI=")
+
+        let server = try Spake2P256.ServerSession(
+            code: code,
+            clientDeviceIdHex: clientID,
+            hubPinHex: hubPin,
+            peerSharePA: client.clientSharePA,
+            ephemeralScalarYBytes: decodeHex(yHex)
+        )
+        try expectEqual(encodeHex(server.serverSharePB), expectedPB)
+        try expectEqual(Spake2P256.encodeStandardBase64(server.serverSharePB), "BNFSdM96DGyZ667ANtmxz+CVB4yos0yoPKliH3dlRbJZm3PqvwMqC28Dk1ER4lHqr4DtmaTH0fPfcaAOeBjIOz0=")
+
+        let artifacts = try client.finishDetailed(hubPinHex: hubPin, peerSharePB: server.serverSharePB, serverMac: server.serverMacCB)
+        try expectEqual(artifacts, server.artifacts)
+        try expectEqual(encodeHex(artifacts.kPoint), expectedK)
+        try expectEqual(artifacts.transcript.count, 574)
+        try expectEqual(encodeHex(artifacts.transcript), expectedTT)
+        try expectEqual(encodeHex(artifacts.hashTT), expectedHashTT)
+        try expectEqual(encodeHex(artifacts.prk), expectedPRK)
+        try expectEqual(encodeHex(artifacts.kcA), expectedKcA)
+        try expectEqual(encodeHex(artifacts.kcB), expectedKcB)
+        try expectEqual(encodeHex(artifacts.cA), expectedCA)
+        try expectEqual(encodeHex(artifacts.cB), expectedCB)
+        try expectEqual(Spake2P256.encodeStandardBase64(artifacts.cA), "Lu3YdfBm0HPShALKk9b1Vpb1LBjKVOhjYRRHw5PDkCI=")
+        try expectEqual(Spake2P256.encodeStandardBase64(artifacts.cB), "9sn0J4l/5qrD6arCicCjjhQTGHW3srzcIDMY3QOI5zA=")
+        try server.verifyClientMac(artifacts.cA)
+    }
+
+    private static func testSpake2GoldenVector2() throws {
+        let code = "000042"
+        let clientPubHex = "048e533b6fa0bf7b4625bb30667c01fb607ef9f8b8a80fef5b300628703187b2a373eb1dbde03318366d069f83a6f5900053c73633cb041b21c55e1a86c1f400b4"
+        let hubEdPubHex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        let clientID = "b33e4d1c20df27891225e731ac50234b2a202ec4442427bfbae62ca6a6f393b4"
+        let hubPin = "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9"
+        let p256Pub = try P256.Signing.PublicKey(x963Representation: decodeHex(clientPubHex))
+        try expectEqual(LumeCryptoIdentity.p256KeyPin(publicKey: p256Pub), clientID)
+        try expectEqual(LumeCryptoIdentity.keyPin(rawEd25519PublicKey: decodeHex(hubEdPubHex)), hubPin)
+
+        let xHex = "0000000000000000000000000000000000000000000000000000000000000003"
+        let yHex = "0000000000000000000000000000000000000000000000000000000000000005"
+
+        let client = try Spake2P256.ClientSession(code: code, clientDeviceIdHex: clientID, ephemeralScalarXBytes: decodeHex(xHex))
+        try expectEqual(encodeHex(client.clientSharePA), "04184e291761d89c5c5d81a5a64e14d9f9aaeb5f26215dcb6deb0369a2e84bdea11f8bfb6368fc8a907709d891f7b7402fdbd99140abe5b05383dcc08f3c35a769")
+        try expectEqual(client.clientShareBase64, "BBhOKRdh2JxcXYGlpk4U2fmq618mIV3LbesDaaLoS96hH4v7Y2j8ipB3CdiR97dAL9vZkUCr5bBTg9zAjzw1p2k=")
+
+        let server = try Spake2P256.ServerSession(
+            code: code,
+            clientDeviceIdHex: clientID,
+            hubPinHex: hubPin,
+            peerSharePA: client.clientSharePA,
+            ephemeralScalarYBytes: decodeHex(yHex)
+        )
+        try expectEqual(encodeHex(server.serverSharePB), "047b22a62551ae8028be6538fb5e7a8af58724aa3ce475e3813d763e2ac9aaea1bc2f92f7db1466e8e48ab9a4cf288563b41a678294d79372333c0c735243126ce")
+
+        let artifacts = try client.finishDetailed(hubPinHex: hubPin, peerSharePB: server.serverSharePB, serverMac: server.serverMacCB)
+        try expectEqual(encodeHex(artifacts.w32), "1ae18477c8c22a60fe113e56900f5c72649f9d67adcc349f76d0d9249c44f765")
+        try expectEqual(encodeHex(artifacts.kPoint), "04f0454dc6971abae7adfb378999888265ae03af92de3a0ef163668c63e59b9d5fb5b93ee3592e2d1f4e6594e51f9643e62a3b21ce75b5fa3f47e59cde0d034f36")
+        try expectEqual(encodeHex(artifacts.hashTT), "05cb1074cf6a623a13962210a0f682ca6627d2266c405decd1e746666d9d52d3")
+        try expectEqual(encodeHex(artifacts.prk), "8a3100bb8e9300c27d82466cfc652dc62f8a5ce6eadee917e7cc36fecaf97bc1")
+        try expectEqual(encodeHex(artifacts.kcA), "ce64c04097ac7525b2bd853ea1788dc5180d159777e430338449e8e274b1ce69")
+        try expectEqual(encodeHex(artifacts.kcB), "908a32dd64a7633c80ab1368cf1a0edefbba6d806f6bda7ae8c9237eb97a47a3")
+        try expectEqual(encodeHex(artifacts.cA), "b3540086290f83672da9c8c14167254aedb5d64c9148cd9b3a1da398685d7ca8")
+        try expectEqual(encodeHex(artifacts.cB), "3beeaf321591a96448a3da45c43c76246ccebb2bcf4547da673207808bdd173d")
+        try expectEqual(Spake2P256.encodeStandardBase64(artifacts.cA), "s1QAhikPg2ctqcjBQWclSu211kyRSM2bOh2jmGhdfKg=")
+        try expectEqual(Spake2P256.encodeStandardBase64(artifacts.cB), "O+6vMhWRqWRIo9pFxDx2JGzOuyvPRUfaZzIHgIvdFz0=")
+        try server.verifyClientMac(artifacts.cA)
+    }
+
+    private static func testSpake2SecurityEdgeCases() throws {
+        let clientID = String(repeating: "11", count: 32)
+        let hubPin = String(repeating: "22", count: 32)
+        let mitmPin = String(repeating: "33", count: 32)
+
+        // Random live round-trip + single-use enforcement
+        let c = try Spake2P256.ClientSession(code: "619044", clientDeviceIdHex: clientID)
+        let s = try Spake2P256.ServerSession(code: "619044", clientDeviceIdHex: clientID, hubPinHex: hubPin, peerSharePA: c.clientSharePA)
+        let cA = try c.finish(hubPinHex: hubPin, peerSharePB: s.serverSharePB, serverMac: s.serverMacCB)
+        try s.verifyClientMac(cA)
+        try expectThrows(Spake2P256.Spake2Error.sessionAlreadyUsed) {
+            _ = try c.finish(hubPinHex: hubPin, peerSharePB: s.serverSharePB, serverMac: s.serverMacCB)
+        }
+        try expectThrows(Spake2P256.Spake2Error.sessionAlreadyUsed) {
+            try s.verifyClientMac(cA)
+        }
+
+        // Wrong code fails MAC verification and consumes session
+        let wrongC = try Spake2P256.ClientSession(code: "619044", clientDeviceIdHex: clientID)
+        let wrongS = try Spake2P256.ServerSession(code: "619045", clientDeviceIdHex: clientID, hubPinHex: hubPin, peerSharePA: wrongC.clientSharePA)
+        try expectThrows(Spake2P256.Spake2Error.macVerificationFailed) {
+            _ = try wrongC.finish(hubPinHex: hubPin, peerSharePB: wrongS.serverSharePB, serverMac: wrongS.serverMacCB)
+        }
+        try expectThrows(Spake2P256.Spake2Error.sessionAlreadyUsed) {
+            _ = try wrongC.finish(hubPinHex: hubPin, peerSharePB: wrongS.serverSharePB, serverMac: wrongS.serverMacCB)
+        }
+
+        // MITM pin substitution fails MAC verification
+        let mitmC = try Spake2P256.ClientSession(code: "777888", clientDeviceIdHex: clientID)
+        let mitmS = try Spake2P256.ServerSession(code: "777888", clientDeviceIdHex: clientID, hubPinHex: hubPin, peerSharePA: mitmC.clientSharePA)
+        try expectThrows(Spake2P256.Spake2Error.macVerificationFailed) {
+            _ = try mitmC.finish(hubPinHex: mitmPin, peerSharePB: mitmS.serverSharePB, serverMac: mitmS.serverMacCB)
+        }
+
+        // Off-curve, compressed, and infinity points rejected
+        var offCurve = Spake2P256.pointMBytes
+        offCurve[64] ^= 0x01
+        try expectThrows(Spake2P256.Spake2Error.pointNotOnCurve) {
+            try Spake2P256.validateUncompressedPoint(offCurve)
+        }
+        let compressed = Data([0x02]) + Spake2P256.pointMBytes[1..<33]
+        try expectThrows(Spake2P256.Spake2Error.invalidPointEncoding) {
+            try Spake2P256.validateUncompressedPoint(compressed)
+        }
+        try expectThrows(Spake2P256.Spake2Error.invalidPointEncoding) {
+            try Spake2P256.validateUncompressedPoint(Data([0x00]))
+        }
+
+        // pB == w*N cancels to K == infinity -> rejected
+        let w = Spake2P256.derivePasswordScalar(code: "293782")
+        let wNBytes = try Spake2P256.P256Curve.encodeUncompressedPoint(
+            Spake2P256.P256Curve.scalarMul(w, Spake2P256.P256Curve.pointN)
+        )
+        let infC = try Spake2P256.ClientSession(code: "293782", clientDeviceIdHex: clientID)
+        try expectThrows(Spake2P256.Spake2Error.infinityPoint) {
+            _ = try infC.finish(hubPinHex: hubPin, peerSharePB: wNBytes, serverMac: Data(repeating: 0, count: 32))
+        }
+    }
+
+    private static func testLanDiscoveryCodec() throws {
+        let nonce = try LanHubDiscoveryCodec.generateNonce()
+        try expect(LanHubDiscoveryCodec.isStrictLowercaseHex(nonce, length: 32), "Nonce must be 32 lowercase hex")
+        let probe = try LanHubDiscoveryCodec.encodeDiscoverProbe(nonce: nonce)
+        try expect(probe.count <= LanHubDiscoveryCodec.maxPacketBytes, "Probe must fit <= 512 bytes")
+
+        let beacon = Data(
+            #"{"v":1,"type":"lume.pair.beacon","nonce":"\#(nonce)","name":"Lume\u202EBox\u0007\nTest","port":9443,"pin_prefix":"a1b2c3d4"}"#.utf8
+        )
+        let parsed = try LanHubDiscoveryCodec.parseBeacon(data: beacon, expectedNonce: nonce, sourceHost: "198.51.100.12")
+        try expectEqual(parsed.name, "LumeBoxTest")
+        try expectEqual(parsed.port, 9443)
+        try expectEqual(parsed.pinPrefix, "a1b2c3d4")
+        try expectEqual(parsed.source, .udpMulticast)
+
+        try expectEqual(LanHubDiscoveryCodec.sanitizeHubName("\u{202E}\u{2066}\u{0000}\r\n"), "LumeBox")
+        try expectEqual(LanHubDiscoveryCodec.sanitizeHubName(String(repeating: "x", count: 80)).count, 64)
+
+        try expectThrows(LanHubDiscoveryCodec.CodecError.nonceMismatch) {
+            let bad = Data(#"{"v":1,"type":"lume.pair.beacon","nonce":"00000000000000000000000000000000","name":"Box","port":9443,"pin_prefix":"a1b2c3d4"}"#.utf8)
+            _ = try LanHubDiscoveryCodec.parseBeacon(data: bad, expectedNonce: nonce, sourceHost: "198.51.100.12")
+        }
+        try expectThrows(LanHubDiscoveryCodec.CodecError.invalidPinPrefix) {
+            let bad = Data(#"{"v":1,"type":"lume.pair.beacon","nonce":"\#(nonce)","name":"Box","port":9443,"pin_prefix":"A1B2C3D4"}"#.utf8)
+            _ = try LanHubDiscoveryCodec.parseBeacon(data: bad, expectedNonce: nonce, sourceHost: "198.51.100.12")
+        }
+        try expectThrows(LanHubDiscoveryCodec.CodecError.invalidPort) {
+            let bad = Data(#"{"v":1,"type":"lume.pair.beacon","nonce":"\#(nonce)","name":"Box","port":0,"pin_prefix":"a1b2c3d4"}"#.utf8)
+            _ = try LanHubDiscoveryCodec.parseBeacon(data: bad, expectedNonce: nonce, sourceHost: "198.51.100.12")
+        }
+        try expectThrows(LanHubDiscoveryCodec.CodecError.pairingClosed) {
+            _ = try LanHubDiscoveryCodec.parseMDNSTXT(["v": "1", "pair": "0", "pin_prefix": "deadbeef"], serviceName: "Box", host: "lumebox.local", port: 9443)
+        }
+        let mdns = try LanHubDiscoveryCodec.parseMDNSTXT(["v": "1", "pair": "1", "pin_prefix": "deadbeef"], serviceName: "客厅\u{202E}Box", host: "lumebox.local.", port: 9443)
+        try expectEqual(mdns.host, "lumebox.local")
+        try expectEqual(mdns.name, "客厅Box")
+        try expectEqual(mdns.pinPrefix, "deadbeef")
+
+        // [P2 #7] Invalid UTF-8 bytes rejected strictly
+        try expectThrows(LanHubDiscoveryCodec.CodecError.invalidJSON) {
+            _ = try LanHubDiscoveryCodec.parseBeacon(data: Data([0x7B, 0xFF, 0xFE, 0x7D]), expectedNonce: nonce, sourceHost: "198.51.100.12")
+        }
+    }
+
+    private static func testLanDiscoveryStoreDedup() throws {
+        var store = LanHubDiscoveryStore()
+        let keyA = "LumeBox|_lumehub._tcp|local.|4|a1b2c3d4"
+
+        // Dual-stack IPv6 -> IPv4 replacement collapses to 1 entry and withdraws cleanly
+        try expectEqual(store.activateMDNSService(keyA), true)
+        let ipv6 = DiscoveredHub(host: "fe80::1%en0", port: 9443, name: "LumeBox", pinPrefix: "a1b2c3d4", source: .mdns)
+        let ipv4 = DiscoveredHub(host: "198.51.100.10", port: 9443, name: "LumeBox", pinPrefix: "a1b2c3d4", source: .mdns)
+        let first = store.record(ipv6, mdnsServiceKey: keyA)
+        try expectEqual(store.hubs.count, 1)
+        _ = store.record(ipv4, mdnsServiceKey: keyA, replacingHubID: first.effectiveHubID)
+        try expectEqual(store.hubs, [ipv4])
+        try expectEqual(store.withdrawMDNSService(key: keyA), true)
+        try expectEqual(store.hubs.count, 0)
+
+        // mDNS `.local` fallback + UDP IPv4 collapses to 1 entry and keeps mDNS withdrawal tracking
+        try expectEqual(store.activateMDNSService(keyA), true)
+        let local = DiscoveredHub(host: "lumebox.local", port: 9443, name: "LumeBox", pinPrefix: "a1b2c3d4", source: .mdns)
+        let udp = DiscoveredHub(host: "198.51.100.10", port: 9443, name: "LumeBox", pinPrefix: "a1b2c3d4", source: .udpMulticast)
+        _ = store.record(local, mdnsServiceKey: keyA)
+        _ = store.record(udp)
+        try expectEqual(store.hubs.count, 1)
+        try expectEqual(store.hubs[0].host, "198.51.100.10")
+        try expectEqual(store.hubs[0].source, .mdns)
+        try expectEqual(store.withdrawMDNSService(key: keyA), true)
+        try expectEqual(store.hubs.count, 0)
+
+        // UDP IPv4 first, then mDNS IPv6 -> stays 1 IPv4 entry
+        try expectEqual(store.activateMDNSService(keyA), true)
+        _ = store.record(udp)
+        _ = store.record(ipv6, mdnsServiceKey: keyA)
+        try expectEqual(store.hubs.count, 1)
+        try expectEqual(store.hubs[0].host, "198.51.100.10")
+        try expectEqual(store.withdrawMDNSService(key: keyA), true)
+        try expectEqual(store.hubs.count, 0)
+
+        // Two distinct concrete IPv4 hosts with same pinPrefix remain separate
+        let other = DiscoveredHub(host: "198.51.100.99", port: 9443, name: "SpoofBox", pinPrefix: "a1b2c3d4", source: .udpMulticast)
+        _ = store.record(udp)
+        _ = store.record(other)
+        try expectEqual(store.hubs.count, 2)
+    }
+
+    private static func testPakeWireAndHTTP() throws {
+        let redirect = Data("HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n".utf8)
+        try expectThrows(LumePakeWire.WireError.redirectRejected(302)) {
+            _ = try LumePakeWire.parseHTTPResponse(redirect, expectedStatus: 200)
+        }
+
+        // [P0 #2] Chunked Int overflow and signed prefix must fail closed without crashing
+        let overflowRaw = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n7fffffffffffffff\r\n".utf8)
+        try expectEqual(LumePakeWire.isHTTPResponseFramedComplete(overflowRaw), false)
+        try expectThrows(LumePakeWire.WireError.malformedHTTPResponse) {
+            _ = try LumePakeWire.parseHTTPResponse(overflowRaw, expectedStatus: 200)
+        }
+
+        let strictRejections = [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+10\r\n0123456789abcdef\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\nEXTRA",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "HTTP/1.9 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nX-Bad: a\nb\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}EXTRA",
+        ]
+        for raw in strictRejections {
+            try expectThrows(LumePakeWire.WireError.malformedHTTPResponse, "Should reject malformed HTTP: \(raw)") {
+                _ = try LumePakeWire.parseHTTPResponse(Data(raw.utf8), expectedStatus: 200)
+            }
+        }
+
+        let devID = String(repeating: "a", count: 64)
+        let pin = String(repeating: "b", count: 64)
+        let body = #"{"device_id":"\#(devID)","hub_pin":"\#(pin)"}"#
+        let chunked = Data("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n\(String(body.utf8.count, radix: 16))\r\n\(body)\r\n0\r\n\r\n".utf8)
+        try expect(LumePakeWire.isHTTPResponseFramedComplete(chunked), "Chunked response must be detected complete")
+        let resp = try LumePakeWire.parseHTTPResponse(chunked, expectedStatus: 201)
+        let fin = try LumePakeWire.decodeAndValidateFinishResponse(body: resp.body, expectedDeviceID: devID, lockedHubPin: pin)
+        try expectEqual(fin.hubPin, pin)
+
+        let forgedStart = Data(
+            #"{"session_id":"0123456789abcdef0123456789abcdef","pb":"\#(Spake2P256.encodeStandardBase64(Spake2P256.pointMBytes))","mac_server":"\#(Spake2P256.encodeStandardBase64(Data(repeating: 1, count: 32)))","hub_pin":"\#(String(repeating: "c", count: 64))"}"#.utf8
+        )
+        try expectThrows(LumePakeWire.WireError.hubPinMismatch) {
+            _ = try LumePakeWire.decodeAndValidateStartResponse(body: forgedStart, lockedHubPin: pin)
         }
     }
 }

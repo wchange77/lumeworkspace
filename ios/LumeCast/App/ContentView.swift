@@ -16,6 +16,11 @@ final class LumeCastViewModel: ObservableObject {
     @Published var telemetry: LumeBroadcastTelemetry = .idle
 
     // Ephemeral pairing inputs — pairing code is NEVER persisted to disk.
+    @Published var discoveredHubs: [DiscoveredHub] = []
+    @Published var isScanningForHubs: Bool = false
+    @Published private var explicitSelectedHubID: String?
+    @Published var pakeCode: String = ""
+
     @Published var inputMode: PairInputMode = .uri
     @Published var uriInput: String = ""
     @Published var manualAddress: String = ""
@@ -46,6 +51,24 @@ final class LumeCastViewModel: ObservableObject {
     @Published var unpairHapticCount: Int = 0
 
     private let store: LumeSharedStore
+    private let discovery = LanHubDiscovery(callbackQueue: .main)
+    private var scanIndicatorTask: Task<Void, Never>?
+
+    /// Auto-selects the lone Hub when exactly 1 pairing Hub is discovered;
+    /// requires explicit user selection when multiple Hubs are discovered.
+    var selectedDiscoveredHub: DiscoveredHub? {
+        if discoveredHubs.count == 1 {
+            return discoveredHubs[0]
+        }
+        guard let explicitSelectedHubID else { return nil }
+        return discoveredHubs.first { $0.id == explicitSelectedHubID }
+    }
+
+    var canConnectWithCode: Bool {
+        !isPairing
+            && selectedDiscoveredHub != nil
+            && Self.sanitizedSixDigitCode(pakeCode).count == LumePairURI.codeLength
+    }
 
     var validatedAUPort: UInt16? {
         Self.parseValidPort(auPortText)
@@ -89,6 +112,11 @@ final class LumeCastViewModel: ObservableObject {
         reloadFromStore()
     }
 
+    deinit {
+        scanIndicatorTask?.cancel()
+        discovery.stop()
+    }
+
     func reloadFromStore() {
         pairedConfig = store.loadPairedConfig()
         telemetry = store.loadTelemetry()
@@ -102,6 +130,134 @@ final class LumeCastViewModel: ObservableObject {
 
     func refreshTelemetry() {
         telemetry = store.loadTelemetry()
+    }
+
+    func startDiscovery() {
+        guard pairedConfig == nil else {
+            stopDiscovery()
+            return
+        }
+        scanIndicatorTask?.cancel()
+        isScanningForHubs = true
+        discovery.start { [weak self] hubs in
+            Task { @MainActor [weak self] in
+                self?.handleDiscoveredHubs(hubs)
+            }
+        }
+        scanIndicatorTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(4))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.isScanningForHubs = false
+        }
+    }
+
+    func rescanForHubs() {
+        guard pairedConfig == nil, !isPairing else { return }
+        errorMessage = nil
+        statusBanner = nil
+        explicitSelectedHubID = nil
+        discoveredHubs = []
+        startDiscovery()
+    }
+
+    func stopDiscovery() {
+        scanIndicatorTask?.cancel()
+        scanIndicatorTask = nil
+        isScanningForHubs = false
+        discovery.stop()
+    }
+
+    func selectDiscoveredHub(_ hub: DiscoveredHub) {
+        explicitSelectedHubID = hub.id
+        errorMessage = nil
+    }
+
+    private func handleDiscoveredHubs(_ hubs: [DiscoveredHub]) {
+        guard pairedConfig == nil else { return }
+        discoveredHubs = hubs
+        if let selectedID = explicitSelectedHubID,
+           !hubs.contains(where: { $0.id == selectedID }) {
+            explicitSelectedHubID = nil
+        }
+    }
+
+    func pairWithDiscoveredHub() {
+        guard !isPairing, pairedConfig == nil else { return }
+        errorMessage = nil
+        statusBanner = nil
+
+        guard let hub = selectedDiscoveredHub else {
+            errorMessage = String(localized: "Select a discovered box first.")
+            return
+        }
+        let code = Self.sanitizedSixDigitCode(pakeCode)
+        guard code.count == LumePairURI.codeLength else {
+            errorMessage = String(localized: "The pairing code must be 6 digits. Check the code on the box.")
+            return
+        }
+
+        let label = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
+        let chosenCodec = codec
+
+        let clientIdentity: LumeSharedStore.ClientTLSIdentity
+        do {
+            clientIdentity = try store.loadOrCreateClientTLSIdentity()
+        } catch {
+            errorMessage = Self.userFacingErrorMessage(for: error, context: .keychain)
+            return
+        }
+
+        isPairing = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                // Wipe one-time 6-digit pairing code from UI memory immediately.
+                self.pakeCode = ""
+                self.isPairing = false
+            }
+            do {
+                let result = try await LumePairingClient.enrollWithCode(
+                    host: hub.host,
+                    port: hub.port,
+                    code: code,
+                    label: label,
+                    clientIdentity: clientIdentity
+                )
+                let tileID = LumePairedHubConfig.deriveStableTileID(deviceIDHex: result.deviceID)
+                let config = try LumePairedHubConfig(
+                    hubAddresses: result.hubAddresses,
+                    hubPin: result.hubPin,
+                    deviceID: result.deviceID,
+                    deviceLabel: result.deviceLabel,
+                    tileID: tileID,
+                    auPort: LumeSharedConfig.defaultAUPort,
+                    auTransport: .tcp,
+                    mediaTransportMode: .hubTLS,
+                    codec: chosenCodec
+                )
+                try self.store.savePairedConfig(config)
+                self.stopDiscovery()
+                self.discoveredHubs = []
+                self.explicitSelectedHubID = nil
+                self.pairedConfig = config
+                self.deviceLabel = config.deviceLabel
+                self.auPortText = String(config.auPort)
+                self.mediaTransportMode = config.mediaTransportMode
+                self.statusBanner = String(localized: "Paired. You can start casting now.")
+                self.successHapticCount += 1
+            } catch {
+                self.errorMessage = Self.userFacingErrorMessage(for: error, context: .pairing)
+            }
+        }
+    }
+
+    static func sanitizedSixDigitCode(_ raw: String) -> String {
+        let digits = raw.unicodeScalars.filter { $0.value >= 48 && $0.value <= 57 }
+        return String(String.UnicodeScalarView(digits.prefix(LumePairURI.codeLength)))
     }
 
     /// The system Camera opens `lume://pair` links here. Any app or web page can open one too,
@@ -250,6 +406,9 @@ final class LumeCastViewModel: ObservableObject {
                     codec: chosenCodec
                 )
                 try self.store.savePairedConfig(config)
+                self.stopDiscovery()
+                self.discoveredHubs = []
+                self.explicitSelectedHubID = nil
                 self.pairedConfig = config
                 self.deviceLabel = config.deviceLabel
                 self.auPortText = String(config.auPort)
@@ -300,9 +459,12 @@ final class LumeCastViewModel: ObservableObject {
         pairedConfig = nil
         telemetry = .idle
         mediaTransportMode = .hubTLS
+        pakeCode = ""
         uriInput = ""
         manualCode = ""
         manualPin = ""
+        discoveredHubs = []
+        explicitSelectedHubID = nil
         errorMessage = nil
         statusBanner = String(localized: "Forgot the box and deleted this iPhone's pairing key.")
         unpairHapticCount += 1
@@ -342,17 +504,34 @@ final class LumeCastViewModel: ObservableObject {
                 return String(localized: "This iPhone's pairing key could not be read. Forget the box or reinstall LumeCast to reset it.")
             }
         }
+        if let pakeError = error as? Spake2P256.Spake2Error {
+            switch pakeError {
+            case .invalidPairingCode:
+                return String(localized: "The pairing code must be 6 digits. Check the code on the box.")
+            case .macVerificationFailed:
+                return String(localized: "The 6-digit code did not match this box. Check the code on the box and try again.")
+            default:
+                return String(localized: "The box sent an unexpected reply. Update LumeCast and the box, then try again.")
+            }
+        }
         if let sessionError = error as? LumeHubSessionError {
             switch sessionError {
             case .invalidAddress:
                 return String(localized: "The box address is not valid. Check the host and port.")
             case .tlsVerificationFailed, .pairingConfirmationMismatch:
-                return String(localized: "The box's fingerprint did not match. Show a new pairing code on the box and scan again.")
+                return String(localized: "Could not verify this box's identity. Show a new pairing code on the box and try again.")
+            case .pakeAuthenticationFailed:
+                return String(localized: "The 6-digit code did not match this box. Check the code on the box and try again.")
+            case .redirectRejected:
+                return String(localized: "The box returned an unexpected redirect and pairing was stopped for safety.")
             case .timeout, .heartbeatTimeout:
                 return String(localized: "The box did not answer in time. Check that the iPhone and the box are on the same network.")
             case .connectionFailed:
                 return String(localized: "Could not reach the box. Check that it is on and on the same network.")
             case .pairingDenied(let code):
+                if code == 429 {
+                    return String(localized: "Too many pairing attempts. Wait a moment or show a new pairing code on the box.")
+                }
                 if code == 401 || code == 403 || code == 410 {
                     return String(localized: "The code was refused or has expired. Show a new pairing code on the box and try again.")
                 }
@@ -385,6 +564,7 @@ final class LumeCastViewModel: ObservableObject {
 
 struct ContentView: View {
     private enum Field: Hashable {
+        case pakeCode
         case uriInput
         case manualAddress
         case manualCode
@@ -403,6 +583,10 @@ struct ContentView: View {
 
     private var shouldPollTelemetry: Bool {
         scenePhase == .active && viewModel.pairedConfig != nil
+    }
+
+    private var shouldDiscoverHubs: Bool {
+        scenePhase == .active && viewModel.pairedConfig == nil
     }
 
     private var isBroadcastActive: Bool {
@@ -493,12 +677,27 @@ struct ContentView: View {
                 }
             )
             .modifier(
+                OnChangeCompatModifier(value: viewModel.pakeCode) { newValue in
+                    let filtered = LumeCastViewModel.sanitizedSixDigitCode(newValue)
+                    if filtered != newValue {
+                        viewModel.pakeCode = filtered
+                    }
+                }
+            )
+            .modifier(
                 OnChangeCompatModifier(value: showAdvancedStreamOptions) { expanded in
                     if !expanded {
                         focusedField = nil
                     }
                 }
             )
+            .task(id: shouldDiscoverHubs) {
+                if shouldDiscoverHubs {
+                    viewModel.startDiscovery()
+                } else {
+                    viewModel.stopDiscovery()
+                }
+            }
             .task(id: shouldPollTelemetry) {
                 guard shouldPollTelemetry else { return }
                 while !Task.isCancelled {
@@ -518,18 +717,80 @@ struct ContentView: View {
 
     private var pairingSection: some View {
         Section {
-            Text("On the box, tap Show pairing code. Then scan the QR code.")
+            Text("On the box, tap Show pairing code. Choose your box and enter the 6-digit code.")
                 .fixedSize(horizontal: false, vertical: true)
+
+            if viewModel.discoveredHubs.isEmpty {
+                if viewModel.isScanningForHubs {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Looking for nearby boxes…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("No pairing box found yet.")
+                            .font(.subheadline.weight(.medium))
+                        Text("Make sure the box is showing a pairing code on the same Wi-Fi, then tap Rescan.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } else {
+                if viewModel.discoveredHubs.count > 1 && viewModel.selectedDiscoveredHub == nil {
+                    Text("Multiple boxes found. Tap the one matching the ID on screen.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(viewModel.discoveredHubs) { hub in
+                    discoveredHubRow(hub)
+                }
+            }
+
+            HStack {
+                if viewModel.isScanningForHubs && !viewModel.discoveredHubs.isEmpty {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    focusedField = nil
+                    viewModel.rescanForHubs()
+                } label: {
+                    Label("Rescan", systemImage: "arrow.clockwise")
+                        .font(.subheadline)
+                }
+                .disabled(viewModel.isPairing)
+                .accessibilityIdentifier("rescan-hubs")
+            }
+
+            TextField("6-digit pairing code", text: $viewModel.pakeCode)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .font(.title3.monospacedDigit())
+                .focused($focusedField, equals: .pakeCode)
+                .disabled(viewModel.isPairing)
+                .accessibilityIdentifier("pake-code")
+
             Button {
                 focusedField = nil
-                viewModel.errorMessage = nil
-                viewModel.showScanner = true
+                viewModel.pairWithDiscoveredHub()
             } label: {
                 Group {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        Text("Scan QR code")
+                    if viewModel.isPairing {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Pairing…")
+                        }
+                    } else if dynamicTypeSize.isAccessibilitySize {
+                        Text("Connect")
                     } else {
-                        Label("Scan QR code", systemImage: "qrcode.viewfinder")
+                        Label("Connect", systemImage: "lock.shield")
                     }
                 }
                 .multilineTextAlignment(.center)
@@ -537,26 +798,49 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(viewModel.isPairing)
+            .disabled(!viewModel.canConnectWithCode)
             .listRowSeparator(.hidden)
-            .accessibilityIdentifier("scan-qr")
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Have the pairing link as text?")
-                    pasteButton
-                }
-            } else {
-                HStack {
-                    Text("Have the pairing link as text?")
-                    Spacer(minLength: 12)
-                    pasteButton
-                }
-            }
+            .accessibilityIdentifier("pake-connect")
         } header: {
             Text("Pair with a box")
         } footer: {
-            Text("You can also scan with the Camera app; it opens LumeCast. Either way, check that the 6 digits match the box before you pair.")
+            Text("LumeCast verifies the box over TLS 1.3 using the 6-digit code. No QR scan or IP address needed, and the code is never saved.")
         }
+    }
+
+    private func discoveredHubRow(_ hub: DiscoveredHub) -> some View {
+        let isSelected = viewModel.selectedDiscoveredHub?.id == hub.id
+        return Button {
+            focusedField = nil
+            viewModel.selectDiscoveredHub(hub)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: hub.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 6) {
+                        Text("ID \(hub.pinPrefix)")
+                        Text(verbatim: "·")
+                        Text(verbatim: hub.formattedAddress)
+                    }
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isPairing)
+        .accessibilityValue(Text(isSelected ? LocalizedStringKey("Selected") : LocalizedStringKey("Not selected")))
+        .accessibilityIdentifier("discovered-hub-\(hub.pinPrefix)")
     }
 
     private var pasteButton: some View {
@@ -573,7 +857,40 @@ struct ContentView: View {
 
     private var manualPairingSection: some View {
         Section {
-            DisclosureGroup("Manual entry and advanced options", isExpanded: $showManualPairing) {
+            DisclosureGroup("QR code, link, or manual entry", isExpanded: $showManualPairing) {
+                Button {
+                    focusedField = nil
+                    viewModel.errorMessage = nil
+                    viewModel.showScanner = true
+                } label: {
+                    Group {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            Text("Scan QR code")
+                        } else {
+                            Label("Scan QR code", systemImage: "qrcode.viewfinder")
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isPairing)
+                .accessibilityIdentifier("scan-qr")
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Have the pairing link as text?")
+                        pasteButton
+                    }
+                } else {
+                    HStack {
+                        Text("Have the pairing link as text?")
+                        Spacer(minLength: 12)
+                        pasteButton
+                    }
+                }
+
                 Picker("Entry", selection: $viewModel.inputMode) {
                     Text("Link").tag(LumeCastViewModel.PairInputMode.uri)
                     Text("Address and code").tag(LumeCastViewModel.PairInputMode.manual)

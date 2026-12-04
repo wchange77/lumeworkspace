@@ -125,7 +125,20 @@ public enum LumeCryptoIdentity {
         } catch {
             throw CryptoError.invalidPinFormat
         }
+        let actualPin = try verifyAndExtractHubPin(fromX509DER: certDER)
+        guard constantTimeEqual(Data(actualPin.utf8), Data(normalizedExpected.utf8)) else {
+            throw CryptoError.pinMismatch
+        }
+    }
 
+    /// Cryptographically verifies a LumeWorkspace Hub leaf certificate (either direct RFC 8410
+    /// Ed25519 OR NIST P-256 carrying a valid Ed25519 binding signature in extension
+    /// `1.3.6.1.4.1.59999.1.1`) and returns the verified lowercase 64-hex Hub pin
+    /// (`SHA-256(hub_ed25519_pubkey)`).
+    ///
+    /// Used by zero-QR SPAKE2-P256 enrollment to cryptographically lock the Hub's identity
+    /// from the TLS server certificate without trusting unauthenticated discovery or JSON fields.
+    public static func verifyAndExtractHubPin(fromX509DER certDER: Data) throws -> String {
         var top = DERReader(certDER)
         let certSeq = try top.readTLV(expectedTag: 0x30)
         guard top.isAtEnd else { throw CryptoError.invalidDERCertificate }
@@ -156,11 +169,7 @@ public enum LumeCryptoIdentity {
                   (try? Curve25519.Signing.PublicKey(rawRepresentation: rawKey)) != nil else {
                 throw CryptoError.invalidDERCertificate
             }
-            let actualPin = keyPin(rawEd25519PublicKey: rawKey)
-            guard constantTimeEqual(Data(actualPin.utf8), Data(normalizedExpected.utf8)) else {
-                throw CryptoError.pinMismatch
-            }
-            return
+            return keyPin(rawEd25519PublicKey: rawKey)
         }
 
         // Path 2: Bound NIST P-256 compatibility certificate (for Apple Network.framework TLS 1.3)
@@ -214,15 +223,12 @@ public enum LumeCryptoIdentity {
               let edPub = try? Curve25519.Signing.PublicKey(rawRepresentation: edPubBytes) else {
             throw CryptoError.invalidDERCertificate
         }
-        let actualPin = keyPin(rawEd25519PublicKey: edPubBytes)
-        guard constantTimeEqual(Data(actualPin.utf8), Data(normalizedExpected.utf8)) else {
-            throw CryptoError.pinMismatch
-        }
         let spkiHash = Data(SHA256.hash(data: spkiRaw))
         let bindingMessage = hubP256BindingDomain + spkiHash
         guard edPub.isValidSignature(edSigBytes, for: bindingMessage) else {
             throw CryptoError.pinMismatch
         }
+        return keyPin(rawEd25519PublicKey: edPubBytes)
     }
 
     /// Builds a valid RFC 5280 self-signed NIST P-256 X.509 v3 DER certificate for

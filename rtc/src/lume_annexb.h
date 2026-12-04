@@ -30,4 +30,13 @@ long lume_annexb_split(const uint8_t* buf, size_t len, uint32_t codec, LumeAu** 
 /* True if the AU's first VCL NAL is an IRAP picture. */
 bool lume_annexb_is_key(const uint8_t* au, size_t len, uint32_t codec);
 
+/* True if the AU contains VCL slices that are strictly non-reference
+ * (H.264: nal_ref_idc == 0 on VCL slices 1..4; H.265: TRAIL_N=0, TSA_N=2,
+ * STSA_N=4, RADL_N=6, RASL_N=8) and contains no parameter sets or IRAP/ref VCL. */
+bool lume_annexb_is_nonref(const uint8_t* au, size_t len, uint32_t codec);
+
+/* True if the AU contains parameter-set NALUs (H.264 SPS/PPS; H.265 VPS/SPS/PPS)
+ * and no VCL slice NALUs. */
+bool lume_annexb_is_param_only(const uint8_t* au, size_t len, uint32_t codec);
+
 #endif /* LUME_ANNEXB_H */

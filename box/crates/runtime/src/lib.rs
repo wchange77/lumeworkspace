@@ -3,17 +3,26 @@
 //! Spatial runtime and native shell ABI.
 
 mod backend;
+pub mod fence;
 pub mod ffi;
 #[cfg(unix)]
 mod hub;
+pub mod latency;
 mod source;
 
 #[cfg(all(test, unix, not(target_os = "android")))]
 #[path = "../tests/support/fault_soak.rs"]
 mod fault_soak;
 
+pub use fence::{
+    DualFenceTileReclaim, FenceBusy, TileFenceTable, LUME_TILE_FENCE_ALL,
+    LUME_TILE_FENCE_BUS_EVICTED, LUME_TILE_FENCE_RENDER_FRAMES_RELEASED,
+};
 #[cfg(unix)]
 pub use hub::HubClient;
+pub use latency::{
+    LumeTileLatencyReport, TileLatencyFeedback, TileLatencyReportFn, LUME_AUDIO_MAX_TILE_LATENCY_US,
+};
 pub use source::{ConsumeLatest, LumeBoxFrameSource, LumeFramePool, LumeFrameToken, ReleaseFrame};
 
 use std::collections::BTreeMap;

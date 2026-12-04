@@ -33,6 +33,7 @@
 #include "lume_decode_ingress.h"
 #include "lume_frame_ingress.h"
 #include "lume_rtc_wire.h" /* LUME_CODEC_H264 / LUME_CODEC_H265 for cfg.codec */
+#include "lume_tile_fence.h"
 #include "lume_tile_qos.h"
 #include "lume_video_transport.h"
 
@@ -64,6 +65,12 @@ typedef struct LumeRtcTileConfig {
     uint16_t rx_port;          /* 0 = any free port (see stats.rx_port) */
     LumeIdrRequestFn request_idr; /* optional; same rules as in lume_decode_ingress.h */
     void* ctx;
+    const char* backend;             /* NULL = "mediacodec"; "cpu_shm" for headless host E2E */
+    bool enable_gop_shadow;          /* retain 1-GOP shadow buffer (<= 4 MiB) for fast catch-up */
+    uint32_t gop_shadow_max_bytes;   /* 0 = LUME_GOP_SHADOW_MAX_BYTES */
+    bool require_bus_evict_fence;    /* true: destroy enforces BUS_EVICTED AND RENDER_FRAMES_RELEASED */
+    LumeTileFenceReleaseFn fence_release_cb; /* optional callback invoked once when dual fence clears */
+    void* fence_release_ctx;
 } LumeRtcTileConfig;
 
 typedef struct LumeRtcTileStats {
@@ -93,6 +100,10 @@ LUME_RTC_EXPORT int lume_rtc_tile_start(LumeRtcTile* t);
  * stop; -EBUSY when a transport feeds the tile. */
 LUME_RTC_EXPORT int lume_rtc_tile_push_au(LumeRtcTile* t, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au, size_t len);
 
+/* One Annex-B AU with decoupled capture_ts_us and true media_pts_us. */
+LUME_RTC_EXPORT int lume_rtc_tile_push_au_pts(LumeRtcTile* t, uint64_t seq, uint64_t capture_ts_us,
+                                              uint64_t media_pts_us, const uint8_t* au, size_t len);
+
 /* Contract 3 tile.qos visibility; before start it sets the initial one. */
 LUME_RTC_EXPORT void lume_rtc_tile_set_visibility(LumeRtcTile* t, LumeTileVisibility v);
 
@@ -113,8 +124,20 @@ LUME_RTC_EXPORT void lume_rtc_tile_get_pacing_stats(LumeRtcTile* t, LumeAuPacing
 /* Stops the transport and decoder (idempotent). Existing frames remain valid. */
 LUME_RTC_EXPORT void lume_rtc_tile_stop(LumeRtcTile* t);
 
-/* Stops and frees the tile. While a frame or its release callback is in flight,
- * -EBUSY leaves the tile and its reader valid for release and retry.
+/* Marks LUME_TILE_FENCE_BUS_EVICTED on the tile's dual-fence reclamation guard. */
+LUME_RTC_EXPORT void lume_rtc_tile_mark_bus_evicted(LumeRtcTile* t);
+
+/* Returns current LUME_TILE_FENCE_* bitmask for the tile (0 if t == NULL). */
+LUME_RTC_EXPORT uint32_t lume_rtc_tile_fence_state(const LumeRtcTile* t);
+
+/* Enforces both LUME_TILE_FENCE_BUS_EVICTED and LUME_TILE_FENCE_RENDER_FRAMES_RELEASED
+ * before freeing underlying decoder, pool, and native resources. Returns -EBUSY
+ * until both fences are set. NULL is a no-op returning 0. */
+LUME_RTC_EXPORT int lume_rtc_tile_destroy_fenced(LumeRtcTile* t);
+
+/* Stops and frees the tile. When cfg.require_bus_evict_fence is true, requires
+ * lume_rtc_tile_mark_bus_evicted() as well as all render frames released.
+ * While a fence is pending, -EBUSY leaves the tile intact for retry.
  * NULL is a no-op. */
 LUME_RTC_EXPORT int lume_rtc_tile_destroy(LumeRtcTile* t);
 

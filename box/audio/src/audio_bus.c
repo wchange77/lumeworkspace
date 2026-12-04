@@ -574,6 +574,21 @@ int lume_audio_bus_get_tile_latency_us(const LumeAudioBus *bus, uint32_t tile_id
     return LUME_AUDIO_ERR_NOT_FOUND;
 }
 
+int lume_audio_bus_report_tile_latency(LumeAudioBus *bus,
+                                       const LumeTileLatencyReport *report) {
+    if (bus == NULL || report == NULL || report->tile_id == 0u) {
+        return LUME_AUDIO_ERR_INVALID;
+    }
+    uint64_t sum_us = (uint64_t)report->decode_ready_us + (uint64_t)report->sensor_to_scanout_us;
+    uint32_t expected_us = (sum_us > (uint64_t)LUME_AUDIO_MAX_TILE_LATENCY_US)
+                               ? LUME_AUDIO_MAX_TILE_LATENCY_US
+                               : (uint32_t)sum_us;
+    if (report->tile_latency_us != 0u && report->tile_latency_us != expected_us) {
+        return LUME_AUDIO_ERR_INVALID;
+    }
+    return lume_audio_bus_set_tile_latency_us(bus, report->tile_id, expected_us);
+}
+
 static int push_f32_internal(LumeAudioBus *bus, uint32_t tile_id,
                              const float *interleaved_stereo, size_t frames,
                              uint64_t pts_us, size_t *frames_written_out) {
@@ -711,6 +726,126 @@ int lume_audio_bus_push_frame_s16(LumeAudioBus *bus, uint32_t tile_id,
     }
     return push_s16_internal(bus, tile_id, frame->samples_s16, frame->frames,
                              frame->pts_us, frames_written_out);
+}
+
+int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
+                                       const LumeAudioFrame *frame,
+                                       size_t *frames_written_out) {
+    if (frames_written_out != NULL) {
+        *frames_written_out = 0u;
+    }
+    if (bus == NULL || frame == NULL || frame->tile_id == 0u || frame->reserved != 0u ||
+        frame->sample_rate_hz != LUME_AUDIO_SAMPLE_RATE ||
+        frame->channels != LUME_AUDIO_CHANNELS) {
+        return LUME_AUDIO_ERR_INVALID;
+    }
+
+    if (frame->codec == LUME_AUDIO_CODEC_OPUS) {
+        if (frame->frames > 0u && (frame->data == NULL || frame->data_bytes == 0u)) {
+            return LUME_AUDIO_ERR_INVALID;
+        }
+        return LUME_AUDIO_ERR_UNSUPPORTED;
+    }
+
+    if (frame->codec == LUME_AUDIO_CODEC_PCM_F32) {
+        const size_t bytes_per_frame = (size_t)LUME_AUDIO_CHANNELS * sizeof(float);
+        if ((size_t)frame->frames > SIZE_MAX / bytes_per_frame) {
+            return LUME_AUDIO_ERR_INVALID;
+        }
+        size_t expected_bytes = (size_t)frame->frames * bytes_per_frame;
+        if (frame->data_bytes != expected_bytes || (frame->frames > 0u && frame->data == NULL)) {
+            return LUME_AUDIO_ERR_INVALID;
+        }
+        if (frame->frames == 0u) {
+            return push_f32_internal(bus, frame->tile_id, NULL, 0u, frame->pts_us,
+                                     frames_written_out);
+        }
+        if (((uintptr_t)frame->data % _Alignof(float)) == 0u) {
+            return push_f32_internal(bus, frame->tile_id, (const float *)frame->data,
+                                     (size_t)frame->frames, frame->pts_us, frames_written_out);
+        }
+        const uint8_t *src = (const uint8_t *)frame->data;
+        float tmp[LUME_AUDIO_CHUNK_FRAMES * LUME_AUDIO_CHANNELS];
+        size_t done = 0u;
+        size_t total = (size_t)frame->frames;
+        while (done < total) {
+            size_t chunk = total - done;
+            if (chunk > LUME_AUDIO_CHUNK_FRAMES) {
+                chunk = LUME_AUDIO_CHUNK_FRAMES;
+            }
+            memcpy(tmp, src + done * bytes_per_frame, chunk * bytes_per_frame);
+            uint64_t pts_chunk = frame->pts_us != 0u
+                                     ? frame->pts_us + ((uint64_t)done * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE
+                                     : 0u;
+            size_t w = 0u;
+            int rc = push_f32_internal(bus, frame->tile_id, tmp, chunk, pts_chunk, &w);
+            if (rc != LUME_AUDIO_OK) {
+                if (frames_written_out != NULL) {
+                    *frames_written_out = done;
+                }
+                return rc;
+            }
+            done += w;
+            if (w < chunk) {
+                break;
+            }
+        }
+        if (frames_written_out != NULL) {
+            *frames_written_out = done;
+        }
+        return LUME_AUDIO_OK;
+    }
+
+    if (frame->codec == LUME_AUDIO_CODEC_PCM_S16) {
+        const size_t bytes_per_frame = (size_t)LUME_AUDIO_CHANNELS * sizeof(int16_t);
+        if ((size_t)frame->frames > SIZE_MAX / bytes_per_frame) {
+            return LUME_AUDIO_ERR_INVALID;
+        }
+        size_t expected_bytes = (size_t)frame->frames * bytes_per_frame;
+        if (frame->data_bytes != expected_bytes || (frame->frames > 0u && frame->data == NULL)) {
+            return LUME_AUDIO_ERR_INVALID;
+        }
+        if (frame->frames == 0u) {
+            return push_s16_internal(bus, frame->tile_id, NULL, 0u, frame->pts_us,
+                                     frames_written_out);
+        }
+        if (((uintptr_t)frame->data % _Alignof(int16_t)) == 0u) {
+            return push_s16_internal(bus, frame->tile_id, (const int16_t *)frame->data,
+                                     (size_t)frame->frames, frame->pts_us, frames_written_out);
+        }
+        const uint8_t *src = (const uint8_t *)frame->data;
+        int16_t tmp[LUME_AUDIO_CHUNK_FRAMES * LUME_AUDIO_CHANNELS];
+        size_t done = 0u;
+        size_t total = (size_t)frame->frames;
+        while (done < total) {
+            size_t chunk = total - done;
+            if (chunk > LUME_AUDIO_CHUNK_FRAMES) {
+                chunk = LUME_AUDIO_CHUNK_FRAMES;
+            }
+            memcpy(tmp, src + done * bytes_per_frame, chunk * bytes_per_frame);
+            uint64_t pts_chunk = frame->pts_us != 0u
+                                     ? frame->pts_us + ((uint64_t)done * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE
+                                     : 0u;
+            size_t w = 0u;
+            int rc = push_s16_internal(bus, frame->tile_id, tmp, chunk, pts_chunk, &w);
+            if (rc != LUME_AUDIO_OK) {
+                if (frames_written_out != NULL) {
+                    *frames_written_out = done;
+                }
+                return rc;
+            }
+            done += w;
+            if (w < chunk) {
+                break;
+            }
+        }
+        if (frames_written_out != NULL) {
+            *frames_written_out = done;
+        }
+        return LUME_AUDIO_OK;
+    }
+
+    return LUME_AUDIO_ERR_INVALID;
 }
 
 static inline void accumulate_declick_tail(LumeAudioBus *bus, float res_l, float res_r) {

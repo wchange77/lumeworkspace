@@ -66,6 +66,7 @@ extern "C" {
 #define LUME_AUDIO_ERR_IO               (-EIO)
 #define LUME_AUDIO_ERR_UNAVAILABLE      (-ENODEV)
 #define LUME_AUDIO_ERR_DISCONNECTED     (-EPIPE)
+#define LUME_AUDIO_ERR_UNSUPPORTED      (-ENOTSUP)
 
 /* Contract 3 v0.2 `audio.route` modes. */
 typedef enum LumeAudioRouteMode {
@@ -234,6 +235,14 @@ int lume_audio_bus_push_frame_s16(LumeAudioBus *bus, uint32_t tile_id,
                                   size_t *frames_written_out);
 
 /*
+ * Push a Contract 5 AudioFrame (48 kHz stereo PCM_F32 or PCM_S16; OPUS returns -ENOTSUP).
+ * Strictly validates tile_id, sample_rate_hz, channels, reserved==0, codec, and data_bytes.
+ */
+int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
+                                       const LumeAudioFrame *frame,
+                                       size_t *frames_written_out);
+
+/*
  * Configure per-tile video renderer latency compensation (decode_to_present_us).
  * Clamped safely to LUME_AUDIO_MAX_TILE_LATENCY_US (500,000 us).
  */
@@ -241,6 +250,15 @@ int lume_audio_bus_set_tile_latency_us(LumeAudioBus *bus, uint32_t tile_id,
                                        uint32_t decode_to_present_us);
 int lume_audio_bus_get_tile_latency_us(const LumeAudioBus *bus, uint32_t tile_id,
                                        uint32_t *out_us);
+
+/*
+ * Inject an end-to-end Contract 5 tile latency report into the tile's A/V sync controller.
+ * Computes and validates tile_latency_us = clamp(decode_ready_us + sensor_to_scanout_us,
+ * 0, LUME_AUDIO_MAX_TILE_LATENCY_US). If report->tile_latency_us is non-zero and does not
+ * match the clamped sum, returns -EINVAL.
+ */
+int lume_audio_bus_report_tile_latency(LumeAudioBus *bus,
+                                       const LumeTileLatencyReport *report);
 
 /* ---- Real-Time Consumer Render (Audio Callback Thread: Lock-Free & Alloc-Free) ---- */
 

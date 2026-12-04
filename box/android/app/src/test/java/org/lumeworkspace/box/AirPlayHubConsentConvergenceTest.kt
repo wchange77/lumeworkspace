@@ -87,14 +87,14 @@ class AirPlayHubConsentConvergenceTest {
         // Duplicate click while in-flight is ignored.
         assertTrue(coordinator.onWearerDecision(req, ConsentDecisionAction.ALLOW_REMEMBER, hubStateRev = 11L).isEmpty())
 
-        // Once Hub confirms decision, coordinator emits ApproveAirPlay for matching (seq, epoch).
+        // Once Hub confirms ALLOW_REMEMBER, coordinator emits ApproveAirPlay(..., remember = true) (P1-1).
         val confirmEffects = coordinator.onHubDecisionResult(
             reqId = "ap-3-e7",
             action = ConsentDecisionAction.ALLOW_REMEMBER,
             ok = true,
             errorCode = null,
         )
-        assertEquals(listOf(AirPlayConsentEffect.ApproveAirPlay(seq = 3L, epoch = 7L)), confirmEffects)
+        assertEquals(listOf(AirPlayConsentEffect.ApproveAirPlay(seq = 3L, epoch = 7L, remember = true)), confirmEffects)
         assertFalse(coordinator.isCorrelatedAirPlayRequest("ap-3-e7"))
         assertFalse(coordinator.isDecisionInFlight("ap-3-e7"))
     }
@@ -165,7 +165,7 @@ class AirPlayHubConsentConvergenceTest {
             coordinator.onWearerDecision(req, ConsentDecisionAction.ALLOW, hubStateRev = 7L),
         )
         assertEquals(
-            listOf(AirPlayConsentEffect.ApproveAirPlay(seq = 1L, epoch = 2L)),
+            listOf(AirPlayConsentEffect.ApproveAirPlay(seq = 1L, epoch = 2L, remember = false)),
             coordinator.onHubDecisionResult("ap-1-e2", ConsentDecisionAction.ALLOW, ok = true, errorCode = null),
         )
     }
@@ -175,9 +175,9 @@ class AirPlayHubConsentConvergenceTest {
         val s1 = connectedStatus(seq = 1L, epoch = 10L, verifiedPkFp = verifiedFpA)
         coordinator.onAirPlayStatus(s1, hubReady = true)
 
-        // Matching active session auto-allows immediately.
+        // Matching active session auto-allows immediately (remember = false; already persisted).
         assertEquals(
-            listOf(AirPlayConsentEffect.ApproveAirPlay(seq = 1L, epoch = 10L)),
+            listOf(AirPlayConsentEffect.ApproveAirPlay(seq = 1L, epoch = 10L, remember = false)),
             coordinator.onSourceRequestResult("ap-1-e10", ok = true, autoAllowed = true),
         )
 

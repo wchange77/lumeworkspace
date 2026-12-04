@@ -1205,6 +1205,7 @@ void lume_airplay_audio_on_format(
 
 void lume_airplay_audio_on_flush(lume_airplay_audio_t *audio) {
     if (!audio) return;
+    close_audio_fd(audio);
     lume_airplay_resampler_reset(&audio->resampler, audio->input_sample_rate_hz);
     if (audio->aac_ops.flush) {
         audio->aac_ops.flush(audio->aac_ops.ctx);

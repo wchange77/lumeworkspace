@@ -77,6 +77,43 @@ bool lume_airplay_trusted_revoke_fp(
 
 void lume_airplay_trusted_clear(lume_airplay_trusted_store_t *store);
 
+typedef struct {
+    bool active;
+    uint64_t epoch;
+    char pk_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u];
+    char pk_b64[LUME_AIRPLAY_PK_B64_MAX];
+    char did[LUME_AIRPLAY_CLIENT_FIELD_MAX];
+    char name[LUME_AIRPLAY_CLIENT_FIELD_MAX];
+} lume_airplay_staged_trust_t;
+
+/* Stages a verified Ed25519 client in memory ONLY (never persists until ADMIT_REMEMBER). */
+bool lume_airplay_staged_trust_set(
+    lume_airplay_staged_trust_t *staged,
+    lume_airplay_sha256_fn sha256_fn,
+    uint64_t epoch,
+    const char *pk_b64,
+    const char *did,
+    const char *name,
+    char out_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u]
+);
+
+void lume_airplay_staged_trust_clear(lume_airplay_staged_trust_t *staged);
+
+/* Commits staged Ed25519 key to disk ONLY when remember==true and epoch matches; always clears staged. */
+bool lume_airplay_staged_trust_commit_on_admit(
+    lume_airplay_trusted_store_t *store,
+    lume_airplay_staged_trust_t *staged,
+    uint64_t admit_epoch,
+    bool remember
+);
+
+/* Parses "ADMIT <epoch>" (remember=false) or "ADMIT_REMEMBER <epoch>" (remember=true). */
+bool lume_airplay_parse_admit_cmd(
+    const char *line,
+    uint64_t *epoch_out,
+    bool *remember_out
+);
+
 /* Parses "REVOKE_CLIENT_PK <fp|ed25519:fp>" stdin command. */
 bool lume_airplay_parse_revoke_pk_cmd(
     const char *line,

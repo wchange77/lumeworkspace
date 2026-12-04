@@ -2118,7 +2118,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     )
                 }
                 is AirPlayConsentEffect.ApproveAirPlay -> {
-                    airplay.approveCurrentClient(effect.seq, effect.epoch)
+                    airplay.approveCurrentClient(effect.seq, effect.epoch, effect.remember)
                 }
                 is AirPlayConsentEffect.RejectAirPlay -> {
                     airplay.rejectCurrentClient(effect.expectedSeq, effect.expectedEpoch)

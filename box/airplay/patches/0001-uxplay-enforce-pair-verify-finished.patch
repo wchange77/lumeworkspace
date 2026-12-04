@@ -1,0 +1,224 @@
+diff --git a/lib/pairing.c b/lib/pairing.c
+index 151168b..29a1263 100644
+--- a/lib/pairing.c
++++ b/lib/pairing.c
+@@ -59,7 +59,9 @@ struct pairing_session_s {
+ 
+     char username[SRP_USERNAME_SIZE + 1]; 
+     unsigned char client_pk[ED25519_KEY_SIZE];
++    unsigned char handshake_pk[ED25519_KEY_SIZE];
+     bool pair_setup;
++    bool has_verified_pk;
+   
+     /* srp items */
+     srp_t *srp;
+@@ -109,13 +111,11 @@ int
+ pairing_get_ecdh_secret_key(pairing_session_t *session, unsigned char ecdh_secret[X25519_KEY_SIZE])
+ {
+     assert(session);
+-    switch (session->status) {
+-    case STATUS_INITIAL:
++    if (session->status != STATUS_FINISHED) {
+         return 0;
+-    default:
+-        memcpy(ecdh_secret, session->ecdh_secret, X25519_KEY_SIZE);
+-        return 1;
+     }
++    memcpy(ecdh_secret, session->ecdh_secret, X25519_KEY_SIZE);
++    return 1;
+ }
+ 
+ pairing_session_t *
+@@ -135,6 +135,7 @@ pairing_session_init(pairing_t *pairing)
+     session->status = STATUS_INITIAL;
+     session->srp = NULL;
+     session->pair_setup = false;
++    session->has_verified_pk = false;
+     return session;
+ }
+ 
+@@ -164,12 +165,17 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
+ {
+     assert(session);
+ 
+-    if (session->status == STATUS_FINISHED) {
++    if (session->status != STATUS_SETUP) {
++        return -1;
++    }
++    if (session->pair_setup && memcmp(session->client_pk, ed_key, ED25519_KEY_SIZE) != 0) {
+         return -1;
+     }
+ 
+     session->ecdh_theirs = x25519_key_from_raw(ecdh_key);
+     session->ed_theirs = ed25519_key_from_raw(ed_key);
++    memcpy(session->handshake_pk, ed_key, ED25519_KEY_SIZE);
++    session->has_verified_pk = false;
+ 
+     session->ecdh_ours = x25519_key_generate();
+ 
+@@ -453,10 +459,18 @@ pairing_session_finish(pairing_session_t *session, const unsigned char signature
+         return -2;
+     }
+ 
++    memcpy(session->client_pk, session->handshake_pk, ED25519_KEY_SIZE);
++    session->has_verified_pk = true;
+     session->status = STATUS_FINISHED;
+     return 0;
+ }
+ 
++bool
++pairing_session_is_finished(pairing_session_t *session)
++{
++    return session != NULL && session->status == STATUS_FINISHED && session->has_verified_pk;
++}
++
+ void
+ pairing_session_destroy(pairing_session_t *session)
+ {
+@@ -656,10 +670,12 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+ 
+ void get_pairing_session_client_data(pairing_session_t *session, char **username, char **client_pk64) {
+     int len64 = 4 * (1 + (ED25519_KEY_SIZE / 3)) + 1;
+-    *username = session->username;
+-    if (session->pair_setup) {
+-      *client_pk64 = (char *) calloc(len64, sizeof(char));
+-        pk_to_base64(session->client_pk, ED25519_KEY_SIZE, *client_pk64, len64);
++    *username = session ? session->username : NULL;
++    if (pairing_session_is_finished(session)) {
++        *client_pk64 = (char *) calloc(len64, sizeof(char));
++        if (*client_pk64) {
++            pk_to_base64(session->client_pk, ED25519_KEY_SIZE, *client_pk64, len64);
++        }
+     } else {
+         *client_pk64 = NULL;
+     }
+diff --git a/lib/pairing.h b/lib/pairing.h
+index 3d83ea2..4425fd1 100644
+--- a/lib/pairing.h
++++ b/lib/pairing.h
+@@ -48,6 +48,7 @@ int pairing_session_get_public_key(pairing_session_t *session, unsigned char ecd
+ int random_pin();
+ int pairing_session_get_signature(pairing_session_t *session, unsigned char signature[PAIRING_SIG_SIZE]);
+ int pairing_session_finish(pairing_session_t *session, const unsigned char signature[PAIRING_SIG_SIZE]);
++bool pairing_session_is_finished(pairing_session_t *session);
+ void pairing_session_destroy(pairing_session_t *session);
+ 
+ void pairing_destroy(pairing_t *pairing);
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index 8947906..58f0777 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -447,6 +447,13 @@ raop_handler_pairsetup(raop_conn_t *conn,
+     //const char *data;
+     int datalen = 0;
+ 
++    if (raop->use_pin) {
++        logger_log(raop->logger, LOGGER_WARNING, "Rejecting unauthenticated /pair-setup while PIN mode is active");
++        http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
++        http_response_set_disconnect(response, 1);
++        return;
++    }
++
+     //data =
+     http_request_get_data(request, &datalen);
+     if (datalen != 32) {
+@@ -474,7 +481,6 @@ raop_handler_pairverify(raop_conn_t *conn,
+     bool register_check = false;  
+     if (pairing_session_check_handshake_status(conn->session)) {
+         if (raop->use_pin) {
+-            pairing_session_set_setup_status(conn->session);
+             register_check = true;
+         } else {
+             return;
+@@ -496,18 +502,8 @@ raop_handler_pairverify(raop_conn_t *conn,
+             logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
+             return;
+         }
+-        /* We can fall through these errors, the result will just be garbage... */
+-        if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
+-            logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
+-        }
+-        if (pairing_session_get_public_key(conn->session, public_key)) {
+-            logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
+-        }
+-        if (pairing_session_get_signature(conn->session, signature)) {
+-            logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
+-        }
+         if (register_check) {
+-            bool registered_client = true;
++            bool registered_client = false;
+             if (raop->callbacks.check_register) {
+                 const unsigned char *pk = data + 4 + X25519_KEY_SIZE;
+                 char *pk64 = NULL;
+@@ -517,8 +513,23 @@ raop_handler_pairverify(raop_conn_t *conn,
+             }
+ 
+             if (!registered_client) {
++                http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
++                http_response_set_disconnect(response, 1);
+                 return;
+             }
++            pairing_session_set_setup_status(conn->session);
++        }
++        if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
++            logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
++            http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
++            http_response_set_disconnect(response, 1);
++            return;
++        }
++        if (pairing_session_get_public_key(conn->session, public_key)) {
++            logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
++        }
++        if (pairing_session_get_signature(conn->session, signature)) {
++            logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
+         }
+         *response_data = calloc(1, sizeof(public_key) + sizeof(signature));
+         if (*response_data) {
+@@ -776,6 +787,15 @@ raop_handler_setup(raop_conn_t *conn,
+             plist_mem_free(deviceID);
+             return;
+         }
++        if (raop->use_pin && !pairing_session_is_finished(conn->session)) {
++            logger_log(raop->logger, LOGGER_WARNING, "Rejecting SETUP before verified pair-verify completion");
++            plist_free(req_root_node);
++            plist_free(res_root_node);
++            plist_mem_free(deviceID);
++            http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
++            http_response_set_disconnect(response, 1);
++            return;
++        }
+         char *model = NULL;
+         char *name = NULL;
+         bool admit_client = true;
+@@ -783,18 +803,24 @@ raop_handler_setup(raop_conn_t *conn,
+         plist_get_string_val(req_model_node, &model);  
+         plist_t req_name_node = plist_dict_get_item(req_root_node, "name");
+         plist_get_string_val(req_name_node, &name);  
+-        if (raop->callbacks.report_client_request) {
+-            raop->callbacks.report_client_request(raop->callbacks.cls, deviceID, model, name, &admit_client);
+-        }
+-        if (admit_client && deviceID && name && raop->callbacks.register_client) {
++        bool verified_registered = false;
++        if (raop->use_pin && pairing_session_is_finished(conn->session) && raop->callbacks.register_client) {
+             char *client_device_id = NULL;
+-            char *client_pk = NULL;   /* encoded as null-terminated  base64 string, must be freed*/
++            char *client_pk = NULL;   /* encoded as null-terminated base64 string, must be freed */
+             get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
+-            if (client_pk && !strcmp(deviceID, client_device_id)) { 
+-                raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, name); 
++            if (client_pk) {
++                const char *effective_did = (deviceID && deviceID[0] != '\0')
++                    ? deviceID
++                    : ((client_device_id && client_device_id[0] != '\0') ? client_device_id : "");
++                const char *effective_name = name ? name : "";
++                raop->callbacks.register_client(raop->callbacks.cls, effective_did, client_pk, effective_name);
+                 free (client_pk);
++                verified_registered = true;
+             }
+         }
++        if (!verified_registered && raop->callbacks.report_client_request) {
++            raop->callbacks.report_client_request(raop->callbacks.cls, deviceID, model, name, &admit_client);
++        }
+         plist_mem_free(deviceID);
+         deviceID = NULL;
+         plist_mem_free(model);

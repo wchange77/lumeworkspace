@@ -94,9 +94,11 @@ internal data class AirPlayTransition(
 
 /**
  * Pure-Kotlin AirPlay status reducer shared by [AirPlaySession] and JVM unit tests.
- * Enforces fail-closed consent (`approved = false`, `sendZeroPort = true` when `!pinRequired`),
- * preserves `CONNECTED`/`STREAMING` when `Client` arrives after `Connected`, and only synthesizes
- * a non-rememberable prompt on `Resized` if a client never reported identity.
+ * Enforces fail-closed consent (`approved = false`, `sendZeroPort = true` across both open-LAN
+ * and PIN-paired modes via Hub consent convergence), preserves `CONNECTED`/`STREAMING` when
+ * `Client`/`ClientVerified` arrives after `Connected` (and ignores duplicate `Connected` for an
+ * already-active epoch), and synthesizes a non-rememberable prompt on `Resized` if a client never
+ * reported identity.
  */
 internal fun reduceAirPlayEvent(
     currentStatus: AirPlayStatus,
@@ -223,33 +225,47 @@ internal fun reduceAirPlayEvent(
         )
     }
     is AirPlayEvent.Connected -> {
-        val label = currentStatus.clientName
-        val msg = if (label.isNullOrBlank()) "AirPlay connected" else "AirPlay · $label"
-        // If Client arrived before Connected, Connected resets consent in liblumeairplay.so with a
-        // fresh conn_epoch; advance clientSeq so MainActivity re-evaluates consent and re-issues
-        // ADMIT <newEpoch> instead of stalling on the prior clientSeq.
-        val hadClientPrompt = currentStatus.clientSeq > 0L
-        val nextSeq = if (hadClientPrompt) currentSeq + 1L else currentSeq
-        val nextStatusSeq = if (hadClientPrompt) nextSeq else currentStatus.clientSeq
-        val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
-        AirPlayTransition(
-            status = currentStatus.copy(
-                connected = true,
-                phase = AirPlayPhase.CONNECTED,
-                pinCode = null,
-                clientVerifiedPkFp = null,
-                clientAuthStrength = AuthStrength.NONE,
-                clientRememberable = false,
-                clientSeq = nextStatusSeq,
+        val alreadyActive = currentStatus.phase == AirPlayPhase.CONNECTED ||
+            currentStatus.phase == AirPlayPhase.STREAMING
+        val sameActiveEpoch = alreadyActive && currentStatus.clientEpoch > 0L &&
+            (event.epoch == 0L || event.epoch == currentStatus.clientEpoch)
+        if (sameActiveEpoch) {
+            // P2-1: Duplicate Connected for the active epoch MUST NOT wipe verified identity or approval.
+            AirPlayTransition(
+                status = currentStatus,
+                clientSeq = currentSeq,
+                clientEpoch = currentStatus.clientEpoch,
+                approved = currentApproved,
+            )
+        } else {
+            val label = currentStatus.clientName
+            val msg = if (label.isNullOrBlank()) "AirPlay connected" else "AirPlay · $label"
+            // If Client arrived before Connected, Connected resets consent in liblumeairplay.so with a
+            // fresh conn_epoch; advance clientSeq so MainActivity re-evaluates consent and re-issues
+            // ADMIT <newEpoch> instead of stalling on the prior clientSeq.
+            val hadClientPrompt = currentStatus.clientSeq > 0L
+            val nextSeq = if (hadClientPrompt) currentSeq + 1L else currentSeq
+            val nextStatusSeq = if (hadClientPrompt) nextSeq else currentStatus.clientSeq
+            val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
+            AirPlayTransition(
+                status = currentStatus.copy(
+                    connected = true,
+                    phase = AirPlayPhase.CONNECTED,
+                    pinCode = null,
+                    clientVerifiedPkFp = null,
+                    clientAuthStrength = AuthStrength.NONE,
+                    clientRememberable = false,
+                    clientSeq = nextStatusSeq,
+                    clientEpoch = nextEpoch,
+                    message = msg,
+                    failed = false,
+                ),
+                clientSeq = nextSeq,
                 clientEpoch = nextEpoch,
-                message = msg,
-                failed = false,
-            ),
-            clientSeq = nextSeq,
-            clientEpoch = nextEpoch,
-            approved = false,
-            sendZeroPort = true,
-        )
+                approved = false,
+                sendZeroPort = true,
+            )
+        }
     }
     is AirPlayEvent.Resized -> {
         var nextSeq = currentSeq

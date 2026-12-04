@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -258,6 +259,7 @@ bool lume_airplay_trusted_upsert(
         memcpy(out_fp, fp, sizeof(fp));
     }
 
+    size_t prev_count = store->count;
     size_t idx = store->count;
     for (size_t i = 0u; i < store->count; i++) {
         if (strcmp(store->entries[i].pk_fp, fp) == 0) {
@@ -265,22 +267,48 @@ bool lume_airplay_trusted_upsert(
             break;
         }
     }
+    bool evicted = false;
+    bool replaced = (idx < prev_count);
+    lume_airplay_trusted_client_t saved_prev;
+    memset(&saved_prev, 0, sizeof(saved_prev));
+
     if (idx == store->count) {
         if (store->count >= LUME_AIRPLAY_MAX_TRUSTED_CLIENTS) {
-            /* Evict oldest entry (FIFO bounded cap = 64). */
+            /* Evict oldest entry (FIFO bounded cap = 64); save for rollback if persist fails. */
+            saved_prev = store->entries[0];
+            evicted = true;
             memmove(&store->entries[0], &store->entries[1],
                     (LUME_AIRPLAY_MAX_TRUSTED_CLIENTS - 1u) * sizeof(store->entries[0]));
             idx = LUME_AIRPLAY_MAX_TRUSTED_CLIENTS - 1u;
         } else {
             store->count++;
         }
+    } else {
+        saved_prev = store->entries[idx];
     }
+
     lume_airplay_trusted_client_t *e = &store->entries[idx];
     memcpy(e->pk_fp, fp, sizeof(e->pk_fp));
     memcpy(e->pk_b64, clean_pk, sizeof(e->pk_b64));
     sanitize_tsv_field(e->did, sizeof(e->did), did);
     sanitize_tsv_field(e->name, sizeof(e->name), name);
-    return lume_airplay_trusted_save(store);
+
+    if (!lume_airplay_trusted_save(store)) {
+        /* P3: Roll back in-memory mutation if atomic disk persistence failed. */
+        if (evicted) {
+            memmove(&store->entries[1], &store->entries[0],
+                    (LUME_AIRPLAY_MAX_TRUSTED_CLIENTS - 1u) * sizeof(store->entries[0]));
+            store->entries[0] = saved_prev;
+            store->count = prev_count;
+        } else if (replaced) {
+            store->entries[idx] = saved_prev;
+        } else {
+            memset(&store->entries[idx], 0, sizeof(store->entries[0]));
+            store->count = prev_count;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool lume_airplay_trusted_check_pk(
@@ -333,6 +361,87 @@ void lume_airplay_trusted_clear(lume_airplay_trusted_store_t *store) {
     memset(store->entries, 0, sizeof(store->entries));
     store->count = 0u;
     (void)lume_airplay_trusted_save(store);
+}
+
+bool lume_airplay_staged_trust_set(
+    lume_airplay_staged_trust_t *staged,
+    lume_airplay_sha256_fn sha256_fn,
+    uint64_t epoch,
+    const char *pk_b64,
+    const char *did,
+    const char *name,
+    char out_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u]
+) {
+    if (!staged || epoch == 0ull) return false;
+    memset(staged, 0, sizeof(*staged));
+    char fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u];
+    char clean_pk[LUME_AIRPLAY_PK_B64_MAX];
+    if (!lume_airplay_compute_pk_fp(sha256_fn, pk_b64, fp, clean_pk)) {
+        return false;
+    }
+    staged->active = true;
+    staged->epoch = epoch;
+    memcpy(staged->pk_fp, fp, sizeof(staged->pk_fp));
+    memcpy(staged->pk_b64, clean_pk, sizeof(staged->pk_b64));
+    sanitize_tsv_field(staged->did, sizeof(staged->did), did);
+    sanitize_tsv_field(staged->name, sizeof(staged->name), name);
+    if (out_fp) {
+        memcpy(out_fp, fp, sizeof(fp));
+    }
+    return true;
+}
+
+void lume_airplay_staged_trust_clear(lume_airplay_staged_trust_t *staged) {
+    if (!staged) return;
+    memset(staged, 0, sizeof(*staged));
+}
+
+bool lume_airplay_staged_trust_commit_on_admit(
+    lume_airplay_trusted_store_t *store,
+    lume_airplay_staged_trust_t *staged,
+    uint64_t admit_epoch,
+    bool remember
+) {
+    if (!staged) return false;
+    if (!remember) {
+        lume_airplay_staged_trust_clear(staged);
+        return false;
+    }
+    if (!store || !staged->active || admit_epoch == 0ull || staged->epoch != admit_epoch) {
+        lume_airplay_staged_trust_clear(staged);
+        return false;
+    }
+    bool persisted = lume_airplay_trusted_upsert(
+        store, staged->pk_b64, staged->did, staged->name, NULL);
+    lume_airplay_staged_trust_clear(staged);
+    return persisted;
+}
+
+bool lume_airplay_parse_admit_cmd(
+    const char *line,
+    uint64_t *epoch_out,
+    bool *remember_out
+) {
+    if (!line || !epoch_out || !remember_out) return false;
+    const char *p = NULL;
+    bool remember = false;
+    if (strncmp(line, "ADMIT_REMEMBER ", 15) == 0) {
+        p = line + 15;
+        remember = true;
+    } else if (strncmp(line, "ADMIT ", 6) == 0) {
+        p = line + 6;
+        remember = false;
+    } else {
+        return false;
+    }
+    if (*p < '1' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (errno != 0 || end == p || *end != '\0' || v == 0ull) return false;
+    *epoch_out = (uint64_t)v;
+    *remember_out = remember;
+    return true;
 }
 
 bool lume_airplay_parse_revoke_pk_cmd(

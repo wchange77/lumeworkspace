@@ -7,8 +7,9 @@ package org.lumeworkspace.box
  *
  * Enforces:
  * - Single source of truth in `hub/` (`HubStatus.pendingRequests` — zero local-only bypass).
- * - Verified non-anonymous AirPlay `did` graded as [AuthStrength.CRYPTOGRAPHIC]; anonymous or
- *   unverified fallbacks remain fail-closed [AuthStrength.NONE].
+ * - Cryptographically verified Ed25519 AirPlay public-key fingerprint (`ed25519:<pk_fp>`) graded
+ *   as [AuthStrength.CRYPTOGRAPHIC]; self-asserted `did`/name/anonymous fallbacks remain
+ *   fail-closed [AuthStrength.NONE].
  * - Fail-closed `(clientSeq, clientEpoch)` correlation map: Hub `auto_allowed` or confirmed
  *   `source-decision` admits AirPlay ONLY if the active `(clientSeq, clientEpoch)` still matches.
  * - Wearer decisions always dispatch to Hub FIRST; `remember_forbidden` / `stale_state_rev`
@@ -46,6 +47,7 @@ internal sealed interface AirPlayConsentEffect {
     data class ApproveAirPlay(
         val seq: Long,
         val epoch: Long,
+        val remember: Boolean = false,
     ) : AirPlayConsentEffect
 
     data class RejectAirPlay(
@@ -156,7 +158,7 @@ internal class AirPlayHubConsentCoordinator {
             inFlightDecisions.remove(reqId)
             // Fail-closed: admit ONLY if active AirPlay (seq, epoch) still matches.
             return if (currentConnected && currentSession == session) {
-                listOf(AirPlayConsentEffect.ApproveAirPlay(session.seq, session.epoch))
+                listOf(AirPlayConsentEffect.ApproveAirPlay(session.seq, session.epoch, remember = false))
             } else {
                 emptyList()
             }
@@ -203,7 +205,13 @@ internal class AirPlayHubConsentCoordinator {
         return if (action == ConsentDecisionAction.DENY) {
             listOf(AirPlayConsentEffect.RejectAirPlay(expectedSeq = session.seq, expectedEpoch = session.epoch))
         } else {
-            listOf(AirPlayConsentEffect.ApproveAirPlay(session.seq, session.epoch))
+            listOf(
+                AirPlayConsentEffect.ApproveAirPlay(
+                    seq = session.seq,
+                    epoch = session.epoch,
+                    remember = action == ConsentDecisionAction.ALLOW_REMEMBER,
+                ),
+            )
         }
     }
 

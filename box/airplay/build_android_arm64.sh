@@ -97,8 +97,22 @@ if [[ ! -f $prefix/lib/libplist-2.0.a || ! -f $prefix/include/plist/plist.h ]]; 
     cp -r "$work/libplist/include/plist" "$prefix/include/"
 fi
 
-if [[ ! -f $prefix/lib/libuxplay_airplay.a || ! -f $prefix/include/uxplay/raop.h ]]; then
+ux_patch="$script_dir/patches/0001-uxplay-enforce-pair-verify-finished.patch"
+[[ -f $ux_patch ]] || die "missing required UxPlay security patch: $ux_patch"
+if command -v sha256sum >/dev/null 2>&1; then
+    ux_patch_sha=$(sha256sum "$ux_patch" | awk '{print $1}')
+else
+    ux_patch_sha=$(shasum -a 256 "$ux_patch" | awk '{print $1}')
+fi
+ux_patch_stamp="$prefix/lib/libuxplay_airplay.patch.sha256"
+
+if [[ ! -f $prefix/lib/libuxplay_airplay.a || ! -f $prefix/include/uxplay/raop.h || "$(cat "$ux_patch_stamp" 2>/dev/null || true)" != "$ux_patch_sha" ]]; then
     fetch_pinned "$work/UxPlay" "$UXPLAY_REPO" "$UXPLAY_COMMIT"
+    git -C "$work/UxPlay" reset --hard "$UXPLAY_COMMIT" >/dev/null
+    git -C "$work/UxPlay" clean -fdx >/dev/null
+    git -C "$work/UxPlay" apply --check "$ux_patch"
+    git -C "$work/UxPlay" apply "$ux_patch"
+    rm -rf -- "$work/build-uxplay"
     mkdir -p "$work/build-uxplay" "$prefix/include/uxplay"
     ux_flags=(
         -O2 -fPIC -ffile-prefix-map="$work/UxPlay=/uxplay" -DSTANDALONE -D__STDC_CONSTANT_MACROS -D__STDC_LIMIT_MACROS
@@ -118,6 +132,7 @@ if [[ ! -f $prefix/lib/libuxplay_airplay.a || ! -f $prefix/include/uxplay/raop.h
     "$ar" rcs "$prefix/lib/libuxplay_airplay.a" "${ux_objs[@]}"
     "$ranlib" "$prefix/lib/libuxplay_airplay.a"
     cp "$work/UxPlay/lib/"*.h "$prefix/include/uxplay/"
+    printf '%s\n' "$ux_patch_sha" > "$ux_patch_stamp"
 fi
 
 "$cc" -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror -ffile-prefix-map="$script_dir=/lume-airplay" \

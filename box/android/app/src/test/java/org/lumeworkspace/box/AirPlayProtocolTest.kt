@@ -215,6 +215,40 @@ class AirPlayProtocolTest {
         ) as AirPlayEvent.Client
         assertEquals(AuthStrength.NONE, downgraded.authStrength)
         assertEquals("", downgraded.verifiedPkFp)
+
+        // P2-1: Duplicate Connected for the active verified epoch MUST NOT wipe verifiedPkFp or approval!
+        val activeVerified = AirPlayStatus(
+            available = true,
+            enabled = true,
+            pinRequired = true,
+            running = true,
+            connected = true,
+            phase = AirPlayPhase.STREAMING,
+            displayName = "LumeBox",
+            clientDeviceId = "02:11:22:33:44:55",
+            clientVerifiedPkFp = fp,
+            clientAuthStrength = AuthStrength.CRYPTOGRAPHIC,
+            clientName = "Paired Phone",
+            clientSeq = 3L,
+            clientEpoch = 9L,
+            clientRememberable = true,
+            width = 1920,
+            height = 1080,
+        )
+        val dupConn = reduceAirPlayEvent(
+            activeVerified,
+            currentSeq = 3L,
+            currentApproved = true,
+            pinRequired = true,
+            displayName = "LumeBox",
+            event = AirPlayEvent.Connected(epoch = 9L),
+        )
+        assertEquals(fp, dupConn.status.clientVerifiedPkFp)
+        assertEquals(AuthStrength.CRYPTOGRAPHIC, dupConn.status.clientAuthStrength)
+        assertTrue(dupConn.status.clientRememberable)
+        assertTrue(dupConn.approved)
+        assertFalse(dupConn.sendZeroPort)
+        assertEquals(AirPlayPhase.STREAMING, dupConn.status.phase)
     }
 
     @Test fun parsesAndValidatesVideoUrlEventsAndClearsOnDisconnect() {

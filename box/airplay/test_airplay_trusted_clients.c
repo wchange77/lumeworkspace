@@ -181,9 +181,79 @@ static void test_persistence_tamper_and_revocation(void) {
     (void)unlink(path);
 }
 
+static void test_deferred_admit_remember_and_rollback(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] == '\0') tmp = "/tmp";
+    char path[256];
+    snprintf(path, sizeof(path), "%s/lume_ap_deferred_%ld.tsv", tmp, (long)getpid());
+    (void)unlink(path);
+
+    /* 1. ADMIT / ADMIT_REMEMBER parser coverage. */
+    uint64_t ep = 0ull;
+    bool rem = false;
+    assert(lume_airplay_parse_admit_cmd("ADMIT 7", &ep, &rem) && ep == 7ull && !rem);
+    assert(lume_airplay_parse_admit_cmd("ADMIT_REMEMBER 12", &ep, &rem) && ep == 12ull && rem);
+    assert(!lume_airplay_parse_admit_cmd("ADMIT 0", &ep, &rem));
+    assert(!lume_airplay_parse_admit_cmd("ADMIT_REMEMBER 0", &ep, &rem));
+    assert(!lume_airplay_parse_admit_cmd("ADMIT_REMEMBER 5 extra", &ep, &rem));
+    assert(!lume_airplay_parse_admit_cmd("ADMIT -1", &ep, &rem));
+
+    /* 2. P1-1: Staging a verified Ed25519 key does NOT persist to disk; ALLOW & DENY never persist! */
+    lume_airplay_trusted_store_t st;
+    lume_airplay_trusted_init(&st, path, test_sha256);
+    lume_airplay_staged_trust_t staged;
+    memset(&staged, 0, sizeof(staged));
+
+    const char *pk_allow = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
+    char fp_allow[65];
+    assert(lume_airplay_staged_trust_set(&staged, test_sha256, 3ull, pk_allow, "02:11:22:33:44:55", "OneShot", fp_allow));
+    assert(staged.active && staged.epoch == 3ull);
+    assert(!lume_airplay_trusted_contains_fp(&st, fp_allow));
+    struct stat sb;
+    assert(stat(path, &sb) != 0); /* Disk file not even created yet! */
+
+    /* Plain ADMIT (ALLOW without remember) MUST discard staged key and NOT write disk! */
+    assert(!lume_airplay_staged_trust_commit_on_admit(&st, &staged, 3ull, false));
+    assert(!staged.active);
+    assert(st.count == 0u);
+    assert(stat(path, &sb) != 0);
+
+    /* DENY / disconnect clears staged key and NEVER persists! */
+    assert(lume_airplay_staged_trust_set(&staged, test_sha256, 4ull, pk_allow, "02:11:22:33:44:55", "Denied", NULL));
+    lume_airplay_staged_trust_clear(&staged);
+    assert(!lume_airplay_staged_trust_commit_on_admit(&st, &staged, 4ull, true));
+    assert(st.count == 0u);
+
+    /* ADMIT_REMEMBER with wrong epoch MUST NOT persist! */
+    assert(lume_airplay_staged_trust_set(&staged, test_sha256, 5ull, pk_allow, "02:11:22:33:44:55", "Mismatch", NULL));
+    assert(!lume_airplay_staged_trust_commit_on_admit(&st, &staged, 4ull, true));
+    assert(!staged.active);
+    assert(st.count == 0u);
+
+    /* ONLY ADMIT_REMEMBER with matching epoch persists to 0600 disk file! */
+    assert(lume_airplay_staged_trust_set(&staged, test_sha256, 6ull, pk_allow, "02:11:22:33:44:55", "Remembered", fp_allow));
+    assert(lume_airplay_staged_trust_commit_on_admit(&st, &staged, 6ull, true));
+    assert(!staged.active);
+    assert(st.count == 1u);
+    assert(lume_airplay_trusted_contains_fp(&st, fp_allow));
+    assert(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+
+    /* 3. P3: Rollback in-memory store if save fails (non-existent parent directory). */
+    snprintf(st.file_path, sizeof(st.file_path), "%s/nonexistent_lume_dir_%ld/trusted.tsv", tmp, (long)getpid());
+    const char *pk_fail = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+    char fp_fail[65];
+    assert(!lume_airplay_trusted_upsert(&st, pk_fail, "02:99:88:77:66:55", "ShouldRollback", fp_fail));
+    assert(st.count == 1u);
+    assert(lume_airplay_trusted_contains_fp(&st, fp_allow));
+    assert(!lume_airplay_trusted_contains_fp(&st, fp_fail));
+
+    (void)unlink(path);
+}
+
 int main(void) {
     test_sha256_kat_and_pk_fp();
     test_persistence_tamper_and_revocation();
+    test_deferred_admit_remember_and_rollback();
     printf("[PASS] box/airplay airplay_trusted_clients unit tests\n");
     return 0;
 }

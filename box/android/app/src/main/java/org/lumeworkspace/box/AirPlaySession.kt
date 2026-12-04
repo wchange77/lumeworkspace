@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.system.Os
 import android.util.Log
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -160,14 +161,18 @@ internal class AirPlaySession(
     }
 
     /** Admits the active AirPlay client in fail-closed `--consent` mode iff both seq and epoch match. */
-    fun approveCurrentClient(expectedSeq: Long = 0L, expectedEpoch: Long = 0L) = post {
+    fun approveCurrentClient(
+        expectedSeq: Long = 0L,
+        expectedEpoch: Long = 0L,
+        remember: Boolean = false,
+    ) = post {
         if (expectedSeq != 0L && expectedSeq != clientSeq) return@post
         val epoch = clientEpoch
         if (expectedEpoch != 0L && expectedEpoch != epoch) return@post
         if (epoch <= 0L) return@post
         currentClientApproved = true
         if (activeProcess?.isAlive == true) {
-            sendCommandLocked("ADMIT $epoch")
+            sendCommandLocked(if (remember) "ADMIT_REMEMBER $epoch" else "ADMIT $epoch")
             if (lastMediaPort in 1..65535) {
                 lastSentMediaPort = lastMediaPort
                 sendCommandLocked("PORT $lastMediaPort")
@@ -178,9 +183,8 @@ internal class AirPlaySession(
     /** Revokes a persisted Ed25519 AirPlay client fingerprint from liblumeairplay.so and disk. */
     fun revokeTrustedClient(peerId: String) = post {
         val fp = ConsentGateController.normalizeVerifiedPkFp(peerId) ?: return@post
-        if (activeProcess?.isAlive == true) {
-            sendCommandLocked("REVOKE_CLIENT_PK $fp")
-        } else {
+        val sent = activeProcess?.isAlive == true && sendCommandLocked("REVOKE_CLIENT_PK $fp")
+        if (!sent) {
             val file = File(stateDir, TRUSTED_CLIENTS_FILE)
             if (file.isFile) {
                 runCatching {
@@ -191,6 +195,7 @@ internal class AirPlaySession(
                         if (kept.isEmpty()) "" else kept.joinToString("\n", postfix = "\n"),
                         StandardCharsets.UTF_8,
                     )
+                    Os.chmod(tmp.path, 384) // 0600
                     if (!tmp.renameTo(file)) {
                         tmp.delete()
                     }
@@ -496,14 +501,16 @@ internal class AirPlaySession(
         override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
     }
 
-    private fun sendCommandLocked(command: String) {
-        val writer = processStdin ?: return
-        try {
+    private fun sendCommandLocked(command: String): Boolean {
+        val writer = processStdin ?: return false
+        return try {
             writer.write(command)
             writer.newLine()
             writer.flush()
+            true
         } catch (_: Exception) {
             // Process exited; reader thread cleans up.
+            false
         }
     }
 

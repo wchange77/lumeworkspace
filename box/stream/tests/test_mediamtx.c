@@ -41,14 +41,14 @@ static void test_yaml_generation_and_validation(void) {
     size_t ylen = 0u;
     CHECK(lume_mediamtx_generate_yaml(&cfg, yaml, sizeof(yaml), &ylen) == 0);
     CHECK(ylen > 0u);
-    CHECK(strstr(yaml, "apiAddress: 127.0.0.1:9997") != NULL);
-    CHECK(strstr(yaml, "rtspAddress: :8554") != NULL);
-    CHECK(strstr(yaml, "rtmpAddress: :1935") != NULL);
-    CHECK(strstr(yaml, "srtAddress: :8890") != NULL);
-    CHECK(strstr(yaml, "webrtcAddress: :8889") != NULL);
-    CHECK(strstr(yaml, "hlsAddress: :8888") != NULL);
-    CHECK(strstr(yaml, "mpegts_in:") != NULL);
-    CHECK(strstr(yaml, "studio/cam1:") != NULL);
+    CHECK(strstr(yaml, "apiAddress: \"127.0.0.1:9997\"") != NULL);
+    CHECK(strstr(yaml, "rtspAddress: \":8554\"") != NULL);
+    CHECK(strstr(yaml, "rtmpAddress: \":1935\"") != NULL);
+    CHECK(strstr(yaml, "srtAddress: \":8890\"") != NULL);
+    CHECK(strstr(yaml, "webrtcAddress: \":8889\"") != NULL);
+    CHECK(strstr(yaml, "hlsAddress: \":8888\"") != NULL);
+    CHECK(strstr(yaml, "\"mpegts_in\":") != NULL);
+    CHECK(strstr(yaml, "\"studio/cam1\":") != NULL);
     CHECK(strstr(yaml, "all_others:") != NULL);
 
     /* Reject port collisions. */
@@ -56,12 +56,16 @@ static void test_yaml_generation_and_validation(void) {
     bad.rtsp_port = bad.api_port;
     CHECK(lume_mediamtx_config_validate(&bad) != 0);
 
-    /* Reject YAML injection in bind host. */
+    /* Reject YAML injection & non-IP bind hosts. */
     bad = cfg;
     snprintf(bad.bind_host, sizeof(bad.bind_host), "0.0.0.0\nrunOnInit: sh");
     CHECK(lume_mediamtx_config_validate(&bad) != 0);
 
-    /* Reject path traversal & shell injection in static path. */
+    bad = cfg;
+    snprintf(bad.bind_host, sizeof(bad.bind_host), "999.999.999.999");
+    CHECK(lume_mediamtx_config_validate(&bad) != 0);
+
+    /* Reject path traversal, mpegts://, metadata IP & file:// in static path. */
     bad = cfg;
     snprintf(bad.static_paths[0].name, sizeof(bad.static_paths[0].name), "../evil");
     CHECK(lume_mediamtx_config_validate(&bad) != 0);
@@ -70,6 +74,16 @@ static void test_yaml_generation_and_validation(void) {
     snprintf(bad.static_paths[0].source_url, sizeof(bad.static_paths[0].source_url),
              "file:///etc/passwd");
     CHECK(lume_mediamtx_config_validate(&bad) != 0);
+
+    bad = cfg;
+    snprintf(bad.static_paths[0].source_url, sizeof(bad.static_paths[0].source_url),
+             "mpegts://239.255.1.1:5004");
+    CHECK(lume_mediamtx_config_validate(&bad) != 0);
+
+    /* Reject leading '-' option smuggling in config_path. */
+    LumeMediaMtxProc p;
+    memset(&p, 0, sizeof(p));
+    CHECK(lume_mediamtx_start(&p, "/bin/sleep", "-flag") == -EINVAL);
 }
 
 static void test_paths_json_parser(void) {
@@ -159,6 +173,26 @@ static void test_http_query_loopback(void) {
     CHECK(strcmp(items[0].source_type, "webRTCSession") == 0);
     CHECK(strcmp(items[0].pull_url, "rtsp://127.0.0.1:8554/whip_live") == 0);
 
+    pthread_join(th, NULL);
+    close(lfd);
+
+    /* Regression: 500 error with " 200" inside a response header MUST be rejected! */
+    const char *fake500 =
+        "HTTP/1.1 500 Internal Error\r\n"
+        "X-Note: status 200 ok\r\n"
+        "Content-Length: 12\r\n\r\n{\"items\":[]}";
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sa.sin_port = 0;
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    CHECK(listen(lfd, 2) == 0);
+    slen = sizeof(sa);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0);
+    MockHttpServer srv500 = { lfd, ntohs(sa.sin_port), fake500 };
+    CHECK(pthread_create(&th, NULL, mock_http_thread, &srv500) == 0);
+    CHECK(lume_mediamtx_query_paths("127.0.0.1", srv500.port, "127.0.0.1", 8554u, 2000u,
+                                    items, 4u, &count) == -EIO);
     pthread_join(th, NULL);
     close(lfd);
 }

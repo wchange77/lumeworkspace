@@ -21,12 +21,13 @@ extern "C" {
 
 #define LUME_HUD_MAX_FAVORITES        32u
 #define LUME_HUD_FAV_ID_MAX           32u
-#define LUME_HUD_FAV_TITLE_MAX        64u
+#define LUME_HUD_FAV_TITLE_MAX        64u  /* Unicode code points, matching favorites.rs */
+#define LUME_HUD_FAV_TITLE_BYTES      256u /* Up to 64 4-byte UTF-8 code points */
 #define LUME_DISCOVERY_MAX_ITEMS      64u
 
 typedef struct LumeHudFavorite {
     char id[LUME_HUD_FAV_ID_MAX + 1u];
-    char title[LUME_HUD_FAV_TITLE_MAX + 1u];
+    char title[LUME_HUD_FAV_TITLE_BYTES + 1u];
     char url[LUME_STREAM_FAV_URL_MAX + 1u];
 } LumeHudFavorite;
 
@@ -39,7 +40,7 @@ typedef enum LumeDiscoveredOrigin {
 typedef struct LumeDiscoveredStream {
     LumeDiscoveredOrigin origin;
     char id[65];
-    char title[LUME_HUD_FAV_TITLE_MAX + 1u];
+    char title[LUME_HUD_FAV_TITLE_BYTES + 1u];
     char url[LUME_STREAM_URL_MAX + 1u];
     char protocol[16];
     bool ready;

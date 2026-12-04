@@ -38,12 +38,31 @@ static bool ci_equals(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+static bool valid_udn(const char *u) {
+    if (!u || u[0] == '\0') return false;
+    size_t len = strlen(u);
+    if (len > 64u) return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)u[i];
+        if (c < 0x21u || c > 0x7Eu) return false;
+    }
+    return true;
+}
+
+static void format_location_host(const char *host, char out[80]) {
+    if (strchr(host, ':') != NULL) {
+        snprintf(out, 80u, "[%.64s]", host);
+    } else {
+        snprintf(out, 80u, "%.64s", host);
+    }
+}
+
 int lume_dlna_build_description_xml(const LumeDlnaDeviceConfig *cfg,
                                     char *out,
                                     size_t out_cap,
                                     size_t *out_len) {
     if (!cfg || !out || out_cap == 0u) return -EINVAL;
-    if (cfg->friendly_name[0] == '\0' || cfg->udn[0] == '\0') return -EINVAL;
+    if (cfg->friendly_name[0] == '\0' || !valid_udn(cfg->udn)) return -EINVAL;
 
     char esc_name[256];
     char esc_udn[256];
@@ -114,7 +133,7 @@ int lume_dlna_ssdp_handle_msearch(const LumeDlnaDeviceConfig *cfg,
                                   size_t resp_cap,
                                   size_t *resp_len) {
     if (!cfg || !packet || packet_len == 0u || !resp_out || resp_cap == 0u) return -EINVAL;
-    if (!valid_advertise_host(cfg->advertise_host) || cfg->http_port == 0u || cfg->udn[0] == '\0') {
+    if (!valid_advertise_host(cfg->advertise_host) || cfg->http_port == 0u || !valid_udn(cfg->udn)) {
         return -EINVAL;
     }
     if (packet_len > 4096u) return -EMSGSIZE;
@@ -143,6 +162,7 @@ int lume_dlna_ssdp_handle_msearch(const LumeDlnaDeviceConfig *cfg,
             const char *v = p + 4;
             const char *vend = p + llen;
             while (v < vend && (*v == ' ' || *v == '\t')) v++;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
             if ((size_t)(vend - v) == 15u && memcmp(v, "\"ssdp:discover\"", 15u) == 0) {
                 has_man = true;
             }
@@ -187,6 +207,9 @@ int lume_dlna_ssdp_handle_msearch(const LumeDlnaDeviceConfig *cfg,
         return 0; /* unrelated ST */
     }
 
+    char loc_host[80];
+    format_location_host(cfg->advertise_host, loc_host);
+
     int n = snprintf(
         resp_out,
         resp_cap,
@@ -198,7 +221,7 @@ int lume_dlna_ssdp_handle_msearch(const LumeDlnaDeviceConfig *cfg,
         "ST: %s\r\n"
         "USN: %s\r\n"
         "\r\n",
-        cfg->advertise_host,
+        loc_host,
         (unsigned)cfg->http_port,
         reply_st,
         usn);
@@ -217,7 +240,7 @@ int lume_dlna_ssdp_build_notify(const LumeDlnaDeviceConfig *cfg,
                                 size_t out_cap,
                                 size_t *out_len) {
     if (!cfg || !nt || nt[0] == '\0' || !out || out_cap == 0u) return -EINVAL;
-    if (!valid_advertise_host(cfg->advertise_host) || cfg->http_port == 0u || cfg->udn[0] == '\0') {
+    if (!valid_advertise_host(cfg->advertise_host) || cfg->http_port == 0u || !valid_udn(cfg->udn)) {
         return -EINVAL;
     }
     for (size_t i = 0u; nt[i] != '\0'; i++) {
@@ -234,6 +257,8 @@ int lume_dlna_ssdp_build_notify(const LumeDlnaDeviceConfig *cfg,
 
     int n;
     if (alive) {
+        char loc_host[80];
+        format_location_host(cfg->advertise_host, loc_host);
         n = snprintf(
             out,
             out_cap,
@@ -248,7 +273,7 @@ int lume_dlna_ssdp_build_notify(const LumeDlnaDeviceConfig *cfg,
             "\r\n",
             LUME_DLNA_SSDP_MCAST_ADDR,
             (unsigned)LUME_DLNA_SSDP_PORT,
-            cfg->advertise_host,
+            loc_host,
             (unsigned)cfg->http_port,
             nt,
             usn);

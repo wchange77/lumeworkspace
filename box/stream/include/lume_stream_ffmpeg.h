@@ -100,8 +100,6 @@ typedef struct LumeStreamAnnexbFramer {
     size_t param_len;
     uint64_t next_seq;
     uint64_t dropped_oversize;
-    bool has_vcl_in_au;
-    bool au_is_key;
 } LumeStreamAnnexbFramer;
 
 const char *lume_stream_hwaccel_name(LumeStreamHwAccel accel);

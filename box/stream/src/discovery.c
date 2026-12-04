@@ -47,12 +47,13 @@ static bool sanitize_fav_id(const char *raw, char out[LUME_HUD_FAV_ID_MAX + 1u])
     return true;
 }
 
-static bool sanitize_fav_title(const char *raw, char out[LUME_HUD_FAV_TITLE_MAX + 1u]) {
+static bool sanitize_fav_title(const char *raw, char out[LUME_HUD_FAV_TITLE_BYTES + 1u]) {
     if (!raw) return false;
     size_t w = 0u;
+    size_t chars = 0u;
     size_t raw_len = strlen(raw);
     size_t i = 0u;
-    while (i < raw_len && w < LUME_HUD_FAV_TITLE_MAX) {
+    while (i < raw_len && chars < LUME_HUD_FAV_TITLE_MAX) {
         unsigned char c = (unsigned char)raw[i];
         if (c < 0x20u || c == 0x7Fu) {
             i++;
@@ -64,13 +65,16 @@ static bool sanitize_fav_title(const char *raw, char out[LUME_HUD_FAV_TITLE_MAX 
                 i++;
                 continue;
             }
-            if (w + sl > LUME_HUD_FAV_TITLE_MAX) break;
+            if (w + sl > LUME_HUD_FAV_TITLE_BYTES) break;
             memcpy(out + w, raw + i, sl);
             w += sl;
             i += sl;
+            chars++;
         } else {
+            if (w + 1u > LUME_HUD_FAV_TITLE_BYTES) break;
             out[w++] = (char)c;
             i++;
+            chars++;
         }
     }
     out[w] = '\0';
@@ -124,10 +128,11 @@ int lume_hud_parse_favorites_json(const char *json,
     if (!lume_json_consume_char(&c, ']')) {
         for (;;) {
             if (!lume_json_consume_char(&c, '{')) return -EINVAL;
-            char raw_id[64] = {0};
-            char raw_title[128] = {0};
+            char raw_id[256] = {0};
+            char raw_title[512] = {0};
             char raw_url[LUME_STREAM_URL_MAX + 1u] = {0};
             bool has_id = false, has_title = false, has_url = false;
+            bool id_oversize = false;
 
             if (!lume_json_consume_char(&c, '}')) {
                 for (;;) {
@@ -135,13 +140,39 @@ int lume_hud_parse_favorites_json(const char *json,
                     if (lume_json_parse_string(&c, key, sizeof(key), NULL) != 0) return -EINVAL;
                     if (!lume_json_consume_char(&c, ':')) return -EINVAL;
                     if (strcmp(key, "id") == 0) {
-                        if (lume_json_parse_string(&c, raw_id, sizeof(raw_id), NULL) != 0) return -EINVAL;
+                        LumeJsonCursor save = c;
+                        int prc = lume_json_parse_string(&c, raw_id, sizeof(raw_id), NULL);
+                        if (prc == -ENOBUFS) {
+                            /* Match favorites.rs: oversize id falls back to auto-allocated fav-N. */
+                            c = save;
+                            if (lume_json_parse_string(&c, NULL, 0u, NULL) != 0) return -EINVAL;
+                            raw_id[0] = '\0';
+                            id_oversize = true;
+                        } else if (prc != 0) {
+                            return -EINVAL;
+                        }
                         has_id = true;
                     } else if (strcmp(key, "title") == 0) {
-                        if (lume_json_parse_string(&c, raw_title, sizeof(raw_title), NULL) != 0) return -EINVAL;
+                        LumeJsonCursor save = c;
+                        int prc = lume_json_parse_string(&c, raw_title, sizeof(raw_title), NULL);
+                        if (prc == -ENOBUFS) {
+                            c = save;
+                            if (lume_json_parse_string(&c, NULL, 0u, NULL) != 0) return -EINVAL;
+                            raw_title[0] = '\0';
+                        } else if (prc != 0) {
+                            return -EINVAL;
+                        }
                         has_title = true;
                     } else if (strcmp(key, "url") == 0) {
-                        if (lume_json_parse_string(&c, raw_url, sizeof(raw_url), NULL) != 0) return -EINVAL;
+                        LumeJsonCursor save = c;
+                        int prc = lume_json_parse_string(&c, raw_url, sizeof(raw_url), NULL);
+                        if (prc == -ENOBUFS) {
+                            c = save;
+                            if (lume_json_parse_string(&c, NULL, 0u, NULL) != 0) return -EINVAL;
+                            raw_url[0] = '\0';
+                        } else if (prc != 0) {
+                            return -EINVAL;
+                        }
                         has_url = true;
                     } else {
                         if (lume_json_skip_value(&c, 0) != 0) return -EINVAL;
@@ -153,7 +184,8 @@ int lume_hud_parse_favorites_json(const char *json,
 
             if (has_id && has_title && has_url && count < LUME_HUD_MAX_FAVORITES) {
                 LumeStreamParsedUrl parsed;
-                if (lume_stream_validate_url(raw_url,
+                if (raw_url[0] != '\0' &&
+                    lume_stream_validate_url(raw_url,
                                              LUME_URL_MASK_FAVORITES,
                                              0u,
                                              LUME_STREAM_FAV_URL_MAX,
@@ -166,7 +198,8 @@ int lume_hud_parse_favorites_json(const char *json,
                     if (!sanitize_fav_title(raw_title, fav.title)) {
                         (void)lume_stream_derive_title(fav.url, fav.title, sizeof(fav.title));
                     }
-                    if (!sanitize_fav_id(raw_id, fav.id) || id_already_used(local, count, fav.id)) {
+                    if (id_oversize || !sanitize_fav_id(raw_id, fav.id) ||
+                        id_already_used(local, count, fav.id)) {
                         do {
                             snprintf(fav.id, sizeof(fav.id), "fav-%llu",
                                      (unsigned long long)next_seq++);
@@ -223,23 +256,33 @@ static const char *scheme_for_avahi_service(const char *stype) {
     return NULL;
 }
 
+/* Strictly bounded scan over [txt, txt + txt_len) — never assumes NUL termination. */
 static void extract_txt_path(const char *txt, size_t txt_len, char *path_out, size_t cap) {
+    if (!path_out || cap == 0u) return;
     path_out[0] = '\0';
-    const char *p = txt;
-    const char *end = txt + txt_len;
-    while (p < end) {
-        const char *hit = strstr(p, "path=");
-        if (!hit || hit >= end) break;
-        const char *v = hit + 5;
+    if (!txt || txt_len < 5u) return;
+
+    for (size_t i = 0u; i + 5u <= txt_len; i++) {
+        bool at_boundary = (i == 0u ||
+                            txt[i - 1u] == '"' ||
+                            txt[i - 1u] == ' ' ||
+                            txt[i - 1u] == '\t' ||
+                            txt[i - 1u] == ';');
+        if (!at_boundary) continue;
+        if (memcmp(txt + i, "path=", 5u) != 0) continue;
+
+        size_t v = i + 5u;
         size_t w = 0u;
-        while (v < end && *v != '"' && *v != ' ' && *v != '\t' && *v != ';' && w + 1u < cap) {
-            unsigned char c = (unsigned char)*v;
+        while (v < txt_len &&
+               txt[v] != '"' && txt[v] != ' ' && txt[v] != '\t' && txt[v] != ';' &&
+               w + 1u < cap) {
+            unsigned char c = (unsigned char)txt[v];
             if (c <= 0x20u || c == 0x7Fu) break;
             path_out[w++] = (char)c;
             v++;
         }
         path_out[w] = '\0';
-        break;
+        return;
     }
 }
 
@@ -290,7 +333,7 @@ int lume_discovery_parse_avahi_parsable(const char *output,
                 char stype[48] = {0};
                 char addr[128] = {0};
                 char port_s[16] = {0};
-                char title[LUME_HUD_FAV_TITLE_MAX + 1u] = {0};
+                char title[LUME_HUD_FAV_TITLE_BYTES + 1u] = {0};
                 char path[128] = {0};
 
                 size_t tl = fl[4] < sizeof(stype) - 1u ? fl[4] : sizeof(stype) - 1u;
@@ -317,8 +360,11 @@ int lume_discovery_parse_avahi_parsable(const char *output,
                     }
 
                     LumeStreamParsedUrl parsed;
-                    if (lume_stream_validate_url(url_buf, LUME_URL_MASK_FAVORITES, 0u,
-                                                 LUME_STREAM_URL_MAX, &parsed) == 0) {
+                    if (lume_stream_validate_url(url_buf,
+                                                 LUME_URL_MASK_FAVORITES,
+                                                 LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                                                 LUME_STREAM_URL_MAX,
+                                                 &parsed) == 0) {
                         if (out_items && count < max_items) {
                             LumeDiscoveredStream *dst = &out_items[count];
                             memset(dst, 0, sizeof(*dst));
@@ -361,6 +407,24 @@ static bool valid_avahi_service_type(const char *s) {
     return true;
 }
 
+static int relocate_pipe_fd_min(int *fd_ptr, int min_fd) {
+    if (!fd_ptr || *fd_ptr < 0) return -EINVAL;
+    if (*fd_ptr >= min_fd) return 0;
+    int moved = fcntl(*fd_ptr, F_DUPFD_CLOEXEC, min_fd);
+    if (moved < 0) return -errno;
+    close(*fd_ptr);
+    *fd_ptr = moved;
+    return 0;
+}
+
+static pid_t waitpid_retry(pid_t pid, int *status, int options) {
+    pid_t w;
+    do {
+        w = waitpid(pid, status, options);
+    } while (w < 0 && errno == EINTR);
+    return w;
+}
+
 int lume_discovery_probe_avahi(const char *service_type,
                                uint32_t timeout_ms,
                                LumeDiscoveredStream *out_items,
@@ -369,22 +433,36 @@ int lume_discovery_probe_avahi(const char *service_type,
     if (!valid_avahi_service_type(service_type) || !out_count) return -EINVAL;
     *out_count = 0u;
 
-    int pfd[2];
+    int pfd[2] = {-1, -1};
     if (pipe(pfd) != 0) return -errno;
     lume_stream_set_cloexec(pfd[0]);
     lume_stream_set_cloexec(pfd[1]);
-
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
+    int rc = relocate_pipe_fd_min(&pfd[0], 4);
+    if (rc == 0) rc = relocate_pipe_fd_min(&pfd[1], 4);
+    if (rc != 0) {
         close(pfd[0]);
         close(pfd[1]);
-        return -ENOMEM;
+        return rc;
     }
-    (void)posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    (void)posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
-    (void)posix_spawn_file_actions_addclose(&actions, pfd[0]);
-    (void)posix_spawn_file_actions_addclose(&actions, pfd[1]);
+
+    posix_spawn_file_actions_t actions;
+    int frc = posix_spawn_file_actions_init(&actions);
+    if (frc != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -frc;
+    }
+    frc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (frc == 0) frc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (frc == 0) frc = posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+    if (frc == 0) frc = posix_spawn_file_actions_addclose(&actions, pfd[0]);
+    if (frc == 0) frc = posix_spawn_file_actions_addclose(&actions, pfd[1]);
+    if (frc != 0) {
+        (void)posix_spawn_file_actions_destroy(&actions);
+        close(pfd[0]);
+        close(pfd[1]);
+        return -frc;
+    }
 
     char *argv_buf[6];
     argv_buf[0] = (char *)"avahi-browse";
@@ -395,7 +473,7 @@ int lume_discovery_probe_avahi(const char *service_type,
     argv_buf[5] = NULL;
 
     pid_t child = -1;
-    int rc = posix_spawnp(&child, "avahi-browse", &actions, NULL, argv_buf, environ);
+    rc = posix_spawnp(&child, "avahi-browse", &actions, NULL, argv_buf, environ);
     (void)posix_spawn_file_actions_destroy(&actions);
     close(pfd[1]);
 
@@ -408,7 +486,7 @@ int lume_discovery_probe_avahi(const char *service_type,
     if (!buf) {
         close(pfd[0]);
         (void)kill(child, SIGKILL);
-        (void)waitpid(child, NULL, 0);
+        (void)waitpid_retry(child, NULL, 0);
         return -ENOMEM;
     }
 
@@ -434,12 +512,12 @@ int lume_discovery_probe_avahi(const char *service_type,
     buf[used] = '\0';
 
     int status = 0;
-    if (waitpid(child, &status, WNOHANG) == 0) {
+    if (waitpid_retry(child, &status, WNOHANG) == 0) {
         (void)kill(child, SIGTERM);
         lume_stream_sleep_ms(20u);
-        if (waitpid(child, &status, WNOHANG) == 0) {
+        if (waitpid_retry(child, &status, WNOHANG) == 0) {
             (void)kill(child, SIGKILL);
-            (void)waitpid(child, &status, 0);
+            (void)waitpid_retry(child, &status, 0);
         }
     }
 
@@ -560,12 +638,13 @@ int lume_discovery_format_catalog_json(const LumeStreamCatalog *catalog,
 
     for (size_t i = 0u; i < catalog->favorite_count; i++) {
         const LumeHudFavorite *f = &catalog->favorites[i];
-        char eid[96], etitle[192], eurl[LUME_STREAM_FAV_URL_MAX * 2u + 1u];
+        char eid[96], etitle[LUME_HUD_FAV_TITLE_BYTES * 2u + 1u];
+        char eurl[LUME_STREAM_FAV_URL_MAX * 2u + 1u];
         (void)lume_stream_json_escape(eid, sizeof(eid), f->id, strlen(f->id));
         (void)lume_stream_json_escape(etitle, sizeof(etitle), f->title, strlen(f->title));
         (void)lume_stream_json_escape(eurl, sizeof(eurl), f->url, strlen(f->url));
 
-        char item[1600];
+        char item[2048];
         int n = snprintf(item, sizeof(item),
                          "%s{\"id\":\"%s\",\"title\":\"%s\",\"url\":\"%s\"}",
                          (i > 0u) ? "," : "", eid, etitle, eurl);
@@ -577,13 +656,15 @@ int lume_discovery_format_catalog_json(const LumeStreamCatalog *catalog,
 
     for (size_t i = 0u; i < catalog->discovered_count; i++) {
         const LumeDiscoveredStream *d = &catalog->discovered[i];
-        char eid[160], etitle[192], eurl[LUME_STREAM_URL_MAX * 2u + 1u], efav[96];
+        char eid[160], etitle[LUME_HUD_FAV_TITLE_BYTES * 2u + 1u];
+        char eurl[LUME_STREAM_URL_MAX * 2u + 1u], efav[96], eproto[64];
         (void)lume_stream_json_escape(eid, sizeof(eid), d->id, strlen(d->id));
         (void)lume_stream_json_escape(etitle, sizeof(etitle), d->title, strlen(d->title));
         (void)lume_stream_json_escape(eurl, sizeof(eurl), d->url, strlen(d->url));
         (void)lume_stream_json_escape(efav, sizeof(efav), d->favorite_id, strlen(d->favorite_id));
+        (void)lume_stream_json_escape(eproto, sizeof(eproto), d->protocol, strlen(d->protocol));
 
-        char item[2800];
+        char item[3200];
         int n = snprintf(item, sizeof(item),
                          "%s{\"id\":\"%s\",\"origin\":\"%s\",\"protocol\":\"%s\","
                          "\"title\":\"%s\",\"url\":\"%s\",\"ready\":%s,"
@@ -591,7 +672,7 @@ int lume_discovery_format_catalog_json(const LumeStreamCatalog *catalog,
                          (i > 0u) ? "," : "",
                          eid,
                          lume_discovered_origin_str(d->origin),
-                         d->protocol,
+                         eproto,
                          etitle,
                          eurl,
                          d->ready ? "true" : "false",

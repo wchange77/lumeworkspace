@@ -93,15 +93,44 @@ static void test_url_validation(void) {
     /* HTTP-only mask rejects RTSP/RTMP/UDP. */
     CHECK(lume_stream_validate_url("rtsp://stream.local:8554/cam1", LUME_URL_MASK_HTTP_ONLY, 0u, 0u, &u) != 0);
 
-    /* SSRF flags: loopback & cloud metadata rejection. */
+    /* SSRF flags: loopback, *.localhost, link-local 169.254/16, fe80::/10, fd00:ec2::254,
+     * non-canonical numeric/octal/hex/shortened IPv4, and percent-encoded bypasses. */
     CHECK(lume_stream_validate_url("http://127.0.0.1:9997/v3/paths/list",
                                    LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_LOOPBACK, 0u, &u) == -EACCES);
     CHECK(lume_stream_validate_url("http://localhost:8080/secret",
+                                   LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_LOOPBACK, 0u, &u) == -EACCES);
+    CHECK(lume_stream_validate_url("http://sub.localhost:8080/secret",
                                    LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_LOOPBACK, 0u, &u) == -EACCES);
     CHECK(lume_stream_validate_url("http://[::1]:8080/secret",
                                    LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_LOOPBACK, 0u, &u) == -EACCES);
     CHECK(lume_stream_validate_url("http://169.254.169.254/latest/meta-data/",
                                    LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_METADATA, 0u, &u) == -EACCES);
+    CHECK(lume_stream_validate_url("http://169.254.1.2/link-local",
+                                   LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_METADATA, 0u, &u) == -EACCES);
+    CHECK(lume_stream_validate_url("http://[fe80::1]:8080/link-local",
+                                   LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_METADATA, 0u, &u) == -EACCES);
+    CHECK(lume_stream_validate_url("http://[fd00:ec2::254]/latest/meta-data/",
+                                   LUME_URL_MASK_HTTP_ONLY, LUME_URL_FLAG_DENY_METADATA, 0u, &u) == -EACCES);
+
+    static const char *const k_ssrf_bypasses[] = {
+        "http://127.1/a",
+        "http://0/a",
+        "http://2130706433/a",
+        "http://0177.0.0.1/a",
+        "http://0x7f000001/a",
+        "http://2852039166/a",
+        "http://0xa9fea9fe/a",
+        "http://169.254.43518/a",
+        "http://media.example/%2e%2e/etc/passwd",
+        "http://media.example/%2E%2E/secret",
+        "http://media.example/a%00b",
+        "http://media.example/a%0d%0aHeader:x"
+    };
+    for (size_t i = 0u; i < sizeof(k_ssrf_bypasses) / sizeof(k_ssrf_bypasses[0]); i++) {
+        CHECK(lume_stream_validate_url(k_ssrf_bypasses[i], LUME_URL_MASK_HTTP_ONLY,
+                                       LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                                       0u, &u) != 0);
+    }
 
     /* Oversize URL rejection. */
     char big[1100];
@@ -110,10 +139,15 @@ static void test_url_validation(void) {
     big[sizeof(big) - 1u] = '\0';
     CHECK(lume_stream_validate_url(big, LUME_URL_MASK_HTTP_ONLY, 0u, LUME_STREAM_URL_MAX, &u) == -EMSGSIZE);
 
-    /* Title derivation matches favorites.rs. */
+    /* Title derivation matches favorites.rs and respects UTF-8 code-point boundaries. */
     char title[64];
     CHECK(lume_stream_derive_title("rtsp://198.51.100.10:8554/live/cam1", title, sizeof(title)) == 0);
     CHECK(strcmp(title, "198.51.100.10:8554/cam1") == 0);
+
+    char utf8_title[16];
+    CHECK(lume_stream_derive_title("rtsp://cam.local/\xE4\xB8\xAD\xE6\x96\x87\xE8\xA7\x86\xE9\xA2\x91",
+                                   utf8_title, sizeof(utf8_title)) == 0);
+    CHECK(utf8_title[0] != '\0');
 }
 
 static void test_hwaccel_and_ffmpeg_argv(void) {
@@ -180,8 +214,12 @@ static void test_hwaccel_and_ffmpeg_argv(void) {
     CHECK(argv_has_pair(&cmd, "-f", "mpegts"));
     CHECK(argv_has_pair(&cmd, "-i", "udp://239.255.1.1:5004"));
 
-    /* Injection URL rejected before argv build */
+    /* Injection URL & extreme seek offset rejected before argv build */
     spec.url = "file:///etc/passwd";
+    CHECK(lume_ffmpeg_build_pull_argv(&spec, &p_sw, &cmd) != 0);
+
+    spec.url = "https://media.example/movie.m3u8";
+    spec.start_pos_sec = 86400.0 * 400.0;
     CHECK(lume_ffmpeg_build_pull_argv(&spec, &p_sw, &cmd) != 0);
 }
 

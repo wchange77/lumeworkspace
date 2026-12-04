@@ -92,6 +92,7 @@ case "$arch" in
 esac
 
 version=$(read_pin_value "MEDIAMTX_VERSION")
+[[ "$asset" =~ ^[A-Za-z0-9._-]+$ ]] || die "unsafe asset filename '$asset' in $pin_file"
 [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || die "invalid SHA-256 checksum in $pin_file"
 [[ "$url" =~ ^https://github\.com/bluenviron/mediamtx/releases/download/ ]] || die "unexpected URL in $pin_file"
 
@@ -114,7 +115,14 @@ else
 fi
 
 work_dir=$(mktemp -d)
-trap 'rm -rf -- "$work_dir"' EXIT
+tmp_dest=""
+cleanup() {
+    rm -rf -- "$work_dir"
+    if [[ -n "$tmp_dest" && -e "$tmp_dest" ]]; then
+        rm -f -- "$tmp_dest"
+    fi
+}
+trap cleanup EXIT
 
 tarball="$work_dir/$asset"
 echo "fetch_mediamtx: downloading MediaMTX v${version} (${arch})..."
@@ -131,15 +139,25 @@ if [[ "$actual_sha" != "$expected_sha" ]]; then
     die "SHA-256 mismatch for $asset (expected $expected_sha, got $actual_sha)"
 fi
 
+# Verify archive entry metadata before extracting: must be a single regular file named mediamtx.
+entry_list=$(tar -tvzf "$tarball" mediamtx) || die "mediamtx entry missing from $asset"
+entry_count=$(printf '%s\n' "$entry_list" | awk 'NF > 0 { c++ } END { print c+0 }')
+[[ "$entry_count" -eq 1 ]] || die "expected exactly 1 mediamtx entry in $asset (got $entry_count)"
+entry_mode=$(printf '%s\n' "$entry_list" | awk 'NF > 0 { print $1; exit }')
+entry_name=$(printf '%s\n' "$entry_list" | awk 'NF > 0 { print $NF; exit }')
+[[ "$entry_mode" == -* ]] || die "refusing non-regular mediamtx entry (mode: $entry_mode)"
+[[ "$entry_name" == "mediamtx" ]] || die "refusing unexpected archive path '$entry_name'"
+
 extract_dir="$work_dir/extract"
 mkdir -p -- "$extract_dir"
 tar -xzf "$tarball" -C "$extract_dir" mediamtx
-[[ -f "$extract_dir/mediamtx" ]] || die "mediamtx binary missing inside $asset"
+[[ -f "$extract_dir/mediamtx" && ! -L "$extract_dir/mediamtx" ]] || die "extracted mediamtx is missing or symlink"
 
 mkdir -p -- "$out_dir"
-tmp_dest="$out_dir/.mediamtx.tmp.$$"
-cp -- "$extract_dir/mediamtx" "$tmp_dest"
+tmp_dest=$(mktemp "$out_dir/.mediamtx.tmp.XXXXXX")
+cp -P -- "$extract_dir/mediamtx" "$tmp_dest"
 chmod 0755 "$tmp_dest"
 mv -f -- "$tmp_dest" "$out_dir/mediamtx"
+tmp_dest=""
 
 echo "fetch_mediamtx: verified SHA-256 and installed $out_dir/mediamtx (v${version}, ${arch})"

@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static int g_failures = 0;
 
@@ -44,6 +46,48 @@ static void test_manifest_file_and_schema(void) {
         "\"idle_timeout_ms\":500,\"heartbeat_interval_ms\":2000,\"max_rss_mb\":128,"
         "\"max_fds\":128,\"auth_strength\":\"none\"}";
     CHECK(lume_stream_manifest_parse_json(bad_idle, strlen(bad_idle), &m) != 0);
+
+    /* P1 #2: Embedded \u0000 NUL escape inside JSON string MUST be rejected. */
+    const char *nul_manifest =
+        "{\"adapter\":\"str\\u0000eam\",\"activation\":\"on_demand\",\"isolation\":\"separate_process\","
+        "\"idle_timeout_ms\":30000,\"heartbeat_interval_ms\":2000,\"max_rss_mb\":128,"
+        "\"max_fds\":128,\"auth_strength\":\"none\"}";
+    CHECK(lume_stream_manifest_parse_json(nul_manifest, strlen(nul_manifest), &m) == -EINVAL);
+}
+
+static void test_bus_framing_and_duplicate_keys(void) {
+    /* P1 #2 & P1 #9: Reject \u0000 and duplicate keys in Contract 3 bus parser. */
+    LumeBusEvent ev;
+    const char *dup_action =
+        "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"r1\",\"action\":\"deny\",\"action\":\"allow\"}";
+    CHECK(lume_stream_bus_parse_event(dup_action, strlen(dup_action), &ev) == -EINVAL);
+
+    const char *nul_req =
+        "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"r\\u00001\",\"action\":\"allow\"}";
+    CHECK(lume_stream_bus_parse_event(nul_req, strlen(nul_req), &ev) == -EINVAL);
+
+    /* P1 #9: lume_stream_bus_recv_line framing (oversize drain -> -EMSGSIZE, mid-line timeout -> -ETIMEDOUT, EOF -> -ECONNRESET). */
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    const char *oversize_and_next = "0123456789abcdef0123456789\nok\n";
+    CHECK(write(sv[0], oversize_and_next, strlen(oversize_and_next)) == (ssize_t)strlen(oversize_and_next));
+
+    char small_buf[16];
+    CHECK(lume_stream_bus_recv_line(sv[1], small_buf, sizeof(small_buf), 500) == -EMSGSIZE);
+    /* Next line on the same stream must parse cleanly after draining the oversize line. */
+    ssize_t ok_n = lume_stream_bus_recv_line(sv[1], small_buf, sizeof(small_buf), 500);
+    CHECK(ok_n == 2);
+    CHECK(strcmp(small_buf, "ok") == 0);
+
+    /* Partial line without newline -> mid-line timeout returns -ETIMEDOUT. */
+    CHECK(write(sv[0], "partial", 7u) == 7);
+    CHECK(lume_stream_bus_recv_line(sv[1], small_buf, sizeof(small_buf), 30) == -ETIMEDOUT);
+
+    /* Clean EOF with no buffered bytes returns -ECONNRESET. */
+    close(sv[0]);
+    CHECK(lume_stream_bus_recv_line(sv[1], small_buf, sizeof(small_buf), 500) == -ECONNRESET);
+    close(sv[1]);
 }
 
 static void test_lifecycle_idle_and_heartbeat(void) {
@@ -134,6 +178,7 @@ static void test_resource_ceilings(void) {
 
 int main(void) {
     test_manifest_file_and_schema();
+    test_bus_framing_and_duplicate_keys();
     test_lifecycle_idle_and_heartbeat();
     test_resource_ceilings();
     if (g_failures != 0) {

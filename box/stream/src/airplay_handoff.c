@@ -131,8 +131,14 @@ int lume_handoff_parse_json(const char *line,
         return -EINVAL;
     }
 
-    if (cmd.has_pos && (!isfinite(cmd.pos_sec) || cmd.pos_sec < 0.0)) return -EINVAL;
-    if (cmd.has_rate && (!isfinite(cmd.rate) || cmd.rate < 0.0 || cmd.rate > 4.0)) return -EINVAL;
+    if (cmd.has_pos && (!isfinite(cmd.pos_sec) || cmd.pos_sec < 0.0 ||
+                        cmd.pos_sec > (86400.0 * 365.0))) {
+        return -EINVAL;
+    }
+    if (cmd.has_rate) {
+        if (!isfinite(cmd.rate) || cmd.rate < 0.0 || cmd.rate > 4.0) return -EINVAL;
+        if (cmd.rate > 0.0 && cmd.rate < 0.25) return -EINVAL;
+    }
 
     if (cmd.action == LUME_HANDOFF_ACTION_PLAY && !cmd.has_url) {
         return -EINVAL;
@@ -168,23 +174,22 @@ void lume_handoff_receiver_init(LumeHandoffReceiver *rx,
     rx->dispatch_ctx = cb_ctx;
 }
 
-static LumeHandoffTileState *find_or_alloc_tile(LumeHandoffReceiver *rx, uint32_t tile_id) {
-    LumeHandoffTileState *free_slot = NULL;
+static LumeHandoffTileState *find_existing_tile(LumeHandoffReceiver *rx, uint32_t tile_id) {
     for (size_t i = 0u; i < LUME_HANDOFF_MAX_TILES; i++) {
         if (rx->tiles[i].in_use && rx->tiles[i].tile_id == tile_id) {
             return &rx->tiles[i];
         }
-        if (!rx->tiles[i].in_use && !free_slot) {
-            free_slot = &rx->tiles[i];
+    }
+    return NULL;
+}
+
+static LumeHandoffTileState *find_free_tile_slot(LumeHandoffReceiver *rx) {
+    for (size_t i = 0u; i < LUME_HANDOFF_MAX_TILES; i++) {
+        if (!rx->tiles[i].in_use) {
+            return &rx->tiles[i];
         }
     }
-    if (free_slot) {
-        memset(free_slot, 0, sizeof(*free_slot));
-        free_slot->in_use = true;
-        free_slot->tile_id = tile_id;
-        free_slot->rate = 1.0;
-    }
-    return free_slot;
+    return NULL;
 }
 
 int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
@@ -193,66 +198,99 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
     if (!rx || !cmd || cmd->tile_id == 0u || cmd->epoch == 0u) return -EINVAL;
     if (op_out) *op_out = LUME_HANDOFF_OP_NONE;
 
-    LumeHandoffTileState *st = find_or_alloc_tile(rx, cmd->tile_id);
-    if (!st) {
+    /* Validate command semantics before allocating any tile slot. */
+    if (cmd->action == LUME_HANDOFF_ACTION_PLAY && (!cmd->has_url || cmd->url[0] == '\0')) {
         rx->rejected_cmds++;
-        return -ENOSPC;
+        return -EINVAL;
     }
-    if (cmd->epoch < st->last_epoch) {
+    if (cmd->action != LUME_HANDOFF_ACTION_PLAY &&
+        cmd->action != LUME_HANDOFF_ACTION_SCRUB &&
+        cmd->action != LUME_HANDOFF_ACTION_RATE &&
+        cmd->action != LUME_HANDOFF_ACTION_STOP) {
+        rx->rejected_cmds++;
+        return -EINVAL;
+    }
+
+    LumeHandoffTileState *existing = find_existing_tile(rx, cmd->tile_id);
+    if (existing && cmd->epoch < existing->last_epoch) {
         rx->rejected_cmds++;
         return -ESTALE;
+    }
+
+    LumeHandoffTileState *target = existing;
+    if (!target) {
+        if (cmd->action == LUME_HANDOFF_ACTION_SCRUB && (!cmd->has_url || cmd->url[0] == '\0')) {
+            rx->rejected_cmds++;
+            return -ENOENT;
+        }
+        if (cmd->action == LUME_HANDOFF_ACTION_RATE) {
+            rx->rejected_cmds++;
+            return -ENOENT;
+        }
+        target = find_free_tile_slot(rx);
+        if (!target) {
+            rx->rejected_cmds++;
+            return -ENOSPC;
+        }
+    }
+
+    /* Stage candidate state and only commit if dispatch_cb succeeds. */
+    LumeHandoffTileState next;
+    if (existing) {
+        next = *existing;
+    } else {
+        memset(&next, 0, sizeof(next));
+        next.in_use = true;
+        next.tile_id = cmd->tile_id;
+        next.rate = 1.0;
     }
 
     LumeHandoffPipelineOp op = LUME_HANDOFF_OP_NONE;
     switch (cmd->action) {
         case LUME_HANDOFF_ACTION_PLAY:
-            if (!cmd->has_url || cmd->url[0] == '\0') {
-                rx->rejected_cmds++;
-                return -EINVAL;
-            }
-            snprintf(st->active_url, sizeof(st->active_url), "%s", cmd->url);
-            st->pos_sec = cmd->has_pos ? cmd->pos_sec : 0.0;
-            st->rate = cmd->has_rate ? cmd->rate : 1.0;
-            st->playing = (st->rate > 0.0);
-            st->paused = !st->playing;
+            snprintf(next.active_url, sizeof(next.active_url), "%s", cmd->url);
+            next.pos_sec = cmd->has_pos ? cmd->pos_sec : 0.0;
+            next.rate = cmd->has_rate ? cmd->rate : 1.0;
+            next.playing = (next.rate > 0.0);
+            next.paused = !next.playing;
             op = LUME_HANDOFF_OP_START_PULL;
             break;
 
         case LUME_HANDOFF_ACTION_SCRUB:
             if (cmd->has_url && cmd->url[0] != '\0') {
-                snprintf(st->active_url, sizeof(st->active_url), "%s", cmd->url);
+                snprintf(next.active_url, sizeof(next.active_url), "%s", cmd->url);
             }
-            if (st->active_url[0] == '\0') {
+            if (next.active_url[0] == '\0') {
                 rx->rejected_cmds++;
                 return -ENOENT;
             }
-            st->pos_sec = cmd->pos_sec;
+            next.pos_sec = cmd->pos_sec;
             op = LUME_HANDOFF_OP_SEEK_PULL;
             break;
 
         case LUME_HANDOFF_ACTION_RATE:
-            if (st->active_url[0] == '\0') {
+            if (next.active_url[0] == '\0') {
                 rx->rejected_cmds++;
                 return -ENOENT;
             }
-            st->rate = cmd->rate;
+            next.rate = cmd->rate;
             if (cmd->rate == 0.0) {
-                st->paused = true;
-                st->playing = false;
+                next.paused = true;
+                next.playing = false;
                 op = LUME_HANDOFF_OP_PAUSE;
             } else {
-                st->paused = false;
-                st->playing = true;
+                next.paused = false;
+                next.playing = true;
                 op = LUME_HANDOFF_OP_RESUME;
             }
             break;
 
         case LUME_HANDOFF_ACTION_STOP:
-            st->playing = false;
-            st->paused = false;
-            st->pos_sec = 0.0;
-            st->rate = 0.0;
-            st->active_url[0] = '\0';
+            next.playing = false;
+            next.paused = false;
+            next.pos_sec = 0.0;
+            next.rate = 0.0;
+            next.active_url[0] = '\0';
             op = LUME_HANDOFF_OP_STOP;
             break;
 
@@ -261,14 +299,15 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
             return -EINVAL;
     }
 
-    st->last_epoch = cmd->epoch;
+    next.last_epoch = cmd->epoch;
     if (rx->dispatch_cb) {
-        int rc = rx->dispatch_cb(rx->dispatch_ctx, op, st);
+        int rc = rx->dispatch_cb(rx->dispatch_ctx, op, &next);
         if (rc != 0) {
             rx->rejected_cmds++;
             return rc;
         }
     }
+    *target = next;
     rx->accepted_cmds++;
     if (op_out) *op_out = op;
     return 0;
@@ -276,13 +315,17 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
 
 int lume_handoff_receiver_bind(LumeHandoffReceiver *rx, const char *socket_path) {
     if (!rx || !socket_path || socket_path[0] == '\0') return -EINVAL;
-    if (strlen(socket_path) >= sizeof(rx->socket_path)) return -ENAMETOOLONG;
+
+    struct sockaddr_un addr;
+    size_t plen = strlen(socket_path);
+    if (plen >= sizeof(addr.sun_path) || plen >= sizeof(rx->socket_path)) {
+        return -ENAMETOOLONG;
+    }
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -errno;
     lume_stream_set_cloexec(fd);
 
-    struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
@@ -293,7 +336,12 @@ int lume_handoff_receiver_bind(LumeHandoffReceiver *rx, const char *socket_path)
         close(fd);
         return -err;
     }
-    (void)chmod(socket_path, 0600);
+    if (chmod(socket_path, 0600) != 0) {
+        int err = errno;
+        close(fd);
+        (void)unlink(socket_path);
+        return -err;
+    }
     if (listen(fd, 8) != 0) {
         int err = errno;
         close(fd);
@@ -323,6 +371,10 @@ int lume_handoff_receiver_poll_once(LumeHandoffReceiver *rx, int timeout_ms) {
     int cfd = accept(rx->listen_fd, NULL, NULL);
     if (cfd < 0) return -errno;
     lume_stream_set_cloexec(cfd);
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     if (lume_stream_check_peer_uid(cfd) != 0) {
         const char *deny = "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"unauthorized\"}\n";

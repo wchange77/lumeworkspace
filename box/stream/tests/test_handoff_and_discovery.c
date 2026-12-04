@@ -133,6 +133,74 @@ static void test_airplay_handoff_unix_socket(void) {
     CHECK(log.ops[3] == LUME_HANDOFF_OP_STOP);
     CHECK(rx.accepted_cmds == 4u);
     CHECK(rx.rejected_cmds == 2u);
+
+    /* P2 #11: Non-zero rate < 0.25 rejected; failed dispatch does NOT commit tile state. */
+    LumeHandoffCommand bad_rate;
+    const char *tiny_rate =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"rate\","
+        "\"rate\":0.1,\"tile_id\":9001,\"epoch\":7}";
+    CHECK(lume_handoff_parse_json(tiny_rate, strlen(tiny_rate), 0u, &bad_rate) == -EINVAL);
+}
+
+static int failing_dispatch(void *ctx, LumeHandoffPipelineOp op, const LumeHandoffTileState *st) {
+    (void)ctx;
+    (void)op;
+    (void)st;
+    return -EIO;
+}
+
+static void test_handoff_atomic_commit_and_avahi_asan(void) {
+    /* P2 #11: Failed dispatch_cb must NOT mutate or allocate tile slot. */
+    LumeHandoffReceiver rx;
+    lume_handoff_receiver_init(&rx, LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                               failing_dispatch, NULL);
+    LumeHandoffCommand cmd;
+    const char *play_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"https://media.example/v.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":42,\"epoch\":1}";
+    CHECK(lume_handoff_parse_json(play_msg, strlen(play_msg), rx.url_flags, &cmd) == 0);
+    CHECK(lume_handoff_receiver_apply(&rx, &cmd, NULL) == -EIO);
+    CHECK(rx.tiles[0].in_use == false);
+
+    /* P1 #1: ASan non-NUL-terminated exact-size heap buffer in Avahi TXT parser + boundary check. */
+    const char *raw_avahi =
+        "=;eth0;IPv4;CamA;_rtsp._tcp;local;c.local;198.51.100.30;554;\"notpath=/evil\" \"path=/ok\"\n"
+        "=;eth0;IPv4;Loop;_rtsp._tcp;local;l.local;127.0.0.1;554;\"path=/secret\"\n"
+        "=;eth0;IPv4;Meta;_http._tcp;local;m.local;169.254.169.254;80;\"path=/latest\"\n"
+        "=;eth0;IPv4;NoPath;_rtsp._tcp;local;n.local;198.51.100.31;554;\"foo=bar\"";
+    size_t raw_len = strlen(raw_avahi);
+    char *exact_heap = (char *)malloc(raw_len); /* Intentionally NOT NUL-terminated for ASan! */
+    CHECK(exact_heap != NULL);
+    if (exact_heap) {
+        memcpy(exact_heap, raw_avahi, raw_len);
+        LumeDiscoveredStream items[8];
+        size_t count = 0u;
+        CHECK(lume_discovery_parse_avahi_parsable(exact_heap, raw_len, items, 8u, &count) == 0);
+        /* Loopback (127.0.0.1) and metadata (169.254.169.254) MUST be filtered out! */
+        CHECK(count == 2u);
+        /* Must match "path=/ok" and NOT "notpath=/evil". */
+        CHECK(strcmp(items[0].url, "rtsp://198.51.100.30:554/ok") == 0);
+        CHECK(strcmp(items[1].url, "rtsp://198.51.100.31:554") == 0);
+        free(exact_heap);
+    }
+
+    /* P2 #12: HUD favorites UTF-8 64-codepoint title & oversize ID graceful reallocation. */
+    char utf8_fav[1024];
+    char cjk30[128];
+    cjk30[0] = '\0';
+    for (int i = 0; i < 30; i++) {
+        strcat(cjk30, "\xE4\xB8\xAD"); /* 30 * 3 = 90 bytes (> 64 bytes, <= 64 code points) */
+    }
+    snprintf(utf8_fav, sizeof(utf8_fav),
+             "[{\"id\":\"id_exceeding_thirty_two_characters_limit_123456\",\"title\":\"%s\","
+             "\"url\":\"rtsp://198.51.100.40:554/live\"}]",
+             cjk30);
+    LumeHudFavorite favs[4];
+    size_t fcount = 0u;
+    CHECK(lume_hud_parse_favorites_json(utf8_fav, strlen(utf8_fav), favs, 4u, &fcount) == 0);
+    CHECK(fcount == 1u);
+    CHECK(strcmp(favs[0].id, "fav-1") == 0);
+    CHECK(strlen(favs[0].title) == 90u);
 }
 
 static void test_hud_favorites_and_discovery_projection(void) {
@@ -233,6 +301,7 @@ static void test_hud_favorites_and_discovery_projection(void) {
 
 int main(void) {
     test_airplay_handoff_unix_socket();
+    test_handoff_atomic_commit_and_avahi_asan();
     test_hud_favorites_and_discovery_projection();
     if (g_failures != 0) {
         fprintf(stderr, "test_handoff_and_discovery: %d failure(s)\n", g_failures);

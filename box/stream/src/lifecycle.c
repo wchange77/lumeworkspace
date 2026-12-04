@@ -529,6 +529,7 @@ int lume_stream_bus_parse_event(const char *line, size_t line_len, LumeBusEvent 
     if (!lume_json_consume_char(&c, '{')) return -EINVAL;
 
     uint64_t version = 0u;
+    uint32_t seen = 0u;
     bool has_v = false;
     char msg_type[48] = {0};
     char action_str[32] = {0};
@@ -541,38 +542,56 @@ int lume_stream_bus_parse_event(const char *line, size_t line_len, LumeBusEvent 
             if (lume_json_parse_string(&c, key, sizeof(key), NULL) != 0) return -EINVAL;
             if (!lume_json_consume_char(&c, ':')) return -EINVAL;
 
+            uint32_t bit = 0u;
             if (strcmp(key, "v") == 0) {
+                bit = 1u << 0;
                 if (lume_json_parse_uint64(&c, &version) != 0) return -EINVAL;
                 has_v = true;
             } else if (strcmp(key, "type") == 0) {
+                bit = 1u << 1;
                 if (lume_json_parse_string(&c, msg_type, sizeof(msg_type), NULL) != 0) return -EINVAL;
             } else if (strcmp(key, "req_id") == 0) {
+                bit = 1u << 2;
                 if (lume_json_parse_string(&c, ev.req_id, sizeof(ev.req_id), NULL) != 0) return -EINVAL;
             } else if (strcmp(key, "action") == 0) {
+                bit = 1u << 3;
                 if (lume_json_parse_string(&c, action_str, sizeof(action_str), NULL) != 0) return -EINVAL;
             } else if (strcmp(key, "reason") == 0) {
+                bit = 1u << 4;
                 if (lume_json_parse_string(&c, reason_str, sizeof(reason_str), NULL) != 0) return -EINVAL;
             } else if (strcmp(key, "tile_id") == 0) {
+                bit = 1u << 5;
                 uint64_t v = 0u;
                 if (lume_json_parse_uint64(&c, &v) != 0 || v > UINT32_MAX) return -EINVAL;
                 ev.tile_id = (uint32_t)v;
             } else if (strcmp(key, "replaced_by_tile_id") == 0) {
+                bit = 1u << 6;
                 uint64_t v = 0u;
                 if (lume_json_parse_uint64(&c, &v) != 0 || v > UINT32_MAX) return -EINVAL;
                 ev.replaced_by_tile_id = (uint32_t)v;
             } else if (strcmp(key, "base_rev") == 0) {
+                bit = 1u << 7;
                 if (lume_json_parse_uint64(&c, &ev.base_rev) != 0) return -EINVAL;
             } else if (strcmp(key, "state_rev") == 0) {
+                bit = 1u << 8;
                 if (lume_json_parse_uint64(&c, &ev.state_rev) != 0) return -EINVAL;
             } else if (strcmp(key, "visibility") == 0) {
+                bit = 1u << 9;
                 if (lume_json_parse_string(&c, ev.visibility, sizeof(ev.visibility), NULL) != 0) return -EINVAL;
             } else if (strcmp(key, "ok") == 0) {
+                bit = 1u << 10;
                 if (lume_json_parse_bool(&c, &ev.ack_ok) != 0) return -EINVAL;
                 has_ok = true;
             } else if (strcmp(key, "error_code") == 0) {
+                bit = 1u << 11;
                 if (lume_json_parse_string(&c, ev.error_code, sizeof(ev.error_code), NULL) != 0) return -EINVAL;
             } else {
                 if (lume_json_skip_value(&c, 0) != 0) return -EINVAL;
+            }
+
+            if (bit != 0u) {
+                if ((seen & bit) != 0u) return -EINVAL; /* reject duplicate keys */
+                seen |= bit;
             }
 
             if (lume_json_consume_char(&c, '}')) break;
@@ -663,8 +682,11 @@ int lume_stream_bus_send_line(int fd, const char *json_line, size_t len) {
 ssize_t lume_stream_bus_recv_line(int fd, char *buf, size_t cap, int timeout_ms) {
     if (fd < 0 || !buf || cap < 2u) return -EINVAL;
     size_t used = 0u;
+    bool overflow = false;
+    size_t drain_count = 0u;
     uint64_t deadline = timeout_ms > 0 ? lume_stream_mono_ms() + (uint64_t)timeout_ms : 0u;
-    while (used + 1u < cap) {
+
+    for (;;) {
         int rem = timeout_ms;
         if (timeout_ms > 0) {
             uint64_t now = lume_stream_mono_ms();
@@ -679,7 +701,17 @@ ssize_t lume_stream_bus_recv_line(int fd, char *buf, size_t cap, int timeout_ms)
             pr = poll(&pfd, 1, rem);
         } while (pr < 0 && errno == EINTR);
         if (pr < 0) return -errno;
-        if (pr == 0) return 0;
+        if (pr == 0) {
+            if (overflow) {
+                buf[0] = '\0';
+                return -EMSGSIZE;
+            }
+            if (used > 0u) {
+                buf[0] = '\0';
+                return -ETIMEDOUT;
+            }
+            return 0;
+        }
 
         char ch = 0;
         ssize_t n;
@@ -687,12 +719,43 @@ ssize_t lume_stream_bus_recv_line(int fd, char *buf, size_t cap, int timeout_ms)
             n = read(fd, &ch, 1u);
         } while (n < 0 && errno == EINTR);
         if (n < 0) return -errno;
-        if (n == 0) break;
-        if (ch == '\n') break;
-        if (ch != '\r') {
-            buf[used++] = ch;
+        if (n == 0) {
+            if (overflow) {
+                buf[0] = '\0';
+                return -EMSGSIZE;
+            }
+            if (used == 0u) {
+                buf[0] = '\0';
+                return -ECONNRESET;
+            }
+            break;
         }
+        if (ch == '\n') {
+            if (overflow) {
+                buf[0] = '\0';
+                return -EMSGSIZE;
+            }
+            break;
+        }
+        if (ch == '\r') {
+            continue;
+        }
+        if (overflow) {
+            drain_count++;
+            if (drain_count >= LUME_STREAM_BUS_LINE_MAX * 2u) {
+                buf[0] = '\0';
+                return -EMSGSIZE;
+            }
+            continue;
+        }
+        if (used + 1u >= cap) {
+            overflow = true;
+            drain_count = 1u;
+            continue;
+        }
+        buf[used++] = ch;
     }
+
     buf[used] = '\0';
     return (ssize_t)used;
 }

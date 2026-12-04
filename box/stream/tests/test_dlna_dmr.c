@@ -104,6 +104,18 @@ static void test_ssdp_and_description(void) {
     CHECK(lume_dlna_ssdp_build_notify(&cfg, "urn:schemas-upnp-org:service:AVTransport:1",
                                       false, notify, sizeof(notify), &nlen) == 0);
     CHECK(strstr(notify, "NTS: ssdp:byebye") != NULL);
+
+    /* IPv6 advertise_host must be bracketed and UDN with CR/LF rejected. */
+    LumeDlnaDeviceConfig cfg6 = cfg;
+    snprintf(cfg6.advertise_host, sizeof(cfg6.advertise_host), "2001:db8::1");
+    CHECK(lume_dlna_ssdp_build_notify(&cfg6, "urn:schemas-upnp-org:service:AVTransport:1",
+                                      true, notify, sizeof(notify), &nlen) == 0);
+    CHECK(strstr(notify, "LOCATION: http://[2001:db8::1]:49152/description.xml") != NULL);
+
+    LumeDlnaDeviceConfig bad_udn = cfg;
+    snprintf(bad_udn.udn, sizeof(bad_udn.udn), "uuid:bad\r\nInjected: 1");
+    CHECK(lume_dlna_ssdp_build_notify(&bad_udn, "urn:schemas-upnp-org:service:AVTransport:1",
+                                      true, notify, sizeof(notify), &nlen) == -EINVAL);
 }
 
 static void test_xxe_and_scheme_rejection(void) {
@@ -118,6 +130,37 @@ static void test_xxe_and_scheme_rejection(void) {
     CHECK(lume_dlna_xml_security_check(xxe_doctype, strlen(xxe_doctype)) == -EACCES);
     CHECK(lume_dlna_parse_soap_request("\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
                                        xxe_doctype, strlen(xxe_doctype), 0u, &req) == -EACCES);
+
+    /* P1 #4: Entity-encoded XXE inside CurrentURIMetaData MUST propagate -EACCES (never swallowed). */
+    const char *xxe_meta =
+        "<s:Envelope><s:Body><u:SetAVTransportURI>"
+        "<InstanceID>0</InstanceID>"
+        "<CurrentURI>https://media.example/ok.mp4</CurrentURI>"
+        "<CurrentURIMetaData>&lt;!DOCTYPE d [&lt;!ENTITY e SYSTEM &quot;file:///etc/passwd&quot;&gt;]&gt;&lt;x/&gt;</CurrentURIMetaData>"
+        "</u:SetAVTransportURI></s:Body></s:Envelope>";
+    CHECK(lume_dlna_parse_soap_request("\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
+                                       xxe_meta, strlen(xxe_meta), 0u, &req) == -EACCES);
+
+    /* P1 #4: Truncated CurrentURI / InstanceID / DesiredVolume MUST return -EMSGSIZE. */
+    char long_uri_soap[2048];
+    char pad[1100];
+    memset(pad, 'a', sizeof(pad) - 1u);
+    pad[sizeof(pad) - 1u] = '\0';
+    snprintf(long_uri_soap, sizeof(long_uri_soap),
+             "<s:Envelope><s:Body><u:SetAVTransportURI>"
+             "<InstanceID>0</InstanceID>"
+             "<CurrentURI>https://media.example/%s</CurrentURI>"
+             "</u:SetAVTransportURI></s:Body></s:Envelope>",
+             pad);
+    CHECK(lume_dlna_parse_soap_request("\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
+                                       long_uri_soap, strlen(long_uri_soap), 0u, &req) == -EMSGSIZE);
+
+    const char *long_inst =
+        "<s:Envelope><s:Body><u:Play>"
+        "<InstanceID>0000000000000000000000000000000000000000</InstanceID>"
+        "</u:Play></s:Body></s:Envelope>";
+    CHECK(lume_dlna_parse_soap_request("\"urn:schemas-upnp-org:service:AVTransport:1#Play\"",
+                                       long_inst, strlen(long_inst), 0u, &req) == -EMSGSIZE);
 
     /* Unknown custom entity reference without DOCTYPE also rejected. */
     const char *custom_ent =
@@ -240,7 +283,52 @@ static void test_contract3_fail_closed_gate_and_eviction(void) {
     CHECK(env.pause_calls == 1);
     CHECK(dmr.transport_state == LUME_DLNA_STATE_PAUSED_PLAYBACK);
 
-    /* Contract 3 source.evict MUST immediately terminate playback! */
+    /* P1 #6: Different peer calling Play MUST NOT reuse previous peer's consent! */
+    CHECK(lume_dlna_dmr_handle_soap(&dmr, "203.0.113.99",
+                                    "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"",
+                                    play_soap, strlen(play_soap),
+                                    &status, resp, sizeof(resp), &rlen) == 0);
+    CHECK(dmr.consent_state == LUME_DLNA_CONSENT_PENDING);
+    CHECK(dmr.playback_active == false);
+    CHECK(env.stop_calls == 1);
+    CHECK(env.start_calls == 1);
+
+    /* Approve new peer, then Stop -> P1 #6: Stop MUST revoke single-use consent! */
+    snprintf(ok_dec, sizeof(ok_dec),
+             "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"%s\",\"action\":\"allow\"}",
+             dmr.pending_req_id);
+    CHECK(lume_stream_bus_parse_event(ok_dec, strlen(ok_dec), &ev) == 0);
+    CHECK(lume_dlna_dmr_on_bus_event(&dmr, &ev) == 0);
+    CHECK(dmr.playback_active == true);
+    CHECK(env.start_calls == 2);
+
+    const char *stop_soap = "<s:Envelope><s:Body><u:Stop><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope>";
+    CHECK(lume_dlna_dmr_handle_soap(&dmr, "203.0.113.99",
+                                    "\"urn:schemas-upnp-org:service:AVTransport:1#Stop\"",
+                                    stop_soap, strlen(stop_soap),
+                                    &status, resp, sizeof(resp), &rlen) == 0);
+    CHECK(dmr.consent_state == LUME_DLNA_CONSENT_NONE);
+    CHECK(dmr.pending_req_id[0] == '\0');
+    CHECK(env.stop_calls == 2);
+
+    /* Play after Stop MUST require fresh consent (fail-closed, no playback start). */
+    CHECK(lume_dlna_dmr_handle_soap(&dmr, "203.0.113.99",
+                                    "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"",
+                                    play_soap, strlen(play_soap),
+                                    &status, resp, sizeof(resp), &rlen) == 0);
+    CHECK(dmr.consent_state == LUME_DLNA_CONSENT_PENDING);
+    CHECK(dmr.playback_active == false);
+    CHECK(env.start_calls == 2);
+
+    /* Re-approve and test Contract 3 source.evict immediate termination! */
+    snprintf(ok_dec, sizeof(ok_dec),
+             "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"%s\",\"action\":\"allow\"}",
+             dmr.pending_req_id);
+    CHECK(lume_stream_bus_parse_event(ok_dec, strlen(ok_dec), &ev) == 0);
+    CHECK(lume_dlna_dmr_on_bus_event(&dmr, &ev) == 0);
+    CHECK(dmr.playback_active == true);
+    CHECK(env.start_calls == 3);
+
     const char *evict_json =
         "{\"v\":1,\"type\":\"source.evict\",\"tile_id\":5,\"reason\":\"fifo_capacity\",\"replaced_by_tile_id\":9}";
     CHECK(lume_stream_bus_parse_event(evict_json, strlen(evict_json), &ev) == 0);
@@ -248,16 +336,41 @@ static void test_contract3_fail_closed_gate_and_eviction(void) {
     CHECK(dmr.playback_active == false);
     CHECK(dmr.transport_state == LUME_DLNA_STATE_STOPPED);
     CHECK(dmr.consent_state == LUME_DLNA_CONSENT_EVICTED);
-    CHECK(env.stop_calls == 1);
+    CHECK(env.stop_calls == 3);
 }
 
+typedef struct DlnaHttpLoopArg {
+    LumeDlnaDmr *dmr;
+    int count;
+} DlnaHttpLoopArg;
+
 static void *dlna_http_thread(void *arg) {
-    LumeDlnaDmr *dmr = (LumeDlnaDmr *)arg;
-    (void)lume_dlna_dmr_poll_http_once(dmr, 2000);
+    DlnaHttpLoopArg *a = (DlnaHttpLoopArg *)arg;
+    for (int i = 0; i < a->count; i++) {
+        (void)lume_dlna_dmr_poll_http_once(a->dmr, 2000);
+    }
     return NULL;
 }
 
-static void test_http_loopback_description(void) {
+static void send_http_and_read(uint16_t port, const char *raw_req, char *out, size_t cap) {
+    int fd = lume_stream_tcp_connect("127.0.0.1", port, 2000u);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        out[0] = '\0';
+        return;
+    }
+    CHECK(lume_stream_write_all(fd, raw_req, strlen(raw_req)) == 0);
+    size_t total = 0u;
+    while (total + 1u < cap) {
+        ssize_t n = read(fd, out + total, cap - 1u - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    out[total] = '\0';
+    close(fd);
+}
+
+static void test_http_loopback_and_smuggling_hardening(void) {
     LumeDlnaDeviceConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     snprintf(cfg.friendly_name, sizeof(cfg.friendly_name), "LumeWorkspace Loopback");
@@ -266,30 +379,75 @@ static void test_http_loopback_description(void) {
     cfg.http_port = 0u;
     cfg.tile_id = 6u;
 
+    MockDlnaEnv env;
+    memset(&env, 0, sizeof(env));
+    LumeDlnaCallbacks cbs = { &env, cb_emit_bus, cb_start, cb_pause, cb_stop };
+
     LumeDlnaDmr dmr;
-    CHECK(lume_dlna_dmr_init(&dmr, &cfg, NULL) == 0);
+    CHECK(lume_dlna_dmr_init(&dmr, &cfg, &cbs) == 0);
     CHECK(lume_dlna_dmr_bind_http(&dmr, "127.0.0.1", 0u) == 0);
     CHECK(dmr.bound_http_port > 0u);
 
+    DlnaHttpLoopArg larg = { &dmr, 8 };
     pthread_t th;
-    CHECK(pthread_create(&th, NULL, dlna_http_thread, &dmr) == 0);
+    CHECK(pthread_create(&th, NULL, dlna_http_thread, &larg) == 0);
 
-    int fd = lume_stream_tcp_connect("127.0.0.1", dmr.bound_http_port, 2000u);
-    CHECK(fd >= 0);
-    const char *req = "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    CHECK(lume_stream_write_all(fd, req, strlen(req)) == 0);
     char buf[4096];
-    size_t total = 0u;
-    while (total + 1u < sizeof(buf)) {
-        ssize_t n = read(fd, buf + total, sizeof(buf) - 1u - total);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
-    CHECK(total > 0u);
-    buf[total] = '\0';
+    /* 1. GET /description.xml */
+    send_http_and_read(dmr.bound_http_port,
+                       "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                       buf, sizeof(buf));
     CHECK(strstr(buf, "200 OK") != NULL);
     CHECK(strstr(buf, "MediaRenderer:1") != NULL);
-    close(fd);
+
+    /* 2. GET /AVTransport/scpd.xml */
+    send_http_and_read(dmr.bound_http_port,
+                       "GET /AVTransport/scpd.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                       buf, sizeof(buf));
+    CHECK(strstr(buf, "200 OK") != NULL);
+    CHECK(strstr(buf, "<scpd") != NULL);
+
+    /* 3. P1 #5: POST without Content-Length -> 411 Length Required */
+    send_http_and_read(dmr.bound_http_port,
+                       "POST /AVTransport/control HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                       buf, sizeof(buf));
+    CHECK(strstr(buf, "411 ") != NULL);
+
+    /* 4. P1 #5: POST with Transfer-Encoding -> 501 Not Implemented */
+    send_http_and_read(dmr.bound_http_port,
+                       "POST /AVTransport/control HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                       buf, sizeof(buf));
+    CHECK(strstr(buf, "501 ") != NULL);
+
+    /* 5. P1 #5: Duplicate Content-Length -> 400 Bad Request */
+    send_http_and_read(dmr.bound_http_port,
+                       "POST /AVTransport/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\ntest",
+                       buf, sizeof(buf));
+    CHECK(strstr(buf, "400 ") != NULL);
+
+    /* 6. P1 #5: Invalid non-digit Content-Length -> 400 Bad Request */
+    send_http_and_read(dmr.bound_http_port,
+                       "POST /AVTransport/control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5abc\r\n\r\nhello",
+                       buf, sizeof(buf));
+    CHECK(strstr(buf, "400 ") != NULL);
+
+    /* 7. P1 #5: Content-Length: 0 + smuggled SOAP body MUST pass 0 bytes (never trigger consent!) */
+    send_http_and_read(dmr.bound_http_port,
+                       "POST /AVTransport/control HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "SOAPACTION: \"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"\r\n"
+                       "Content-Length: 0\r\n\r\n"
+                       "<s:Envelope><s:Body><u:SetAVTransportURI><CurrentURI>https://media.example/smuggled.mp4</CurrentURI></u:SetAVTransportURI></s:Body></s:Envelope>",
+                       buf, sizeof(buf));
+    CHECK(strstr(buf, "500 ") != NULL);
+    CHECK(env.bus_count == 0u);
+
+    /* 8. P1 #5: Oversize header (>4096 bytes) -> 431 */
+    char big_hdr[4600];
+    memcpy(big_hdr, "GET /description.xml HTTP/1.1\r\nX-Pad: ", 38u);
+    memset(big_hdr + 38u, 'A', 4200u);
+    memcpy(big_hdr + 4238u, "\r\n\r\n", 5u);
+    send_http_and_read(dmr.bound_http_port, big_hdr, buf, sizeof(buf));
+    CHECK(strstr(buf, "431 ") != NULL);
 
     pthread_join(th, NULL);
     lume_dlna_dmr_close(&dmr);
@@ -299,7 +457,7 @@ int main(void) {
     test_ssdp_and_description();
     test_xxe_and_scheme_rejection();
     test_contract3_fail_closed_gate_and_eviction();
-    test_http_loopback_description();
+    test_http_loopback_and_smuggling_hardening();
     if (g_failures != 0) {
         fprintf(stderr, "test_dlna_dmr: %d failure(s)\n", g_failures);
         return 1;

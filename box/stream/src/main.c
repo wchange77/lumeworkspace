@@ -51,13 +51,50 @@ static void print_usage(void) {
             "  --help                    Show this message\n");
 }
 
-static int handoff_dispatch_noop(void *ctx,
-                                 LumeHandoffPipelineOp op,
-                                 const LumeHandoffTileState *st) {
-    LumeStreamLifecycle *lc = (LumeStreamLifecycle *)ctx;
-    if (!lc || !st) return 0;
-    uint32_t tiles = (op == LUME_HANDOFF_OP_STOP) ? 0u : 1u;
-    (void)lume_stream_lifecycle_set_active_tiles(lc, tiles, lume_stream_mono_ms());
+typedef struct StreamDaemonCtx {
+    LumeStreamLifecycle *lc;
+    LumeHandoffReceiver *handoff;
+} StreamDaemonCtx;
+
+static bool parse_u32_cli(const char *s, uint32_t min_v, uint32_t max_v, uint32_t *out) {
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char *endp = NULL;
+    unsigned long v = strtoul(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0') return false;
+    if (v < (unsigned long)min_v || v > (unsigned long)max_v) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static uint32_t count_active_handoff_tiles(const LumeHandoffReceiver *rx,
+                                           const LumeHandoffTileState *pending) {
+    uint32_t count = 0u;
+    bool seen_pending = false;
+    for (size_t i = 0u; i < LUME_HANDOFF_MAX_TILES; i++) {
+        if (!rx->tiles[i].in_use) continue;
+        if (pending && rx->tiles[i].tile_id == pending->tile_id) {
+            seen_pending = true;
+            if (pending->playing) count++;
+        } else if (rx->tiles[i].playing) {
+            count++;
+        }
+    }
+    if (pending && !seen_pending && pending->playing) {
+        count++;
+    }
+    if (count > LUME_STREAM_MAX_TILES) count = LUME_STREAM_MAX_TILES;
+    return count;
+}
+
+static int handoff_dispatch_cb(void *ctx,
+                               LumeHandoffPipelineOp op,
+                               const LumeHandoffTileState *st) {
+    (void)op;
+    StreamDaemonCtx *d = (StreamDaemonCtx *)ctx;
+    if (!d || !d->lc || !d->handoff || !st) return 0;
+    uint32_t tiles = count_active_handoff_tiles(d->handoff, st);
+    (void)lume_stream_lifecycle_set_active_tiles(d->lc, tiles, lume_stream_mono_ms());
     return 0;
 }
 
@@ -90,12 +127,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--mediamtx-config") == 0 && i + 1 < argc) {
             mediamtx_cfg_path = argv[++i];
         } else if (strcmp(argv[i], "--idle-timeout-ms") == 0 && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], NULL, 10);
-            if (v < LUME_STREAM_IDLE_MIN_MS || v > LUME_STREAM_IDLE_MAX_MS) {
+            if (!parse_u32_cli(argv[++i], LUME_STREAM_IDLE_MIN_MS, LUME_STREAM_IDLE_MAX_MS,
+                               &idle_override_ms)) {
                 fprintf(stderr, "lume-stream: --idle-timeout-ms out of Contract 6 bounds\n");
                 return 2;
             }
-            idle_override_ms = (uint32_t)v;
         } else {
             fprintf(stderr, "lume-stream: unknown option '%s'\n", argv[i]);
             print_usage();
@@ -176,7 +212,11 @@ int main(int argc, char **argv) {
     }
 
     LumeHandoffReceiver handoff;
-    lume_handoff_receiver_init(&handoff, LUME_URL_FLAG_DENY_METADATA, handoff_dispatch_noop, &lc);
+    StreamDaemonCtx dctx = { &lc, &handoff };
+    lume_handoff_receiver_init(&handoff,
+                               LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                               handoff_dispatch_cb,
+                               &dctx);
     if (handoff_unix) {
         int rc = lume_handoff_receiver_bind(&handoff, handoff_unix);
         if (rc != 0) {
@@ -185,6 +225,14 @@ int main(int argc, char **argv) {
             if (bus_fd >= 0) close(bus_fd);
             return 1;
         }
+    }
+
+    char *bus_line = (char *)malloc(LUME_STREAM_BUS_LINE_MAX + 2u);
+    if (!bus_line) {
+        lume_handoff_receiver_close(&handoff);
+        (void)lume_mediamtx_stop(&mtx, 1000u);
+        if (bus_fd >= 0) close(bus_fd);
+        return 1;
     }
 
     (void)lume_stream_lifecycle_mark_ready(&lc, lume_stream_mono_ms());
@@ -200,6 +248,29 @@ int main(int argc, char **argv) {
             lume_stream_sleep_ms(100u);
         }
 
+        if (bus_fd >= 0) {
+            for (;;) {
+                ssize_t n = lume_stream_bus_recv_line(bus_fd, bus_line,
+                                                      LUME_STREAM_BUS_LINE_MAX + 2u, 0);
+                if (n == 0) break;
+                if (n == -ECONNRESET) {
+                    lume_stream_lifecycle_request_drain(&lc, LUME_STOP_SHUTDOWN_REQUEST);
+                    break;
+                }
+                if (n < 0) break;
+                LumeBusEvent ev;
+                if (lume_stream_bus_parse_event(bus_line, (size_t)n, &ev) == 0 &&
+                    ev.type == LUME_BUS_EVENT_SOURCE_EVICT) {
+                    LumeHandoffCommand stop_cmd;
+                    memset(&stop_cmd, 0, sizeof(stop_cmd));
+                    stop_cmd.action = LUME_HANDOFF_ACTION_STOP;
+                    stop_cmd.tile_id = ev.tile_id;
+                    stop_cmd.epoch = UINT64_MAX;
+                    (void)lume_handoff_receiver_apply(&handoff, &stop_cmd, NULL);
+                }
+            }
+        }
+
         uint32_t rss = 0u, fds = 0u;
         (void)lume_stream_sample_resources(&rss, &fds);
         bool emit = false;
@@ -213,6 +284,8 @@ int main(int argc, char **argv) {
             }
         }
     }
+
+    free(bus_line);
 
     /* Clean zero-residual teardown (draining -> stopped). */
     lume_handoff_receiver_close(&handoff);

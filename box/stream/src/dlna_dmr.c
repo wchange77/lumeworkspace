@@ -185,6 +185,9 @@ static void stop_active_playback(LumeDlnaDmr *dmr) {
     }
     dmr->play_requested = false;
     dmr->transport_state = LUME_DLNA_STATE_STOPPED;
+    /* Single-use consent invariant: Stop revokes consent so future Play requires fresh approval. */
+    dmr->consent_state = LUME_DLNA_CONSENT_NONE;
+    dmr->pending_req_id[0] = '\0';
 }
 
 int lume_dlna_dmr_handle_soap(LumeDlnaDmr *dmr,
@@ -253,10 +256,26 @@ int lume_dlna_dmr_handle_soap(LumeDlnaDmr *dmr,
                 (void)format_soap_fault(701, "Consent required", resp_xml_out, resp_xml_cap, resp_xml_len);
                 return -EACCES;
             }
+
+            char caller_peer[LUME_STREAM_PEER_ID_MAX + 1u];
+            sanitize_peer_id(remote_peer, caller_peer);
+            if (dmr->peer_id[0] != '\0' && strcmp(caller_peer, dmr->peer_id) != 0) {
+                /* Different LAN peer must not hijack an approved session; require fresh consent. */
+                stop_active_playback(dmr);
+                snprintf(dmr->peer_id, sizeof(dmr->peer_id), "%s", caller_peer);
+            }
+
             dmr->play_requested = true;
             if (dmr->consent_state == LUME_DLNA_CONSENT_NONE) {
-                sanitize_peer_id(remote_peer, dmr->peer_id);
-                (void)emit_dlna_consent_request(dmr);
+                snprintf(dmr->peer_id, sizeof(dmr->peer_id), "%s", caller_peer);
+                rc = emit_dlna_consent_request(dmr);
+                if (rc != 0) {
+                    dmr->play_requested = false;
+                    dmr->consent_state = LUME_DLNA_CONSENT_NONE;
+                    *http_status_out = 500;
+                    (void)format_soap_fault(501, "Action Failed", resp_xml_out, resp_xml_cap, resp_xml_len);
+                    return rc;
+                }
                 dmr->transport_state = LUME_DLNA_STATE_TRANSITIONING;
             } else if (dmr->consent_state == LUME_DLNA_CONSENT_PENDING) {
                 /* Fail-closed: remain TRANSITIONING and do NOT start media playback. */
@@ -507,37 +526,124 @@ int lume_dlna_dmr_bind_http(LumeDlnaDmr *dmr, const char *bind_addr, uint16_t po
     return 0;
 }
 
-static bool hdr_extract_ci(const char *hdr, size_t hdr_len, const char *name, char *out, size_t cap) {
-    size_t nlen = strlen(name);
+static const char *k_avt_scpd_xml =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    "<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
+    "<specVersion><major>1</major><minor>0</minor></specVersion>"
+    "<actionList>"
+    "<action><name>SetAVTransportURI</name></action>"
+    "<action><name>Play</name></action>"
+    "<action><name>Pause</name></action>"
+    "<action><name>Stop</name></action>"
+    "<action><name>GetTransportInfo</name></action>"
+    "<action><name>GetPositionInfo</name></action>"
+    "</actionList><serviceStateTable/></scpd>\n";
+
+static const char *k_rc_scpd_xml =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    "<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
+    "<specVersion><major>1</major><minor>0</minor></specVersion>"
+    "<actionList>"
+    "<action><name>GetVolume</name></action>"
+    "<action><name>SetVolume</name></action>"
+    "<action><name>GetMute</name></action>"
+    "<action><name>SetMute</name></action>"
+    "</actionList><serviceStateTable/></scpd>\n";
+
+static bool ci_name_eq(const char *line, size_t name_len, const char *target) {
+    size_t tlen = strlen(target);
+    if (name_len != tlen) return false;
+    for (size_t i = 0u; i < tlen; i++) {
+        if (tolower((unsigned char)line[i]) != tolower((unsigned char)target[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int parse_strict_content_length(const char *val, size_t len, size_t *out) {
+    while (len > 0u && (*val == ' ' || *val == '\t')) {
+        val++;
+        len--;
+    }
+    while (len > 0u && (val[len - 1u] == ' ' || val[len - 1u] == '\t')) {
+        len--;
+    }
+    if (len == 0u || len > 16u) return 400;
+    uint64_t v = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        if (val[i] < '0' || val[i] > '9') return 400;
+        v = v * 10u + (uint64_t)(val[i] - '0');
+        if (v > LUME_DLNA_MAX_SOAP_BYTES) return 413;
+    }
+    *out = (size_t)v;
+    return 0;
+}
+
+typedef struct DlnaHttpHeaderInfo {
+    bool has_content_length;
+    size_t content_length;
+    char soap_action[128];
+} DlnaHttpHeaderInfo;
+
+/* Strictly parses HTTP headers (rejecting Transfer-Encoding, duplicate/invalid Content-Length).
+ * Returns 0 on success or an HTTP error status (400 / 413 / 501). */
+static int parse_http_headers(const char *hdr, size_t hdr_len, DlnaHttpHeaderInfo *out) {
+    memset(out, 0, sizeof(*out));
     const char *p = hdr;
     const char *end = hdr + hdr_len;
+    /* Skip request line */
+    const char *first_nl = memchr(p, '\n', (size_t)(end - p));
+    if (!first_nl) return 400;
+    p = first_nl + 1;
+
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
         if (llen > 0u && p[llen - 1u] == '\r') llen--;
-        if (llen > nlen && p[nlen] == ':') {
-            bool match = true;
-            for (size_t i = 0u; i < nlen; i++) {
-                if (tolower((unsigned char)p[i]) != tolower((unsigned char)name[i])) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                const char *v = p + nlen + 1;
-                const char *ve = p + llen;
-                while (v < ve && (*v == ' ' || *v == '\t')) v++;
-                size_t vl = (size_t)(ve - v);
-                if (vl >= cap) vl = cap - 1u;
-                memcpy(out, v, vl);
-                out[vl] = '\0';
-                return true;
-            }
+        if (llen == 0u) break;
+
+        const char *colon = memchr(p, ':', llen);
+        if (!colon || colon == p) return 400;
+        size_t nlen = (size_t)(colon - p);
+        const char *val = colon + 1;
+        size_t vlen = (size_t)((p + llen) - val);
+
+        if (ci_name_eq(p, nlen, "Transfer-Encoding")) {
+            return 501; /* Chunked / TE smuggling disallowed on local UPnP control */
         }
+        if (ci_name_eq(p, nlen, "Content-Length")) {
+            if (out->has_content_length) return 400; /* Duplicate Content-Length */
+            int err = parse_strict_content_length(val, vlen, &out->content_length);
+            if (err != 0) return err;
+            out->has_content_length = true;
+        } else if (ci_name_eq(p, nlen, "SOAPACTION")) {
+            while (vlen > 0u && (*val == ' ' || *val == '\t')) {
+                val++;
+                vlen--;
+            }
+            while (vlen > 0u && (val[vlen - 1u] == ' ' || val[vlen - 1u] == '\t')) {
+                vlen--;
+            }
+            size_t copy = vlen < sizeof(out->soap_action) - 1u ? vlen : sizeof(out->soap_action) - 1u;
+            memcpy(out->soap_action, val, copy);
+            out->soap_action[copy] = '\0';
+        }
+
         if (!nl) break;
         p = nl + 1;
     }
-    return false;
+    return 0;
+}
+
+static void send_simple_http_status(int cfd, int status, const char *reason) {
+    char msg[256];
+    int n = snprintf(msg, sizeof(msg),
+                     "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                     status, reason);
+    if (n > 0 && (size_t)n < sizeof(msg)) {
+        (void)lume_stream_write_all(cfd, msg, (size_t)n);
+    }
 }
 
 int lume_dlna_dmr_poll_http_once(LumeDlnaDmr *dmr, int timeout_ms) {
@@ -559,11 +665,16 @@ int lume_dlna_dmr_poll_http_once(LumeDlnaDmr *dmr, int timeout_ms) {
     int cfd = accept(dmr->http_listen_fd, (struct sockaddr *)&peer, &plen);
     if (cfd < 0) return -errno;
     lume_stream_set_cloexec(cfd);
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     char peer_ip[INET_ADDRSTRLEN] = "dlna-peer";
     (void)inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
 
-    const size_t max_req = LUME_DLNA_MAX_SOAP_BYTES + 4096u;
+    const size_t max_hdr = 4096u;
+    const size_t max_req = LUME_DLNA_MAX_SOAP_BYTES + max_hdr;
     char *req = (char *)malloc(max_req + 1u);
     if (!req) {
         close(cfd);
@@ -572,8 +683,9 @@ int lume_dlna_dmr_poll_http_once(LumeDlnaDmr *dmr, int timeout_ms) {
 
     size_t used = 0u;
     size_t hdr_end = 0u;
-    size_t content_len = 0u;
     bool have_hdr = false;
+    DlnaHttpHeaderInfo hinfo;
+    memset(&hinfo, 0, sizeof(hinfo));
     uint64_t deadline = lume_stream_mono_ms() + 2000u;
 
     while (used < max_req) {
@@ -586,9 +698,16 @@ int lume_dlna_dmr_poll_http_once(LumeDlnaDmr *dmr, int timeout_ms) {
         } while (cpr < 0 && errno == EINTR);
         if (cpr <= 0) break;
 
+        size_t want = have_hdr ? ((hdr_end + hinfo.content_length > used)
+                                      ? (hdr_end + hinfo.content_length - used)
+                                      : 0u)
+                               : (max_hdr - used);
+        if (want == 0u) break;
+        if (used + want > max_req) want = max_req - used;
+
         ssize_t n;
         do {
-            n = read(cfd, req + used, max_req - used);
+            n = read(cfd, req + used, want);
         } while (n < 0 && errno == EINTR);
         if (n <= 0) break;
         used += (size_t)n;
@@ -597,25 +716,52 @@ int lume_dlna_dmr_poll_http_once(LumeDlnaDmr *dmr, int timeout_ms) {
         if (!have_hdr) {
             const char *sep = strstr(req, "\r\n\r\n");
             if (sep) {
-                have_hdr = true;
                 hdr_end = (size_t)(sep - req) + 4u;
-                char cl_str[32] = {0};
-                if (hdr_extract_ci(req, hdr_end - 4u, "Content-Length", cl_str, sizeof(cl_str))) {
-                    unsigned long cl = strtoul(cl_str, NULL, 10);
-                    if (cl > LUME_DLNA_MAX_SOAP_BYTES) {
-                        const char *r413 = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        (void)lume_stream_write_all(cfd, r413, strlen(r413));
-                        free(req);
-                        close(cfd);
-                        return 1;
-                    }
-                    content_len = (size_t)cl;
+                if (hdr_end > max_hdr) {
+                    send_simple_http_status(cfd, 431, "Request Header Fields Too Large");
+                    free(req);
+                    close(cfd);
+                    return 1;
                 }
+                int herr = parse_http_headers(req, hdr_end - 4u, &hinfo);
+                if (herr != 0) {
+                    const char *reason = (herr == 413) ? "Payload Too Large"
+                                       : ((herr == 501) ? "Not Implemented" : "Bad Request");
+                    send_simple_http_status(cfd, herr, reason);
+                    free(req);
+                    close(cfd);
+                    return 1;
+                }
+                have_hdr = true;
+                if (strncmp(req, "POST ", 5u) == 0 && !hinfo.has_content_length) {
+                    send_simple_http_status(cfd, 411, "Length Required");
+                    free(req);
+                    close(cfd);
+                    return 1;
+                }
+                if (hdr_end + hinfo.content_length > max_req) {
+                    send_simple_http_status(cfd, 413, "Payload Too Large");
+                    free(req);
+                    close(cfd);
+                    return 1;
+                }
+            } else if (used >= max_hdr) {
+                send_simple_http_status(cfd, 431, "Request Header Fields Too Large");
+                free(req);
+                close(cfd);
+                return 1;
             }
         }
-        if (have_hdr && used >= hdr_end + content_len) {
+        if (have_hdr && used >= hdr_end + hinfo.content_length) {
             break;
         }
+    }
+
+    if (!have_hdr || (used - hdr_end) < hinfo.content_length) {
+        send_simple_http_status(cfd, 400, "Bad Request");
+        free(req);
+        close(cfd);
+        return 1;
     }
 
     char resp_body[8192];
@@ -623,23 +769,28 @@ int lume_dlna_dmr_poll_http_once(LumeDlnaDmr *dmr, int timeout_ms) {
     int status = 400;
     const char *status_text = "Bad Request";
 
-    if (have_hdr && strncmp(req, "GET /description.xml ", 21u) == 0) {
+    if (strncmp(req, "GET /description.xml ", 21u) == 0) {
         if (lume_dlna_build_description_xml(&dmr->cfg, resp_body, sizeof(resp_body), &resp_body_len) == 0) {
             status = 200;
             status_text = "OK";
         }
-    } else if (have_hdr &&
-               (strncmp(req, "POST /AVTransport/control ", 26u) == 0 ||
-                strncmp(req, "POST /RenderingControl/control ", 31u) == 0)) {
-        char soap_action[128] = {0};
-        (void)hdr_extract_ci(req, hdr_end - 4u, "SOAPACTION", soap_action, sizeof(soap_action));
-        size_t actual_body = (used >= hdr_end) ? (used - hdr_end) : 0u;
-        if (content_len > 0u && actual_body > content_len) actual_body = content_len;
+    } else if (strncmp(req, "GET /AVTransport/scpd.xml ", 26u) == 0) {
+        resp_body_len = strlen(k_avt_scpd_xml);
+        memcpy(resp_body, k_avt_scpd_xml, resp_body_len + 1u);
+        status = 200;
+        status_text = "OK";
+    } else if (strncmp(req, "GET /RenderingControl/scpd.xml ", 31u) == 0) {
+        resp_body_len = strlen(k_rc_scpd_xml);
+        memcpy(resp_body, k_rc_scpd_xml, resp_body_len + 1u);
+        status = 200;
+        status_text = "OK";
+    } else if (strncmp(req, "POST /AVTransport/control ", 26u) == 0 ||
+               strncmp(req, "POST /RenderingControl/control ", 31u) == 0) {
         (void)lume_dlna_dmr_handle_soap(dmr,
                                         peer_ip,
-                                        soap_action,
+                                        hinfo.soap_action,
                                         req + hdr_end,
-                                        actual_body,
+                                        hinfo.content_length,
                                         &status,
                                         resp_body,
                                         sizeof(resp_body),

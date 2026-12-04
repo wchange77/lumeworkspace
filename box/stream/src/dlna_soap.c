@@ -107,58 +107,61 @@ int lume_dlna_xml_security_check(const char *xml, size_t xml_len) {
     return validate_entity_refs(xml, xml_len);
 }
 
-static size_t decode_xml_entities(const char *src, size_t src_len, char *dst, size_t dst_cap) {
-    if (!dst || dst_cap == 0u) return 0u;
+static int decode_xml_entities(const char *src,
+                               size_t src_len,
+                               char *dst,
+                               size_t dst_cap,
+                               size_t *out_len) {
+    if (!dst || dst_cap == 0u) return -EINVAL;
     size_t w = 0u;
-    for (size_t i = 0u; i < src_len && w + 1u < dst_cap; i++) {
-        if (src[i] == '&') {
+    for (size_t i = 0u; i < src_len; i++) {
+        char ch = src[i];
+        if (ch == '&') {
             if (i + 5u <= src_len && memcmp(src + i, "&amp;", 5u) == 0) {
-                dst[w++] = '&';
+                ch = '&';
                 i += 4u;
-                continue;
-            }
-            if (i + 4u <= src_len && memcmp(src + i, "&lt;", 4u) == 0) {
-                dst[w++] = '<';
+            } else if (i + 4u <= src_len && memcmp(src + i, "&lt;", 4u) == 0) {
+                ch = '<';
                 i += 3u;
-                continue;
-            }
-            if (i + 4u <= src_len && memcmp(src + i, "&gt;", 4u) == 0) {
-                dst[w++] = '>';
+            } else if (i + 4u <= src_len && memcmp(src + i, "&gt;", 4u) == 0) {
+                ch = '>';
                 i += 3u;
-                continue;
-            }
-            if (i + 6u <= src_len && memcmp(src + i, "&quot;", 6u) == 0) {
-                dst[w++] = '"';
+            } else if (i + 6u <= src_len && memcmp(src + i, "&quot;", 6u) == 0) {
+                ch = '"';
                 i += 5u;
-                continue;
-            }
-            if (i + 6u <= src_len && memcmp(src + i, "&apos;", 6u) == 0) {
-                dst[w++] = '\'';
+            } else if (i + 6u <= src_len && memcmp(src + i, "&apos;", 6u) == 0) {
+                ch = '\'';
                 i += 5u;
-                continue;
             }
         }
-        dst[w++] = src[i];
+        if (w + 1u >= dst_cap) {
+            dst[w] = '\0';
+            if (out_len) *out_len = w;
+            return -EMSGSIZE;
+        }
+        dst[w++] = ch;
     }
     dst[w] = '\0';
-    return w;
+    if (out_len) *out_len = w;
+    return 0;
 }
 
-/* Extracts inner text of the first XML element matching local name `tag` (ignoring namespace prefix). */
-static bool extract_xml_tag(const char *xml,
-                            size_t xml_len,
-                            const char *tag,
-                            char *out,
-                            size_t out_cap) {
+/* Extracts inner text of the first XML element matching local name `tag` (ignoring namespace prefix).
+ * Returns 1 if found and decoded completely, 0 if not found, or -EMSGSIZE on buffer truncation. */
+static int extract_xml_tag(const char *xml,
+                           size_t xml_len,
+                           const char *tag,
+                           char *out,
+                           size_t out_cap) {
     size_t tlen = strlen(tag);
     const char *p = xml;
     const char *end = xml + xml_len;
 
     while (p < end) {
         const char *lt = memchr(p, '<', (size_t)(end - p));
-        if (!lt) return false;
+        if (!lt) return 0;
         const char *gt = memchr(lt + 1, '>', (size_t)(end - (lt + 1)));
-        if (!gt) return false;
+        if (!gt) return 0;
 
         if (lt + 1 < gt && lt[1] != '/' && lt[1] != '?' && lt[1] != '!') {
             /* Tag name ends at whitespace, '/', or '>' */
@@ -177,16 +180,16 @@ static bool extract_xml_tag(const char *xml,
             if (llen == tlen && memcmp(local, tag, tlen) == 0) {
                 if (gt > lt + 1 && gt[-1] == '/') {
                     if (out && out_cap > 0u) out[0] = '\0';
-                    return true;
+                    return 1;
                 }
                 const char *val_start = gt + 1;
                 /* Find matching closing tag </[ns:]tag> */
                 const char *scan = val_start;
                 while (scan < end) {
                     const char *clt = memchr(scan, '<', (size_t)(end - scan));
-                    if (!clt) return false;
+                    if (!clt) return 0;
                     const char *cgt = memchr(clt + 1, '>', (size_t)(end - (clt + 1)));
-                    if (!cgt) return false;
+                    if (!cgt) return 0;
                     if (clt + 2 < cgt && clt[1] == '/') {
                         const char *cname = clt + 2;
                         const char *cend = cgt;
@@ -196,18 +199,20 @@ static bool extract_xml_tag(const char *xml,
                             if (*q == ':') clocal = q + 1;
                         }
                         if ((size_t)(cend - clocal) == tlen && memcmp(clocal, tag, tlen) == 0) {
-                            (void)decode_xml_entities(val_start, (size_t)(clt - val_start), out, out_cap);
-                            return true;
+                            int drc = decode_xml_entities(val_start, (size_t)(clt - val_start),
+                                                          out, out_cap, NULL);
+                            if (drc != 0) return drc;
+                            return 1;
                         }
                     }
                     scan = cgt + 1;
                 }
-                return false;
+                return 0;
             }
         }
         p = gt + 1;
     }
-    return false;
+    return 0;
 }
 
 static LumeDlnaSoapAction parse_action_name(const char *hdr, const char *body, size_t body_len) {
@@ -304,7 +309,9 @@ int lume_dlna_parse_soap_request(const char *soap_action_hdr,
     }
 
     char inst_buf[32] = {0};
-    if (extract_xml_tag(body, body_len, "InstanceID", inst_buf, sizeof(inst_buf))) {
+    int irc = extract_xml_tag(body, body_len, "InstanceID", inst_buf, sizeof(inst_buf));
+    if (irc < 0) return irc;
+    if (irc > 0) {
         uint32_t iid = 0u;
         if (!parse_u32_str(inst_buf, &iid)) return -EINVAL;
         req.instance_id = iid;
@@ -313,8 +320,9 @@ int lume_dlna_parse_soap_request(const char *soap_action_hdr,
     switch (req.action) {
         case LUME_DLNA_ACTION_SET_AV_URI: {
             char raw_uri[LUME_STREAM_URL_MAX + 1u] = {0};
-            if (!extract_xml_tag(body, body_len, "CurrentURI", raw_uri, sizeof(raw_uri)) ||
-                raw_uri[0] == '\0') {
+            int urc = extract_xml_tag(body, body_len, "CurrentURI", raw_uri, sizeof(raw_uri));
+            if (urc < 0) return urc;
+            if (urc == 0 || raw_uri[0] == '\0') {
                 return -EINVAL;
             }
             LumeStreamParsedUrl parsed;
@@ -324,30 +332,37 @@ int lume_dlna_parse_soap_request(const char *soap_action_hdr,
             snprintf(req.current_uri, sizeof(req.current_uri), "%s", parsed.normalized);
 
             char meta[LUME_DLNA_MAX_METADATA_LEN + 1u] = {0};
-            if (extract_xml_tag(body, body_len, "CurrentURIMetaData", meta, sizeof(meta)) &&
-                meta[0] != '\0') {
-                /* Also run XXE security check on decoded DIDL-Lite metadata! */
-                if (lume_dlna_xml_security_check(meta, strlen(meta)) == 0) {
-                    char title_buf[LUME_STREAM_LABEL_MAX + 1u] = {0};
-                    if (extract_xml_tag(meta, strlen(meta), "title", title_buf, sizeof(title_buf))) {
-                        sanitize_title_inplace(title_buf, LUME_STREAM_LABEL_MAX);
-                        snprintf(req.title, sizeof(req.title), "%s", title_buf);
-                    }
+            int mrc = extract_xml_tag(body, body_len, "CurrentURIMetaData", meta, sizeof(meta));
+            if (mrc < 0) return mrc;
+            if (mrc > 0 && meta[0] != '\0') {
+                /* Propagate XXE / DTD / entity security failures immediately (never swallow). */
+                int msec = lume_dlna_xml_security_check(meta, strlen(meta));
+                if (msec != 0) return msec;
+
+                char title_buf[512] = {0};
+                int trc = extract_xml_tag(meta, strlen(meta), "title", title_buf, sizeof(title_buf));
+                if (trc > 0 && title_buf[0] != '\0') {
+                    sanitize_title_inplace(title_buf, LUME_STREAM_LABEL_MAX);
+                    snprintf(req.title, sizeof(req.title), "%.*s",
+                             (int)(sizeof(req.title) - 1u), title_buf);
                 }
             }
             break;
         }
-        case LUME_DLNA_ACTION_PLAY:
-            if (!extract_xml_tag(body, body_len, "Speed", req.speed, sizeof(req.speed)) ||
-                req.speed[0] == '\0') {
+        case LUME_DLNA_ACTION_PLAY: {
+            int src = extract_xml_tag(body, body_len, "Speed", req.speed, sizeof(req.speed));
+            if (src < 0) return src;
+            if (src == 0 || req.speed[0] == '\0') {
                 snprintf(req.speed, sizeof(req.speed), "1");
             }
             break;
+        }
         case LUME_DLNA_ACTION_SET_VOLUME: {
             char vol_buf[16] = {0};
             uint32_t vol = 0u;
-            if (!extract_xml_tag(body, body_len, "DesiredVolume", vol_buf, sizeof(vol_buf)) ||
-                !parse_u32_str(vol_buf, &vol) || vol > 100u) {
+            int vrc = extract_xml_tag(body, body_len, "DesiredVolume", vol_buf, sizeof(vol_buf));
+            if (vrc < 0) return vrc;
+            if (vrc == 0 || !parse_u32_str(vol_buf, &vol) || vol > 100u) {
                 return -EINVAL;
             }
             req.volume = vol;
@@ -355,9 +370,9 @@ int lume_dlna_parse_soap_request(const char *soap_action_hdr,
         }
         case LUME_DLNA_ACTION_SET_MUTE: {
             char mute_buf[16] = {0};
-            if (!extract_xml_tag(body, body_len, "DesiredMute", mute_buf, sizeof(mute_buf))) {
-                return -EINVAL;
-            }
+            int mtrc = extract_xml_tag(body, body_len, "DesiredMute", mute_buf, sizeof(mute_buf));
+            if (mtrc < 0) return mtrc;
+            if (mtrc == 0) return -EINVAL;
             if (strcmp(mute_buf, "1") == 0 || strcmp(mute_buf, "true") == 0) {
                 req.mute = true;
             } else if (strcmp(mute_buf, "0") == 0 || strcmp(mute_buf, "false") == 0) {

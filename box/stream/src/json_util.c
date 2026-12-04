@@ -282,6 +282,7 @@ int lume_json_parse_string(LumeJsonCursor *c, char *out, size_t out_cap, size_t 
                     if ((size_t)(c->end - c->p) < 4u) return -EINVAL;
                     if (parse_u16_hex(c->p, &cp) != 0) return -EINVAL;
                     c->p += 4;
+                    if (cp == 0u) return -EINVAL; /* Reject embedded NUL (\u0000) */
                     if (cp >= 0xD800u && cp <= 0xDBFFu) {
                         if ((size_t)(c->end - c->p) < 6u || c->p[0] != '\\' || c->p[1] != 'u') {
                             return -EINVAL;

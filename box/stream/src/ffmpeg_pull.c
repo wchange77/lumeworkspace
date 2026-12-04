@@ -123,7 +123,8 @@ int lume_ffmpeg_build_pull_argv(const LumeFfmpegPullSpec *spec,
     if (spec->codec != LUME_STREAM_CODEC_H264 && spec->codec != LUME_STREAM_CODEC_H265) {
         return -EINVAL;
     }
-    if (!isfinite(spec->start_pos_sec) || spec->start_pos_sec < 0.0) {
+    if (!isfinite(spec->start_pos_sec) || spec->start_pos_sec < 0.0 ||
+        spec->start_pos_sec > (86400.0 * 365.0)) {
         return -EINVAL;
     }
     double rate = (spec->playback_rate == 0.0) ? 1.0 : spec->playback_rate;
@@ -285,6 +286,16 @@ int lume_ffmpeg_build_pull_argv(const LumeFfmpegPullSpec *spec,
     return 0;
 }
 
+static int relocate_fd_min(int *fd_ptr, int min_fd) {
+    if (!fd_ptr || *fd_ptr < 0) return -EINVAL;
+    if (*fd_ptr >= min_fd) return 0;
+    int moved = fcntl(*fd_ptr, F_DUPFD_CLOEXEC, min_fd);
+    if (moved < 0) return -errno;
+    close(*fd_ptr);
+    *fd_ptr = moved;
+    return 0;
+}
+
 int lume_ffmpeg_pull_start(LumeFfmpegPullProc *proc, const LumeFfmpegPullSpec *spec) {
     if (!proc || !spec) return -EINVAL;
     if (proc->running && proc->pid > 0) return -EBUSY;
@@ -294,6 +305,14 @@ int lume_ffmpeg_pull_start(LumeFfmpegPullProc *proc, const LumeFfmpegPullSpec *s
     if (pipe(vpipe) != 0) return -errno;
     lume_stream_set_cloexec(vpipe[0]);
     lume_stream_set_cloexec(vpipe[1]);
+
+    int rc = relocate_fd_min(&vpipe[0], 4);
+    if (rc == 0) rc = relocate_fd_min(&vpipe[1], 4);
+    if (rc != 0) {
+        close(vpipe[0]);
+        close(vpipe[1]);
+        return rc;
+    }
 
     LumeFfmpegPullSpec eff = *spec;
     if (eff.enable_audio_pcm) {
@@ -305,11 +324,20 @@ int lume_ffmpeg_pull_start(LumeFfmpegPullProc *proc, const LumeFfmpegPullSpec *s
         }
         lume_stream_set_cloexec(apipe[0]);
         lume_stream_set_cloexec(apipe[1]);
+        rc = relocate_fd_min(&apipe[0], 4);
+        if (rc == 0) rc = relocate_fd_min(&apipe[1], 4);
+        if (rc != 0) {
+            close(vpipe[0]);
+            close(vpipe[1]);
+            close(apipe[0]);
+            close(apipe[1]);
+            return rc;
+        }
         eff.audio_pipe_fd = 3;
     }
 
     LumeFfmpegArgv cmd;
-    int rc = lume_ffmpeg_build_pull_argv(&eff, NULL, &cmd);
+    rc = lume_ffmpeg_build_pull_argv(&eff, NULL, &cmd);
     if (rc != 0) {
         close(vpipe[0]);
         close(vpipe[1]);
@@ -319,21 +347,30 @@ int lume_ffmpeg_pull_start(LumeFfmpegPullProc *proc, const LumeFfmpegPullSpec *s
     }
 
     posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
+    int frc = posix_spawn_file_actions_init(&actions);
+    if (frc != 0) {
         close(vpipe[0]);
         close(vpipe[1]);
         if (apipe[0] >= 0) close(apipe[0]);
         if (apipe[1] >= 0) close(apipe[1]);
-        return -ENOMEM;
+        return -frc;
     }
-    (void)posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    (void)posix_spawn_file_actions_adddup2(&actions, vpipe[1], STDOUT_FILENO);
-    (void)posix_spawn_file_actions_addclose(&actions, vpipe[0]);
-    (void)posix_spawn_file_actions_addclose(&actions, vpipe[1]);
-    if (eff.enable_audio_pcm) {
-        (void)posix_spawn_file_actions_adddup2(&actions, apipe[1], 3);
-        (void)posix_spawn_file_actions_addclose(&actions, apipe[0]);
-        (void)posix_spawn_file_actions_addclose(&actions, apipe[1]);
+    frc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (frc == 0) frc = posix_spawn_file_actions_adddup2(&actions, vpipe[1], STDOUT_FILENO);
+    if (frc == 0) frc = posix_spawn_file_actions_addclose(&actions, vpipe[0]);
+    if (frc == 0) frc = posix_spawn_file_actions_addclose(&actions, vpipe[1]);
+    if (frc == 0 && eff.enable_audio_pcm) {
+        frc = posix_spawn_file_actions_adddup2(&actions, apipe[1], 3);
+        if (frc == 0) frc = posix_spawn_file_actions_addclose(&actions, apipe[0]);
+        if (frc == 0) frc = posix_spawn_file_actions_addclose(&actions, apipe[1]);
+    }
+    if (frc != 0) {
+        (void)posix_spawn_file_actions_destroy(&actions);
+        close(vpipe[0]);
+        close(vpipe[1]);
+        if (apipe[0] >= 0) close(apipe[0]);
+        if (apipe[1] >= 0) close(apipe[1]);
+        return -frc;
     }
 
     pid_t child = -1;
@@ -503,8 +540,6 @@ void lume_stream_annexb_framer_reset(LumeStreamAnnexbFramer *f) {
     if (!f) return;
     f->len = 0u;
     f->param_len = 0u;
-    f->has_vcl_in_au = false;
-    f->au_is_key = false;
 }
 
 void lume_stream_annexb_framer_destroy(LumeStreamAnnexbFramer *f) {

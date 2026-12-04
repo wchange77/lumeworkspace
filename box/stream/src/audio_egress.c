@@ -32,7 +32,10 @@ uint64_t lume_stream_audio_clock_next_pts_us(LumeStreamAudioClock *clk,
         clk->total_frames = 0u;
         clk->anchored = true;
     }
-    uint64_t pts_us = clk->base_pts_us + (clk->total_frames * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE;
+    uint64_t secs = clk->total_frames / LUME_AUDIO_SAMPLE_RATE;
+    uint64_t rem = clk->total_frames % LUME_AUDIO_SAMPLE_RATE;
+    uint64_t pts_us = clk->base_pts_us + secs * 1000000ULL +
+                      (rem * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE;
     clk->total_frames += (uint64_t)frames;
     return pts_us;
 }

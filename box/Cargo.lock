@@ -135,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "lume-glasses",
+ "lume-hud",
  "lume-pose",
  "lume-render",
  "lume-scene",
@@ -148,6 +149,7 @@ version = "0.1.0"
 dependencies = [
  "lume-box",
  "lume-glasses",
+ "lume-hud",
  "lume-pose",
  "lume-render",
  "lume-scene",
@@ -160,6 +162,15 @@ name = "lume-glasses"
 version = "0.1.0"
 dependencies = [
  "lume-pose",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lume-hud"
+version = "0.1.0"
+dependencies = [
+ "lume-scene",
  "serde",
  "serde_json",
 ]

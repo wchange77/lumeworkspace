@@ -8,9 +8,11 @@
 
 #include "lume_box_android.h"
 #include "lume_box_vulkan.h"
+#include "lume_hud_android.h"
 #include "lume_rtc_android.h"
 
 #define JNI_BOX(name) Java_org_lumeworkspace_box_LumeBox_##name
+#define JNI_HUD(name) Java_org_lumeworkspace_box_RustHudBridge_##name
 
 enum { HOST_SLOTS = 4, TILE_SLOTS = 6, PROFILE_LIMIT = 4096 };
 enum { TOKEN, BUFFER, SEQ, WIDTH, HEIGHT, CAPTURE_TIME, DECODE_TIME, FRAME_FIELDS };
@@ -516,4 +518,174 @@ JNIEXPORT jint JNICALL JNI_BOX(nativePresentationStats)(JNIEnv* env, jclass cls,
         (jlong)sample.present_request_ns, (jlong)sample.tile_id, (jlong)sample.frame_seq};
     (*env)->SetLongArrayRegion(env, out, 0, sizeof values / sizeof values[0], values);
     return clear_exception(env) ? LUME_BOX_INVALID_ARGUMENT : LUME_BOX_OK;
+}
+
+static jbyteArray hud_read_json_bytes(
+    JNIEnv* env,
+    jlong handle,
+    int32_t (*reader)(LumeHudHandle, uint8_t*, size_t, size_t*)
+) {
+    enum { HUD_READ_MAX_RETRIES = 4 };
+    if (handle <= 0) return NULL;
+    uint8_t stack_buf[4096];
+    uint8_t* heap_buf = NULL;
+    uint8_t* dst = stack_buf;
+    size_t cap = sizeof stack_buf;
+    size_t out_len = 0;
+    int32_t status = LUME_HUD_BUSY;
+
+    for (unsigned attempt = 0; attempt < HUD_READ_MAX_RETRIES; ++attempt) {
+        out_len = 0;
+        status = reader((LumeHudHandle)handle, dst, cap, &out_len);
+        if (status == LUME_HUD_OK) {
+            break;
+        }
+        if (status == LUME_HUD_BUFFER_TOO_SMALL &&
+            out_len > 0 &&
+            out_len <= LUME_HUD_MAX_JSON_BYTES &&
+            attempt + 1 < HUD_READ_MAX_RETRIES) {
+            uint8_t* next_buf = malloc(out_len);
+            if (next_buf == NULL) {
+                free(heap_buf);
+                return NULL;
+            }
+            free(heap_buf);
+            heap_buf = next_buf;
+            dst = heap_buf;
+            cap = out_len;
+            continue;
+        }
+        free(heap_buf);
+        return NULL;
+    }
+
+    if (status != LUME_HUD_OK || out_len > cap || out_len > LUME_HUD_MAX_JSON_BYTES) {
+        free(heap_buf);
+        return NULL;
+    }
+    jbyteArray result = (*env)->NewByteArray(env, (jsize)out_len);
+    if (clear_exception(env) || result == NULL) {
+        free(heap_buf);
+        return NULL;
+    }
+    if (out_len > 0) {
+        (*env)->SetByteArrayRegion(env, result, 0, (jsize)out_len, (const jbyte*)dst);
+        if (clear_exception(env)) {
+            (*env)->DeleteLocalRef(env, result);
+            free(heap_buf);
+            return NULL;
+        }
+    }
+    free(heap_buf);
+    return result;
+}
+
+JNIEXPORT jlong JNICALL JNI_HUD(nativeHudCreate)(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    LumeHudHandle handle = 0;
+    int32_t status = lume_hud_create(&handle);
+    if (status != LUME_HUD_OK) return (jlong)status;
+    if (handle == 0 || handle > (uint64_t)INT64_MAX) {
+        (void)lume_hud_destroy(handle);
+        return LUME_HUD_BUSY;
+    }
+    return (jlong)handle;
+}
+
+JNIEXPORT jint JNICALL JNI_HUD(nativeHudDestroy)(JNIEnv* env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    if (handle <= 0) return LUME_HUD_INVALID_HANDLE;
+    return lume_hud_destroy((LumeHudHandle)handle);
+}
+
+JNIEXPORT jint JNICALL JNI_HUD(nativeHudApplySnapshotJson)(
+    JNIEnv* env,
+    jclass cls,
+    jlong handle,
+    jbyteArray json
+) {
+    (void)cls;
+    if (handle <= 0) return LUME_HUD_INVALID_HANDLE;
+    if (json == NULL) return LUME_HUD_INVALID_ARGUMENT;
+    jsize len = (*env)->GetArrayLength(env, json);
+    if (clear_exception(env) || len <= 0 || (size_t)len > LUME_HUD_MAX_JSON_BYTES) {
+        return LUME_HUD_INVALID_ARGUMENT;
+    }
+    jbyte* bytes = (*env)->GetByteArrayElements(env, json, NULL);
+    if (bytes == NULL) {
+        (void)clear_exception(env);
+        return LUME_HUD_BUSY;
+    }
+    if (clear_exception(env)) {
+        (*env)->ReleaseByteArrayElements(env, json, bytes, JNI_ABORT);
+        return LUME_HUD_BUSY;
+    }
+    int32_t status = lume_hud_apply_snapshot_json(
+        (LumeHudHandle)handle,
+        (const uint8_t*)bytes,
+        (size_t)len
+    );
+    (*env)->ReleaseByteArrayElements(env, json, bytes, JNI_ABORT);
+    return status;
+}
+
+JNIEXPORT jint JNICALL JNI_HUD(nativeHudDispatchAction)(
+    JNIEnv* env,
+    jclass cls,
+    jlong handle,
+    jint action,
+    jint press_state,
+    jint dt_ms
+) {
+    (void)env;
+    (void)cls;
+    if (handle <= 0) return LUME_HUD_INVALID_HANDLE;
+    if (action < 0 || press_state < 0 || dt_ms < 0) return LUME_HUD_INVALID_ARGUMENT;
+    return lume_hud_dispatch_action(
+        (LumeHudHandle)handle,
+        (uint32_t)action,
+        (uint32_t)press_state,
+        (uint32_t)dt_ms
+    );
+}
+
+JNIEXPORT jint JNICALL JNI_HUD(nativeHudTick)(JNIEnv* env, jclass cls, jlong handle, jint dt_ms) {
+    (void)env;
+    (void)cls;
+    if (handle <= 0) return LUME_HUD_INVALID_HANDLE;
+    if (dt_ms < 0) return LUME_HUD_INVALID_ARGUMENT;
+    return lume_hud_tick((LumeHudHandle)handle, (uint32_t)dt_ms);
+}
+
+JNIEXPORT jint JNICALL JNI_HUD(nativeHudOnWriteConflict)(
+    JNIEnv* env,
+    jclass cls,
+    jlong handle,
+    jlong server_state_rev
+) {
+    (void)env;
+    (void)cls;
+    if (handle <= 0) return LUME_HUD_INVALID_HANDLE;
+    if (server_state_rev < 0) return LUME_HUD_INVALID_ARGUMENT;
+    return lume_hud_on_write_conflict((LumeHudHandle)handle, (uint64_t)server_state_rev);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_HUD(nativeHudGetViewModelJson)(
+    JNIEnv* env,
+    jclass cls,
+    jlong handle
+) {
+    (void)cls;
+    return hud_read_json_bytes(env, handle, lume_hud_get_view_model_json);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_HUD(nativeHudTakeIntentsJson)(
+    JNIEnv* env,
+    jclass cls,
+    jlong handle
+) {
+    (void)cls;
+    return hud_read_json_bytes(env, handle, lume_hud_take_intents_json);
 }

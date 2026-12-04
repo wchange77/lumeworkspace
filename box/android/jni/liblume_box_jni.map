@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 {
-    global: Java_org_lumeworkspace_box_LumeBox_native*;
+    global:
+        Java_org_lumeworkspace_box_LumeBox_native*;
+        Java_org_lumeworkspace_box_RustHudBridge_native*;
     local: *;
 };

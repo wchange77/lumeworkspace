@@ -4,6 +4,7 @@
 
 mod backend;
 pub mod ffi;
+pub mod hud_ffi;
 #[cfg(unix)]
 mod hub;
 mod source;

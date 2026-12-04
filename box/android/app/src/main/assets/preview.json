@@ -3,8 +3,8 @@
     "panel_width": 1920,
     "panel_height": 1080,
     "refresh_hz": 60,
-    "horizontal_fov_deg": 48,
-    "vertical_fov_deg": 28.12,
+    "horizontal_fov_deg": 40.6,
+    "vertical_fov_deg": 23.51,
     "stereo_layout": "sbs_half"
   },
   "eye_offsets_m": [[-0.031, 0, 0], [0.031, 0, 0]]

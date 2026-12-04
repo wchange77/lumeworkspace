@@ -47,17 +47,28 @@ static void test_irap_detection(void) {
     const uint8_t short_buf[]        = {0, 0, 1};
 
     assert(lume_lau1_detect_irap(LUME_LAU1_CODEC_H264, h264_sps_pps_idr, sizeof(h264_sps_pps_idr)));
+    assert(lume_lau1_has_vcl(LUME_LAU1_CODEC_H264, h264_sps_pps_idr, sizeof(h264_sps_pps_idr)));
     assert(!lume_lau1_detect_irap(LUME_LAU1_CODEC_H264, h264_sps_only, sizeof(h264_sps_only)));
+    assert(!lume_lau1_has_vcl(LUME_LAU1_CODEC_H264, h264_sps_only, sizeof(h264_sps_only)));
     assert(lume_lau1_has_param_sets(LUME_LAU1_CODEC_H264, h264_sps_only, sizeof(h264_sps_only)));
     assert(!lume_lau1_detect_irap(LUME_LAU1_CODEC_H264, h264_pframe, sizeof(h264_pframe)));
+    assert(lume_lau1_has_vcl(LUME_LAU1_CODEC_H264, h264_pframe, sizeof(h264_pframe)));
+    const uint8_t h264_sps_with_pframe[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x41, 0x9a};
+    assert(lume_lau1_has_param_sets(LUME_LAU1_CODEC_H264, h264_sps_with_pframe, sizeof(h264_sps_with_pframe)));
+    assert(lume_lau1_has_vcl(LUME_LAU1_CODEC_H264, h264_sps_with_pframe, sizeof(h264_sps_with_pframe)));
+    assert(!lume_lau1_detect_irap(LUME_LAU1_CODEC_H264, h264_sps_with_pframe, sizeof(h264_sps_with_pframe)));
     assert(lume_lau1_detect_irap(LUME_LAU1_CODEC_H264, h264_3byte, sizeof(h264_3byte)));
     assert(!lume_lau1_has_param_sets(LUME_LAU1_CODEC_H264, h264_3byte, sizeof(h264_3byte)));
     assert(lume_lau1_detect_irap(LUME_LAU1_CODEC_H265, h265_bla, sizeof(h265_bla)));
     assert(lume_lau1_detect_irap(LUME_LAU1_CODEC_H265, h265_idr, sizeof(h265_idr)));
+    assert(lume_lau1_has_vcl(LUME_LAU1_CODEC_H265, h265_idr, sizeof(h265_idr)));
     assert(!lume_lau1_detect_irap(LUME_LAU1_CODEC_H265, h265_sps_only, sizeof(h265_sps_only)));
+    assert(!lume_lau1_has_vcl(LUME_LAU1_CODEC_H265, h265_sps_only, sizeof(h265_sps_only)));
     assert(lume_lau1_has_param_sets(LUME_LAU1_CODEC_H265, h265_sps_only, sizeof(h265_sps_only)));
     assert(!lume_lau1_detect_irap(LUME_LAU1_CODEC_H265, h265_trail, sizeof(h265_trail)));
+    assert(lume_lau1_has_vcl(LUME_LAU1_CODEC_H265, h265_trail, sizeof(h265_trail)));
     assert(!lume_lau1_detect_irap(LUME_LAU1_CODEC_H264, short_buf, sizeof(short_buf)));
+    assert(!lume_lau1_has_vcl(LUME_LAU1_CODEC_H264, short_buf, sizeof(short_buf)));
 
     uint8_t extracted[32];
     size_t extracted_len = 0;
@@ -90,10 +101,71 @@ static void test_json_escape_and_port_parse(void) {
     assert(!lume_airplay_parse_port_cmd("QUIT\n", &port));
 }
 
+static void test_gop_catchup_cache(void) {
+    lume_gop_cache_t cache;
+    memset(&cache, 0, sizeof(cache));
+
+    const uint8_t sps_pps[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce};
+    const uint8_t idr[]     = {0, 0, 0, 1, 0x65, 0x88, 0x01};
+    const uint8_t p1[]      = {0, 0, 0, 1, 0x41, 0x9a, 0x01};
+    const uint8_t p2[]      = {0, 0, 0, 1, 0x41, 0x9a, 0x02};
+
+    /* P-frames before any IRAP are ignored. */
+    assert(!lume_gop_cache_append_pframe(&cache, LUME_LAU1_CODEC_H264, 10u, p1, sizeof(p1)));
+    assert(cache.count == 0u);
+
+    /* Null prefix with nonzero length must be rejected safely. */
+    assert(!lume_gop_cache_set_irap(&cache, LUME_LAU1_CODEC_H264, 100u, NULL, 4u, idr, sizeof(idr)));
+    assert(cache.count == 0u);
+
+    /* Setting an IRAP prepends cached SPS/PPS and opens contiguous P-frame buffering. */
+    assert(lume_gop_cache_set_irap(&cache, LUME_LAU1_CODEC_H264, 100u,
+                                   sps_pps, sizeof(sps_pps), idr, sizeof(idr)));
+    assert(cache.count == 1u);
+    assert(cache.frames[0].irap);
+    assert(cache.frames[0].len == sizeof(sps_pps) + sizeof(idr));
+    assert(memcmp(cache.frames[0].data, sps_pps, sizeof(sps_pps)) == 0);
+    assert(memcmp(cache.frames[0].data + sizeof(sps_pps), idr, sizeof(idr)) == 0);
+    assert(!cache.tail_dropped);
+
+    /* Startup P-frames append cleanly in arrival order. */
+    assert(lume_gop_cache_append_pframe(&cache, LUME_LAU1_CODEC_H264, 116u, p1, sizeof(p1)));
+    assert(lume_gop_cache_append_pframe(&cache, LUME_LAU1_CODEC_H264, 133u, p2, sizeof(p2)));
+    assert(cache.count == 3u);
+    assert(!cache.frames[1].irap && !cache.frames[2].irap);
+    assert(cache.frames[2].data[6] == 0x02);
+
+    /* Clearing tail keeps IRAP head intact for fallback reconnects. */
+    lume_gop_cache_clear_tail(&cache);
+    assert(cache.count == 1u);
+    assert(cache.frames[0].irap);
+    assert(cache.total_bytes == sizeof(sps_pps) + sizeof(idr));
+
+    /* Frame-count overflow drops the P-frame tail while preserving IRAP head. */
+    for (size_t i = 1u; i < LUME_AIRPLAY_MAX_GOP_FRAMES; i++) {
+        assert(lume_gop_cache_append_pframe(&cache, LUME_LAU1_CODEC_H264, 200u + i, p1, sizeof(p1)));
+    }
+    assert(cache.count == LUME_AIRPLAY_MAX_GOP_FRAMES);
+    assert(!cache.tail_dropped);
+    assert(!lume_gop_cache_append_pframe(&cache, LUME_LAU1_CODEC_H264, 999u, p2, sizeof(p2)));
+    assert(cache.tail_dropped);
+    assert(cache.count == 1u && cache.frames[0].irap);
+
+    /* A fresh IRAP resets tail_dropped and starts a new GOP cleanly. */
+    assert(lume_gop_cache_set_irap(&cache, LUME_LAU1_CODEC_H264, 1000u, NULL, 0u, idr, sizeof(idr)));
+    assert(!cache.tail_dropped && cache.count == 1u);
+    assert(lume_gop_cache_append_pframe(&cache, LUME_LAU1_CODEC_H264, 1016u, p1, sizeof(p1)));
+    assert(cache.count == 2u);
+
+    lume_gop_cache_destroy(&cache);
+    assert(cache.frames == NULL && cache.count == 0u && cache.cap == 0u);
+}
+
 int main(void) {
     test_lau1_header_layout();
     test_irap_detection();
     test_json_escape_and_port_parse();
+    test_gop_catchup_cache();
     printf("[PASS] box/airplay lau1_frame unit tests\n");
     return 0;
 }

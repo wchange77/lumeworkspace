@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "au_wire.h"
 #include "decode_ingress_internal.h"
 #include "lume_rtc_wire.h"
 #include "tile_scheduler_internal.h"
@@ -60,8 +61,15 @@ static void rx_stop(void* ctx) {
     lume_au_receiver_stop(ctx);
 }
 
+static int on_rx_codec(void* ctx, uint32_t codec) {
+    return lume_decode_ingress_set_codec(ctx, codec);
+}
+
 static int create_tile(const LumeRtcTileConfig* cfg, const LumeVideoTransport* transport, LumeRtcTile** out) {
-    if (cfg == NULL || out == NULL || (cfg->codec != LUME_CODEC_H264 && cfg->codec != LUME_CODEC_H265) ||
+    bool auto_codec = cfg != NULL && cfg->codec == LUME_CODEC_ANY && transport == NULL &&
+                      cfg->rx_transport != LUME_AU_TRANSPORT_NONE;
+    if (cfg == NULL || out == NULL ||
+        (cfg->codec != LUME_CODEC_H264 && cfg->codec != LUME_CODEC_H265 && !auto_codec) ||
         cfg->width == 0 || cfg->height == 0 || !visibility_ok((int)cfg->initial) ||
         (cfg->rx_transport != LUME_AU_TRANSPORT_NONE && cfg->rx_transport != LUME_AU_TRANSPORT_UDP &&
          cfg->rx_transport != LUME_AU_TRANSPORT_TCP)) {
@@ -168,9 +176,15 @@ int lume_rtc_tile_start(LumeRtcTile* t) {
         }
         return rc;
     }
+    if (t->rx != NULL && t->cfg.codec == LUME_CODEC_ANY) {
+        lume_au_receiver_set_codec_cb(t->rx, on_rx_codec, in);
+    }
     if (t->transport.start != NULL && (rc = t->transport.start(t->transport.ctx, push_to_ingress, in)) != 0) {
         t->transport.set_visibility(t->transport.ctx, LUME_TILE_HIDDEN);
         t->transport.stop(t->transport.ctx);
+        if (t->rx != NULL) {
+            lume_au_receiver_set_codec_cb(t->rx, NULL, NULL);
+        }
         lume_decode_ingress_stop(in);
         lume_frame_pool_drain(t->pool, NULL);
         lume_frame_pool_resume(t->pool);

@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package org.lumeworkspace.box
 
+import android.content.Context
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
+import java.util.Locale
 import java.util.concurrent.FutureTask
 import kotlin.math.roundToLong
 
 internal class RenderHost(
+    context: Context,
     sensors: SensorManager,
     private val hub: HubSession,
     private var profile: String? = null,
+    onUsbImuState: (UsbImuState) -> Unit = {},
     private val report: (RenderReport) -> Unit,
 ) {
     private val thread = HandlerThread("LumeBox render").apply { start() }
@@ -33,18 +38,23 @@ internal class RenderHost(
         }
     }
     private var surface: Surface? = null
-    private var active = false
+    @Volatile private var active = false
     private var drawing = false
     private var framePeriod = 16_666_667L
     private var vsync = 0L
     private val imuArbiter = ImuStreamArbiter()
+    private val externalAlignment = ExternalHeadAlignment()
+    private var pendingExternalStreamStart = false
+    private var pendingSceneRecenter = false
     private var layout = LumeBox.THEATER_ARC
     private var workspaceDistanceM = WorkspaceFillPreset.FILL.distanceM
     private var workspaceScale = WorkspaceFillPreset.FILL.scale
+    private var displayHFovDeg = DEFAULT_HORIZONTAL_FOV_DEG
+    private var displayVFovDeg = 23.51
     private var connected = emptyList<HubTile>()
     private var diagnostics = false
     private var hubAttached = false
-    private var preview = false
+    private val activeStandbyIds = linkedSetOf<Int>()
     private var receivers: PairedReceivers? = null
     private val stats = LongArray(LumeBox.PRESENTATION_FIELDS)
     private val externalQueueLock = Any()
@@ -60,8 +70,15 @@ internal class RenderHost(
     private var extWriteIndex = 0
     private var extCount = 0
     private var extDrainScheduled = false
+    private var extStreamStartQueued = false
+    @Volatile private var lastUsbHidSampleNs = 0L
     private val drainExternalImu = Runnable { drainExternalSamples() }
-    private val externalPose = ExternalPoseBridge(onSample = ::enqueueExternalSample)
+    private val usbHidImu = UsbHidImuReader(
+        context = context,
+        onStateChange = onUsbImuState,
+        onSample = ::enqueueUsbHidSample,
+    )
+    private val externalPose = ExternalPoseBridge(onSample = ::enqueueLoopbackPoseSample)
     private val imu = ImuFeed(
         manager = sensors,
         handler = handler,
@@ -88,6 +105,7 @@ internal class RenderHost(
             active = true
             imu.start()
             externalPose.start()
+            usbHidImu.start()
             startSurface()
         }
     }
@@ -103,11 +121,16 @@ internal class RenderHost(
     private fun pauseOnRenderThread() {
         if (active) {
             active = false
+            usbHidImu.stop()
             externalPose.stop()
+            lastUsbHidSampleNs = 0L
             clearExternalQueue()
             handler.removeCallbacks(drainExternalImu)
             imu.stop()
             imuArbiter.reset()
+            externalAlignment.reset()
+            pendingExternalStreamStart = false
+            pendingSceneRecenter = false
             stopBox()
         }
     }
@@ -117,6 +140,8 @@ internal class RenderHost(
         refreshRate: Float,
         rotation: Int,
         profileJson: String? = null,
+        horizontalFovDeg: Double = displayHFovDeg,
+        verticalFovDeg: Double = displayVFovDeg,
     ) = handler.post {
         surface = value
         val hz = refreshRate.takeIf { it.isFinite() && it >= 20 } ?: 60f
@@ -124,6 +149,7 @@ internal class RenderHost(
         imu.rotation = rotation
         if (profileJson != null) {
             profile = profileJson
+            updateDisplayFov(horizontalFovDeg, verticalFovDeg)
         }
         stopBox()
         startSurface()
@@ -135,14 +161,25 @@ internal class RenderHost(
         stopBox()
     }
 
-    fun setInitialProfile(json: String, initialRotation: Int) = handler.post {
+    fun setInitialProfile(
+        json: String,
+        initialRotation: Int,
+        horizontalFovDeg: Double = DEFAULT_HORIZONTAL_FOV_DEG,
+        verticalFovDeg: Double = 23.51,
+    ) = handler.post {
         imu.rotation = initialRotation
         if (profile != null) return@post
         profile = json
+        updateDisplayFov(horizontalFovDeg, verticalFovDeg)
         startSurface()
     }
 
-    fun useProfile(json: String, onResult: (Boolean) -> Unit) = handler.post {
+    fun useProfile(
+        json: String,
+        horizontalFovDeg: Double = displayHFovDeg,
+        verticalFovDeg: Double = displayVFovDeg,
+        onResult: (Boolean) -> Unit,
+    ) = handler.post {
         val candidate = try {
             LumeBox.create(json)
         } catch (_: IllegalArgumentException) {
@@ -154,12 +191,14 @@ internal class RenderHost(
         }
         stopBox()
         profile = json
+        updateDisplayFov(horizontalFovDeg, verticalFovDeg)
         startSurface(candidate)
         onResult(true)
     }
 
     fun setLayout(value: Int) = handler.post {
         layout = value
+        syncAlignmentGeometry()
         safely { box?.setWorkspace(layout, workspaceDistanceM, workspaceScale) }
     }
 
@@ -172,14 +211,27 @@ internal class RenderHost(
         layout = layoutValue
         workspaceDistanceM = distanceM
         workspaceScale = scale
+        syncAlignmentGeometry()
         safely { box?.setWorkspace(layout, workspaceDistanceM, workspaceScale) }
     }
 
     fun recenter() = handler.post {
-        if (!imuArbiter.isExternalActive(System.nanoTime())) {
+        if (imuArbiter.isExternalActive(System.nanoTime())) {
+            externalAlignment.requestRecenter()
+            pendingSceneRecenter = true
+        } else {
             imu.recenterTilt()
+            safely { box?.recenter() }
         }
-        safely { box?.recenter() }
+    }
+
+    val usbImuState: UsbImuState
+        get() = usbHidImu.currentState
+
+    fun retryUsbImu() = handler.post {
+        if (active) {
+            usbHidImu.retry()
+        }
     }
 
     fun setTiles(tiles: List<HubTile>) = handler.post {
@@ -212,6 +264,8 @@ internal class RenderHost(
             )
             val initialImuNs = System.nanoTime()
             imuArbiter.onRuntimeReset(initialImuNs)
+            externalAlignment.onRuntimeReset()
+            pendingSceneRecenter = true
             runtime.pushImu(0f, 0f, 0f, 0f, SensorManager.GRAVITY_EARTH, 0f, initialImuNs)
             syncTiles(runtime)
             drawing = true
@@ -229,7 +283,22 @@ internal class RenderHost(
             val now = System.nanoTime()
             try {
                 val runtime = box ?: return@safely
+                val checkRecenter = pendingSceneRecenter
+                val beforeSubmitted = if (checkRecenter) {
+                    runtime.getPresentationStats(stats)
+                    stats[LumeBox.SCENE_SUBMITTED]
+                } else {
+                    0L
+                }
                 runtime.frame(now, vsync)
+                if (checkRecenter && pendingSceneRecenter) {
+                    runtime.getPresentationStats(stats)
+                    if (stats[LumeBox.SCENE_SUBMITTED] != beforeSubmitted) {
+                        pendingSceneRecenter = false
+                        runtime.recenter()
+                        externalAlignment.syncYawCenter()
+                    }
+                }
                 if (hubAttached) removeOfflineReceivers(runtime)
             } catch (_: LumeBox.HubDisconnectedException) {
                 connected = emptyList()
@@ -259,20 +328,22 @@ internal class RenderHost(
             }
             runtime.detachHub()
             hubAttached = false
+            activeStandbyIds.clear()
         } else if (connected.isNotEmpty() && !hubAttached) {
             hubAttached = hub.attachScene(runtime)
             if (hubAttached) {
-                preview = false
-                if (!imuArbiter.isExternalActive(System.nanoTime())) {
+                activeStandbyIds.clear()
+                if (imuArbiter.isExternalActive(System.nanoTime())) {
+                    externalAlignment.requestRecenter()
+                    pendingSceneRecenter = true
+                } else {
                     imu.recenterTilt()
+                    runtime.recenter()
                 }
-                runtime.recenter()
             }
         }
-        if (!hubAttached && !preview) {
-            PREVIEW.forEach { runtime.setTile(it.id, it.width, it.height) }
-            preview = true
-        }
+        reconcileStandbyTiles(runtime)
+        syncAlignmentGeometry()
         val video = hubAttached && runtime.supportsVideo()
         media.update(if (video) connected else emptyList())
         val ports = media.ports
@@ -293,15 +364,40 @@ internal class RenderHost(
         report(RenderReport(state, ports, counts))
     }
 
+    private fun enqueueUsbHidSample(
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        sampleNs: Long, recvNs: Long, flags: Int,
+    ) {
+        if (!active) return
+        lastUsbHidSampleNs = recvNs
+        enqueueExternalSample(gx, gy, gz, ax, ay, az, sampleNs, recvNs, flags)
+    }
+
+    private fun enqueueLoopbackPoseSample(
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        sampleNs: Long, recvNs: Long, flags: Int,
+    ) {
+        if (!active) return
+        val lastUsb = lastUsbHidSampleNs
+        if (lastUsb != 0L && (recvNs < lastUsb || (recvNs - lastUsb) <= EXTERNAL_POSE_TIMEOUT_NS)) {
+            return
+        }
+        enqueueExternalSample(gx, gy, gz, ax, ay, az, sampleNs, recvNs, flags)
+    }
+
     private fun enqueueExternalSample(
         gx: Float, gy: Float, gz: Float,
         ax: Float, ay: Float, az: Float,
         sampleNs: Long, recvNs: Long, flags: Int,
     ) {
-        @Suppress("UNUSED_VARIABLE")
-        val reservedFlags = flags
+        val streamStart = (flags and EXTERNAL_POSE_FLAG_STREAM_START) != 0
         val schedule: Boolean
         synchronized(externalQueueLock) {
+            if (streamStart) {
+                extStreamStartQueued = true
+            }
             if (extCount == EXTERNAL_QUEUE_CAPACITY) {
                 extReadIndex = (extReadIndex + 1) % EXTERNAL_QUEUE_CAPACITY
                 extCount--
@@ -338,6 +434,7 @@ internal class RenderHost(
             val az: Float
             val sampleNs: Long
             val recvNs: Long
+            val dequeuedStreamStart: Boolean
             synchronized(externalQueueLock) {
                 if (extCount == 0) {
                     extDrainScheduled = false
@@ -352,8 +449,13 @@ internal class RenderHost(
                 az = extAz[slot]
                 sampleNs = extSampleNs[slot]
                 recvNs = extRecvNs[slot]
+                dequeuedStreamStart = extStreamStartQueued
+                extStreamStartQueued = false
                 extReadIndex = (slot + 1) % EXTERNAL_QUEUE_CAPACITY
                 extCount--
+            }
+            if (dequeuedStreamStart) {
+                pendingExternalStreamStart = true
             }
             processed++
             if (!active) continue
@@ -362,7 +464,27 @@ internal class RenderHost(
             // bypassing display-rotation remapping and internal box MountingAlignment.
             val ts = imuArbiter.acceptExternal(gx, gy, gz, ax, ay, az, sampleNs, recvNs, System.nanoTime())
                 ?: continue
-            pushImuSample(runtime, gx, gy, gz, ax, ay, az, ts)
+            val streamStart = pendingExternalStreamStart
+            pendingExternalStreamStart = false
+            var shouldRecenter = false
+            externalAlignment.align(gx, gy, gz, ax, ay, az, ts, streamStart) {
+                    agx, agy, agz, aax, aay, aaz, recenter ->
+                shouldRecenter = recenter
+                pushImuSample(runtime, agx, agy, agz, aax, aay, aaz, ts)
+            }
+            if (shouldRecenter && box === runtime) {
+                Log.i(
+                    USB_IMU_LOG_TAG,
+                    String.format(
+                        Locale.US,
+                        "Auto-recentered external 3DoF workspace (refTilt=%.1f deg, yawLimit=+/-%.1f deg, pitchHalf=%.1f deg)",
+                        externalAlignment.pitchOffsetDeg,
+                        externalAlignment.maxYawDeg,
+                        externalAlignment.pitchHalfDeg,
+                    ),
+                )
+                pendingSceneRecenter = true
+            }
         }
         val repost = synchronized(externalQueueLock) {
             if (active && extCount > 0) {
@@ -385,6 +507,7 @@ internal class RenderHost(
             extWriteIndex = 0
             extCount = 0
             extDrainScheduled = false
+            extStreamStartQueued = false
         }
     }
 
@@ -429,7 +552,7 @@ internal class RenderHost(
         } finally {
             if (receivers?.ports?.isNotEmpty() == true) hub.stopMediaOwner()
             receivers = null
-            preview = false
+            activeStandbyIds.clear()
             hubAttached = false
             if (runtime != null && !closeOnce(runtime)) {
                 retiring = runtime
@@ -463,11 +586,106 @@ internal class RenderHost(
         }
     }
 
+    private fun updateDisplayFov(horizontalFovDeg: Double, verticalFovDeg: Double) {
+        if (horizontalFovDeg.isFinite() && horizontalFovDeg in 10.0..170.0) {
+            displayHFovDeg = horizontalFovDeg
+        }
+        if (verticalFovDeg.isFinite() && verticalFovDeg in 5.0..150.0) {
+            displayVFovDeg = verticalFovDeg
+        }
+        syncAlignmentGeometry()
+    }
+
+    private fun desiredStandbys(): List<HubTile> {
+        if (!hubAttached) return PREVIEW
+        val base = when (connected.size) {
+            0 -> PREVIEW
+            1 -> listOf(PREVIEW[0], PREVIEW[2])
+            2 -> listOf(PREVIEW[0])
+            else -> emptyList()
+        }
+        if (base.isEmpty()) return emptyList()
+        val liveIds = connected.mapTo(HashSet(connected.size)) { it.id }
+        return base.filterNot { it.id in liveIds }
+    }
+
+    private fun reconcileStandbyTiles(runtime: LumeBox) {
+        val desired = desiredStandbys()
+        val desiredIds = desired.mapTo(HashSet(desired.size)) { it.id }
+        val toRemove = activeStandbyIds.filterNot { it in desiredIds }
+        for (id in toRemove) {
+            if (tryStandbyOp(hubAttached) { runtime.removeTile(id) }) {
+                activeStandbyIds.remove(id)
+            } else {
+                // Hub now owns this tile ID; drop our standby tracking without failing render.
+                activeStandbyIds.remove(id)
+            }
+        }
+        for (tile in desired) {
+            if (tile.id !in activeStandbyIds &&
+                tryStandbyOp(hubAttached) { runtime.setTile(tile.id, tile.width, tile.height) }
+            ) {
+                activeStandbyIds.add(tile.id)
+            }
+        }
+    }
+
+    private inline fun tryStandbyOp(allowBusySkip: Boolean, op: () -> Unit): Boolean = try {
+        op()
+        true
+    } catch (error: IllegalStateException) {
+        if (allowBusySkip && error.message == LUME_BOX_BUSY_MESSAGE) {
+            false
+        } else {
+            throw error
+        }
+    }
+
+    private fun syncAlignmentGeometry() {
+        val standbys = desiredStandbys()
+        val orderedWidths = if (hubAttached && connected.isNotEmpty()) {
+            val leftStandbys = (standbys.size + 1) / 2
+            val total = standbys.size + connected.size
+            FloatArray(total).also { out ->
+                var idx = 0
+                for (i in 0 until leftStandbys) {
+                    val t = standbys[i]
+                    out[idx++] = ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+                }
+                for (t in connected) {
+                    out[idx++] = ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+                }
+                for (i in leftStandbys until standbys.size) {
+                    val t = standbys[i]
+                    out[idx++] = ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+                }
+            }
+        } else {
+            FloatArray(PREVIEW.size) { i ->
+                ExternalHeadAlignment.tileSlotWidthM(PREVIEW[i].width, PREVIEW[i].height)
+            }
+        }
+        externalAlignment.setWorkspaceGeometry(
+            tiles = orderedWidths.size,
+            scale = workspaceScale,
+            distanceM = workspaceDistanceM,
+            horizontalFovDeg = displayHFovDeg,
+            verticalFovDeg = displayVFovDeg,
+            dualRowLayout = layout == LumeBox.DUAL_ROW && orderedWidths.size > 1,
+            slotWidthsM = orderedWidths,
+        )
+    }
+
     companion object {
-        private const val EXTERNAL_QUEUE_CAPACITY = 32
+        private const val USB_IMU_LOG_TAG = "LumeBoxUsbImu"
+        private const val LUME_BOX_BUSY_MESSAGE = "LumeBox status -3"
+        private const val EXTERNAL_QUEUE_CAPACITY = 256
+        // Three 16:9 curved screens wrapping straight ahead (Left, Center, Right) matching the
+        // surround glasses ring layout before live devices attach.
         private val PREVIEW = listOf(
-            HubTile(Int.MAX_VALUE, 1280, 720, true),
-            HubTile(Int.MAX_VALUE - 1, 1280, 720, true),
+            HubTile(Int.MAX_VALUE - 2, 1920, 1080, true),
+            HubTile(Int.MAX_VALUE - 1, 1920, 1080, true),
+            HubTile(Int.MAX_VALUE, 1920, 1080, true),
         )
     }
 }

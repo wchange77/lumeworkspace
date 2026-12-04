@@ -24,8 +24,8 @@ internal enum class WorkspaceFillPreset(
     val distanceM: Float = DEFAULT_WORKSPACE_DISTANCE_M,
 ) {
     COMPACT("compact", scale = 1.0f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
-    FILL("fill", scale = 1.38f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
-    CINEMA("cinema", scale = 1.65f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    FILL("fill", scale = 1.15f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    CINEMA("cinema", scale = 1.50f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
     ;
 
     fun next(): WorkspaceFillPreset = entries[(ordinal + 1) % entries.size]
@@ -37,6 +37,117 @@ internal enum class WorkspaceFillPreset(
 }
 
 internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
+internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.75f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+
+/**
+ * Multi-stop workspace zoom controller matching the continuous-scroll / hotkey ladder
+ * (`75% .. 300%`, default `115%` edge-to-edge full-screen fill under 46-deg diag glasses FOV)
+ * within native runtime `[0.25, 3.0]` bounds.
+ */
+internal class WorkspaceZoomController(
+    initialScale: Float = WorkspaceFillPreset.FILL.scale,
+) {
+    var scale: Float = snapScale(initialScale)
+        private set
+    private var wheelAccum = 0f
+
+    val percent: Int
+        get() = kotlin.math.round(scale * 100f).toInt()
+
+    val canZoomOut: Boolean
+        get() = scale > WORKSPACE_ZOOM_STOPS.first() + EPSILON
+
+    val canZoomIn: Boolean
+        get() = scale < WORKSPACE_ZOOM_STOPS.last() - EPSILON
+
+    fun step(direction: Int): Boolean {
+        if (direction == 0) return false
+        wheelAccum = 0f
+        val next = stepScale(scale, direction)
+        if (kotlin.math.abs(next - scale) <= EPSILON) return false
+        scale = next
+        return true
+    }
+
+    /**
+     * Accumulates Android `AXIS_VSCROLL` wheel/trackpad deltas (+up zooms in, -down zooms out).
+     * Returns `true` whenever the workspace scale advances by one or more stops.
+     */
+    fun applyScroll(vscroll: Float): Boolean {
+        if (!vscroll.isFinite() || vscroll == 0f) return false
+        if (wheelAccum != 0f && (wheelAccum > 0f) != (vscroll > 0f)) {
+            wheelAccum = 0f
+        }
+        wheelAccum += vscroll
+        var changed = false
+        while (kotlin.math.abs(wheelAccum) >= WHEEL_STEP_THRESHOLD) {
+            val dir = if (wheelAccum > 0f) 1 else -1
+            wheelAccum -= dir * WHEEL_STEP_THRESHOLD
+            val next = stepScale(scale, dir)
+            if (kotlin.math.abs(next - scale) > EPSILON) {
+                scale = next
+                changed = true
+            } else {
+                wheelAccum = 0f
+                break
+            }
+        }
+        return changed
+    }
+
+    fun resetToDefault(): Boolean {
+        wheelAccum = 0f
+        val target = WorkspaceFillPreset.FILL.scale
+        if (kotlin.math.abs(target - scale) <= EPSILON) return false
+        scale = target
+        return true
+    }
+
+    fun prefValue(): String = String.format(Locale.US, "%.2f", scale)
+
+    companion object {
+        private const val EPSILON = 1e-4f
+        private const val WHEEL_STEP_THRESHOLD = 1.0f
+
+        fun fromPref(value: String?): Float {
+            if (value == null) return WorkspaceFillPreset.FILL.scale
+            val preset = WorkspaceFillPreset.entries.firstOrNull { it.prefValue == value }
+            if (preset != null) return preset.scale
+            val parsed = value.toFloatOrNull()
+            return if (parsed != null && parsed.isFinite()) snapScale(parsed) else WorkspaceFillPreset.FILL.scale
+        }
+
+        fun snapScale(value: Float): Float {
+            val clamped = value.coerceIn(WORKSPACE_ZOOM_STOPS.first(), WORKSPACE_ZOOM_STOPS.last())
+            var best = WORKSPACE_ZOOM_STOPS[0]
+            var bestDiff = kotlin.math.abs(clamped - best)
+            for (stop in WORKSPACE_ZOOM_STOPS) {
+                val diff = kotlin.math.abs(clamped - stop)
+                if (diff < bestDiff) {
+                    best = stop
+                    bestDiff = diff
+                }
+            }
+            return best
+        }
+
+        fun stepScale(current: Float, direction: Int): Float {
+            if (direction > 0) {
+                for (stop in WORKSPACE_ZOOM_STOPS) {
+                    if (stop > current + EPSILON) return stop
+                }
+                return WORKSPACE_ZOOM_STOPS.last()
+            }
+            if (direction < 0) {
+                for (i in WORKSPACE_ZOOM_STOPS.lastIndex downTo 0) {
+                    if (WORKSPACE_ZOOM_STOPS[i] < current - EPSILON) return WORKSPACE_ZOOM_STOPS[i]
+                }
+                return WORKSPACE_ZOOM_STOPS.first()
+            }
+            return snapScale(current)
+        }
+    }
+}
 
 internal enum class OverlayStereoMode {
     MONO,
@@ -50,12 +161,17 @@ internal data class BuiltInDisplayProfile(
     val overlayMode: OverlayStereoMode,
     val panelWidth: Int,
     val panelHeight: Int,
+    val horizontalFovDeg: Double,
+    val verticalFovDeg: Double,
 )
 
-internal const val DEFAULT_HORIZONTAL_FOV_DEG = 48.0
+// Standard 16:9 birdbath AR glasses (~46 deg diagonal FOV -> 40.6 deg horizontal, 23.5 deg vertical).
+internal const val DEFAULT_HORIZONTAL_FOV_DEG = 40.6
 internal const val DEFAULT_HALF_IPD_M = 0.031
 private const val FULL_SBS_ASPECT_THRESHOLD = 2.5
 private val STEREO_LAYOUT_REGEX = Regex(""""stereo_layout"\s*:\s*"(mono|sbs_half|sbs_full)"""")
+private val HORIZONTAL_FOV_REGEX = Regex(""""horizontal_fov_deg"\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""")
+private val VERTICAL_FOV_REGEX = Regex(""""vertical_fov_deg"\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""")
 
 /**
  * Builds a valid GlassesProfile JSON matched to the live display surface geometry and
@@ -139,6 +255,8 @@ internal fun resolveBuiltInProfile(
         overlayMode = overlayMode,
         panelWidth = panelWidth,
         panelHeight = height,
+        horizontalFovDeg = DEFAULT_HORIZONTAL_FOV_DEG,
+        verticalFovDeg = vFovDeg,
     )
 }
 
@@ -162,6 +280,16 @@ internal fun detectOverlayStereoMode(
         }
         else -> OverlayStereoMode.MONO
     }
+}
+
+internal fun extractProfileFovDeg(profileJson: String): Pair<Double, Double>? {
+    val normalized = decodeJsonUnicodeEscapes(profileJson)
+    val hFov = HORIZONTAL_FOV_REGEX.find(normalized)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
+    val vFov = VERTICAL_FOV_REGEX.find(normalized)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
+    if (!hFov.isFinite() || hFov !in 10.0..170.0 || !vFov.isFinite() || vFov !in 5.0..150.0) {
+        return null
+    }
+    return Pair(hFov, vFov)
 }
 
 private fun decodeJsonUnicodeEscapes(text: String): String {

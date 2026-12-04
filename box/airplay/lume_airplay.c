@@ -76,12 +76,7 @@ typedef struct {
     uint32_t stream_id;
     uint64_t frame_seq;
     bool need_irap;
-    uint8_t *cached_irap;
-    size_t cached_irap_len;
-    size_t cached_irap_cap;
-    uint8_t cached_irap_codec;
-    uint64_t cached_irap_ts_us;
-    bool cached_irap_stale;
+    lume_gop_cache_t gop_cache;
     uint8_t cached_params[LUME_AIRPLAY_MAX_PARAMS_BYTES];
     size_t cached_params_len;
     uint8_t cached_params_codec;
@@ -184,13 +179,35 @@ static void close_media_locked(airplay_app_t *app) {
     app->connected_media_port = 0;
 }
 
+static bool drain_media_rx_locked(airplay_app_t *app) {
+    if (app->media_fd < 0) return false;
+    uint8_t sink[256];
+    for (;;) {
+        ssize_t n = recv(app->media_fd, sink, sizeof(sink), MSG_DONTWAIT);
+        if (n > 0) continue;
+        if (n == 0) {
+            close_media_locked(app);
+            app->need_irap = true;
+            return false;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+        close_media_locked(app);
+        app->need_irap = true;
+        return false;
+    }
+}
+
 static bool ensure_media_connected_locked(airplay_app_t *app) {
     if (app->media_port == 0) {
         close_media_locked(app);
         return false;
     }
     if (app->media_fd >= 0 && app->connected_media_port == app->media_port) {
-        return true;
+        if (drain_media_rx_locked(app)) {
+            return true;
+        }
+        /* Peer closed or errored: reconnect cleanly with need_irap = true below. */
     }
     close_media_locked(app);
 
@@ -220,31 +237,13 @@ static bool ensure_media_connected_locked(airplay_app_t *app) {
     return true;
 }
 
-static bool drain_media_rx_locked(airplay_app_t *app) {
-    if (app->media_fd < 0) return false;
-    uint8_t sink[256];
-    for (;;) {
-        ssize_t n = recv(app->media_fd, sink, sizeof(sink), MSG_DONTWAIT);
-        if (n > 0) continue;
-        if (n == 0) {
-            close_media_locked(app);
-            app->need_irap = true;
-            return false;
-        }
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
-        close_media_locked(app);
-        app->need_irap = true;
-        return false;
-    }
-}
-
 static bool send_lau1_frame_locked(airplay_app_t *app, uint8_t codec, bool irap,
                                    uint64_t ts_us, const uint8_t *payload, size_t len) {
     if (len == 0 || len > LUME_LAU1_MAX_PAYLOAD) {
         return false;
     }
-    if (!drain_media_rx_locked(app) && !ensure_media_connected_locked(app)) {
+    /* Never silently reconnect mid-GOP: on peer EOF, fail so the caller replays from IRAP. */
+    if (app->media_fd < 0 || !drain_media_rx_locked(app)) {
         return false;
     }
     uint8_t hdr[LUME_LAU1_HEADER_SIZE];
@@ -262,16 +261,25 @@ static bool send_lau1_frame_locked(airplay_app_t *app, uint8_t codec, bool irap,
     return true;
 }
 
-/* Replays the last received SPS/PPS+IDR immediately when the loopback port or tile visibility opens. */
-static void try_replay_cached_irap_locked(airplay_app_t *app) {
-    if (atomic_load(&app->stop) || atomic_load(&app->tile_hidden)) return;
-    if (!app->cached_irap || app->cached_irap_len == 0 || app->media_port == 0) return;
+/* Replays the cached SPS/PPS+IRAP and any contiguous startup P-frames once the
+ * loopback receiver port opens. Always clears need_irap after replaying the IRAP
+ * because iOS AirPlay Mirroring uses an open-ended GOP without PLI/IDR requests. */
+static void try_replay_cached_gop_locked(airplay_app_t *app) {
+    if (atomic_load(&app->stop)) return;
+    if (app->gop_cache.count == 0 || app->media_port == 0) return;
     if (!ensure_media_connected_locked(app)) return;
-    if (send_lau1_frame_locked(app, app->cached_irap_codec, true,
-                               app->cached_irap_ts_us ? app->cached_irap_ts_us : monotonic_us(),
-                               app->cached_irap, app->cached_irap_len)) {
-        app->need_irap = app->cached_irap_stale;
+    for (size_t i = 0; i < app->gop_cache.count; i++) {
+        const lume_gop_frame_t *f = &app->gop_cache.frames[i];
+        if (!send_lau1_frame_locked(app, f->codec, f->irap,
+                                    f->ts_us ? f->ts_us : monotonic_us(),
+                                    f->data, f->len)) {
+            return;
+        }
     }
+    app->need_irap = false;
+    /* Keep index 0 (latest SPS/PPS+IRAP) for fallback reconnects, release P-frame tail. */
+    lume_gop_cache_clear_tail(&app->gop_cache);
+    app->gop_cache.tail_dropped = true;
 }
 
 /* --- Persistent Ed25519 identity for local TileControlBus authentication --- */
@@ -521,8 +529,9 @@ static void run_bus_session(airplay_app_t *app) {
             bool was_hidden = atomic_exchange(&app->tile_hidden, hidden);
             if (was_hidden && !hidden) {
                 pthread_mutex_lock(&app->media_mu);
-                app->need_irap = true;
-                try_replay_cached_irap_locked(app);
+                if (app->need_irap || app->media_fd < 0) {
+                    try_replay_cached_gop_locked(app);
+                }
                 pthread_mutex_unlock(&app->media_mu);
             }
             if (!bus_send_line(fd, "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")) break;
@@ -574,7 +583,7 @@ static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should
             app->need_irap = true;
         }
         if (port != 0 && active) {
-            try_replay_cached_irap_locked(app);
+            try_replay_cached_gop_locked(app);
         }
         pthread_mutex_unlock(&app->media_mu);
     } else if (strncmp(line, "QUIT", 4) == 0) {
@@ -665,6 +674,7 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     uint8_t codec = data->is_h265 ? LUME_LAU1_CODEC_H265 : LUME_LAU1_CODEC_H264;
     size_t len = (size_t)data->data_len;
     bool has_params = lume_lau1_has_param_sets(codec, data->data, len);
+    bool has_vcl = lume_lau1_has_vcl(codec, data->data, len);
     bool irap = lume_lau1_detect_irap(codec, data->data, len);
     uint64_t ts_us = data->ntp_time_local ? (data->ntp_time_local / 1000ull) : monotonic_us();
 
@@ -679,8 +689,8 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
             app->cached_params_codec = codec;
         }
     }
-    /* Parameter-set-only packets are cached above and prepended onto the next IRAP slice. */
-    if (!irap && has_params) {
+    /* Non-VCL packets (SPS/PPS/SEI only) are cached above and prepended onto the next IRAP slice. */
+    if (!has_vcl) {
         pthread_mutex_unlock(&app->media_mu);
         return;
     }
@@ -689,50 +699,50 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     size_t send_len = len;
     if (irap) {
         bool prepend_params = (!has_params && app->cached_params_len > 0 && app->cached_params_codec == codec);
-        size_t total_len = prepend_params ? (app->cached_params_len + len) : len;
-        if (total_len <= LUME_AIRPLAY_MAX_IRAP_BYTES) {
-            if (total_len > app->cached_irap_cap) {
-                uint8_t *grown = (uint8_t *)realloc(app->cached_irap, total_len);
-                if (grown) {
-                    app->cached_irap = grown;
-                    app->cached_irap_cap = total_len;
-                }
-            }
-            if (app->cached_irap && total_len <= app->cached_irap_cap) {
-                if (prepend_params) {
-                    memcpy(app->cached_irap, app->cached_params, app->cached_params_len);
-                    memcpy(app->cached_irap + app->cached_params_len, data->data, len);
-                } else {
-                    memcpy(app->cached_irap, data->data, len);
-                }
-                app->cached_irap_len = total_len;
-                app->cached_irap_codec = codec;
-                app->cached_irap_ts_us = ts_us;
-                app->cached_irap_stale = false;
-                send_buf = app->cached_irap;
-                send_len = total_len;
-            }
+        if (lume_gop_cache_set_irap(&app->gop_cache, codec, ts_us,
+                                    prepend_params ? app->cached_params : NULL,
+                                    prepend_params ? app->cached_params_len : 0u,
+                                    data->data, len)) {
+            send_buf = app->gop_cache.frames[0].data;
+            send_len = app->gop_cache.frames[0].len;
         }
     }
 
-    if (atomic_load(&app->tile_hidden) || !ensure_media_connected_locked(app)) {
-        if (!irap && app->cached_irap_len > 0) {
-            app->cached_irap_stale = true;
+    /* Keep forwarding to the local decoder even while the tile is off-axis (tile_hidden):
+     * AirPlay Mirroring is already decrypted locally and has no IDR/PLI feedback, so pausing
+     * P-frames would break the H.264/H.265 DPB chain when the wearer turns back to the screen.
+     * LumeFramePool supersedes unconsumed hidden frames in O(1) without GPU import. */
+    if (!ensure_media_connected_locked(app)) {
+        if (!irap) {
+            lume_gop_cache_append_pframe(&app->gop_cache, codec, ts_us, data->data, len);
         }
         pthread_mutex_unlock(&app->media_mu);
         return;
     }
     if (app->need_irap && !irap) {
-        pthread_mutex_unlock(&app->media_mu);
-        return;
+        if (app->gop_cache.count > 0) {
+            try_replay_cached_gop_locked(app);
+        }
+        if (app->need_irap) {
+            pthread_mutex_unlock(&app->media_mu);
+            return;
+        }
     }
 
     if (send_lau1_frame_locked(app, codec, irap, ts_us, send_buf, send_len)) {
         if (irap) {
             app->need_irap = false;
         }
+        /* Live stream is running: keep only index 0 (latest IRAP) for fallback reconnects. */
+        if (app->gop_cache.count > 0) {
+            lume_gop_cache_clear_tail(&app->gop_cache);
+            app->gop_cache.tail_dropped = true;
+        }
     } else if (irap) {
         app->need_irap = true;
+    } else {
+        app->gop_cache.tail_dropped = true;
+        lume_gop_cache_clear_tail(&app->gop_cache);
     }
     pthread_mutex_unlock(&app->media_mu);
 }
@@ -750,15 +760,13 @@ static void set_mirror_state(airplay_app_t *app, bool active, int w, int h) {
         app->stream_id++;
         app->frame_seq = 0;
         app->need_irap = true;
-        app->cached_irap_len = 0;
-        app->cached_irap_stale = false;
+        lume_gop_cache_clear(&app->gop_cache);
         app->cached_params_len = 0;
         pthread_mutex_unlock(&app->media_mu);
     } else if (!active && was_active) {
         pthread_mutex_lock(&app->media_mu);
         close_media_locked(app);
-        app->cached_irap_len = 0;
-        app->cached_irap_stale = false;
+        lume_gop_cache_clear(&app->gop_cache);
         app->cached_params_len = 0;
         pthread_mutex_unlock(&app->media_mu);
     }
@@ -1140,10 +1148,7 @@ int main(int argc, char **argv) {
 
     pthread_mutex_lock(&g_app.media_mu);
     close_media_locked(&g_app);
-    free(g_app.cached_irap);
-    g_app.cached_irap = NULL;
-    g_app.cached_irap_len = 0;
-    g_app.cached_irap_cap = 0;
+    lume_gop_cache_destroy(&g_app.gop_cache);
     pthread_mutex_unlock(&g_app.media_mu);
 
     raop_destroy(raop);

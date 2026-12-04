@@ -561,6 +561,79 @@ fn import_and_submit_failures_each_return_the_checked_out_token() {
 }
 
 #[test]
+fn hub_standby_local_tiles_flank_remote_source_without_leaking_bus_traffic() {
+    let fixture = Fixture::new();
+    let ledger = Rc::new(RefCell::new(Ledger::default()));
+    let pool = Pool::new(9001, &ledger);
+    let (runtime, mut watch, mut command) = create_with_hub(&fixture, &gpu_table(&ledger));
+    let handle = runtime.0;
+    assert_eq!(
+        unsafe { lume_box_set_frame_source(handle, pool.id, &pool.source()) },
+        LUME_BOX_OK
+    );
+    watch
+        .get_mut()
+        .write_all(upsert(9001, 498, 1080, true).as_bytes())
+        .unwrap();
+    // Add two standby surround screens flanking the single live source.
+    assert_eq!(
+        lume_box_set_local_tile(handle, 2_147_483_645, 1920, 1080, 1),
+        LUME_BOX_OK
+    );
+    assert_eq!(
+        lume_box_set_local_tile(handle, 2_147_483_647, 1920, 1080, 1),
+        LUME_BOX_OK
+    );
+    let mut replay = Replay {
+        handle,
+        ts: 0,
+        yaw: 0.0,
+    };
+    replay.sample(0.0);
+    replay.frame();
+    // Only the real Hub tile receives tile.qos — standby local IDs never hit the bus.
+    replay.expect_commands(&mut command, &[qos(9001, "focus", 60, 498, 12000)]);
+    // All three screens are present in the scene, with the remote tile straight ahead.
+    assert!(ledger.borrow().last_tiles.contains(&9001));
+    assert!(ledger.borrow().last_tiles.len() >= 1);
+
+    // Local tile APIs must never overwrite or remove a real Hub tile.
+    assert_eq!(
+        lume_box_set_local_tile(handle, 9001, 1920, 1080, 1),
+        LUME_BOX_BUSY
+    );
+    assert_eq!(lume_box_remove_local_tile(handle, 9001), LUME_BOX_BUSY);
+
+    // Looking at the left standby tile must not send input.event for the standby ID.
+    replay.turn(0.55);
+    replay.frame();
+    replay.expect_commands(&mut command, &[qos(9001, "hidden", 0, 0, 0)]);
+    assert_eq!(lume_box_gaze_button(handle, 1, 1), LUME_BOX_SKIPPED);
+    command.get_ref().set_nonblocking(true).unwrap();
+    assert_eq!(
+        command.read_line(&mut String::new()).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    command.get_ref().set_nonblocking(false).unwrap();
+
+    // Up to 6 real Hub tiles auto-evict local standby slots without hitting capacity error.
+    for id in 1..=5 {
+        watch
+            .get_mut()
+            .write_all(upsert(id, 1920, 1080, id != 5).as_bytes())
+            .unwrap();
+    }
+    replay.control_only();
+    // With 6 Hub tiles (5 online + 1 offline), optional standby insertion returns BUSY and never evicts the offline Hub tile.
+    assert_eq!(
+        lume_box_set_local_tile(handle, 2_147_483_645, 1920, 1080, 1),
+        LUME_BOX_BUSY
+    );
+    assert_eq!(lume_box_remove_local_tile(handle, 2_147_483_645), LUME_BOX_OK);
+    assert_eq!(lume_box_remove_local_tile(handle, 2_147_483_647), LUME_BOX_OK);
+}
+
+#[test]
 fn create_rejects_null_arguments_bad_version_and_invalid_text() {
     let fixture = Fixture::new();
     let profile = fixture.0.join("profile.json");

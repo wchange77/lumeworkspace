@@ -51,6 +51,8 @@ extern "C" {
 #define LUME_WIRE_IDR_SLOW_RETRY_MS 1000u
 
 typedef enum LumeCodec { LUME_CODEC_H264 = 1, LUME_CODEC_H265 = 2 } LumeCodec;
+/* Receiver/tile config only (never valid on the wire): accept H.264 or H.265 from LAU1. */
+#define LUME_CODEC_ANY 0xFFu
 
 typedef enum LumeWireType {
     LUME_WIRE_AU = 1,

@@ -454,7 +454,7 @@ pub unsafe extern "C" fn lume_box_set_frame_source(
     })
 }
 
-/// Declares a tile for operation without a Hub.
+/// Declares a local tile (standalone preview or standby surround slot alongside Hub tiles).
 #[no_mangle]
 pub extern "C" fn lume_box_set_local_tile(
     handle: LumeBoxHandle,
@@ -464,12 +464,24 @@ pub extern "C" fn lume_box_set_local_tile(
     online: u32,
 ) -> i32 {
     with_runtime(handle, |runtime| {
-        #[cfg(unix)]
-        if runtime.hub.is_some() {
-            return LUME_BOX_BUSY;
-        }
         if tile_id == 0 || online > 1 || (online == 1 && (width == 0 || height == 0)) {
             return LUME_BOX_INVALID_ARGUMENT;
+        }
+        let existing = runtime
+            .scene()
+            .tiles()
+            .iter()
+            .find(|existing| existing.tile_id == tile_id);
+        if existing.is_some_and(|tile| tile.kind != TileKind::Local) {
+            return LUME_BOX_BUSY;
+        }
+        #[cfg(unix)]
+        if runtime.hub.is_some()
+            && existing.is_none()
+            && runtime.scene().tiles().len() >= lume_scene::MAX_TILES
+        {
+            // Never evict offline Hub tiles or exceed capacity for optional standby slots.
+            return LUME_BOX_BUSY;
         }
         let tile = TileDescriptor {
             tile_id,
@@ -492,12 +504,16 @@ pub extern "C" fn lume_box_set_local_tile(
 #[no_mangle]
 pub extern "C" fn lume_box_remove_local_tile(handle: LumeBoxHandle, tile_id: u32) -> i32 {
     with_runtime(handle, |runtime| {
-        #[cfg(unix)]
-        if runtime.hub.is_some() {
-            return LUME_BOX_BUSY;
-        }
         if tile_id == 0 {
             return LUME_BOX_INVALID_ARGUMENT;
+        }
+        if runtime
+            .scene()
+            .tiles()
+            .iter()
+            .any(|existing| existing.tile_id == tile_id && existing.kind != TileKind::Local)
+        {
+            return LUME_BOX_BUSY;
         }
         let result = unsafe { runtime.set_frame_source(tile_id, None) };
         runtime.renderer.remove_tile(tile_id);

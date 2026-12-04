@@ -60,12 +60,18 @@
     <string name="display_mode_mono">显示模式：2D 左右同显</string>
     <string name="display_mode_sbs_help">左右眼各看一幅画面，屏幕有景深。眼镜处于 3D 模式时选这个。</string>
     <string name="display_mode_mono_help">左右眼看到同一幅画面。眼镜处于 2D 模式时选这个。</string>
-    <string name="canvas_fill_compact">画幅：标准</string>
-    <string name="canvas_fill_full">画幅：满屏</string>
-    <string name="canvas_fill_cinema">画幅：巨幕</string>
+    <string name="canvas_zoom_label">画幅缩放：%1$d%%</string>
+    <string name="canvas_zoom_out">缩小画面</string>
+    <string name="canvas_zoom_in">放大画面</string>
+    <string name="canvas_zoom_toast">画幅 %1$d%%</string>
     <string name="layout_arc">布局：弧形影院</string>
     <string name="layout_rows">布局：上下两排</string>
     <string name="recenter">回正视角</string>
+    <string name="recenter_toast">已回正视角</string>
+    <string name="usb_imu_active">眼镜 3DoF 头部追踪已启用</string>
+    <string name="usb_imu_permission_needed">已检测到眼镜传感器，请允许 USB 权限以启用转头。</string>
+    <string name="usb_imu_failed">眼镜传感器启动失败，请重试或重新插拔眼镜。</string>
+    <string name="usb_imu_enable">开启眼镜转头</string>
 
     <string name="render_preparing">正在准备显示…</string>
     <string name="render_preview">正在显示预览工作区</string>

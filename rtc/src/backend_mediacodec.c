@@ -215,6 +215,9 @@ int lume_mediacodec_activate(void* p) {
     if (d->codec != NULL) {
         return 0;
     }
+    if (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265) {
+        return -EINVAL;
+    }
     if (d->reader == NULL && open_reader(d) != 0) {
         return -ENODEV;
     }
@@ -277,6 +280,11 @@ fail:
     return rc;
 }
 
+void lume_mediacodec_set_codec(void* p, uint32_t codec) {
+    McDec* d = p;
+    d->opts.codec = codec;
+}
+
 int lume_mediacodec_recover(void* p, bool flush) {
     McDec* d = p;
     if (flush && d->codec != NULL) {
@@ -289,7 +297,7 @@ int lume_mediacodec_recover(void* p, bool flush) {
 static int mc_open(const LumeDecOpts* o, void** out) {
     if (o->width == 0 || o->height == 0 || o->width > INT32_MAX || o->height > INT32_MAX ||
         o->max_width > INT32_MAX || o->max_height > INT32_MAX ||
-        (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265)) {
+        (o->codec != LUME_CODEC_H264 && o->codec != LUME_CODEC_H265 && o->codec != LUME_CODEC_ANY)) {
         return -EINVAL;
     }
     McDec* d = calloc(1, sizeof *d);
@@ -318,6 +326,9 @@ static int mc_open(const LumeDecOpts* o, void** out) {
         return -rc;
     }
     d->opts = *o;
+    if (d->opts.codec == LUME_CODEC_ANY) {
+        d->opts.codec = 0;
+    }
     d->listener = (AImageReader_ImageListener){d, on_image};
     *out = d;
     return 0;

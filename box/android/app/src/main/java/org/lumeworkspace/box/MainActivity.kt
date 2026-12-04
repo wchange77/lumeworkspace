@@ -67,7 +67,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var renderText: TextView
     private lateinit var displayModeButton: Button
     private lateinit var displayModeHelp: TextView
-    private lateinit var canvasFillButton: Button
+    private lateinit var zoomOutButton: Button
+    private lateinit var zoomLabelButton: Button
+    private lateinit var zoomInButton: Button
+    private lateinit var workspaceToast: TextView
+    private lateinit var usbImuText: TextView
+    private lateinit var usbImuButton: Button
     private lateinit var advancedButton: Button
     private lateinit var advancedContent: LinearLayout
     private lateinit var diagnosticsText: TextView
@@ -96,7 +101,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var updatingAirPlaySwitches = false
     private var airplayPinActive = false
     private var displayMode = BoxDisplayMode.STEREO_SBS
-    private var canvasFill = WorkspaceFillPreset.FILL
+    private var workspaceZoom = WorkspaceZoomController()
+    private var canvasDownX = 0f
+    private var canvasDownY = 0f
+    private var canvasDownMs = 0L
+    private var canvasTapEligible = false
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var surfaceRefreshHz = 60f
@@ -146,6 +155,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private val clearWorkspaceToastRunnable = Runnable {
+        if (!isDestroyed) {
+            workspaceToast.text = ""
+            workspaceToast.visibility = View.GONE
+        }
+    }
+
     private val autoCollapse = Runnable { maybeAutoCollapse() }
 
     override fun onCreate(state: Bundle?) {
@@ -156,10 +172,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         displayMode = BoxDisplayMode.fromPref(prefs.getString(PREF_DISPLAY_MODE, null))
-        canvasFill = WorkspaceFillPreset.fromPref(prefs.getString(PREF_CANVAS_SCALE, null))
+        workspaceZoom = WorkspaceZoomController(WorkspaceZoomController.fromPref(prefs.getString(PREF_CANVAS_SCALE, null)))
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
-        surfaceView = SurfaceView(this)
+        surfaceView = SurfaceView(this).apply {
+            setOnGenericMotionListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+                    val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    if (vscroll != 0f) {
+                        handleZoomScroll(vscroll)
+                        return@setOnGenericMotionListener true
+                    }
+                }
+                false
+            }
+            @Suppress("ClickableViewAccessibility")
+            setOnTouchListener { view, event ->
+                handleCanvasTouch(view, event)
+            }
+        }
         val root = FrameLayout(this).apply {
             setBackgroundColor(Palette.CANVAS_BG)
             addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
@@ -175,7 +206,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (visible && !isDestroyed) updateAirPlay(update)
             }
         }
-        renderer = RenderHost(getSystemService(SensorManager::class.java), hub) { report ->
+        renderer = RenderHost(
+            context = this,
+            sensors = getSystemService(SensorManager::class.java),
+            hub = hub,
+            onUsbImuState = { _ ->
+                runOnUiThread {
+                    if (visible && !isDestroyed) updateUsbImuStatus(renderer.usbImuState)
+                }
+            },
+        ) { report ->
             runOnUiThread {
                 if (visible && !isDestroyed) {
                     render = report
@@ -183,6 +223,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     airplay.setMediaPort(report.ports[AIRPLAY_TILE_ID] ?: 0)
                     showRenderStatus()
                     showSources()
+                    scheduleAutoCollapse()
                 }
             }
         }
@@ -199,8 +240,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setProfileStatus(profileSummary(initialProfile), isError = false)
         @Suppress("DEPRECATION")
         val initialRotation = windowManager.defaultDisplay.rotation
-        renderer.setInitialProfile(initialProfile.json, initialRotation)
-        renderer.setWorkspace(currentLayout(), canvasFill.distanceM, canvasFill.scale)
+        renderer.setInitialProfile(
+            initialProfile.json,
+            initialRotation,
+            initialProfile.horizontalFovDeg,
+            initialProfile.verticalFovDeg,
+        )
+        renderer.setWorkspace(currentLayout(), DEFAULT_WORKSPACE_DISTANCE_M, workspaceZoom.scale)
         surfaceView.holder.addCallback(this)
         setContentView(root)
         root.requestApplyInsets()
@@ -214,6 +260,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         hubRetryInFlight = false
         lastInteractionMs = SystemClock.uptimeMillis()
         updateHub(HubStatus(HubPhase.STARTING))
+        updateUsbImuStatus(renderer.usbImuState)
         renderer.resume()
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
@@ -238,6 +285,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         visible = false
         stopPairingTicker()
         mainHandler.removeCallbacks(autoCollapse)
+        clearWorkspaceToast()
         clearPairingFeedback()
         pairingRequestSeq++
         hubRetrySeq++
@@ -280,11 +328,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         noteUserActivity()
+        if (handleWorkspaceKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         noteUserActivity()
+        if (ev.actionMasked == MotionEvent.ACTION_SCROLL && (ev.metaState and KeyEvent.META_CTRL_ON) != 0) {
+            val vscroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            if (vscroll != 0f) {
+                handleZoomScroll(vscroll)
+                return true
+            }
+        }
         return super.dispatchGenericMotionEvent(ev)
     }
 
@@ -322,11 +378,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val builtIn = resolveBuiltInProfile(displayMode, width, height, display.refreshRate)
             stereoOverlay.stereoMode = builtIn.overlayMode
             setProfileStatus(profileSummary(builtIn), isError = false)
-            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, builtIn.json)
+            renderer.setSurface(
+                holder.surface,
+                display.refreshRate,
+                display.rotation,
+                builtIn.json,
+                builtIn.horizontalFovDeg,
+                builtIn.verticalFovDeg,
+            )
         } else {
             val external = externalProfileJson
+            val extFov = external?.let(::extractProfileFovDeg)
             stereoOverlay.stereoMode = detectOverlayStereoMode(external.orEmpty(), width, height)
-            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, external)
+            if (extFov != null) {
+                renderer.setSurface(
+                    holder.surface,
+                    display.refreshRate,
+                    display.rotation,
+                    external,
+                    extFov.first,
+                    extFov.second,
+                )
+            } else {
+                renderer.setSurface(holder.surface, display.refreshRate, display.rotation, external)
+            }
         }
     }
 
@@ -378,6 +453,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             )
         }
 
+        workspaceToast = TextView(this).apply {
+            textSize = 14f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            setTextColor(Palette.TEXT_PRIMARY)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = roundedRect(Palette.CAPSULE_FOCUSED, Palette.PANEL_BORDER, 1, 18)
+            visibility = View.GONE
+            isFocusable = false
+            isClickable = false
+        }
         val overlayFrame = FrameLayout(this).apply {
             setPadding(dp(10), dp(8), dp(10), dp(10))
             addView(
@@ -386,6 +472,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     initialPanelWidthPx,
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     Gravity.END,
+                ),
+            )
+            addView(
+                workspaceToast,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL,
                 ),
             )
         }
@@ -481,15 +575,52 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         content.addView(displayModeButton, fullWidth(top = 4, bottom = 2))
         displayModeHelp = label(displayModeHelpText(displayMode), size = 13, color = Palette.TEXT_SECONDARY)
         content.addView(displayModeHelp)
-        canvasFillButton = button(canvasFillLabel(canvasFill)) { cycleCanvasFill() }
-        content.addView(canvasFillButton, fullWidth(top = 4, bottom = 2))
+        zoomOutButton = button("−") { stepWorkspaceZoom(-1) }.apply {
+            contentDescription = getString(R.string.canvas_zoom_out)
+        }
+        zoomLabelButton = button(zoomLabelText()) { resetWorkspaceZoom() }
+        zoomInButton = button("+") { stepWorkspaceZoom(1) }.apply {
+            contentDescription = getString(R.string.canvas_zoom_in)
+        }
+        val zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                zoomOutButton,
+                LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(6)
+                },
+            )
+            addView(
+                zoomLabelButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                },
+            )
+            addView(
+                zoomInButton,
+                LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+        }
+        content.addView(zoomRow, fullWidth(top = 4, bottom = 2))
+        updateZoomControls()
         val layoutButton = button(getString(R.string.layout_arc)) {}
         layoutButton.setOnClickListener {
             dualRow = !dualRow
-            renderer.setWorkspace(currentLayout(), canvasFill.distanceM, canvasFill.scale)
+            renderer.setWorkspace(currentLayout(), DEFAULT_WORKSPACE_DISTANCE_M, workspaceZoom.scale)
             layoutButton.text = getString(if (dualRow) R.string.layout_rows else R.string.layout_arc)
         }
-        content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { renderer.recenter() }))
+        content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { performRecenter() }))
+        usbImuText = label("", size = 13, color = Palette.TEXT_SECONDARY).apply {
+            visibility = View.GONE
+        }
+        content.addView(usbImuText)
+        usbImuButton = button(getString(R.string.usb_imu_enable), emphasized = true) {
+            renderer.retryUsbImu()
+        }.apply {
+            visibility = View.GONE
+        }
+        content.addView(usbImuButton, fullWidth(top = 4, bottom = 2))
 
         content.addView(sectionHeader(getString(R.string.section_airplay)))
         airplaySwitch = switch(getString(R.string.airplay_switch)) { checked ->
@@ -924,6 +1055,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         diagnosticsText.setTextColor(if (state.isError) Palette.TEXT_ERROR else Palette.TEXT_SECONDARY)
     }
 
+    private fun updateUsbImuStatus(state: UsbImuState) {
+        when (state) {
+            UsbImuState.NO_DEVICE -> {
+                usbImuText.visibility = View.GONE
+                usbImuButton.visibility = View.GONE
+            }
+            UsbImuState.ACTIVE -> {
+                usbImuText.text = getString(R.string.usb_imu_active)
+                usbImuText.setTextColor(Palette.TEXT_SUCCESS)
+                usbImuText.visibility = View.VISIBLE
+                usbImuButton.visibility = View.GONE
+                scheduleAutoCollapse()
+            }
+            UsbImuState.PERMISSION_NEEDED -> {
+                usbImuText.text = getString(R.string.usb_imu_permission_needed)
+                usbImuText.setTextColor(Palette.TEXT_WARNING)
+                usbImuText.visibility = View.VISIBLE
+                usbImuButton.visibility = View.VISIBLE
+            }
+            UsbImuState.FAILED -> {
+                usbImuText.text = getString(R.string.usb_imu_failed)
+                usbImuText.setTextColor(Palette.TEXT_ERROR)
+                usbImuText.visibility = View.VISIBLE
+                usbImuButton.visibility = View.VISIBLE
+            }
+        }
+    }
+
     private fun streamingCount(): Int =
         if (hubStatus.ready) hubStatus.sources.count { it.online } else 0
 
@@ -932,9 +1091,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         scheduleAutoCollapse()
     }
 
+    private fun workspaceOverlayActive(): Boolean =
+        !hubStatus.failed && !render.state.isError &&
+            (streamingCount() > 0 || (::renderer.isInitialized && renderer.usbImuState == UsbImuState.ACTIVE))
+
     private fun scheduleAutoCollapse() {
         mainHandler.removeCallbacks(autoCollapse)
-        if (!visible || !panelOpen || streamingCount() == 0 || hubStatus.pairing != null || airplayPinActive) return
+        if (!visible || !panelOpen || !workspaceOverlayActive() || hubStatus.pairing != null || airplayPinActive) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
         mainHandler.postDelayed(autoCollapse, (HUD_AUTO_COLLAPSE_MS - idle).coerceAtLeast(MIN_COLLAPSE_CHECK_MS))
     }
@@ -942,7 +1105,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun maybeAutoCollapse() {
         if (!visible || isDestroyed) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
-        if (shouldAutoCollapse(panelOpen, streamingCount() > 0, hubStatus.pairing != null || airplayPinActive, idle) &&
+        if (shouldAutoCollapse(panelOpen, workspaceOverlayActive(), hubStatus.pairing != null || airplayPinActive, idle) &&
             licenseDialog?.isShowing != true
         ) {
             setPanelOpen(false)
@@ -1026,7 +1189,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         displayModeButton.isEnabled = false
         resetProfileButton.isEnabled = false
         setProfileStatus(getString(R.string.profile_applying, profileSummary(builtIn)), isError = false, muted = true)
-        renderer.useProfile(builtIn.json) { ok ->
+        renderer.useProfile(
+            builtIn.json,
+            builtIn.horizontalFovDeg,
+            builtIn.verticalFovDeg,
+        ) { ok ->
             runOnUiThread {
                 if (isDestroyed || isFinishing || seq != profileRequestSeq) return@runOnUiThread
                 displayModeButton.isEnabled = true
@@ -1103,7 +1270,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         externalProfileLoading = false
                         setProfileStatus(getString(R.string.profile_too_large), isError = true)
                     } else {
-                        renderer.useProfile(json) { ok ->
+                        val extFov = extractProfileFovDeg(json)
+                        val onProfileResult: (Boolean) -> Unit = { ok ->
                             runOnUiThread {
                                 if (!isDestroyed && !isFinishing && seq == profileRequestSeq) {
                                     externalProfileLoading = false
@@ -1119,6 +1287,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                     }
                                 }
                             }
+                        }
+                        if (extFov != null) {
+                            renderer.useProfile(json, extFov.first, extFov.second, onProfileResult)
+                        } else {
+                            renderer.useProfile(json, onResult = onProfileResult)
                         }
                     }
                 }
@@ -1258,22 +1431,152 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun currentLayout(): Int = if (dualRow) LumeBox.DUAL_ROW else LumeBox.THEATER_ARC
 
-    private fun cycleCanvasFill() {
-        canvasFill = canvasFill.next()
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString(PREF_CANVAS_SCALE, canvasFill.prefValue)
-            .apply()
-        canvasFillButton.text = canvasFillLabel(canvasFill)
-        renderer.setWorkspace(currentLayout(), canvasFill.distanceM, canvasFill.scale)
+    private fun handleWorkspaceKey(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        val chord = event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
+        val firstPress = event.repeatCount == 0
+        return when {
+            chord && event.keyCode == KeyEvent.KEYCODE_9 -> {
+                if (firstPress) performRecenter()
+                true
+            }
+            chord && event.keyCode == KeyEvent.KEYCODE_DPAD_UP -> {
+                stepWorkspaceZoom(1)
+                true
+            }
+            chord && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> {
+                stepWorkspaceZoom(-1)
+                true
+            }
+            chord && event.keyCode == KeyEvent.KEYCODE_0 -> {
+                if (firstPress) setPanelOpen(!panelOpen)
+                true
+            }
+            event.keyCode == KeyEvent.KEYCODE_MOVE_HOME -> {
+                if (firstPress) performRecenter()
+                true
+            }
+            event.keyCode == KeyEvent.KEYCODE_ZOOM_IN -> {
+                stepWorkspaceZoom(1)
+                true
+            }
+            event.keyCode == KeyEvent.KEYCODE_ZOOM_OUT -> {
+                stepWorkspaceZoom(-1)
+                true
+            }
+            event.keyCode == KeyEvent.KEYCODE_MENU -> {
+                if (firstPress) setPanelOpen(!panelOpen)
+                true
+            }
+            !panelOpen && event.keyCode == KeyEvent.KEYCODE_SPACE -> {
+                if (firstPress) performRecenter()
+                true
+            }
+            !panelOpen && (event.keyCode == KeyEvent.KEYCODE_EQUALS || event.keyCode == KeyEvent.KEYCODE_PLUS || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ADD) -> {
+                stepWorkspaceZoom(1)
+                true
+            }
+            !panelOpen && (event.keyCode == KeyEvent.KEYCODE_MINUS || event.keyCode == KeyEvent.KEYCODE_NUMPAD_SUBTRACT) -> {
+                stepWorkspaceZoom(-1)
+                true
+            }
+            else -> false
+        }
     }
 
-    private fun canvasFillLabel(preset: WorkspaceFillPreset): String = getString(
-        when (preset) {
-            WorkspaceFillPreset.COMPACT -> R.string.canvas_fill_compact
-            WorkspaceFillPreset.FILL -> R.string.canvas_fill_full
-            WorkspaceFillPreset.CINEMA -> R.string.canvas_fill_cinema
-        },
-    )
+    private fun handleCanvasTouch(view: View, event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            if ((event.buttonState and MotionEvent.BUTTON_TERTIARY) != 0) {
+                canvasTapEligible = false
+                performRecenter()
+                return true
+            }
+            canvasDownX = event.x
+            canvasDownY = event.y
+            canvasDownMs = event.eventTime
+            canvasTapEligible = !panelOpen
+            return true
+        }
+        if (action == MotionEvent.ACTION_MOVE && canvasTapEligible) {
+            val slop = dp(24).toFloat()
+            if (kotlin.math.abs(event.x - canvasDownX) > slop || kotlin.math.abs(event.y - canvasDownY) > slop) {
+                canvasTapEligible = false
+            }
+            return true
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            val tap = canvasTapEligible && (event.eventTime - canvasDownMs) <= CANVAS_TAP_MAX_MS
+            canvasTapEligible = false
+            if (tap) {
+                view.performClick()
+                performRecenter()
+            }
+            return true
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            canvasTapEligible = false
+            return true
+        }
+        return false
+    }
+
+    private fun performRecenter() {
+        renderer.recenter()
+        showWorkspaceToast(getString(R.string.recenter_toast))
+    }
+
+    private fun stepWorkspaceZoom(direction: Int) {
+        if (workspaceZoom.step(direction)) {
+            applyWorkspaceZoom()
+        } else {
+            showWorkspaceToast(getString(R.string.canvas_zoom_toast, workspaceZoom.percent))
+        }
+    }
+
+    private fun handleZoomScroll(vscroll: Float) {
+        if (workspaceZoom.applyScroll(vscroll)) {
+            applyWorkspaceZoom()
+        }
+    }
+
+    private fun resetWorkspaceZoom() {
+        if (workspaceZoom.resetToDefault()) {
+            applyWorkspaceZoom()
+        } else {
+            showWorkspaceToast(getString(R.string.canvas_zoom_toast, workspaceZoom.percent))
+        }
+    }
+
+    private fun applyWorkspaceZoom() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(PREF_CANVAS_SCALE, workspaceZoom.prefValue())
+            .apply()
+        updateZoomControls()
+        renderer.setWorkspace(currentLayout(), DEFAULT_WORKSPACE_DISTANCE_M, workspaceZoom.scale)
+        showWorkspaceToast(getString(R.string.canvas_zoom_toast, workspaceZoom.percent))
+    }
+
+    private fun updateZoomControls() {
+        zoomLabelButton.text = zoomLabelText()
+        zoomOutButton.isEnabled = workspaceZoom.canZoomOut
+        zoomInButton.isEnabled = workspaceZoom.canZoomIn
+    }
+
+    private fun zoomLabelText(): String = getString(R.string.canvas_zoom_label, workspaceZoom.percent)
+
+    private fun showWorkspaceToast(message: String) {
+        mainHandler.removeCallbacks(clearWorkspaceToastRunnable)
+        workspaceToast.text = message
+        workspaceToast.visibility = View.VISIBLE
+        mainHandler.postDelayed(clearWorkspaceToastRunnable, WORKSPACE_TOAST_MS)
+    }
+
+    private fun clearWorkspaceToast() {
+        mainHandler.removeCallbacks(clearWorkspaceToastRunnable)
+        workspaceToast.text = ""
+        workspaceToast.visibility = View.GONE
+    }
 
     private fun sectionHeader(title: String): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -1523,13 +1826,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val PICK_PROFILE = 1
         private const val PAIRING_TICK_MS = 1000L
         private const val FEEDBACK_CLEAR_MS = 4000L
+        private const val WORKSPACE_TOAST_MS = 1600L
+        private const val CANVAS_TAP_MAX_MS = 400L
         private const val MIN_COLLAPSE_CHECK_MS = 250L
         private const val QR_SIDE_DP = 184
         private const val MAX_QR_VERSION = 10
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_stereo_mode"
-        private const val PREF_CANVAS_SCALE = "canvas_scale"
+        private const val PREF_CANVAS_SCALE = "workspace_zoom_v2"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
     }

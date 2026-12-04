@@ -621,7 +621,36 @@ impl SpatialScene {
         let state = self.workspace.placement();
         let world = Quat::from_axis_angle(Vec3::Y, state.yaw);
         let radius = state.distance_m;
-        let online_tiles: Vec<&TileDescriptor> = self.tiles.iter().filter(|t| t.online).collect();
+        let has_local = self
+            .tiles
+            .iter()
+            .any(|t| t.online && t.kind == TileKind::Local);
+        let has_remote = self
+            .tiles
+            .iter()
+            .any(|t| t.online && t.kind != TileKind::Local);
+        let online_tiles: Vec<&TileDescriptor> = if has_local && has_remote {
+            // When local standby screens coexist with live Hub sources, flank the
+            // live sources evenly on Left/Right so the first live source stays centered.
+            let local: Vec<&TileDescriptor> = self
+                .tiles
+                .iter()
+                .filter(|t| t.online && t.kind == TileKind::Local)
+                .collect();
+            let remote: Vec<&TileDescriptor> = self
+                .tiles
+                .iter()
+                .filter(|t| t.online && t.kind != TileKind::Local)
+                .collect();
+            let left_standbys = local.len().div_ceil(2);
+            let mut ordered = Vec::with_capacity(local.len() + remote.len());
+            ordered.extend_from_slice(&local[..left_standbys]);
+            ordered.extend_from_slice(&remote);
+            ordered.extend_from_slice(&local[left_standbys..]);
+            ordered
+        } else {
+            self.tiles.iter().filter(|t| t.online).collect()
+        };
         let mut online_geoms = Vec::with_capacity(online_tiles.len());
         if !online_tiles.is_empty() {
             let dual = self.workspace.settings.layout == WorkspaceLayout::DualRow
@@ -679,11 +708,14 @@ impl SpatialScene {
             }
         }
         let mut geoms = Vec::with_capacity(self.tiles.len());
-        let mut online_iter = online_geoms.into_iter();
         let mut offline_slot = online_tiles.len();
         for tile in &self.tiles {
             if tile.online {
-                if let Some(g) = online_iter.next() {
+                if let Some(g) = online_geoms
+                    .iter()
+                    .find(|g| g.tile_id == tile.tile_id)
+                    .copied()
+                {
                     geoms.push(g);
                 }
             } else {
@@ -1048,6 +1080,59 @@ mod tests {
             assert_eq!(p.qos.max_bitrate_kbps, 0);
             assert_eq!(p.qos.target_fps, 0);
         }
+    }
+
+    #[test]
+    fn standby_local_tiles_flank_remote_tiles_with_first_source_centered() {
+        let mut scene = SpatialScene::default();
+        let local = |id: u32| TileDescriptor {
+            tile_id: id,
+            kind: TileKind::Local,
+            label: format!("Standby {id}"),
+            width: 1920,
+            height: 1080,
+            online: true,
+            audio_active: false,
+            single_window: false,
+        };
+        let phone = TileDescriptor {
+            tile_id: 9001,
+            kind: TileKind::Ios,
+            label: String::from("AirPlay"),
+            width: 498,
+            height: 1080,
+            online: true,
+            audio_active: false,
+            single_window: false,
+        };
+        // Insert order should not push the single remote tile off center.
+        scene.upsert_tile(phone).unwrap();
+        scene.upsert_tile(local(100)).unwrap();
+        scene.upsert_tile(local(102)).unwrap();
+
+        let eval = scene.evaluate(&pose_at(0.0, 0.0));
+        assert_eq!(eval.placements.len(), 3);
+        let p_left = eval.placement(100).unwrap();
+        let p_phone = eval.placement(9001).unwrap();
+        let p_right = eval.placement(102).unwrap();
+        assert_eq!(p_left.slot_index, 0);
+        assert_eq!(p_phone.slot_index, 1);
+        assert_eq!(p_right.slot_index, 2);
+        assert!(p_phone.center_yaw_rad.abs() < 1e-5);
+        assert!(p_left.center_yaw_rad > 0.3);
+        assert!(p_right.center_yaw_rad < -0.3);
+        assert!((p_left.center_yaw_rad + p_right.center_yaw_rad).abs() < 1e-5);
+        assert_eq!(eval.focused_tile_id, Some(9001));
+
+        // Adding a second remote source while keeping one standby keeps the first source centered.
+        scene.remove_tile(102);
+        scene
+            .upsert_tile(TileDescriptor::desktop(2, "Laptop", 1920, 1080))
+            .unwrap();
+        let eval2 = scene.evaluate(&pose_at(0.0, 0.0));
+        assert_eq!(eval2.placement(100).unwrap().slot_index, 0);
+        assert_eq!(eval2.placement(9001).unwrap().slot_index, 1);
+        assert_eq!(eval2.placement(2).unwrap().slot_index, 2);
     }
 
     #[test]

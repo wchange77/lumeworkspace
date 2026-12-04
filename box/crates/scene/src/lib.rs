@@ -568,7 +568,14 @@ impl SpatialScene {
             return Ok(());
         }
         if self.tiles.len() >= MAX_TILES {
-            return Err(SceneError::MaxTilesExceeded);
+            if tile.online {
+                if let Some(evicted_id) = self.tiles.iter().find(|t| !t.online).map(|t| t.tile_id) {
+                    self.remove_tile(evicted_id);
+                }
+            }
+            if self.tiles.len() >= MAX_TILES {
+                return Err(SceneError::MaxTilesExceeded);
+            }
         }
         self.tiles.push(tile);
         Ok(())
@@ -613,40 +620,74 @@ impl SpatialScene {
         }
         let state = self.workspace.placement();
         let world = Quat::from_axis_angle(Vec3::Y, state.yaw);
-        let dual =
-            self.workspace.settings.layout == WorkspaceLayout::DualRow && self.tiles.len() > 1;
-        let row_len = if dual {
-            self.tiles.len().div_ceil(2)
-        } else {
-            self.tiles.len()
-        };
         let radius = state.distance_m;
-        let row_offset =
-            state.scale * (self.config.tile_height_m + radius * self.config.gap_rad) * 0.5;
+        let online_tiles: Vec<&TileDescriptor> = self.tiles.iter().filter(|t| t.online).collect();
+        let mut online_geoms = Vec::with_capacity(online_tiles.len());
+        if !online_tiles.is_empty() {
+            let dual = self.workspace.settings.layout == WorkspaceLayout::DualRow
+                && online_tiles.len() > 1;
+            let row_len = if dual {
+                online_tiles.len().div_ceil(2)
+            } else {
+                online_tiles.len()
+            };
+            let row_offset =
+                state.scale * (self.config.tile_height_m + radius * self.config.gap_rad) * 0.5;
+            for (row, tiles) in online_tiles.chunks(row_len).enumerate() {
+                let y = self.config.vertical_offset_m
+                    + if !dual {
+                        0.0
+                    } else if row == 0 {
+                        row_offset
+                    } else {
+                        -row_offset
+                    };
+                let gap = self.config.gap_rad;
+                let span: f32 = tiles
+                    .iter()
+                    .map(|tile| self.tile_dimensions(tile).2)
+                    .sum::<f32>()
+                    * state.scale
+                    / radius
+                    + gap * (tiles.len() - 1) as f32;
+                let fit = ((TAU - 0.05) / span).min(1.0);
+                let scale = state.scale * fit;
+                let mut cursor = span * fit * 0.5;
+                for tile in tiles {
+                    let (width, height, slot) = self.tile_dimensions(tile);
+                    let slot_angle = slot * scale / radius;
+                    let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id) {
+                        (TileAnchor::Head, head)
+                    } else {
+                        (TileAnchor::World, world)
+                    };
+                    online_geoms.push(TileGeometry {
+                        tile_id: tile.tile_id,
+                        slot_index: online_geoms.len(),
+                        center_yaw_rad: cursor - slot_angle * 0.5,
+                        angular_width_rad: width * scale / radius,
+                        width_m: width * scale,
+                        height_m: height * scale,
+                        radius_m: radius,
+                        vertical_offset_m: y,
+                        anchor,
+                        world_from_layout,
+                        online: true,
+                    });
+                    cursor -= slot_angle + gap * fit;
+                }
+            }
+        }
         let mut geoms = Vec::with_capacity(self.tiles.len());
-        for (row, tiles) in self.tiles.chunks(row_len).enumerate() {
-            let y = self.config.vertical_offset_m
-                + if !dual {
-                    0.0
-                } else if row == 0 {
-                    row_offset
-                } else {
-                    -row_offset
-                };
-            let gap = self.config.gap_rad;
-            let span: f32 = tiles
-                .iter()
-                .map(|tile| self.tile_dimensions(tile).2)
-                .sum::<f32>()
-                * state.scale
-                / radius
-                + gap * (tiles.len() - 1) as f32;
-            let fit = ((TAU - 0.05) / span).min(1.0);
-            let scale = state.scale * fit;
-            let mut cursor = span * fit * 0.5;
-            for tile in tiles {
-                let (width, height, slot) = self.tile_dimensions(tile);
-                let slot_angle = slot * scale / radius;
+        let mut online_iter = online_geoms.into_iter();
+        let mut offline_slot = online_tiles.len();
+        for tile in &self.tiles {
+            if tile.online {
+                if let Some(g) = online_iter.next() {
+                    geoms.push(g);
+                }
+            } else {
+                let (width, height, _) = self.tile_dimensions(tile);
                 let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id) {
                     (TileAnchor::Head, head)
                 } else {
@@ -654,18 +695,18 @@ impl SpatialScene {
                 };
                 geoms.push(TileGeometry {
                     tile_id: tile.tile_id,
-                    slot_index: geoms.len(),
-                    center_yaw_rad: cursor - slot_angle * 0.5,
-                    angular_width_rad: width * scale / radius,
-                    width_m: width * scale,
-                    height_m: height * scale,
+                    slot_index: offline_slot,
+                    center_yaw_rad: 0.0,
+                    angular_width_rad: width * state.scale / radius,
+                    width_m: width * state.scale,
+                    height_m: height * state.scale,
                     radius_m: radius,
-                    vertical_offset_m: y,
+                    vertical_offset_m: self.config.vertical_offset_m,
                     anchor,
                     world_from_layout,
-                    online: tile.online,
+                    online: false,
                 });
-                cursor -= slot_angle + gap * fit;
+                offline_slot += 1;
             }
         }
         geoms
@@ -1135,5 +1176,57 @@ mod tests {
         assert_eq!(hit.tile_id, 9);
         assert!((hit.nx - 0.25).abs() < 1e-4);
         assert!((hit.ny - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn offline_tiles_do_not_push_remaining_online_tile_out_of_center_or_block_capacity() {
+        let mut scene = SpatialScene::default();
+        scene
+            .upsert_tile(TileDescriptor {
+                tile_id: 9001,
+                kind: TileKind::Ios,
+                label: "AirPlay".to_string(),
+                width: 498,
+                height: 1080,
+                online: true,
+                audio_active: false,
+                single_window: false,
+            })
+            .expect("insert airplay");
+        for id in 1..=4 {
+            scene
+                .upsert_tile(TileDescriptor::desktop(id, format!("PC-{id}"), 1280, 720))
+                .expect("insert pc");
+        }
+        // Take all 4 PC tiles offline; the sole remaining online tile must re-center at yaw 0.
+        for id in 1..=4 {
+            let mut off = TileDescriptor::desktop(id, format!("PC-{id}"), 1280, 720);
+            off.online = false;
+            scene.upsert_tile(off).expect("offline pc");
+        }
+        let eval = scene.evaluate(&pose_at(0.0, 0.0));
+        let airplay = eval.placement(9001).expect("airplay placement");
+        assert!(airplay.center_yaw_rad.abs() < 1e-5);
+        assert_eq!(airplay.visibility, TileVisibility::Focus);
+        assert_eq!(eval.focused_tile_id, Some(9001));
+        for id in 1..=4 {
+            assert_eq!(
+                eval.placement(id).expect("offline placement").visibility,
+                TileVisibility::Hidden
+            );
+        }
+
+        // Inserting new online tiles beyond MAX_TILES must evict offline ghosts instead of failing.
+        for id in 10..=14 {
+            scene
+                .upsert_tile(TileDescriptor::desktop(id, format!("New-{id}"), 1280, 720))
+                .expect("evict offline ghost for new online tile");
+        }
+        assert_eq!(scene.tiles().len(), MAX_TILES);
+        // Once all MAX_TILES slots are online, a 7th online tile still returns MaxTilesExceeded.
+        assert_eq!(
+            scene.upsert_tile(TileDescriptor::desktop(99, "Seventh", 1280, 720)),
+            Err(SceneError::MaxTilesExceeded)
+        );
     }
 }

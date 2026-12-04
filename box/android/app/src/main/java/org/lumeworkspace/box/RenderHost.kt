@@ -228,7 +228,11 @@ internal class RenderHost(
             hubAttached = false
         } else if (connected.isNotEmpty() && !hubAttached) {
             hubAttached = hub.attachScene(runtime)
-            if (hubAttached) preview = false
+            if (hubAttached) {
+                preview = false
+                imu.recenterTilt()
+                runtime.recenter()
+            }
         }
         if (!hubAttached && !preview) {
             PREVIEW.forEach { runtime.setTile(it.id, it.width, it.height) }

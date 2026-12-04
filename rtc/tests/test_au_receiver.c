@@ -631,7 +631,8 @@ typedef struct Shown {
 } Shown;
 
 /* Renderer: takes frames until one with seq >= want shows up; checks each. */
-static bool show_until(LumeRtcTile* t, uint64_t want, Shown* sh, LumeFrameToken* keep) {
+static bool show_until_size(LumeRtcTile* t, uint64_t want, uint32_t want_w, uint32_t want_h, Shown* sh,
+                            LumeFrameToken* keep) {
     uint64_t end = now_us() + WAIT_US;
     while (now_us() < end) {
         LumeFrameDescriptor d;
@@ -643,7 +644,7 @@ static bool show_until(LumeRtcTile* t, uint64_t want, Shown* sh, LumeFrameToken*
         FakeAhbInfo info;
         bool ok = d.handle_kind == LUME_HANDLE_AHARDWAREBUFFER && d.tile_id == TILE &&
                   fake_ndk_ahb_info((const void*)(uintptr_t)d.native_handle, &info) && info.refs >= 1 &&
-                  !info.corrupt && info.seq == d.frame_seq && d.width == 1920 && d.height == 1080 &&
+                  !info.corrupt && info.seq == d.frame_seq && d.width == want_w && d.height == want_h &&
                   d.decode_done_ts_us >= d.capture_ts_us;
         sh->bad += !ok;
         sh->frames++;
@@ -659,6 +660,10 @@ static bool show_until(LumeRtcTile* t, uint64_t want, Shown* sh, LumeFrameToken*
         CHECK(lume_rtc_tile_release_frame(t, tok) == 0);
     }
     return false;
+}
+
+static bool show_until(LumeRtcTile* t, uint64_t want, Shown* sh, LumeFrameToken* keep) {
+    return show_until_size(t, want, 1920, 1080, sh, keep);
 }
 
 static LumeRtcTileStats tile_stats(LumeRtcTile* t) {
@@ -882,6 +887,108 @@ static void test_tile_push(void) {
     check_no_leaks("tile push");
 }
 
+static const uint8_t k_hevc_key_prefix[] = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01,
+                                             0, 0, 0, 1, 0x44, 0x01, 0xC1, 0, 0, 0, 1, 0x26, 0x01, 0xAF};
+static const uint8_t k_hevc_p_prefix[] = {0, 0, 0, 1, 0x02, 0x01, 0x80};
+
+static int send_hevc_au(int fd, LumeAuTransport t, uint32_t stream, uint64_t sseq, size_t len, bool key) {
+    static uint8_t au[MAX_TEST_AU];
+    size_t n = key ? sizeof k_hevc_key_prefix : sizeof k_hevc_p_prefix;
+    memcpy(au, key ? k_hevc_key_prefix : k_hevc_p_prefix, n);
+    for (size_t i = n; i < len; ++i) {
+        au[i] = (uint8_t)(0x80u | ((sseq * 7u + i) & 0x7Fu));
+    }
+    LumeAuHeader h = hdr(TILE, LUME_CODEC_H265, stream, sseq);
+    h.flags = key ? LUME_AU_FLAG_KEY : 0;
+    return lume_au_send(fd, t, &h, au, len, 1200);
+}
+
+/* Auto-codec TCP tile: accepts H.265 first, then switches to H.264 on a new
+ * stream without dropping the receiver port or leaking buffers. */
+static void test_tcp_auto_codec_into_tile(void) {
+    fake_ndk_reset();
+    LumeRtcTileConfig bad;
+    memset(&bad, 0, sizeof bad);
+    bad.tile_id = TILE;
+    bad.codec = LUME_CODEC_ANY;
+    bad.width = 1072;
+    bad.height = 2400;
+    bad.initial = LUME_TILE_FOCUS;
+    bad.rx_transport = LUME_AU_TRANSPORT_NONE;
+    LumeRtcTile* t = NULL;
+    CHECK(lume_rtc_tile_create(&bad, &t) == -EINVAL && t == NULL);
+
+    LumeRtcTileConfig cfg = bad;
+    cfg.rx_transport = LUME_AU_TRANSPORT_TCP;
+    CHECK(lume_rtc_tile_create(&cfg, &t) == 0);
+    if (t == NULL) {
+        return;
+    }
+    CHECK(lume_rtc_tile_start(t) == 0);
+    uint16_t port = (uint16_t)tile_stats(t).rx_port;
+    CHECK(port != 0);
+
+    /* 1. H.265 stream arrives first (Android LumeCast with HEVC checked). */
+    int fd1 = client(SOCK_STREAM, port);
+    CHECK(fd1 >= 0);
+    CHECK(send_hevc_au(fd1, LUME_AU_TRANSPORT_TCP, 10, 1, 2400, true) == 0);
+    CHECK(send_hevc_au(fd1, LUME_AU_TRANSPORT_TCP, 10, 2, 1800, false) == 0);
+    Shown sh;
+    memset(&sh, 0, sizeof sh);
+    CHECK(show_until_size(t, 2, 1072, 2400, &sh, NULL) && sh.bad == 0);
+    LumeRtcTileStats st = tile_stats(t);
+    CHECK(st.rx.rejected_mismatch == 0 && st.ingress.frames_submitted >= 2);
+    close(fd1);
+
+    /* 2. Switch to H.264 on a new TCP connection on the same tile. */
+    int fd2 = client(SOCK_STREAM, port);
+    CHECK(fd2 >= 0);
+    uint64_t before_seq = sh.last_seq;
+    CHECK(send_au(fd2, LUME_AU_TRANSPORT_TCP, 20, 1, 2200, true) == 0);
+    CHECK(send_au(fd2, LUME_AU_TRANSPORT_TCP, 20, 2, 1600, false) == 0);
+    CHECK(show_until_size(t, before_seq + 3, 1072, 2400, &sh, NULL) && sh.bad == 0);
+    st = tile_stats(t);
+    CHECK(st.rx.rejected_mismatch == 0 && st.ingress.frames_submitted >= 4);
+    close(fd2);
+
+    /* 3. Visibility hide/show (including HEVC warm standby) + codec switch + same-codec recovery. */
+    lume_rtc_tile_set_visibility(t, LUME_TILE_HIDDEN);
+    lume_rtc_tile_set_visibility(t, LUME_TILE_FOCUS);
+    int fd3 = client(SOCK_STREAM, port);
+    CHECK(fd3 >= 0);
+    before_seq = sh.last_seq;
+    CHECK(send_hevc_au(fd3, LUME_AU_TRANSPORT_TCP, 30, 1, 2000, true) == 0);
+    CHECK(show_until_size(t, before_seq + 2, 1072, 2400, &sh, NULL) && sh.bad == 0);
+    /* Hide parks HEVC warm; switching back to H.264 after wake must clear warm cleanly. */
+    lume_rtc_tile_set_visibility(t, LUME_TILE_HIDDEN);
+    lume_rtc_tile_set_visibility(t, LUME_TILE_FOCUS);
+    close(fd3);
+    int fd4 = client(SOCK_STREAM, port);
+    CHECK(fd4 >= 0);
+    before_seq = sh.last_seq;
+    CHECK(send_au(fd4, LUME_AU_TRANSPORT_TCP, 40, 1, 2000, true) == 0);
+    CHECK(show_until_size(t, before_seq + 2, 1072, 2400, &sh, NULL) && sh.bad == 0);
+    close(fd4);
+
+    /* 4. Exhaust codec recovery into CODEC_FAILED, then reconnect with the same codec. */
+    fake_ndk_inject(FAKE_FAULT_DEQUEUE_OUTPUT, 1);
+    fake_ndk_inject(FAKE_FAULT_FLUSH, 1);
+    fake_ndk_inject(FAKE_FAULT_CONFIGURE, 3);
+    WAIT_FOR(tile_stats(t).ingress.qos.decode_errors >= 1);
+    sleep_us(80000); /* allow bounded recovery attempts (5+10+20 ms) to reach CODEC_FAILED */
+    fake_ndk_clear_faults();
+    int fd5 = client(SOCK_STREAM, port);
+    CHECK(fd5 >= 0);
+    before_seq = sh.last_seq;
+    CHECK(send_au(fd5, LUME_AU_TRANSPORT_TCP, 50, 1, 2000, true) == 0);
+    CHECK(show_until_size(t, before_seq + 2, 1072, 2400, &sh, NULL) && sh.bad == 0);
+    close(fd5);
+
+    lume_rtc_tile_stop(t);
+    CHECK(lume_rtc_tile_destroy(t) == 0);
+    check_no_leaks("tcp auto codec");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN); /* the receiver hangs up on bad TCP senders */
     test_header();
@@ -892,6 +999,7 @@ int main(void) {
     test_udp_into_tile();
     test_tile_destroy_waits_for_release();
     test_tile_push();
+    test_tcp_auto_codec_into_tile();
     if (g_failures != 0) {
         fprintf(stderr, "test_au_receiver: %d check(s) failed\n", g_failures);
         return 1;

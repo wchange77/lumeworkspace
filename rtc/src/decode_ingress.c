@@ -84,6 +84,7 @@ struct LumeDecodeIngress {
     pthread_cond_t io_cv; /* CLOCK_MONOTONIC where supported */
     bool output_busy;
     bool input_busy;
+    bool codec_switching;
     unsigned input_waiters;
     uint64_t io_epoch;
     unsigned warmup_inputs;
@@ -173,7 +174,7 @@ static void register_warm(LumeDecodeIngress* in, uint64_t hide_epoch, uint64_t g
     reclaim_warm_locked(in);
     pthread_mutex_lock(&in->io_mu);
     if (!atomic_load(&in->quit) && in->qos.vis == LUME_TILE_HIDDEN && !in->output_busy && !in->input_busy &&
-        in->io_epoch == hide_epoch && in->codec_state == CODEC_RUNNING) {
+        !in->codec_switching && in->io_epoch == hide_epoch && in->codec_state == CODEC_RUNNING) {
         in->warm = true;
         in->warm_until_us = mono_us() + grace_us;
         g_warm_owner = in;
@@ -341,10 +342,11 @@ static LumeQosActions decode_error(LumeDecodeIngress* in, bool rejected, bool re
 /* Output thread, io_mu held. Wait for any in-flight input before
  * flushing, suspending, or reopening the codec. */
 static void recover_codec(LumeDecodeIngress* in) {
-    while (in->input_busy) {
+    while (in->input_busy && !in->codec_switching) {
         pthread_cond_wait(&in->io_cv, &in->io_mu);
     }
-    if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING) {
+    if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING ||
+        in->codec_switching || in->codec == 0) {
         return;
     }
     if (in->recovery_attempts == RECOVERY_ATTEMPTS) {
@@ -365,10 +367,11 @@ static void recover_codec(LumeDecodeIngress* in) {
         pthread_mutex_unlock(&in->io_mu);
         reclaim_warm(in);
         pthread_mutex_lock(&in->io_mu);
-        while (in->input_busy) {
+        while (in->input_busy && !in->codec_switching) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
-        if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING) {
+        if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING ||
+            in->codec_switching || in->codec == 0) {
             return;
         }
     }
@@ -386,14 +389,14 @@ static void* output_main(void* arg) {
     LumeDecodeIngress* in = arg;
     pthread_mutex_lock(&in->io_mu);
     while (!atomic_load(&in->quit)) {
-        if (in->qos.vis == LUME_TILE_HIDDEN || in->codec_state == CODEC_FAILED) {
-            if (in->qos.vis == LUME_TILE_HIDDEN && in->warm) {
+        if (in->qos.vis == LUME_TILE_HIDDEN || in->codec_state == CODEC_FAILED || in->codec_switching) {
+            if (in->qos.vis == LUME_TILE_HIDDEN && in->warm && !in->codec_switching) {
                 if (mono_us() >= in->warm_until_us) {
                     pthread_mutex_unlock(&in->io_mu);
                     pthread_mutex_lock(&g_warm_mu);
                     pthread_mutex_lock(&in->io_mu);
                     if (!atomic_load(&in->quit) && in->qos.vis == LUME_TILE_HIDDEN && in->warm &&
-                        mono_us() >= in->warm_until_us) {
+                        !in->codec_switching && mono_us() >= in->warm_until_us) {
                         lume_mediacodec_suspend(in->dec);
                         in->warm = false;
                         in->warm_until_us = 0;
@@ -409,6 +412,33 @@ static void* output_main(void* arg) {
                 continue;
             }
             pthread_cond_wait(&in->io_cv, &in->io_mu);
+            continue;
+        }
+        if (in->codec == 0) {
+            pthread_mutex_lock(&in->mu);
+            uint64_t now = mono_us();
+            if (in->reserve_idr != NULL && lume_tile_qos_deadline_us(&in->qos) <= now) {
+                in->qos.idr_deadline_us = in->reserve_idr(in->reserve_ctx, now);
+            }
+            LumeQosActions act = lume_tile_qos_poll(&in->qos, now);
+            pthread_mutex_unlock(&in->mu);
+            if (act.idr_reason != 0) {
+                pthread_mutex_unlock(&in->io_mu);
+                apply_idr(in, act);
+                uint64_t sent_us = in->qos.idr_min_interval_us != 0 ? mono_us() : 0;
+                pthread_mutex_lock(&in->io_mu);
+                if (sent_us != 0) {
+                    pthread_mutex_lock(&in->mu);
+                    in->qos.idr_earliest_us = sent_us + in->qos.idr_min_interval_us;
+                    if (in->qos.idr_deadline_us < in->qos.idr_earliest_us) {
+                        in->qos.idr_deadline_us = in->qos.idr_earliest_us;
+                    }
+                    pthread_mutex_unlock(&in->mu);
+                }
+                continue;
+            }
+            struct timespec ts = cv_deadline(now + (uint64_t)in->poll_ms * 1000u);
+            pthread_cond_timedwait(&in->io_cv, &in->io_mu, &ts);
             continue;
         }
         if (in->codec_state == CODEC_RECOVERING) {
@@ -445,7 +475,7 @@ static void* output_main(void* arg) {
             }
             pthread_mutex_unlock(&in->mu);
         }
-        if (in->qos.vis == LUME_TILE_HIDDEN) {
+        if (in->qos.vis == LUME_TILE_HIDDEN || in->codec_switching) {
             pthread_cond_broadcast(&in->io_cv);
         } else if (in->codec_state == CODEC_RUNNING) {
             if (r < 0) {
@@ -462,7 +492,7 @@ static void* output_main(void* arg) {
 static int create_ingress(const LumeDecodeIngressConfig* cfg, LumeFramePool* pool, uint32_t idr_interval_us,
                           LumeIdrReserveFn reserve_idr, void* reserve_ctx, LumeDecodeIngress** out) {
     if (cfg == NULL || pool == NULL || out == NULL || cfg->request_idr == NULL ||
-        (cfg->codec != LUME_CODEC_H264 && cfg->codec != LUME_CODEC_H265) ||
+        (cfg->codec != LUME_CODEC_H264 && cfg->codec != LUME_CODEC_H265 && cfg->codec != LUME_CODEC_ANY) ||
         (cfg->initial != LUME_TILE_HIDDEN && cfg->initial != LUME_TILE_PERIPHERAL &&
          cfg->initial != LUME_TILE_FOCUS)) {
         return -EINVAL;
@@ -479,7 +509,7 @@ static int create_ingress(const LumeDecodeIngressConfig* cfg, LumeFramePool* poo
     in->be = be;
     in->pool = pool;
     in->tile = cfg->tile_id;
-    in->codec = cfg->codec;
+    in->codec = cfg->codec == LUME_CODEC_ANY ? 0u : cfg->codec;
     in->request_idr = cfg->request_idr;
     in->ctx = cfg->ctx;
     in->reserve_idr = reserve_idr;
@@ -491,7 +521,7 @@ static int create_ingress(const LumeDecodeIngressConfig* cfg, LumeFramePool* poo
         free(in);
         return rc;
     }
-    if (cfg->initial != LUME_TILE_HIDDEN) {
+    if (cfg->initial != LUME_TILE_HIDDEN && in->codec != 0) {
         reclaim_warm(NULL);
         if ((rc = lume_mediacodec_activate(in->dec)) != 0) {
             be->close(in->dec);
@@ -566,15 +596,17 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
         return -ERANGE; /* would overflow the decoder's nanosecond timestamps */
     }
     pthread_mutex_lock(&in->io_mu);
-    if (in->input_busy) {
+    if (in->input_busy || in->codec_switching) {
         in->input_waiters++;
-        while (in->input_busy && !atomic_load(&in->quit)) {
+        while ((in->input_busy || in->codec_switching) && !atomic_load(&in->quit)) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
         in->input_waiters--;
     }
-    if (atomic_load(&in->quit) || in->codec_state != CODEC_RUNNING) {
-        int rc = atomic_load(&in->quit) ? -EINVAL : in->codec_state == CODEC_FAILED ? -EIO : -EAGAIN;
+    if (atomic_load(&in->quit) || in->codec_state != CODEC_RUNNING || in->codec == 0) {
+        int rc = (atomic_load(&in->quit) || in->codec == 0) ? -EINVAL
+                 : in->codec_state == CODEC_FAILED          ? -EIO
+                                                            : -EAGAIN;
         pthread_mutex_unlock(&in->io_mu);
         return rc;
     }
@@ -606,7 +638,7 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
         pthread_mutex_lock(&in->io_mu);
         in->input_busy = false;
         bool quiesce = atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN ||
-                       in->codec_state != CODEC_RUNNING;
+                       in->codec_state != CODEC_RUNNING || in->codec_switching;
         if (quiesce) {
             pthread_cond_broadcast(&in->io_cv);
             if (rc != 0) {
@@ -666,6 +698,14 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
                 pthread_mutex_unlock(&g_warm_mu);
                 return -EINVAL;
             }
+            if (in->codec_switching) {
+                pthread_mutex_unlock(&g_warm_mu);
+                while (in->codec_switching && !atomic_load(&in->quit)) {
+                    pthread_cond_wait(&in->io_cv, &in->io_mu);
+                }
+                pthread_mutex_unlock(&in->io_mu);
+                continue;
+            }
             if (in->qos.vis != LUME_TILE_HIDDEN) {
                 pthread_mutex_unlock(&g_warm_mu);
                 break;
@@ -690,6 +730,13 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
                 pthread_mutex_unlock(&in->io_mu);
                 return -EINVAL;
             }
+            if (in->codec_switching) {
+                while (in->codec_switching && !atomic_load(&in->quit)) {
+                    pthread_cond_wait(&in->io_cv, &in->io_mu);
+                }
+                pthread_mutex_unlock(&in->io_mu);
+                continue;
+            }
             if (in->qos.vis != LUME_TILE_HIDDEN) {
                 break;
             }
@@ -697,16 +744,21 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
                 pthread_mutex_unlock(&in->io_mu);
                 continue;
             }
-            int rc = lume_mediacodec_activate(in->dec);
-            if (rc != 0) {
-                pthread_mutex_unlock(&in->io_mu);
-                return rc;
+            if (in->codec != 0) {
+                int rc = lume_mediacodec_activate(in->dec);
+                if (rc != 0) {
+                    pthread_mutex_unlock(&in->io_mu);
+                    return rc;
+                }
+                in->warmup_inputs = WARMUP_INPUTS;
             }
-            in->warmup_inputs = WARMUP_INPUTS;
             break;
         }
     } else {
         pthread_mutex_lock(&in->io_mu);
+        while (in->codec_switching && !atomic_load(&in->quit)) {
+            pthread_cond_wait(&in->io_cv, &in->io_mu);
+        }
         if (atomic_load(&in->quit)) {
             pthread_mutex_unlock(&in->io_mu);
             return -EINVAL;
@@ -723,7 +775,8 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
         /* The wait drops io_mu: a concurrent wake may reopen the tile (or stop
          * may quit it) meanwhile. Only park/suspend a codec that is still
          * hidden; a woken tile keeps decoding on it. */
-        while ((in->output_busy || in->input_busy) && in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
+        while ((in->output_busy || in->input_busy || in->codec_switching) && in->qos.vis == LUME_TILE_HIDDEN &&
+               !atomic_load(&in->quit)) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
         if (in->qos.vis == LUME_TILE_HIDDEN && !atomic_load(&in->quit)) {
@@ -751,6 +804,93 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
     pthread_mutex_unlock(&in->io_mu);
     apply_idr(in, act);
     return 0;
+}
+
+int lume_decode_ingress_set_codec(LumeDecodeIngress* in, uint32_t codec) {
+    if (in == NULL || (codec != LUME_CODEC_H264 && codec != LUME_CODEC_H265)) {
+        return -EINVAL;
+    }
+    for (;;) {
+        pthread_mutex_lock(&g_warm_mu);
+        pthread_mutex_lock(&in->io_mu);
+        if (atomic_load(&in->quit)) {
+            pthread_mutex_unlock(&in->io_mu);
+            pthread_mutex_unlock(&g_warm_mu);
+            return -EINVAL;
+        }
+        if (in->codec_switching) {
+            pthread_mutex_unlock(&g_warm_mu);
+            while (in->codec_switching && !atomic_load(&in->quit)) {
+                pthread_cond_wait(&in->io_cv, &in->io_mu);
+            }
+            pthread_mutex_unlock(&in->io_mu);
+            continue;
+        }
+        if (in->codec == codec && in->codec_state != CODEC_FAILED) {
+            pthread_mutex_unlock(&in->io_mu);
+            pthread_mutex_unlock(&g_warm_mu);
+            return 0;
+        }
+        in->warm = false;
+        in->warm_until_us = 0;
+        if (g_warm_owner == in) {
+            g_warm_owner = NULL;
+        }
+        pthread_mutex_unlock(&in->io_mu);
+        reclaim_warm_locked(in);
+        pthread_mutex_unlock(&g_warm_mu);
+
+        pthread_mutex_lock(&in->io_mu);
+        if (atomic_load(&in->quit)) {
+            pthread_mutex_unlock(&in->io_mu);
+            return -EINVAL;
+        }
+        if (in->warm || in->codec_switching) {
+            pthread_mutex_unlock(&in->io_mu);
+            continue;
+        }
+        if (in->codec == codec && in->codec_state != CODEC_FAILED) {
+            pthread_mutex_unlock(&in->io_mu);
+            return 0;
+        }
+        in->codec_switching = true;
+        break;
+    }
+    while ((in->output_busy || in->input_busy) && !atomic_load(&in->quit)) {
+        pthread_cond_wait(&in->io_cv, &in->io_mu);
+    }
+    if (atomic_load(&in->quit)) {
+        in->codec_switching = false;
+        pthread_cond_broadcast(&in->io_cv);
+        pthread_mutex_unlock(&in->io_mu);
+        return -EINVAL;
+    }
+    in->io_epoch++;
+    lume_mediacodec_suspend(in->dec);
+    lume_mediacodec_set_codec(in->dec, codec);
+    in->codec = codec;
+    in->codec_state = CODEC_RUNNING;
+    in->recovery_attempts = 0;
+    in->recovery_feedback = (LumeQosActions){0};
+    int rc = 0;
+    if (in->qos.vis != LUME_TILE_HIDDEN) {
+        rc = lume_mediacodec_activate(in->dec);
+        if (rc != 0) {
+            in->codec = 0;
+            lume_mediacodec_set_codec(in->dec, 0);
+            in->warmup_inputs = 0;
+        } else {
+            in->warmup_inputs = WARMUP_INPUTS;
+            pthread_mutex_lock(&in->mu);
+            in->qos.gate = true;
+            in->qos.min_out_seq = UINT64_MAX;
+            pthread_mutex_unlock(&in->mu);
+        }
+    }
+    in->codec_switching = false;
+    pthread_cond_broadcast(&in->io_cv);
+    pthread_mutex_unlock(&in->io_mu);
+    return rc;
 }
 
 void lume_decode_ingress_set_visibility(LumeDecodeIngress* in, LumeTileVisibility v) {
@@ -784,7 +924,7 @@ void lume_decode_ingress_stop(LumeDecodeIngress* in) {
     }
     pthread_cond_broadcast(&in->io_cv);
     pthread_mutex_unlock(&g_warm_mu);
-    while (in->input_busy) {
+    while (in->input_busy || in->codec_switching) {
         pthread_cond_wait(&in->io_cv, &in->io_mu);
     }
     pthread_mutex_unlock(&in->io_mu);

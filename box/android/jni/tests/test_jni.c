@@ -15,7 +15,7 @@ static LumeRtcTile receiver;
 static bool receiver_busy;
 
 int lume_rtc_tile_create(const LumeRtcTileConfig* cfg, LumeRtcTile** out) {
-    assert(receiver.id == 0 && cfg->tile_id == UINT32_MAX && cfg->codec == LUME_CODEC_H264);
+    assert(receiver.id == 0 && cfg->tile_id == UINT32_MAX && cfg->codec == LUME_CODEC_ANY);
     assert(cfg->rx_transport == LUME_AU_TRANSPORT_TCP && cfg->rx_port == 0);
     assert(strcmp(cfg->rx_bind_addr, "127.0.0.1") == 0);
     receiver = (LumeRtcTile){.id = cfg->tile_id};

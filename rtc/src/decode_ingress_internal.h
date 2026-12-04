@@ -14,4 +14,6 @@ int lume_decode_ingress_create_paced(const LumeDecodeIngressConfig* cfg, LumeFra
 
 int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibility v);
 
+int lume_decode_ingress_set_codec(LumeDecodeIngress* in, uint32_t codec);
+
 #endif

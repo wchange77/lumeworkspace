@@ -54,6 +54,7 @@ void (*lume_au_receiver_test_hook)(LumeAuReceiver* rx, uint64_t seq);
 
 typedef struct RxSlot {
     bool used;
+    uint8_t codec;
     uint64_t seq; /* sender seq */
     uint32_t au_len;
     uint16_t frag_count;
@@ -71,6 +72,9 @@ struct LumeAuReceiver {
     LumeAuTransport transport;
     uint32_t tile_id;
     uint32_t codec;
+    bool codec_any;
+    LumeAuCodecFn on_codec;
+    void* on_codec_ctx;
     uint32_t max_au;
     uint16_t port;
     int fd;      /* UDP socket or TCP listener */
@@ -191,6 +195,9 @@ static bool stream_accept(LumeAuReceiver* rx, const LumeAuHeader* h,
     rx->stream_floor = h->seq;
     rx->have_stream_last = false;
     rx->last_sender_seq = 0;
+    if (rx->codec_any) {
+        rx->codec = 0;
+    }
     if (from != NULL) {
         rx->peer = *from;
         rx->peer_len = len;
@@ -232,6 +239,18 @@ static void record_pacing(LumeAuReceiver* rx, uint64_t capture_us, uint64_t comp
 }
 
 static void deliver(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t* au, uint64_t complete_us) {
+    if (rx->codec_any && h->codec != rx->codec) {
+        if (rx->on_codec != NULL && rx->on_codec(rx->on_codec_ctx, h->codec) != 0) {
+            rx->codec = 0;
+            STAT_ADD(rx, rejected_mismatch, 1);
+            if (rx->transport == LUME_AU_TRANSPORT_TCP) {
+                close_conn(rx);
+            }
+            return;
+        }
+        rx->codec = h->codec;
+        rx->have_stream_last = false;
+    }
     /* Our own dense numbering, never the sender's: the decoder turns seq into
      * a nanosecond timestamp, so it must stay small whatever the sender does.
      * +1 for the next AU of the stream; +2 after a gap or a new stream, so the
@@ -308,7 +327,7 @@ static uint64_t drain_udp(LumeAuReceiver* rx, bool pressure) {
         rx->pacing.reordered_aus += !gap && next->waited;
         pthread_mutex_unlock(&rx->mu);
         next->used = false;
-        LumeAuHeader h = {.seq = next->seq, .capture_ts_us = next->capture_us, .au_len = next->au_len};
+        LumeAuHeader h = {.codec = next->codec, .seq = next->seq, .capture_ts_us = next->capture_us, .au_len = next->au_len};
         deliver(rx, &h, next->buf, next->complete_us);
         pressure = false; /* one AU freed enough space for the incoming one */
     }
@@ -353,7 +372,9 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
             s = &rx->slots[i];
         }
     }
-    if (s != NULL && (s->au_len != h->au_len || s->frag_count != h->frag_count || s->frag_size != h->frag_size)) {
+    if (s != NULL &&
+        (s->codec != h->codec || s->au_len != h->au_len || s->frag_count != h->frag_count ||
+         s->frag_size != h->frag_size)) {
         STAT_ADD(rx, rejected_malformed, 1); /* disagrees with the AU's earlier fragments */
         return;
     }
@@ -391,6 +412,7 @@ static void on_fragment(LumeAuReceiver* rx, const LumeAuHeader* h, const uint8_t
             }
         }
         s->used = true;
+        s->codec = h->codec;
         s->seq = h->seq;
         s->au_len = h->au_len;
         s->frag_count = h->frag_count;
@@ -421,7 +443,7 @@ static int check_au(LumeAuReceiver* rx, const LumeAuHeader* h) {
         STAT_ADD(rx, rejected_malformed, 1);
         return -1;
     }
-    if (h->tile_id != rx->tile_id || h->codec != rx->codec) {
+    if (h->tile_id != rx->tile_id || (!rx->codec_any && h->codec != rx->codec)) {
         STAT_ADD(rx, rejected_mismatch, 1);
         return -1;
     }
@@ -640,7 +662,8 @@ void lume_au_receiver_destroy(LumeAuReceiver* rx) {
 int lume_au_receiver_create(const LumeAuReceiverConfig* cfg, LumeAuReceiver** out) {
     if (cfg == NULL || out == NULL ||
         (cfg->transport != LUME_AU_TRANSPORT_UDP && cfg->transport != LUME_AU_TRANSPORT_TCP) ||
-        (cfg->codec != LUME_CODEC_H264 && cfg->codec != LUME_CODEC_H265) || cfg->max_au > LUME_AU_LIMIT_MAX_AU) {
+        (cfg->codec != LUME_CODEC_H264 && cfg->codec != LUME_CODEC_H265 && cfg->codec != LUME_CODEC_ANY) ||
+        cfg->max_au > LUME_AU_LIMIT_MAX_AU) {
         return -EINVAL;
     }
     *out = NULL;
@@ -650,7 +673,8 @@ int lume_au_receiver_create(const LumeAuReceiverConfig* cfg, LumeAuReceiver** ou
     }
     rx->transport = cfg->transport;
     rx->tile_id = cfg->tile_id;
-    rx->codec = cfg->codec;
+    rx->codec_any = cfg->codec == LUME_CODEC_ANY;
+    rx->codec = rx->codec_any ? 0u : cfg->codec;
     rx->max_au = cfg->max_au != 0 ? cfg->max_au : LUME_AU_DEFAULT_MAX_AU;
     rx->fd = rx->conn = rx->wake[0] = rx->wake[1] = -1;
     atomic_init(&rx->quit, false);
@@ -727,6 +751,13 @@ fail:
 
 uint16_t lume_au_receiver_port(const LumeAuReceiver* rx) {
     return rx != NULL ? rx->port : 0;
+}
+
+void lume_au_receiver_set_codec_cb(LumeAuReceiver* rx, LumeAuCodecFn cb, void* ctx) {
+    if (rx != NULL && !rx->running) {
+        rx->on_codec = cb;
+        rx->on_codec_ctx = ctx;
+    }
 }
 
 int lume_au_receiver_start(LumeAuReceiver* rx, LumeAuSinkFn sink, void* sink_ctx) {

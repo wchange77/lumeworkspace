@@ -432,9 +432,9 @@ JNIEXPORT jint JNICALL JNI_BOX(nativeOpenReceiver)(JNIEnv* env, jclass cls, jlon
     RtcBinding* binding = binding_for(host, (uint32_t)tile);
     if (binding == NULL || binding->retiring) return 0;
     if (binding->tile != 0) return LUME_BOX_BUSY;
-    LumeRtcTileConfig cfg = {.tile_id = (uint32_t)tile, .codec = LUME_CODEC_H264,
+    LumeRtcTileConfig cfg = {.tile_id = (uint32_t)tile, .codec = LUME_CODEC_ANY,
         .width = (uint32_t)width, .height = (uint32_t)height,
-        .max_width = (uint32_t)width, .max_height = (uint32_t)height, .initial = LUME_TILE_FOCUS,
+        .max_width = 0, .max_height = 0, .initial = LUME_TILE_FOCUS,
         .rx_transport = LUME_AU_TRANSPORT_TCP, .rx_bind_addr = "127.0.0.1", .rx_port = 0};
     LumeRtcTile* receiver = NULL;
     if (lume_rtc_tile_create(&cfg, &receiver) != 0) return 0;

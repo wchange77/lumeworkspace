@@ -51,4 +51,10 @@ class PairedReceiversTest {
         assertEquals(listOf(4001, 4001, 0, 4002), ports)
         assertEquals(4294967295L, tile.wireId)
     }
+
+    @Test fun listenAddressFallsBackToEphemeralOnlyOnStartupBindFailure() {
+        assertEquals(":0", HubSession.nextHubListenAddress(":8443", wasReady = false))
+        assertEquals(":8443", HubSession.nextHubListenAddress(":8443", wasReady = true))
+        assertEquals(":0", HubSession.nextHubListenAddress(":0", wasReady = false))
+    }
 }

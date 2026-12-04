@@ -14,4 +14,7 @@
 
 void lume_au_key_request_encode(const LumeAuKeyRequest* request, uint8_t out[KEY_REQUEST_BYTES]);
 
+typedef int (*LumeAuCodecFn)(void* ctx, uint32_t codec);
+void lume_au_receiver_set_codec_cb(LumeAuReceiver* rx, LumeAuCodecFn cb, void* ctx);
+
 #endif

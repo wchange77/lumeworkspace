@@ -79,7 +79,9 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private var tiles = emptyList<HubTile>()
     private var sources = emptyList<SourceStatus>()
     private var ready = false
+    private var everReady = false
     private var port = 0
+    private var listenAddress = DEFAULT_LISTEN_ADDRESS
     private var canRestart = false
 
     fun start(onComplete: () -> Unit = {}) = startOrRetry(onComplete)
@@ -90,6 +92,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         try {
             if (poll != null || executor.isShutdown) return@post
             canRestart = true
+            listenAddress = DEFAULT_LISTEN_ADDRESS
             pairing = null
             pairingPinPrefix = null
             pairingBusy = false
@@ -98,7 +101,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             ready = false
             syncPairingNsdLocked()
             statusChanged(HubStatus(HubPhase.STARTING))
-            if (daemon?.isAlive == true || launch()) {
+            if (daemon?.isAlive == true || launch(listenAddress)) {
                 poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
             } else {
                 statusChanged(HubStatus(HubPhase.START_FAILED, failed = true))
@@ -120,15 +123,16 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }
     }
 
-    private fun launch(): Boolean {
+    private fun launch(address: String = listenAddress): Boolean {
         try {
             sceneEnrolled = false
             bindingUnsupported = false
+            everReady = false
             Os.chmod(state.path, 448) // 0700, required by the Hub's owner socket.
             daemon = ProcessBuilder(
                 executable.path, "--socket", socket.path,
                 "--trust-store", File(state, "trust.json").path,
-                "--identity", File(state, "hub.key").path, "--listen", ":0",
+                "--identity", File(state, "hub.key").path, "--listen", address,
             ).redirectOutput(File("/dev/null")).redirectError(File("/dev/null")).start()
             return true
         } catch (_: Exception) {
@@ -191,8 +195,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             pairingPinPrefix = null
         }
         if (daemon?.isAlive != true) {
+            val boundBeforeExit = everReady
             daemon = null
             ready = false
+            everReady = false
             pairing = null
             pairingPinPrefix = null
             syncPairingNsdLocked()
@@ -200,7 +206,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             sources = emptyList()
             if (canRestart) {
                 canRestart = false
-                if (launch()) {
+                listenAddress = nextHubListenAddress(listenAddress, boundBeforeExit)
+                if (launch(listenAddress)) {
                     statusChanged(HubStatus(HubPhase.RESTARTING))
                     return
                 }
@@ -237,6 +244,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             tiles = parsedTiles
             sources = parsedSources
             ready = true
+            everReady = true
             syncPairingNsdLocked()
             statusChanged(HubStatus(HubPhase.RUNNING, tiles, sources, pairing, true))
             if (!sceneEnrolled) enrollScene()
@@ -502,12 +510,17 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }
     }
 
-    private companion object {
-        val SCENE_KEY_LOCK = Any()
-        val SOURCE_KINDS = setOf("desktop", "android", "ios", "miracast")
-        const val MAX_LABEL_CHARS = 64
-        const val PAIRING_NSD_NAME = "LumeBox"
-        const val PAIRING_NSD_TYPE = "_lumehub._tcp."
-        const val PAIRING_MULTICAST_LOCK_TAG = "LumeHubPairing"
+    companion object {
+        private val SCENE_KEY_LOCK = Any()
+        private val SOURCE_KINDS = setOf("desktop", "android", "ios", "miracast")
+        private const val MAX_LABEL_CHARS = 64
+        const val DEFAULT_LISTEN_ADDRESS = ":8443"
+        const val EPHEMERAL_LISTEN_ADDRESS = ":0"
+        private const val PAIRING_NSD_NAME = "LumeBox"
+        private const val PAIRING_NSD_TYPE = "_lumehub._tcp."
+        private const val PAIRING_MULTICAST_LOCK_TAG = "LumeHubPairing"
+
+        internal fun nextHubListenAddress(current: String, wasReady: Boolean): String =
+            if (!wasReady && current != EPHEMERAL_LISTEN_ADDRESS) EPHEMERAL_LISTEN_ADDRESS else current
     }
 }

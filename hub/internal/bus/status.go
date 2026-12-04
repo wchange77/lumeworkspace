@@ -19,6 +19,8 @@ type TileStatus struct {
 	Online         bool             `json:"online"`
 	Focused        bool             `json:"focused"`
 	QoS            Visibility       `json:"qos"`
+	SlotIndex      int              `json:"slot_index"`
+	AttachedSeq    uint64           `json:"attached_seq,omitempty"`
 	NetworkPath    *NetworkPath     `json:"network_path,omitempty"`
 	MobileViewport *mobile.Viewport `json:"mobile_viewport,omitempty"`
 	SoftwareTouch  bool             `json:"software_touch,omitempty"`
@@ -46,6 +48,7 @@ func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
 		tile := TileStatus{
 			TileID: u.TileID, Kind: u.Kind, Label: u.Label, Width: u.Width, Height: u.Height, Online: u.Online,
 			Focused: u.Online && s.focusedTileID == u.TileID, QoS: ts.Visibility,
+			SlotIndex: ts.SlotIndex, AttachedSeq: ts.AttachedSeq,
 		}
 		if link := s.sources[u.TileID]; link != nil {
 			if link.viewport != nil {

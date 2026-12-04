@@ -113,6 +113,45 @@ func (c *Client) SendInputEvent(ctx context.Context, ev InputEvent) error {
 	return c.sendExpectOK(ctx, ev)
 }
 
+// ReleaseAll sends a Contract 3 v0.2 input.release_all message.
+func (c *Client) ReleaseAll(ctx context.Context, tileID uint32) error {
+	return c.sendExpectOK(ctx, InputReleaseAll{
+		V:      ProtocolVersion,
+		Type:   TypeInputReleaseAll,
+		TileID: tileID,
+	})
+}
+
+// SendSourceRequest sends a Contract 3 v0.2 source.request message.
+func (c *Client) SendSourceRequest(ctx context.Context, req SourceRequest) error {
+	req.V = ProtocolVersion
+	req.Type = TypeSourceRequest
+	return c.sendExpectOK(ctx, req)
+}
+
+// SendSourceDecision sends a Contract 3 v0.2 source.decision message.
+func (c *Client) SendSourceDecision(ctx context.Context, dec SourceDecision) error {
+	dec.V = ProtocolVersion
+	dec.Type = TypeSourceDecision
+	return c.sendExpectOK(ctx, dec)
+}
+
+// SetAudioRoute sends a Contract 3 v0.2 audio.route message.
+func (c *Client) SetAudioRoute(ctx context.Context, route AudioRoute) error {
+	route.V = ProtocolVersion
+	route.Type = TypeAudioRoute
+	return c.sendExpectOK(ctx, route)
+}
+
+// SendBoxAction sends a Contract 3 v0.2 box.action message.
+func (c *Client) SendBoxAction(ctx context.Context, action BoxAction) error {
+	return c.sendExpectOK(ctx, BoxActionEvent{
+		V:      ProtocolVersion,
+		Type:   TypeBoxAction,
+		Action: action,
+	})
+}
+
 // SendRaw writes a single raw NDJSON line (trailing newline appended if omitted)
 // and reads back the server's Ack.
 func (c *Client) SendRaw(ctx context.Context, line []byte) (ack Ack, err error) {

@@ -53,7 +53,19 @@
     <string name="source_kind_android">安卓手机</string>
     <string name="source_kind_ios">iPhone</string>
     <string name="source_kind_miracast">Miracast</string>
+    <string name="source_kind_scrcpy">安卓应用（scrcpy）</string>
+    <string name="source_kind_stream">视频流</string>
+    <string name="source_kind_dlna">DLNA 投屏</string>
+    <string name="source_kind_moonlight">Moonlight 串流</string>
+    <string name="source_kind_capture">采集卡画面</string>
+    <string name="source_kind_rdp">远程桌面（RDP）</string>
+    <string name="source_kind_vnc">远程桌面（VNC）</string>
     <string name="source_kind_other">画面</string>
+    <string name="source_slot_badge">槽位 %1$d · %2$s</string>
+    <string name="source_focus_toast">当前焦点：%1$s</string>
+    <string name="slot_limit_3">多屏上限：3 屏环绕</string>
+    <string name="slot_limit_6">多屏上限：6 屏扩展</string>
+    <string name="slot_limit_toast">已切换为 %1$d 屏模式</string>
 
     <string name="section_display">显示</string>
     <string name="display_mode_sbs">显示模式：3D 左右分屏</string>
@@ -68,6 +80,17 @@
     <string name="layout_rows">布局：上下两排</string>
     <string name="recenter">回正视角</string>
     <string name="recenter_toast">已回正视角</string>
+    <string name="audio_route_focus">音频：跟随焦点</string>
+    <string name="audio_route_mix_all">音频：全部混音</string>
+    <string name="audio_route_lock">音频：锁定当前（%1$s）</string>
+    <string name="audio_route_lock_unavailable">请先连接在线画面，再锁定当前音频。</string>
+    <string name="tile_control_banner">正在控制 %1$s · 按 Menu 或长按 Back 1 秒返回盒子</string>
+    <string name="tile_control_exited_toast">已返回盒子控制</string>
+    <string name="home_workspace_toast">已回到 3 屏总览</string>
+    <string name="volume_up_toast">音量 +</string>
+    <string name="volume_down_toast">音量 −</string>
+    <string name="fifo_eviction_toast">画位已满 · 已将「%1$s」顶替为新画面</string>
+    <string name="fifo_eviction_toast_generic">画位已满 · 已将 #%1$d 画面顶替为新画面</string>
     <string name="usb_imu_active">眼镜 3DoF 头部追踪已启用</string>
     <string name="usb_imu_permission_needed">已检测到眼镜传感器，请允许 USB 权限以启用转头。</string>
     <string name="usb_imu_failed">眼镜传感器启动失败，请重试或重新插拔眼镜。</string>
@@ -105,6 +128,49 @@
     <string name="airplay_streaming">镜像中 · %1$s · %2$d×%3$d</string>
     <string name="airplay_failed_start">AirPlay 没能启动。</string>
     <string name="airplay_stopped">AirPlay 已停止。</string>
+
+    <string name="section_remembered_devices">已记住的免安装设备</string>
+    <string name="remembered_devices_empty">暂无已记住的设备。</string>
+    <string name="remembered_device_row">%1$s · %2$s</string>
+    <string name="remembered_device_forget">取消记住</string>
+    <string name="remembered_device_forgotten_toast">已取消记住 %1$s</string>
+
+    <string name="consent_title">是否允许此设备投屏？</string>
+    <string name="consent_protocol_airplay">AirPlay</string>
+    <string name="consent_protocol_miracast">Miracast</string>
+    <string name="consent_protocol_dlna">DLNA</string>
+    <string name="consent_protocol_stream">视频流推送</string>
+    <string name="consent_protocol_scrcpy">安卓应用投屏</string>
+    <string name="consent_protocol_moonlight">Moonlight</string>
+    <string name="consent_protocol_other">免安装投屏</string>
+    <string name="consent_peer_line">%1$s · %2$s</string>
+    <plurals name="consent_queue_badge">
+        <item quantity="other">另有 %1$d 个请求待确认</item>
+    </plurals>
+    <string name="consent_hint">方向键左右选择 · 确认键执行 · 返回键拒绝</string>
+    <string name="consent_accept">接受</string>
+    <string name="consent_remember">记住设备</string>
+    <string name="consent_reject">拒绝</string>
+    <string name="consent_allowed_toast">已接受 %1$s 投屏</string>
+    <string name="consent_remembered_toast">已接受并记住 %1$s</string>
+    <string name="consent_denied_toast">已拒绝 %1$s 投屏</string>
+
+    <string name="section_streams">视频流与收藏夹</string>
+    <string name="streams_enter_url">方向键输入视频流地址</string>
+    <string name="streams_empty">还没有收藏的视频流。可用内置方向键软键盘添加 RTSP / RTMP / SRT / HTTP 地址。</string>
+    <string name="stream_favorite_delete">删除</string>
+    <string name="stream_favorite_saved_toast">已收藏视频流：%1$s</string>
+    <string name="stream_favorite_launched_toast">正在打开视频流：%1$s</string>
+    <string name="stream_favorite_removed_toast">已移除收藏：%1$s</string>
+    <string name="stream_favorite_limit_toast">收藏已达上限（32 条），请先删除一条。</string>
+    <string name="stream_url_invalid">请输入有效的 rtsp://、rtmp://、srt://、http:// 或 https:// 地址。</string>
+    <string name="osk_title_stream_url">输入视频流地址</string>
+    <string name="osk_hint">方向键移动 · 确认键输入 · 返回键取消</string>
+    <string name="osk_placeholder">点选上方快捷协议或输入地址…</string>
+    <string name="osk_key_clear">清空</string>
+    <string name="osk_key_cancel">取消</string>
+    <string name="osk_key_ok">确定</string>
+    <string name="osk_input_with_cursor">%1$s|</string>
 
     <string name="advanced_show">显示高级选项</string>
     <string name="advanced_hide">收起高级选项</string>

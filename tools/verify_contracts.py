@@ -130,13 +130,53 @@ def _extract_rust_enum_str_values(text: str, enum_name: str) -> List[str]:
     return re.findall(r'=>\s*"([^"]+)"', m.group(1))
 
 
+def _extract_rust_enum_variants(text: str, enum_name: str) -> List[str]:
+    cleaned = _strip_c_comments(text)
+    m = re.search(rf"pub\s+enum\s+{re.escape(enum_name)}\s*\{{([^}}]*)\}}", cleaned, flags=re.DOTALL)
+    if not m:
+        return []
+    variants: List[str] = []
+    for raw in m.group(1).split(","):
+        cleaned_entry = re.sub(r"#\[[^\]]+\]", "", raw).strip()
+        if not cleaned_entry:
+            continue
+        vm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", cleaned_entry)
+        if vm:
+            variants.append(vm.group(1))
+    return variants
+
+
+def _extract_kotlin_enum_wire_names(text: str, enum_name: str) -> List[str]:
+    cleaned = _strip_c_comments(text)
+    m = re.search(
+        rf"enum\s+class\s+{re.escape(enum_name)}\s*\([^)]*\)\s*\{{([^;}}]*)",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return []
+    return re.findall(r'\b[A-Z][A-Z0-9_]*\s*\(\s*"([^"]+)"\s*\)', m.group(1))
+
+
+def _extract_kotlin_string_set(text: str, var_name: str) -> List[str]:
+    cleaned = _strip_c_comments(text)
+    m = re.search(
+        rf"\bval\s+{re.escape(var_name)}\b[^=]*=\s*setOf\s*\(([^)]*)\)",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return []
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
 def _extract_go_typed_consts(text: str, type_name: str) -> List[str]:
     return re.findall(rf"\b[A-Za-z0-9_]+\s+{re.escape(type_name)}\s*=\s*\"([^\"]+)\"", text)
 
 
-def _extract_rust_qos_json_keys(text: str) -> List[str]:
+def _extract_rust_ndjson_keys(text: str, struct_name: str) -> List[str]:
     m = re.search(
-        r'impl\s+TileQosDirective\s*\{.*?fn\s+to_ndjson_line.*?format!\s*\(\s*"((?:[^"\\]|\\.)*)"',
+        rf'impl\s+{re.escape(struct_name)}\s*\{{.*?fn\s+to_ndjson_line.*?format!\s*\(\s*"((?:[^"\\]|\\.)*)"',
         text,
         flags=re.DOTALL,
     )
@@ -146,6 +186,22 @@ def _extract_rust_qos_json_keys(text: str) -> List[str]:
     return re.findall(r'\\"([a-z_]+)\\"\s*:', raw_fmt)
 
 
+def _extract_rust_private_struct_fields(text: str, struct_name: str) -> List[str]:
+    cleaned = _strip_c_comments(text)
+    m = re.search(rf"(?:pub\s+)?struct\s+{re.escape(struct_name)}\s*\{{([^}}]*)\}}", cleaned, flags=re.DOTALL)
+    if not m:
+        return []
+    fields: List[str] = []
+    for entry in m.group(1).split(","):
+        entry = re.sub(r"#\[[^\]]+\]", "", entry).strip()
+        if not entry:
+            continue
+        fm = re.match(r"(?:pub\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:", entry)
+        if fm:
+            fields.append(fm.group(1))
+    return fields
+
+
 def verify_contracts(root: Path) -> List[str]:
     errors: List[str] = []
 
@@ -153,6 +209,7 @@ def verify_contracts(root: Path) -> List[str]:
     ingress_h = _read_required(root, "rtc/include/lume_frame_ingress.h", errors)
     pose_rs = _read_required(root, "box/crates/pose/src/lib.rs", errors)
     scene_rs = _read_required(root, "box/crates/scene/src/lib.rs", errors)
+    tile_bus_rs = _read_required(root, "box/crates/scene/src/tile_bus.rs", errors)
     bus_go = _read_required(root, "hub/internal/bus/protocol.go", errors)
 
     if errors:
@@ -231,7 +288,7 @@ def verify_contracts(root: Path) -> List[str]:
     if not min_hz or int(min_hz.group(1)) < 200:
         errors.append("Contract 2: MIN_SAMPLING_RATE_HZ must be >= 200 in box/crates/pose/src/lib.rs")
 
-    # --- Contract 3: TileControlBus NDJSON v1 (docs/CONTRACTS.md vs Rust scene vs Go hub) ---
+    # --- Contract 3: TileControlBus NDJSON v1 / v0.2 (docs/CONTRACTS.md vs Rust scene vs Go hub) ---
     json_blocks = _extract_markdown_code_blocks(contracts_md, "json")
     doc_msgs: Dict[str, dict] = {}
     for jb in json_blocks:
@@ -240,11 +297,24 @@ def verify_contracts(root: Path) -> List[str]:
         if isinstance(msg_type, str):
             doc_msgs[msg_type] = obj
 
-    for required_type in ("tile.upsert", "tile.qos", "input.event"):
+    required_types = (
+        "tile.upsert",
+        "tile.qos",
+        "input.event",
+        "input.release_all",
+        "source.request",
+        "source.decision",
+        "source.evict",
+        "audio.route",
+        "box.action",
+    )
+    c3_doc_missing = False
+    for required_type in required_types:
         if required_type not in doc_msgs:
             errors.append(f"Contract 3: docs/CONTRACTS.md missing JSON example for {required_type}")
+            c3_doc_missing = True
 
-    if not errors:
+    if not c3_doc_missing:
         # Check schema version v == 1 across docs, Rust, Go
         rust_v = re.search(r"pub\s+const\s+TILE_CONTROL_BUS_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;", scene_rs)
         go_v = re.search(r"ProtocolVersion\s*=\s*(\d+)", bus_go)
@@ -253,7 +323,7 @@ def verify_contracts(root: Path) -> List[str]:
         if not go_v or int(go_v.group(1)) != 1:
             errors.append("Contract 3: Go bus.ProtocolVersion != 1")
 
-        # Check TileKind enum parity across Docs, Rust, Go
+        # Check TileKind enum parity across Docs, Rust, Go (v0.1 + v0.2 kinds)
         doc_kinds = sorted(str(doc_msgs["tile.upsert"]["kind"]).split("|"))
         rust_kinds = sorted(_extract_rust_enum_str_values(scene_rs, "TileKind"))
         go_kinds = sorted(_extract_go_typed_consts(bus_go, "TileKind"))
@@ -279,20 +349,84 @@ def verify_contracts(root: Path) -> List[str]:
                 f"Contract 3: InputKind drift: docs={doc_input_kinds}, go={go_input_kinds}"
             )
 
-        # Check JSON keys of tile.upsert, tile.qos (Docs + Rust + Go), and input.event
-        doc_upsert_keys = list(doc_msgs["tile.upsert"].keys())
-        go_upsert_keys = _extract_go_struct_json_tags(bus_go, "TileUpsert")
-        if doc_upsert_keys != go_upsert_keys:
+        # Check v0.2 enum parity across Docs, Rust, and Go
+        v02_enums = (
+            ("ConsentProtocol", "source.request", "protocol", "ConsentProtocol", "ConsentProtocol"),
+            ("ConsentAction", "source.decision", "action", "ConsentAction", "ConsentAction"),
+            ("EvictReason", "source.evict", "reason", "EvictReason", "EvictReason"),
+            ("AudioRouteMode", "audio.route", "mode", "AudioRouteMode", "AudioRouteMode"),
+            ("BoxAction", "box.action", "action", "BoxAction", "BoxAction"),
+        )
+        for label, msg_type, field_name, rust_enum, go_type in v02_enums:
+            doc_vals = sorted(str(doc_msgs[msg_type][field_name]).split("|"))
+            rust_vals = sorted(_extract_rust_enum_str_values(scene_rs, rust_enum))
+            go_vals = sorted(_extract_go_typed_consts(bus_go, go_type))
+            if not doc_vals or not (doc_vals == rust_vals == go_vals):
+                errors.append(
+                    f"Contract 3: {label} drift: docs={doc_vals}, rust={rust_vals}, go={go_vals}"
+                )
+
+        # Check BoxAction Rust enum variant list parity between Docs and Rust scene
+        doc_box_variants = _extract_rust_enum_variants(rust_blocks, "BoxAction")
+        src_box_variants = _extract_rust_enum_variants(scene_rs, "BoxAction")
+        if not doc_box_variants or doc_box_variants != src_box_variants:
             errors.append(
-                f"Contract 3: tile.upsert keys drift: docs={doc_upsert_keys} vs go={go_upsert_keys}"
+                f"Contract 3: BoxAction Rust enum drift: docs={doc_box_variants} vs src={src_box_variants}"
+            )
+
+        # Check optional Kotlin Contract 3 v0.2 enum & source kind parity on Android box app
+        kt_box_input = root / "box/android/app/src/main/java/org/lumeworkspace/box/BoxInputStateMachine.kt"
+        if kt_box_input.is_file():
+            doc_box_vals = sorted(str(doc_msgs["box.action"]["action"]).split("|"))
+            kt_box_vals = sorted(_extract_kotlin_enum_wire_names(kt_box_input.read_text(encoding="utf-8"), "BoxAction"))
+            if doc_box_vals != kt_box_vals:
+                errors.append(
+                    f"Contract 3: Kotlin BoxAction drift: docs={doc_box_vals} vs kotlin={kt_box_vals}"
+                )
+
+        kt_box_status = root / "box/android/app/src/main/java/org/lumeworkspace/box/BoxStatus.kt"
+        if kt_box_status.is_file():
+            kt_status_text = kt_box_status.read_text(encoding="utf-8")
+            doc_non_local_kinds = sorted(k for k in doc_kinds if k != "local")
+            kt_source_kinds = sorted(_extract_kotlin_string_set(kt_status_text, "HUB_SOURCE_KINDS"))
+            if doc_non_local_kinds != kt_source_kinds:
+                errors.append(
+                    f"Contract 3: Kotlin HUB_SOURCE_KINDS drift: docs={doc_non_local_kinds} vs kotlin={kt_source_kinds}"
+                )
+            doc_audio_modes = sorted(str(doc_msgs["audio.route"]["mode"]).split("|"))
+            kt_audio_modes = sorted(_extract_kotlin_enum_wire_names(kt_status_text, "AudioRouteMode"))
+            if doc_audio_modes != kt_audio_modes:
+                errors.append(
+                    f"Contract 3: Kotlin AudioRouteMode drift: docs={doc_audio_modes} vs kotlin={kt_audio_modes}"
+                )
+
+        kt_consent = root / "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt"
+        if kt_consent.is_file():
+            doc_consent_actions = sorted(str(doc_msgs["source.decision"]["action"]).split("|"))
+            kt_consent_actions = sorted(
+                _extract_kotlin_enum_wire_names(kt_consent.read_text(encoding="utf-8"), "ConsentDecisionAction")
+            )
+            if doc_consent_actions != kt_consent_actions:
+                errors.append(
+                    f"Contract 3: Kotlin ConsentDecisionAction drift: docs={doc_consent_actions} vs kotlin={kt_consent_actions}"
+                )
+
+        # Check JSON keys of tile.upsert, tile.qos (Docs + Rust + Go), input.event, and v0.2 messages
+        doc_upsert_keys = list(doc_msgs["tile.upsert"].keys())
+        rust_upsert_keys = _extract_rust_private_struct_fields(tile_bus_rs, "TileUpdate")
+        go_upsert_keys = _extract_go_struct_json_tags(bus_go, "TileUpsert")
+        if not (doc_upsert_keys == rust_upsert_keys == go_upsert_keys):
+            errors.append(
+                f"Contract 3: tile.upsert keys drift: docs={doc_upsert_keys}, rust={rust_upsert_keys}, go={go_upsert_keys}"
             )
 
         doc_qos_keys = list(doc_msgs["tile.qos"].keys())
-        rust_qos_keys = _extract_rust_qos_json_keys(scene_rs)
+        rust_qos_keys = _extract_rust_ndjson_keys(scene_rs, "TileQosDirective")
+        rust_qos_frame_keys = _extract_rust_private_struct_fields(tile_bus_rs, "TileQosFrame")
         go_qos_keys = _extract_go_struct_json_tags(bus_go, "TileQoS")
-        if not (doc_qos_keys == rust_qos_keys == go_qos_keys):
+        if not (doc_qos_keys == rust_qos_keys == rust_qos_frame_keys == go_qos_keys):
             errors.append(
-                f"Contract 3: tile.qos keys drift: docs={doc_qos_keys}, rust={rust_qos_keys}, go={go_qos_keys}"
+                f"Contract 3: tile.qos keys drift: docs={doc_qos_keys}, rust_ser={rust_qos_keys}, rust_de={rust_qos_frame_keys}, go={go_qos_keys}"
             )
 
         doc_input_keys = set(doc_msgs["input.event"].keys())
@@ -302,6 +436,24 @@ def verify_contracts(root: Path) -> List[str]:
             errors.append(
                 f"Contract 3: Go InputEvent missing documented fields: {missing_input}"
             )
+
+        v02_structs = (
+            ("input.release_all", "InputReleaseAll", "InputReleaseAllFrame", "InputReleaseAll"),
+            ("source.request", "SourceRequest", "SourceRequestFrame", "SourceRequest"),
+            ("source.decision", "SourceDecision", "SourceDecisionFrame", "SourceDecision"),
+            ("source.evict", "SourceEvict", "SourceEvictFrame", "SourceEvict"),
+            ("audio.route", "AudioRoute", "AudioRouteFrame", "AudioRoute"),
+            ("box.action", "BoxActionEvent", "BoxActionFrame", "BoxActionEvent"),
+        )
+        for msg_type, rust_struct, rust_frame, go_struct in v02_structs:
+            doc_keys = list(doc_msgs[msg_type].keys())
+            rust_ser_keys = _extract_rust_ndjson_keys(scene_rs, rust_struct)
+            rust_de_keys = _extract_rust_private_struct_fields(tile_bus_rs, rust_frame)
+            go_keys = _extract_go_struct_json_tags(bus_go, go_struct)
+            if not (doc_keys == rust_ser_keys == rust_de_keys == go_keys):
+                errors.append(
+                    f"Contract 3: {msg_type} keys drift: docs={doc_keys}, rust_ser={rust_ser_keys}, rust_de={rust_de_keys}, go={go_keys}"
+                )
 
     # --- Physical HID Wire Parity (hw/esp-hid C11 vs hub/internal/esphid Go) ---
     c_ehid = root / "hw/esp-hid/include/lume_ehid_frame.h"

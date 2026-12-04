@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 #![forbid(unsafe_code)]
 
 //! Curved multi-tile layouts, gaze/ray hit-testing, FOV
@@ -19,11 +20,18 @@ use std::f32::consts::{PI, TAU};
 use lume_pose::{LumePoseSample, Quat, Vec3};
 use workspace::Workspace;
 
+/// Default active surround slots (Left, Center, Right).
+pub const DEFAULT_SURROUND_SLOTS: usize = 3;
+
 /// Maximum concurrent tiles placed on the spatial arc.
 pub const MAX_TILES: usize = 6;
 
 /// Frozen Contract 3 (`TileControlBus`) schema version.
 pub const TILE_CONTROL_BUS_VERSION: u32 = 1;
+
+/// Slot fill priority for remote surround assignment:
+/// Center(1) -> Right(2) -> Left(0), then expanded slots 3..MAX_TILES.
+const SLOT_PRIORITY: [usize; MAX_TILES] = [1, 2, 0, 3, 4, 5];
 
 /// Wraps an angle in radians into `(-pi, pi]`.
 pub fn wrap_angle_rad(angle: f32) -> f32 {
@@ -60,7 +68,7 @@ impl fmt::Display for SceneError {
 impl Error for SceneError {}
 
 /// Source type matching Contract 3 `tile.upsert` `kind` values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TileKind {
     Desktop,
@@ -68,6 +76,13 @@ pub enum TileKind {
     Ios,
     Miracast,
     Local,
+    Scrcpy,
+    Stream,
+    Dlna,
+    Moonlight,
+    Capture,
+    Rdp,
+    Vnc,
 }
 
 impl TileKind {
@@ -78,8 +93,326 @@ impl TileKind {
             TileKind::Ios => "ios",
             TileKind::Miracast => "miracast",
             TileKind::Local => "local",
+            TileKind::Scrcpy => "scrcpy",
+            TileKind::Stream => "stream",
+            TileKind::Dlna => "dlna",
+            TileKind::Moonlight => "moonlight",
+            TileKind::Capture => "capture",
+            TileKind::Rdp => "rdp",
+            TileKind::Vnc => "vnc",
         }
     }
+}
+
+/// Zero-install ingress protocol matching Contract 3 v0.2 `source.request` `protocol` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsentProtocol {
+    Airplay,
+    Miracast,
+    Dlna,
+    Stream,
+    Scrcpy,
+    Moonlight,
+}
+
+impl ConsentProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConsentProtocol::Airplay => "airplay",
+            ConsentProtocol::Miracast => "miracast",
+            ConsentProtocol::Dlna => "dlna",
+            ConsentProtocol::Stream => "stream",
+            ConsentProtocol::Scrcpy => "scrcpy",
+            ConsentProtocol::Moonlight => "moonlight",
+        }
+    }
+}
+
+/// Consent decision action matching Contract 3 v0.2 `source.decision` `action` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentAction {
+    Allow,
+    AllowRemember,
+    Deny,
+}
+
+impl ConsentAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConsentAction::Allow => "allow",
+            ConsentAction::AllowRemember => "allow_remember",
+            ConsentAction::Deny => "deny",
+        }
+    }
+}
+
+/// Eviction reason matching Contract 3 v0.2 `source.evict` `reason` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictReason {
+    FifoCapacity,
+    OperatorClose,
+    Revoked,
+}
+
+impl EvictReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EvictReason::FifoCapacity => "fifo_capacity",
+            EvictReason::OperatorClose => "operator_close",
+            EvictReason::Revoked => "revoked",
+        }
+    }
+}
+
+/// Audio routing mode matching Contract 3 v0.2 `audio.route` `mode` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRouteMode {
+    Focus,
+    MixAll,
+    Lock,
+}
+
+impl AudioRouteMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AudioRouteMode::Focus => "focus",
+            AudioRouteMode::MixAll => "mix_all",
+            AudioRouteMode::Lock => "lock",
+        }
+    }
+}
+
+/// Logical box navigation button matching Contract 3 v0.2 `box.action` `action` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxAction {
+    NavUp,
+    NavDown,
+    NavLeft,
+    NavRight,
+    Confirm,
+    Back,
+    BackLong,
+    MenuToggle,
+    HomeWorkspace,
+    VolumeUp,
+    VolumeDown,
+    #[serde(rename = "recenter_3dof")]
+    Recenter3Dof,
+}
+
+impl BoxAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BoxAction::NavUp => "nav_up",
+            BoxAction::NavDown => "nav_down",
+            BoxAction::NavLeft => "nav_left",
+            BoxAction::NavRight => "nav_right",
+            BoxAction::Confirm => "confirm",
+            BoxAction::Back => "back",
+            BoxAction::BackLong => "back_long",
+            BoxAction::MenuToggle => "menu_toggle",
+            BoxAction::HomeWorkspace => "home_workspace",
+            BoxAction::VolumeUp => "volume_up",
+            BoxAction::VolumeDown => "volume_down",
+            BoxAction::Recenter3Dof => "recenter_3dof",
+        }
+    }
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).expect("JSON string serialization is infallible")
+}
+
+/// Contract 3 v0.2 (`input.release_all`) explicit input release command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputReleaseAll {
+    pub v: u32,
+    pub tile_id: u32,
+}
+
+impl InputReleaseAll {
+    pub const fn new(tile_id: u32) -> Self {
+        Self {
+            v: TILE_CONTROL_BUS_VERSION,
+            tile_id,
+        }
+    }
+
+    /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"input.release_all\",\"tile_id\":{}}}",
+            self.v, self.tile_id
+        )
+    }
+}
+
+/// Contract 3 v0.2 (`source.request`) zero-install source consent request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRequest {
+    pub v: u32,
+    pub req_id: String,
+    pub protocol: ConsentProtocol,
+    pub peer_id: String,
+    pub label: String,
+}
+
+impl SourceRequest {
+    /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"source.request\",\"req_id\":{},\"protocol\":\"{}\",\"peer_id\":{},\"label\":{}}}",
+            self.v,
+            json_string(&self.req_id),
+            self.protocol.as_str(),
+            json_string(&self.peer_id),
+            json_string(&self.label)
+        )
+    }
+}
+
+/// Contract 3 v0.2 (`source.decision`) zero-install source consent decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDecision {
+    pub v: u32,
+    pub req_id: String,
+    pub action: ConsentAction,
+}
+
+impl SourceDecision {
+    /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"source.decision\",\"req_id\":{},\"action\":\"{}\"}}",
+            self.v,
+            json_string(&self.req_id),
+            self.action.as_str()
+        )
+    }
+}
+
+/// Contract 3 v0.2 (`source.evict`) FIFO / capacity / operator eviction notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceEvict {
+    pub v: u32,
+    pub tile_id: u32,
+    pub reason: EvictReason,
+    pub replaced_by_tile_id: u32,
+}
+
+impl SourceEvict {
+    /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"source.evict\",\"tile_id\":{},\"reason\":\"{}\",\"replaced_by_tile_id\":{}}}",
+            self.v,
+            self.tile_id,
+            self.reason.as_str(),
+            self.replaced_by_tile_id
+        )
+    }
+}
+
+/// Contract 3 v0.2 (`audio.route`) multi-screen audio routing directive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioRoute {
+    pub v: u32,
+    pub mode: AudioRouteMode,
+    pub tile_id: u32,
+}
+
+impl AudioRoute {
+    /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"audio.route\",\"mode\":\"{}\",\"tile_id\":{}}}",
+            self.v,
+            self.mode.as_str(),
+            self.tile_id
+        )
+    }
+}
+
+/// Contract 3 v0.2 (`box.action`) logical box navigation button envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxActionEvent {
+    pub v: u32,
+    pub action: BoxAction,
+}
+
+impl BoxActionEvent {
+    pub const fn new(action: BoxAction) -> Self {
+        Self {
+            v: TILE_CONTROL_BUS_VERSION,
+            action,
+        }
+    }
+
+    /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"box.action\",\"action\":\"{}\"}}",
+            self.v,
+            self.action.as_str()
+        )
+    }
+}
+
+/// Canonical Left / Center / Right slot indices for the default 3-screen surround workspace.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SurroundSlot {
+    Left = 0,
+    Center = 1,
+    Right = 2,
+}
+
+impl SurroundSlot {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Left),
+            1 => Some(Self::Center),
+            2 => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Active surround slot assignment for an online remote tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotAssignment {
+    pub slot_index: usize,
+    pub tile_id: u32,
+    pub attached_seq: u64,
+}
+
+/// Details and ordered Contract 3 v0.2 eviction messages produced when a remote tile is displaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictedTile {
+    pub tile_id: u32,
+    pub label: String,
+    pub kind: TileKind,
+    pub slot_index: usize,
+    pub attached_seq: u64,
+    pub had_focus: bool,
+    pub release_all: InputReleaseAll,
+    pub evict: SourceEvict,
+}
+
+/// Result of registering or updating a tile through [`SpatialScene::upsert_tile_fifo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FifoUpsertOutcome {
+    pub slot_index: usize,
+    pub evicted: Option<EvictedTile>,
 }
 
 /// Metadata for a virtual screen tile registered via Contract 3 `tile.upsert`.
@@ -112,7 +445,8 @@ impl TileDescriptor {
 }
 
 /// Spatial visibility classification driven by gaze hit-testing and field of view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TileVisibility {
     /// Active primary tile targeted by user gaze (full-resolution 60 fps priority).
     Focus,
@@ -483,6 +817,12 @@ fn cylinder_point(radius_m: f32, yaw: f32, y: f32) -> Vec3 {
     Vec3::new(-radius_m * yaw.sin(), y, -radius_m * yaw.cos())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotEntry {
+    tile_id: u32,
+    attached_seq: u64,
+}
+
 /// Pure-Rust spatial scene manager arranging up to [`MAX_TILES`] (6) screens on a curved arc.
 #[derive(Clone, Debug)]
 pub struct SpatialScene {
@@ -494,6 +834,9 @@ pub struct SpatialScene {
     focused_tile_id: Option<u32>,
     pending_focus: Option<(u32, u64)>,
     last_emitted_qos: Vec<(u32, TileQosDirective)>,
+    active_slot_limit: usize,
+    next_attached_seq: u64,
+    slots: [Option<SlotEntry>; MAX_TILES],
 }
 
 impl SpatialScene {
@@ -508,6 +851,9 @@ impl SpatialScene {
             focused_tile_id: None,
             pending_focus: None,
             last_emitted_qos: Vec::with_capacity(MAX_TILES),
+            active_slot_limit: DEFAULT_SURROUND_SLOTS,
+            next_attached_seq: 1,
+            slots: [None; MAX_TILES],
         })
     }
 
@@ -529,6 +875,70 @@ impl SpatialScene {
 
     pub fn focused_tile_id(&self) -> Option<u32> {
         self.focused_tile_id
+    }
+
+    /// Maximum active surround slots enforced by [`SpatialScene::upsert_tile_fifo`].
+    pub fn active_slot_limit(&self) -> usize {
+        self.active_slot_limit
+    }
+
+    /// Updates the active surround slot limit (`1..=MAX_TILES`).
+    ///
+    /// When shrinking below the current count of active remote tiles, evicts the
+    /// earliest-attached remote sources in FIFO order (`min(attached_seq)`) and
+    /// relocates any survivors seated above the new limit into freed slots.
+    pub fn set_active_slot_limit(&mut self, limit: usize) -> Result<Vec<EvictedTile>, SceneError> {
+        if limit == 0 || limit > MAX_TILES {
+            return Err(SceneError::InvalidConfig);
+        }
+        let mut evicted = Vec::new();
+        while self.active_remote_slot_count() > limit {
+            let Some(evict_slot) = self.earliest_occupied_slot(MAX_TILES) else {
+                break;
+            };
+            if let Some(evicted_tile) = self.evict_slot(evict_slot, 0) {
+                evicted.push(evicted_tile);
+            }
+        }
+        self.active_slot_limit = limit;
+        for idx in limit..MAX_TILES {
+            if let Some(entry) = self.slots[idx].take() {
+                let target = self
+                    .first_free_priority_slot(limit)
+                    .expect("free surround slot must exist after FIFO shrink");
+                self.slots[target] = Some(entry);
+            }
+        }
+        Ok(evicted)
+    }
+
+    /// Returns all active remote surround slot assignments in ascending `slot_index` order.
+    pub fn slot_assignments(&self) -> Vec<SlotAssignment> {
+        self.slots[..self.active_slot_limit]
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_index, entry)| {
+                entry.map(|e| SlotAssignment {
+                    slot_index,
+                    tile_id: e.tile_id,
+                    attached_seq: e.attached_seq,
+                })
+            })
+            .collect()
+    }
+
+    /// Swaps the display positions of two active surround slots without altering
+    /// either tile's `attached_seq` or FIFO eviction order.
+    pub fn swap_slots(&mut self, slot_a: usize, slot_b: usize) -> bool {
+        if slot_a >= self.active_slot_limit
+            || slot_b >= self.active_slot_limit
+            || slot_a == slot_b
+            || (self.slots[slot_a].is_none() && self.slots[slot_b].is_none())
+        {
+            return false;
+        }
+        self.slots.swap(slot_a, slot_b);
+        true
     }
 
     /// Changes packing and focus behavior. Distance and scale settle over 250 ms.
@@ -556,10 +966,90 @@ impl SpatialScene {
         true
     }
 
-    /// Inserts a new tile or updates an existing tile with the same `tile_id` in place.
-    ///
-    /// Returns [`SceneError::MaxTilesExceeded`] when adding a 7th distinct tile.
-    pub fn upsert_tile(&mut self, tile: TileDescriptor) -> Result<(), SceneError> {
+    fn alloc_attached_seq(&mut self) -> u64 {
+        let seq = self.next_attached_seq;
+        self.next_attached_seq = self.next_attached_seq.saturating_add(1);
+        seq
+    }
+
+    fn active_remote_slot_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    fn find_tile_slot(&self, tile_id: u32) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.is_some_and(|entry| entry.tile_id == tile_id))
+    }
+
+    fn clear_tile_slot(&mut self, tile_id: u32) -> Option<usize> {
+        let idx = self.find_tile_slot(tile_id)?;
+        self.slots[idx] = None;
+        Some(idx)
+    }
+
+    fn first_free_priority_slot(&self, limit: usize) -> Option<usize> {
+        SLOT_PRIORITY
+            .into_iter()
+            .filter(|&slot| slot < limit)
+            .find(|&slot| self.slots[slot].is_none())
+    }
+
+    fn earliest_occupied_slot(&self, limit: usize) -> Option<usize> {
+        self.slots[..limit]
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.map(|entry| (idx, entry.attached_seq)))
+            .min_by_key(|&(_, seq)| seq)
+            .map(|(idx, _)| idx)
+    }
+
+    fn evict_slot(&mut self, slot_index: usize, replaced_by_tile_id: u32) -> Option<EvictedTile> {
+        let entry = self.slots[slot_index]?;
+        let had_focus = self.focused_tile_id == Some(entry.tile_id);
+        let (label, kind) = self
+            .tiles
+            .iter()
+            .find(|t| t.tile_id == entry.tile_id)
+            .map(|t| (t.label.clone(), t.kind))?;
+        self.remove_tile(entry.tile_id);
+        Some(EvictedTile {
+            tile_id: entry.tile_id,
+            label,
+            kind,
+            slot_index,
+            attached_seq: entry.attached_seq,
+            had_focus,
+            release_all: InputReleaseAll::new(entry.tile_id),
+            evict: SourceEvict {
+                v: TILE_CONTROL_BUS_VERSION,
+                tile_id: entry.tile_id,
+                reason: EvictReason::FifoCapacity,
+                replaced_by_tile_id,
+            },
+        })
+    }
+
+    fn local_display_slot(&self, tile_id: u32) -> usize {
+        let mut free_slots = (0..self.active_slot_limit).filter(|&idx| self.slots[idx].is_none());
+        for existing in &self.tiles {
+            if existing.online && existing.kind == TileKind::Local {
+                let Some(slot_idx) = free_slots.next() else {
+                    break;
+                };
+                if existing.tile_id == tile_id {
+                    return slot_idx;
+                }
+            }
+        }
+        self.active_slot_limit
+    }
+
+    fn upsert_tile_storage(
+        &mut self,
+        tile: TileDescriptor,
+        allow_drop_local: bool,
+    ) -> Result<(), SceneError> {
         if let Some(existing) = self.tiles.iter_mut().find(|t| t.tile_id == tile.tile_id) {
             if !tile.online && self.pending_focus.is_some_and(|(id, _)| id == tile.tile_id) {
                 self.pending_focus = None;
@@ -571,6 +1061,16 @@ impl SpatialScene {
             if tile.online {
                 if let Some(evicted_id) = self.tiles.iter().find(|t| !t.online).map(|t| t.tile_id) {
                     self.remove_tile(evicted_id);
+                } else if allow_drop_local {
+                    if let Some(local_id) = self
+                        .tiles
+                        .iter()
+                        .rev()
+                        .find(|t| t.kind == TileKind::Local)
+                        .map(|t| t.tile_id)
+                    {
+                        self.remove_tile(local_id);
+                    }
                 }
             }
             if self.tiles.len() >= MAX_TILES {
@@ -581,12 +1081,92 @@ impl SpatialScene {
         Ok(())
     }
 
+    /// Inserts or updates a tile under the default Left/Center/Right surround-slot
+    /// FIFO scheduler.
+    ///
+    /// - [`TileKind::Local`] standby tiles never consume remote FIFO capacity or evict.
+    /// - Existing online remote tiles update in place while preserving slot and `attached_seq`.
+    /// - Offline remote tiles release their slot; returning online re-enters FIFO scheduling.
+    /// - When all `active_slot_limit` slots are occupied by online remote tiles, the
+    ///   earliest-attached source (`min(attached_seq)`) is evicted in place so remaining
+    ///   surround screens keep their spatial positions.
+    pub fn upsert_tile_fifo(
+        &mut self,
+        tile: TileDescriptor,
+    ) -> Result<FifoUpsertOutcome, SceneError> {
+        let tile_id = tile.tile_id;
+        if tile.kind == TileKind::Local {
+            self.clear_tile_slot(tile_id);
+            self.upsert_tile_storage(tile, false)?;
+            return Ok(FifoUpsertOutcome {
+                slot_index: self.local_display_slot(tile_id),
+                evicted: None,
+            });
+        }
+
+        if !tile.online {
+            let old_slot = self.clear_tile_slot(tile_id);
+            self.upsert_tile_storage(tile, false)?;
+            return Ok(FifoUpsertOutcome {
+                slot_index: old_slot.unwrap_or(self.active_slot_limit),
+                evicted: None,
+            });
+        }
+
+        if let Some(existing_slot) = self.find_tile_slot(tile_id) {
+            self.upsert_tile_storage(tile, false)?;
+            return Ok(FifoUpsertOutcome {
+                slot_index: existing_slot,
+                evicted: None,
+            });
+        }
+
+        if let Some(free_slot) = self.first_free_priority_slot(self.active_slot_limit) {
+            self.upsert_tile_storage(tile, true)?;
+            let attached_seq = self.alloc_attached_seq();
+            self.slots[free_slot] = Some(SlotEntry {
+                tile_id,
+                attached_seq,
+            });
+            return Ok(FifoUpsertOutcome {
+                slot_index: free_slot,
+                evicted: None,
+            });
+        }
+
+        let evict_slot = self
+            .earliest_occupied_slot(self.active_slot_limit)
+            .expect("full surround slots must contain an occupied remote slot");
+        let evicted = self.evict_slot(evict_slot, tile_id);
+        self.upsert_tile_storage(tile, true)?;
+        let attached_seq = self.alloc_attached_seq();
+        self.slots[evict_slot] = Some(SlotEntry {
+            tile_id,
+            attached_seq,
+        });
+        Ok(FifoUpsertOutcome {
+            slot_index: evict_slot,
+            evicted,
+        })
+    }
+
+    /// Inserts a new tile or updates an existing tile with the same `tile_id` in place.
+    ///
+    /// Returns [`SceneError::MaxTilesExceeded`] when adding a 7th distinct tile.
+    pub fn upsert_tile(&mut self, tile: TileDescriptor) -> Result<(), SceneError> {
+        if !tile.online || tile.kind == TileKind::Local {
+            self.clear_tile_slot(tile.tile_id);
+        }
+        self.upsert_tile_storage(tile, false)
+    }
+
     /// Removes a tile by `tile_id`, returning `true` if it existed.
     pub fn remove_tile(&mut self, tile_id: u32) -> bool {
         let before = self.tiles.len();
         self.tiles.retain(|t| t.tile_id != tile_id);
         let removed = self.tiles.len() != before;
         if removed {
+            self.clear_tile_slot(tile_id);
             if self.focused_tile_id == Some(tile_id) {
                 self.focused_tile_id = None;
             }
@@ -621,48 +1201,74 @@ impl SpatialScene {
         let state = self.workspace.placement();
         let world = Quat::from_axis_angle(Vec3::Y, state.yaw);
         let radius = state.distance_m;
-        let has_local = self
-            .tiles
+        let has_explicit_slots = self.slots[..self.active_slot_limit]
             .iter()
-            .any(|t| t.online && t.kind == TileKind::Local);
-        let has_remote = self
-            .tiles
-            .iter()
-            .any(|t| t.online && t.kind != TileKind::Local);
-        let online_tiles: Vec<&TileDescriptor> = if has_local && has_remote {
-            // When local standby screens coexist with live Hub sources, flank the
-            // live sources evenly on Left/Right so the first live source stays centered.
-            let local: Vec<&TileDescriptor> = self
+            .any(Option::is_some);
+
+        let mut online_geoms = Vec::with_capacity(self.tiles.len());
+        let placed_slot_count;
+
+        if has_explicit_slots {
+            let mut slot_tiles: [Option<&TileDescriptor>; MAX_TILES] = [None; MAX_TILES];
+            for (idx, entry) in self.slots[..self.active_slot_limit].iter().enumerate() {
+                if let Some(entry) = entry {
+                    if let Some(tile) = self
+                        .tiles
+                        .iter()
+                        .find(|t| t.tile_id == entry.tile_id && t.online)
+                    {
+                        slot_tiles[idx] = Some(tile);
+                    }
+                }
+            }
+            // Place any online remote tiles not yet explicitly assigned before standby locals.
+            for tile in self.tiles.iter().filter(|t| {
+                t.online && t.kind != TileKind::Local && self.find_tile_slot(t.tile_id).is_none()
+            }) {
+                if let Some(free) = SLOT_PRIORITY
+                    .into_iter()
+                    .filter(|&s| s < self.active_slot_limit)
+                    .find(|&s| slot_tiles[s].is_none())
+                {
+                    slot_tiles[free] = Some(tile);
+                }
+            }
+            // Fill unoccupied surround slots with online Local standby tiles in left-to-right order.
+            let mut locals = self
                 .tiles
                 .iter()
-                .filter(|t| t.online && t.kind == TileKind::Local)
-                .collect();
-            let remote: Vec<&TileDescriptor> = self
-                .tiles
+                .filter(|t| t.online && t.kind == TileKind::Local);
+            for slot in &mut slot_tiles[..self.active_slot_limit] {
+                if slot.is_none() {
+                    if let Some(local) = locals.next() {
+                        *slot = Some(local);
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let highest_used = slot_tiles[..self.active_slot_limit]
                 .iter()
-                .filter(|t| t.online && t.kind != TileKind::Local)
-                .collect();
-            let left_standbys = local.len().div_ceil(2);
-            let mut ordered = Vec::with_capacity(local.len() + remote.len());
-            ordered.extend_from_slice(&local[..left_standbys]);
-            ordered.extend_from_slice(&remote);
-            ordered.extend_from_slice(&local[left_standbys..]);
-            ordered
-        } else {
-            self.tiles.iter().filter(|t| t.online).collect()
-        };
-        let mut online_geoms = Vec::with_capacity(online_tiles.len());
-        if !online_tiles.is_empty() {
-            let dual = self.workspace.settings.layout == WorkspaceLayout::DualRow
-                && online_tiles.len() > 1;
+                .rposition(Option::is_some)
+                .unwrap_or(0);
+            let rendered_slots = self
+                .active_slot_limit
+                .min(DEFAULT_SURROUND_SLOTS)
+                .max(highest_used + 1);
+            placed_slot_count = rendered_slots;
+
+            let active_slice = &slot_tiles[..rendered_slots];
+            let dual =
+                self.workspace.settings.layout == WorkspaceLayout::DualRow && rendered_slots > 1;
             let row_len = if dual {
-                online_tiles.len().div_ceil(2)
+                rendered_slots.div_ceil(2)
             } else {
-                online_tiles.len()
+                rendered_slots
             };
             let row_offset =
                 state.scale * (self.config.tile_height_m + radius * self.config.gap_rad) * 0.5;
-            for (row, tiles) in online_tiles.chunks(row_len).enumerate() {
+            for (row, chunk) in active_slice.chunks(row_len).enumerate() {
                 let y = self.config.vertical_offset_m
                     + if !dual {
                         0.0
@@ -672,52 +1278,149 @@ impl SpatialScene {
                         -row_offset
                     };
                 let gap = self.config.gap_rad;
-                let span: f32 = tiles
+                let span: f32 = chunk
                     .iter()
-                    .map(|tile| self.tile_dimensions(tile).2)
+                    .map(|maybe_tile| match maybe_tile {
+                        Some(tile) => self.tile_dimensions(tile).2,
+                        None => self.config.default_tile_width_m,
+                    })
                     .sum::<f32>()
                     * state.scale
                     / radius
-                    + gap * (tiles.len() - 1) as f32;
+                    + gap * (chunk.len() - 1) as f32;
                 let fit = ((TAU - 0.05) / span).min(1.0);
                 let scale = state.scale * fit;
                 let mut cursor = span * fit * 0.5;
-                for tile in tiles {
-                    let (width, height, slot) = self.tile_dimensions(tile);
-                    let slot_angle = slot * scale / radius;
-                    let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id) {
-                        (TileAnchor::Head, head)
+                for (col, maybe_tile) in chunk.iter().enumerate() {
+                    let slot_index = row * row_len + col;
+                    if let Some(tile) = maybe_tile {
+                        let (width, height, slot) = self.tile_dimensions(tile);
+                        let slot_angle = slot * scale / radius;
+                        let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id)
+                        {
+                            (TileAnchor::Head, head)
+                        } else {
+                            (TileAnchor::World, world)
+                        };
+                        online_geoms.push(TileGeometry {
+                            tile_id: tile.tile_id,
+                            slot_index,
+                            center_yaw_rad: cursor - slot_angle * 0.5,
+                            angular_width_rad: width * scale / radius,
+                            width_m: width * scale,
+                            height_m: height * scale,
+                            radius_m: radius,
+                            vertical_offset_m: y,
+                            anchor,
+                            world_from_layout,
+                            online: true,
+                        });
+                        cursor -= slot_angle + gap * fit;
                     } else {
-                        (TileAnchor::World, world)
-                    };
-                    online_geoms.push(TileGeometry {
-                        tile_id: tile.tile_id,
-                        slot_index: online_geoms.len(),
-                        center_yaw_rad: cursor - slot_angle * 0.5,
-                        angular_width_rad: width * scale / radius,
-                        width_m: width * scale,
-                        height_m: height * scale,
-                        radius_m: radius,
-                        vertical_offset_m: y,
-                        anchor,
-                        world_from_layout,
-                        online: true,
-                    });
-                    cursor -= slot_angle + gap * fit;
+                        let slot_angle = self.config.default_tile_width_m * scale / radius;
+                        cursor -= slot_angle + gap * fit;
+                    }
+                }
+            }
+        } else {
+            let has_local = self
+                .tiles
+                .iter()
+                .any(|t| t.online && t.kind == TileKind::Local);
+            let has_remote = self
+                .tiles
+                .iter()
+                .any(|t| t.online && t.kind != TileKind::Local);
+            let online_tiles: Vec<&TileDescriptor> = if has_local && has_remote {
+                // When local standby screens coexist with live Hub sources, flank the
+                // live sources evenly on Left/Right so the first live source stays centered.
+                let local: Vec<&TileDescriptor> = self
+                    .tiles
+                    .iter()
+                    .filter(|t| t.online && t.kind == TileKind::Local)
+                    .collect();
+                let remote: Vec<&TileDescriptor> = self
+                    .tiles
+                    .iter()
+                    .filter(|t| t.online && t.kind != TileKind::Local)
+                    .collect();
+                let left_standbys = local.len().div_ceil(2);
+                let mut ordered = Vec::with_capacity(local.len() + remote.len());
+                ordered.extend_from_slice(&local[..left_standbys]);
+                ordered.extend_from_slice(&remote);
+                ordered.extend_from_slice(&local[left_standbys..]);
+                ordered
+            } else {
+                self.tiles.iter().filter(|t| t.online).collect()
+            };
+            placed_slot_count = online_tiles.len();
+            if !online_tiles.is_empty() {
+                let dual = self.workspace.settings.layout == WorkspaceLayout::DualRow
+                    && online_tiles.len() > 1;
+                let row_len = if dual {
+                    online_tiles.len().div_ceil(2)
+                } else {
+                    online_tiles.len()
+                };
+                let row_offset =
+                    state.scale * (self.config.tile_height_m + radius * self.config.gap_rad) * 0.5;
+                for (row, tiles) in online_tiles.chunks(row_len).enumerate() {
+                    let y = self.config.vertical_offset_m
+                        + if !dual {
+                            0.0
+                        } else if row == 0 {
+                            row_offset
+                        } else {
+                            -row_offset
+                        };
+                    let gap = self.config.gap_rad;
+                    let span: f32 = tiles
+                        .iter()
+                        .map(|tile| self.tile_dimensions(tile).2)
+                        .sum::<f32>()
+                        * state.scale
+                        / radius
+                        + gap * (tiles.len() - 1) as f32;
+                    let fit = ((TAU - 0.05) / span).min(1.0);
+                    let scale = state.scale * fit;
+                    let mut cursor = span * fit * 0.5;
+                    for tile in tiles {
+                        let (width, height, slot) = self.tile_dimensions(tile);
+                        let slot_angle = slot * scale / radius;
+                        let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id)
+                        {
+                            (TileAnchor::Head, head)
+                        } else {
+                            (TileAnchor::World, world)
+                        };
+                        online_geoms.push(TileGeometry {
+                            tile_id: tile.tile_id,
+                            slot_index: online_geoms.len(),
+                            center_yaw_rad: cursor - slot_angle * 0.5,
+                            angular_width_rad: width * scale / radius,
+                            width_m: width * scale,
+                            height_m: height * scale,
+                            radius_m: radius,
+                            vertical_offset_m: y,
+                            anchor,
+                            world_from_layout,
+                            online: true,
+                        });
+                        cursor -= slot_angle + gap * fit;
+                    }
                 }
             }
         }
+
         let mut geoms = Vec::with_capacity(self.tiles.len());
-        let mut offline_slot = online_tiles.len();
+        let mut offline_slot = placed_slot_count;
         for tile in &self.tiles {
-            if tile.online {
-                if let Some(g) = online_geoms
-                    .iter()
-                    .find(|g| g.tile_id == tile.tile_id)
-                    .copied()
-                {
-                    geoms.push(g);
-                }
+            if let Some(g) = online_geoms
+                .iter()
+                .find(|g| g.tile_id == tile.tile_id)
+                .copied()
+            {
+                geoms.push(g);
             } else {
                 let (width, height, _) = self.tile_dimensions(tile);
                 let (anchor, world_from_layout) = if self.head_tiles.contains(&tile.tile_id) {
@@ -845,7 +1548,7 @@ impl SpatialScene {
 
         let mut placements = Vec::with_capacity(geoms.len());
         for (tile, geom) in self.tiles.iter().zip(geoms.iter()) {
-            let visibility = if !tile.online {
+            let visibility = if !tile.online || !geom.online {
                 TileVisibility::Hidden
             } else if new_focus == Some(tile.tile_id) {
                 TileVisibility::Focus
@@ -1313,5 +2016,409 @@ mod tests {
             scene.upsert_tile(TileDescriptor::desktop(99, "Seventh", 1280, 720)),
             Err(SceneError::MaxTilesExceeded)
         );
+    }
+
+    #[test]
+    fn contract3_v02_enums_as_str_and_serde_roundtrip() {
+        let tile_kinds = [
+            (TileKind::Desktop, "desktop"),
+            (TileKind::Android, "android"),
+            (TileKind::Ios, "ios"),
+            (TileKind::Miracast, "miracast"),
+            (TileKind::Local, "local"),
+            (TileKind::Scrcpy, "scrcpy"),
+            (TileKind::Stream, "stream"),
+            (TileKind::Dlna, "dlna"),
+            (TileKind::Moonlight, "moonlight"),
+            (TileKind::Capture, "capture"),
+            (TileKind::Rdp, "rdp"),
+            (TileKind::Vnc, "vnc"),
+        ];
+        for (kind, wire) in tile_kinds {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{wire}\""));
+            let decoded: TileKind = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, kind);
+        }
+
+        let protocols = [
+            (ConsentProtocol::Airplay, "airplay"),
+            (ConsentProtocol::Miracast, "miracast"),
+            (ConsentProtocol::Dlna, "dlna"),
+            (ConsentProtocol::Stream, "stream"),
+            (ConsentProtocol::Scrcpy, "scrcpy"),
+            (ConsentProtocol::Moonlight, "moonlight"),
+        ];
+        for (protocol, wire) in protocols {
+            assert_eq!(protocol.as_str(), wire);
+            assert_eq!(
+                serde_json::to_string(&protocol).unwrap(),
+                format!("\"{wire}\"")
+            );
+            let decoded: ConsentProtocol = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, protocol);
+        }
+
+        let actions = [
+            (ConsentAction::Allow, "allow"),
+            (ConsentAction::AllowRemember, "allow_remember"),
+            (ConsentAction::Deny, "deny"),
+        ];
+        for (action, wire) in actions {
+            assert_eq!(action.as_str(), wire);
+            assert_eq!(
+                serde_json::to_string(&action).unwrap(),
+                format!("\"{wire}\"")
+            );
+            let decoded: ConsentAction = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, action);
+        }
+
+        let reasons = [
+            (EvictReason::FifoCapacity, "fifo_capacity"),
+            (EvictReason::OperatorClose, "operator_close"),
+            (EvictReason::Revoked, "revoked"),
+        ];
+        for (reason, wire) in reasons {
+            assert_eq!(reason.as_str(), wire);
+            assert_eq!(
+                serde_json::to_string(&reason).unwrap(),
+                format!("\"{wire}\"")
+            );
+            let decoded: EvictReason = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, reason);
+        }
+
+        let audio_modes = [
+            (AudioRouteMode::Focus, "focus"),
+            (AudioRouteMode::MixAll, "mix_all"),
+            (AudioRouteMode::Lock, "lock"),
+        ];
+        for (mode, wire) in audio_modes {
+            assert_eq!(mode.as_str(), wire);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{wire}\""));
+            let decoded: AudioRouteMode = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        let box_actions = [
+            (BoxAction::NavUp, "nav_up"),
+            (BoxAction::NavDown, "nav_down"),
+            (BoxAction::NavLeft, "nav_left"),
+            (BoxAction::NavRight, "nav_right"),
+            (BoxAction::Confirm, "confirm"),
+            (BoxAction::Back, "back"),
+            (BoxAction::BackLong, "back_long"),
+            (BoxAction::MenuToggle, "menu_toggle"),
+            (BoxAction::HomeWorkspace, "home_workspace"),
+            (BoxAction::VolumeUp, "volume_up"),
+            (BoxAction::VolumeDown, "volume_down"),
+            (BoxAction::Recenter3Dof, "recenter_3dof"),
+        ];
+        for (action, wire) in box_actions {
+            assert_eq!(action.as_str(), wire);
+            assert_eq!(
+                serde_json::to_string(&action).unwrap(),
+                format!("\"{wire}\"")
+            );
+            let decoded: BoxAction = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, action);
+        }
+    }
+
+    #[test]
+    fn contract3_v02_messages_match_frozen_json_key_order() {
+        assert_eq!(
+            InputReleaseAll::new(1).to_ndjson_line(),
+            r#"{"v":1,"type":"input.release_all","tile_id":1}"#
+        );
+        assert_eq!(
+            SourceRequest {
+                v: TILE_CONTROL_BUS_VERSION,
+                req_id: "req-1".to_string(),
+                protocol: ConsentProtocol::Airplay,
+                peer_id: "peer-1".to_string(),
+                label: "Living Room \"Phone\"".to_string(),
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"airplay","peer_id":"peer-1","label":"Living Room \"Phone\""}"#
+        );
+        assert_eq!(
+            SourceDecision {
+                v: TILE_CONTROL_BUS_VERSION,
+                req_id: "req-1".to_string(),
+                action: ConsentAction::AllowRemember,
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"source.decision","req_id":"req-1","action":"allow_remember"}"#
+        );
+        assert_eq!(
+            SourceEvict {
+                v: TILE_CONTROL_BUS_VERSION,
+                tile_id: 1,
+                reason: EvictReason::FifoCapacity,
+                replaced_by_tile_id: 4,
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"source.evict","tile_id":1,"reason":"fifo_capacity","replaced_by_tile_id":4}"#
+        );
+        assert_eq!(
+            AudioRoute {
+                v: TILE_CONTROL_BUS_VERSION,
+                mode: AudioRouteMode::Lock,
+                tile_id: 2,
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"audio.route","mode":"lock","tile_id":2}"#
+        );
+        assert_eq!(
+            BoxActionEvent::new(BoxAction::Recenter3Dof).to_ndjson_line(),
+            r#"{"v":1,"type":"box.action","action":"recenter_3dof"}"#
+        );
+    }
+
+    #[test]
+    fn surround_fifo_allocates_center_right_left_and_evicts_oldest_in_place() {
+        let mut scene = SpatialScene::default();
+        assert_eq!(scene.active_slot_limit(), DEFAULT_SURROUND_SLOTS);
+        assert_eq!(SurroundSlot::Left.index(), 0);
+        assert_eq!(SurroundSlot::Center.index(), 1);
+        assert_eq!(SurroundSlot::Right.index(), 2);
+        assert_eq!(SurroundSlot::from_index(1), Some(SurroundSlot::Center));
+        assert_eq!(SurroundSlot::from_index(3), None);
+
+        // Standby local screens never occupy FIFO slots or trigger eviction.
+        let local = |id: u32| TileDescriptor {
+            tile_id: id,
+            kind: TileKind::Local,
+            label: format!("Standby {id}"),
+            width: 1920,
+            height: 1080,
+            online: true,
+            audio_active: false,
+            single_window: false,
+        };
+        assert_eq!(scene.upsert_tile_fifo(local(100)).unwrap().evicted, None);
+        assert_eq!(scene.upsert_tile_fifo(local(101)).unwrap().evicted, None);
+        assert!(scene.slot_assignments().is_empty());
+
+        // 1st remote source -> Center(1), standbys flank Left(0) and Right(2).
+        let o1 = scene
+            .upsert_tile_fifo(TileDescriptor::desktop(1, "Alpha", 1920, 1080))
+            .unwrap();
+        assert_eq!(o1.slot_index, SurroundSlot::Center.index());
+        assert!(o1.evicted.is_none());
+        let eval1 = scene.evaluate(&pose_at(0.0, 0.0));
+        assert_eq!(eval1.placement(100).unwrap().slot_index, 0);
+        assert_eq!(eval1.placement(1).unwrap().slot_index, 1);
+        assert!(eval1.placement(1).unwrap().center_yaw_rad.abs() < 1e-5);
+        assert_eq!(eval1.placement(101).unwrap().slot_index, 2);
+        assert_eq!(eval1.focused_tile_id, Some(1));
+
+        // 2nd remote source -> Right(2); 3rd remote source -> Left(0).
+        let mut tile2 = TileDescriptor::desktop(2, "Beta", 1920, 1080);
+        tile2.kind = TileKind::Scrcpy;
+        let o2 = scene.upsert_tile_fifo(tile2).unwrap();
+        assert_eq!(o2.slot_index, SurroundSlot::Right.index());
+        assert!(o2.evicted.is_none());
+
+        let mut tile3 = TileDescriptor::desktop(3, "Gamma", 1920, 1080);
+        tile3.kind = TileKind::Moonlight;
+        let o3 = scene.upsert_tile_fifo(tile3).unwrap();
+        assert_eq!(o3.slot_index, SurroundSlot::Left.index());
+        assert!(o3.evicted.is_none());
+
+        assert_eq!(
+            scene.slot_assignments(),
+            vec![
+                SlotAssignment {
+                    slot_index: 0,
+                    tile_id: 3,
+                    attached_seq: 3,
+                },
+                SlotAssignment {
+                    slot_index: 1,
+                    tile_id: 1,
+                    attached_seq: 1,
+                },
+                SlotAssignment {
+                    slot_index: 2,
+                    tile_id: 2,
+                    attached_seq: 2,
+                },
+            ]
+        );
+
+        // Pin tile 1 to Head and focus it + seed QoS cache before FIFO eviction.
+        assert!(scene.set_tile_anchor(1, TileAnchor::Head));
+        let (before_evict, _) = scene.evaluate_qos_changes(&pose_at(0.0, 0.0));
+        assert_eq!(before_evict.focused_tile_id, Some(1));
+        let left_yaw_before = before_evict.placement(3).unwrap().center_yaw_rad;
+        let right_yaw_before = before_evict.placement(2).unwrap().center_yaw_rad;
+        // All 3 surround slots are filled by remotes, so local standbys stay Hidden.
+        assert_eq!(
+            before_evict.placement(100).unwrap().visibility,
+            TileVisibility::Hidden
+        );
+        assert_eq!(
+            before_evict.placement(101).unwrap().visibility,
+            TileVisibility::Hidden
+        );
+
+        // Updating an already-online tile preserves slot and attached_seq with no eviction.
+        let o1_update = scene
+            .upsert_tile_fifo(TileDescriptor::desktop(1, "Alpha Updated", 1920, 1080))
+            .unwrap();
+        assert_eq!(o1_update.slot_index, SurroundSlot::Center.index());
+        assert!(o1_update.evicted.is_none());
+        assert_eq!(scene.slot_assignments()[1].attached_seq, 1);
+
+        // 4th remote source evicts FIFO #1 (tile 1, seq=1) in-place into Center(1).
+        let mut tile4 = TileDescriptor::desktop(4, "Delta", 1920, 1080);
+        tile4.kind = TileKind::Dlna;
+        let o4 = scene.upsert_tile_fifo(tile4).unwrap();
+        assert_eq!(o4.slot_index, SurroundSlot::Center.index());
+        let evicted = o4.evicted.expect("4th remote source must evict FIFO #1");
+        assert_eq!(evicted.tile_id, 1);
+        assert_eq!(evicted.label, "Alpha Updated");
+        assert_eq!(evicted.kind, TileKind::Desktop);
+        assert_eq!(evicted.slot_index, SurroundSlot::Center.index());
+        assert_eq!(evicted.attached_seq, 1);
+        assert!(evicted.had_focus);
+        assert_eq!(evicted.release_all, InputReleaseAll::new(1));
+        assert_eq!(
+            evicted.evict,
+            SourceEvict {
+                v: TILE_CONTROL_BUS_VERSION,
+                tile_id: 1,
+                reason: EvictReason::FifoCapacity,
+                replaced_by_tile_id: 4,
+            }
+        );
+        // Focus and caches for the evicted tile were cleared.
+        assert_eq!(scene.focused_tile_id(), None);
+        assert!(scene.tiles().iter().all(|t| t.tile_id != 1));
+
+        // Remaining Left(3) and Right(2) screens stay stationary without jumping.
+        let after_evict = scene.evaluate(&pose_at(0.0, 0.0));
+        assert_eq!(after_evict.placement(3).unwrap().slot_index, 0);
+        assert_eq!(after_evict.placement(4).unwrap().slot_index, 1);
+        assert_eq!(after_evict.placement(2).unwrap().slot_index, 2);
+        assert!((after_evict.placement(3).unwrap().center_yaw_rad - left_yaw_before).abs() < 1e-6);
+        assert!((after_evict.placement(2).unwrap().center_yaw_rad - right_yaw_before).abs() < 1e-6);
+        assert!(after_evict.placement(4).unwrap().center_yaw_rad.abs() < 1e-5);
+    }
+
+    #[test]
+    fn swap_slots_preserves_fifo_order_and_offline_reattach_reenters_fifo() {
+        let mut scene = SpatialScene::default();
+        scene
+            .upsert_tile_fifo(TileDescriptor::desktop(10, "First", 1920, 1080))
+            .unwrap(); // slot 1, seq 1
+        scene
+            .upsert_tile_fifo(TileDescriptor::desktop(20, "Second", 1920, 1080))
+            .unwrap(); // slot 2, seq 2
+        scene
+            .upsert_tile_fifo(TileDescriptor::desktop(30, "Third", 1920, 1080))
+            .unwrap(); // slot 0, seq 3
+
+        assert!(!scene.swap_slots(0, 0));
+        assert!(!scene.swap_slots(0, 3));
+        assert!(scene.swap_slots(0, 1));
+        assert_eq!(
+            scene.slot_assignments(),
+            vec![
+                SlotAssignment {
+                    slot_index: 0,
+                    tile_id: 10,
+                    attached_seq: 1,
+                },
+                SlotAssignment {
+                    slot_index: 1,
+                    tile_id: 30,
+                    attached_seq: 3,
+                },
+                SlotAssignment {
+                    slot_index: 2,
+                    tile_id: 20,
+                    attached_seq: 2,
+                },
+            ]
+        );
+
+        // Even though tile 10 moved from Center(1) to Left(0), it still has seq=1 so FIFO evicts it!
+        let o4 = scene
+            .upsert_tile_fifo(TileDescriptor::desktop(40, "Fourth", 1920, 1080))
+            .unwrap();
+        assert_eq!(o4.slot_index, 0);
+        assert_eq!(o4.evicted.as_ref().unwrap().tile_id, 10);
+        assert_eq!(o4.evicted.as_ref().unwrap().slot_index, 0);
+        assert_eq!(o4.evicted.as_ref().unwrap().attached_seq, 1);
+
+        // Take tile 20 offline (frees slot 2), then reconnect it -> gets new seq=5!
+        let mut off20 = TileDescriptor::desktop(20, "Second", 1920, 1080);
+        off20.online = false;
+        let o_off = scene.upsert_tile_fifo(off20).unwrap();
+        assert_eq!(o_off.slot_index, 2);
+        assert!(o_off.evicted.is_none());
+
+        let o_re = scene
+            .upsert_tile_fifo(TileDescriptor::desktop(20, "Second Reconnected", 1920, 1080))
+            .unwrap();
+        assert_eq!(o_re.slot_index, 2);
+        assert!(o_re.evicted.is_none());
+        assert_eq!(scene.slot_assignments()[2].attached_seq, 5);
+
+        // Now oldest is tile 30 (seq=3, slot 1), NOT reconnected tile 20 (seq=5).
+        let o5 = scene
+            .upsert_tile_fifo(TileDescriptor::desktop(50, "Fifth", 1920, 1080))
+            .unwrap();
+        assert_eq!(o5.slot_index, 1);
+        assert_eq!(o5.evicted.unwrap().tile_id, 30);
+    }
+
+    #[test]
+    fn active_slot_limit_expands_to_six_and_shrinks_via_fifo() {
+        let mut scene = SpatialScene::default();
+        assert_eq!(scene.set_active_slot_limit(0), Err(SceneError::InvalidConfig));
+        assert_eq!(
+            scene.set_active_slot_limit(MAX_TILES + 1),
+            Err(SceneError::InvalidConfig)
+        );
+
+        assert!(scene.set_active_slot_limit(5).unwrap().is_empty());
+        assert_eq!(scene.active_slot_limit(), 5);
+
+        let expected_slots = [1, 2, 0, 3, 4];
+        for (i, expected_slot) in expected_slots.into_iter().enumerate() {
+            let id = (i + 1) as u32;
+            let outcome = scene
+                .upsert_tile_fifo(TileDescriptor::desktop(id, format!("S{id}"), 1920, 1080))
+                .unwrap();
+            assert_eq!(outcome.slot_index, expected_slot);
+            assert!(outcome.evicted.is_none());
+        }
+
+        // Shrink 5 -> 3 must evict earliest two (tile 1 seq=1, tile 2 seq=2) with replaced_by=0,
+        // and relocate survivors seated in slots 3..5 cleanly into slots 0..3.
+        let evicted = scene.set_active_slot_limit(3).unwrap();
+        assert_eq!(scene.active_slot_limit(), 3);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(evicted[0].tile_id, 1);
+        assert_eq!(evicted[0].attached_seq, 1);
+        assert_eq!(evicted[0].evict.replaced_by_tile_id, 0);
+        assert_eq!(evicted[0].evict.reason, EvictReason::FifoCapacity);
+        assert_eq!(evicted[1].tile_id, 2);
+        assert_eq!(evicted[1].attached_seq, 2);
+        assert_eq!(evicted[1].evict.replaced_by_tile_id, 0);
+
+        let remaining = scene.slot_assignments();
+        assert_eq!(remaining.len(), 3);
+        assert!(remaining.iter().all(|a| a.slot_index < 3));
+        let remaining_ids: Vec<u32> = remaining.iter().map(|a| a.tile_id).collect();
+        assert_eq!(remaining_ids, vec![3, 4, 5]);
+        assert_eq!(remaining[0].attached_seq, 3);
+        assert_eq!(remaining[1].attached_seq, 4);
+        assert_eq!(remaining[2].attached_seq, 5);
     }
 }

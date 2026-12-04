@@ -47,7 +47,7 @@ func TestMixedSourcesControlPlaneEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { dongle.Close() })
 	signal := desktopSignalFixture(t)
-	s.start(t, "-crossdesk-backend", signal.URL, "-crossdesk-ca", signal.caPath,
+	s.start(t, "-max-slots", "6", "-crossdesk-backend", signal.URL, "-crossdesk-ca", signal.caPath,
 		"-hid", "3@"+ios.Pin()+"=tcp:"+dongle.Addr().String())
 	_ = dongle.SetDeadline(time.Now().Add(3 * time.Second))
 	hid, err := dongle.AcceptTCP()

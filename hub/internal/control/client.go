@@ -353,12 +353,15 @@ func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile b
 					}
 				})
 			}()
-			active, _ := bus.RunAdapter(linkCtx, conn, reader, tile, a)
+			active, runErr := bus.RunAdapter(linkCtx, conn, reader, tile, a)
 			cancel()
 			a.ClosePath()
 			// The watcher reads plan and writes selected/planned. Join it before
 			// updating retry state or choosing the next route.
 			<-done
+			if errors.Is(runErr, bus.ErrSourceEvicted) {
+				return bus.ErrSourceEvicted
+			}
 			promote, fallback = failover.Endpoint{}, failover.Endpoint{}
 			if planned && active {
 				promote, fallback = selected, ep

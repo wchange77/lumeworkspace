@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Contract 3 frames on an authenticated tile watch and command connection.
 
 use std::io::{self, BufRead, Read, Write};
@@ -5,12 +6,14 @@ use std::io::{self, BufRead, Read, Write};
 use serde::Deserialize;
 
 use crate::{
-    Ray, SpatialScene, TileDescriptor, TileKind, TileQosDirective, TileVisibility,
-    TILE_CONTROL_BUS_VERSION,
+    AudioRoute, AudioRouteMode, BoxAction, BoxActionEvent, ConsentAction, ConsentProtocol,
+    EvictReason, InputReleaseAll, Ray, SourceDecision, SourceEvict, SourceRequest, SpatialScene,
+    TileDescriptor, TileKind, TileQosDirective, TileVisibility, TILE_CONTROL_BUS_VERSION,
 };
 
 /// Maximum NDJSON frame size, including the newline.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_REQ_ID_BYTES: usize = 64;
 const MAX_LABEL_BYTES: usize = 128;
 
 #[derive(Deserialize)]
@@ -52,6 +55,319 @@ impl TileUpdate {
     }
 }
 
+#[derive(Deserialize)]
+struct EnvelopeType {
+    r#type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TileQosFrame {
+    v: u32,
+    r#type: String,
+    tile_id: u32,
+    visibility: TileVisibility,
+    target_fps: u32,
+    max_width: u32,
+    max_bitrate_kbps: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputReleaseAllFrame {
+    v: u32,
+    r#type: String,
+    tile_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceRequestFrame {
+    v: u32,
+    r#type: String,
+    req_id: String,
+    protocol: ConsentProtocol,
+    peer_id: String,
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceDecisionFrame {
+    v: u32,
+    r#type: String,
+    req_id: String,
+    action: ConsentAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceEvictFrame {
+    v: u32,
+    r#type: String,
+    tile_id: u32,
+    reason: EvictReason,
+    replaced_by_tile_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AudioRouteFrame {
+    v: u32,
+    r#type: String,
+    mode: AudioRouteMode,
+    tile_id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoxActionFrame {
+    v: u32,
+    r#type: String,
+    action: BoxAction,
+}
+
+/// Decoded Contract 3 v0.1 / v0.2 bus frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BusMessage {
+    TileUpsert(TileDescriptor),
+    TileQos(TileQosDirective),
+    InputReleaseAll(InputReleaseAll),
+    SourceRequest(SourceRequest),
+    SourceDecision(SourceDecision),
+    SourceEvict(SourceEvict),
+    AudioRoute(AudioRoute),
+    BoxAction(BoxActionEvent),
+}
+
+fn is_valid_req_id(req_id: &str) -> bool {
+    !req_id.is_empty()
+        && req_id.len() <= MAX_REQ_ID_BYTES
+        && req_id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn is_valid_peer_or_label(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_LABEL_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+fn validate_input_release_all(msg: &InputReleaseAll) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+}
+
+fn validate_source_request(msg: &SourceRequest) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+        && is_valid_req_id(&msg.req_id)
+        && is_valid_peer_or_label(&msg.peer_id)
+        && is_valid_peer_or_label(&msg.label)
+}
+
+fn validate_source_decision(msg: &SourceDecision) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION && is_valid_req_id(&msg.req_id)
+}
+
+fn validate_source_evict(msg: &SourceEvict) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+        && msg.tile_id != 0
+        && msg.replaced_by_tile_id != msg.tile_id
+}
+
+fn validate_audio_route(msg: &AudioRoute) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+        && match msg.mode {
+            AudioRouteMode::Lock => msg.tile_id > 0,
+            AudioRouteMode::Focus | AudioRouteMode::MixAll => msg.tile_id == 0,
+        }
+}
+
+fn validate_box_action(msg: &BoxActionEvent) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+}
+
+fn validate_tile_qos(msg: &TileQosDirective) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+        && msg.tile_id != 0
+        && match msg.visibility {
+            TileVisibility::Hidden => {
+                msg.target_fps == 0 && msg.max_width == 0 && msg.max_bitrate_kbps == 0
+            }
+            TileVisibility::Focus | TileVisibility::Peripheral => {
+                msg.target_fps != 0 && msg.max_width != 0 && msg.max_bitrate_kbps != 0
+            }
+        }
+}
+
+fn check_frame_len(line: &[u8]) -> io::Result<()> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(invalid_data("oversized bus frame"));
+    }
+    Ok(())
+}
+
+/// Strictly parses and validates a single Contract 3 `tile.upsert` NDJSON frame.
+pub fn parse_tile_upsert(line: &[u8]) -> io::Result<TileDescriptor> {
+    check_frame_len(line)?;
+    let update: TileUpdate =
+        serde_json::from_slice(line).map_err(|_| invalid_data("malformed tile.upsert frame"))?;
+    update.into_tile()
+}
+
+/// Strictly parses and validates a single Contract 3 `tile.qos` NDJSON frame.
+pub fn parse_tile_qos(line: &[u8]) -> io::Result<TileQosDirective> {
+    check_frame_len(line)?;
+    let frame: TileQosFrame =
+        serde_json::from_slice(line).map_err(|_| invalid_data("malformed tile.qos frame"))?;
+    if frame.r#type != "tile.qos" {
+        return Err(invalid_data("invalid tile.qos fields"));
+    }
+    let qos = TileQosDirective {
+        v: frame.v,
+        tile_id: frame.tile_id,
+        visibility: frame.visibility,
+        target_fps: frame.target_fps,
+        max_width: frame.max_width,
+        max_bitrate_kbps: frame.max_bitrate_kbps,
+    };
+    if !validate_tile_qos(&qos) {
+        return Err(invalid_data("invalid tile.qos fields"));
+    }
+    Ok(qos)
+}
+
+/// Strictly parses and validates a single Contract 3 v0.2 `input.release_all` NDJSON frame.
+pub fn parse_input_release_all(line: &[u8]) -> io::Result<InputReleaseAll> {
+    check_frame_len(line)?;
+    let frame: InputReleaseAllFrame = serde_json::from_slice(line)
+        .map_err(|_| invalid_data("malformed input.release_all frame"))?;
+    if frame.r#type != "input.release_all" {
+        return Err(invalid_data("invalid input.release_all fields"));
+    }
+    let msg = InputReleaseAll {
+        v: frame.v,
+        tile_id: frame.tile_id,
+    };
+    if !validate_input_release_all(&msg) {
+        return Err(invalid_data("invalid input.release_all fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates a single Contract 3 v0.2 `source.request` NDJSON frame.
+pub fn parse_source_request(line: &[u8]) -> io::Result<SourceRequest> {
+    check_frame_len(line)?;
+    let frame: SourceRequestFrame = serde_json::from_slice(line)
+        .map_err(|_| invalid_data("malformed source.request frame"))?;
+    if frame.r#type != "source.request" {
+        return Err(invalid_data("invalid source.request fields"));
+    }
+    let msg = SourceRequest {
+        v: frame.v,
+        req_id: frame.req_id,
+        protocol: frame.protocol,
+        peer_id: frame.peer_id,
+        label: frame.label,
+    };
+    if !validate_source_request(&msg) {
+        return Err(invalid_data("invalid source.request fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates a single Contract 3 v0.2 `source.decision` NDJSON frame.
+pub fn parse_source_decision(line: &[u8]) -> io::Result<SourceDecision> {
+    check_frame_len(line)?;
+    let frame: SourceDecisionFrame = serde_json::from_slice(line)
+        .map_err(|_| invalid_data("malformed source.decision frame"))?;
+    if frame.r#type != "source.decision" {
+        return Err(invalid_data("invalid source.decision fields"));
+    }
+    let msg = SourceDecision {
+        v: frame.v,
+        req_id: frame.req_id,
+        action: frame.action,
+    };
+    if !validate_source_decision(&msg) {
+        return Err(invalid_data("invalid source.decision fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates a single Contract 3 v0.2 `source.evict` NDJSON frame.
+pub fn parse_source_evict(line: &[u8]) -> io::Result<SourceEvict> {
+    check_frame_len(line)?;
+    let frame: SourceEvictFrame =
+        serde_json::from_slice(line).map_err(|_| invalid_data("malformed source.evict frame"))?;
+    if frame.r#type != "source.evict" {
+        return Err(invalid_data("invalid source.evict fields"));
+    }
+    let msg = SourceEvict {
+        v: frame.v,
+        tile_id: frame.tile_id,
+        reason: frame.reason,
+        replaced_by_tile_id: frame.replaced_by_tile_id,
+    };
+    if !validate_source_evict(&msg) {
+        return Err(invalid_data("invalid source.evict fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates a single Contract 3 v0.2 `audio.route` NDJSON frame.
+pub fn parse_audio_route(line: &[u8]) -> io::Result<AudioRoute> {
+    check_frame_len(line)?;
+    let frame: AudioRouteFrame =
+        serde_json::from_slice(line).map_err(|_| invalid_data("malformed audio.route frame"))?;
+    if frame.r#type != "audio.route" {
+        return Err(invalid_data("invalid audio.route fields"));
+    }
+    let msg = AudioRoute {
+        v: frame.v,
+        mode: frame.mode,
+        tile_id: frame.tile_id,
+    };
+    if !validate_audio_route(&msg) {
+        return Err(invalid_data("invalid audio.route fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates a single Contract 3 v0.2 `box.action` NDJSON frame.
+pub fn parse_box_action(line: &[u8]) -> io::Result<BoxActionEvent> {
+    check_frame_len(line)?;
+    let frame: BoxActionFrame =
+        serde_json::from_slice(line).map_err(|_| invalid_data("malformed box.action frame"))?;
+    if frame.r#type != "box.action" {
+        return Err(invalid_data("invalid box.action fields"));
+    }
+    let msg = BoxActionEvent {
+        v: frame.v,
+        action: frame.action,
+    };
+    if !validate_box_action(&msg) {
+        return Err(invalid_data("invalid box.action fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates any supported Contract 3 v0.1 / v0.2 NDJSON frame.
+pub fn parse_bus_message(line: &[u8]) -> io::Result<BusMessage> {
+    check_frame_len(line)?;
+    let env: EnvelopeType =
+        serde_json::from_slice(line).map_err(|_| invalid_data("malformed bus frame"))?;
+    match env.r#type.as_str() {
+        "tile.upsert" => parse_tile_upsert(line).map(BusMessage::TileUpsert),
+        "tile.qos" => parse_tile_qos(line).map(BusMessage::TileQos),
+        "input.release_all" => parse_input_release_all(line).map(BusMessage::InputReleaseAll),
+        "source.request" => parse_source_request(line).map(BusMessage::SourceRequest),
+        "source.decision" => parse_source_decision(line).map(BusMessage::SourceDecision),
+        "source.evict" => parse_source_evict(line).map(BusMessage::SourceEvict),
+        "audio.route" => parse_audio_route(line).map(BusMessage::AudioRoute),
+        "box.action" => parse_box_action(line).map(BusMessage::BoxAction),
+        _ => Err(invalid_data("unsupported bus message type")),
+    }
+}
+
 /// Event pump for the tile.watch stream after authentication and acknowledgement.
 /// A malformed or truncated frame closes the reader so its tail cannot become an update.
 pub struct TileUpdates<R> {
@@ -80,17 +396,42 @@ impl<R: BufRead> TileUpdates<R> {
     }
 }
 
-fn read_update(
-    reader: &mut impl BufRead,
-    line: &mut Vec<u8>,
-) -> io::Result<Option<TileDescriptor>> {
+/// Streaming NDJSON decoder for mixed Contract 3 v0.1 / v0.2 frames.
+/// A malformed or truncated frame closes the reader so its tail cannot become a message.
+pub struct BusMessages<R> {
+    reader: Option<R>,
+    line: Vec<u8>,
+}
+
+impl<R: BufRead> BusMessages<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader: Some(reader),
+            line: Vec::new(),
+        }
+    }
+
+    pub fn next_message(&mut self) -> io::Result<Option<BusMessage>> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| invalid_data("bus stream closed"))?;
+        let result = read_bus_message(reader, &mut self.line);
+        if result.is_err() {
+            self.reader = None;
+        }
+        result
+    }
+}
+
+fn read_framed_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
     loop {
         line.clear();
         let len = (&mut *reader)
             .take((MAX_LINE_BYTES + 1) as u64)
             .read_until(b'\n', line)?;
         if len == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         if len > MAX_LINE_BYTES || line.last() != Some(&b'\n') {
             return Err(invalid_data("oversized or truncated tile watch frame"));
@@ -98,14 +439,101 @@ fn read_update(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let update: TileUpdate = serde_json::from_slice(line)
-            .map_err(|_| invalid_data("malformed tile.upsert frame"))?;
-        return update.into_tile().map(Some);
+        return Ok(true);
     }
+}
+
+fn read_update(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> io::Result<Option<TileDescriptor>> {
+    if !read_framed_line(reader, line)? {
+        return Ok(None);
+    }
+    parse_tile_upsert(line).map(Some)
+}
+
+fn read_bus_message(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> io::Result<Option<BusMessage>> {
+    if !read_framed_line(reader, line)? {
+        return Ok(None);
+    }
+    parse_bus_message(line).map(Some)
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Writes a validated Contract 3 v0.2 `input.release_all` frame.
+pub fn write_input_release_all(writer: &mut impl Write, msg: &InputReleaseAll) -> io::Result<()> {
+    if !validate_input_release_all(msg) {
+        return Err(invalid_input("invalid input.release_all fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 3 v0.2 `source.request` frame.
+pub fn write_source_request(writer: &mut impl Write, msg: &SourceRequest) -> io::Result<()> {
+    if !validate_source_request(msg) {
+        return Err(invalid_input("invalid source.request fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 3 v0.2 `source.decision` frame.
+pub fn write_source_decision(writer: &mut impl Write, msg: &SourceDecision) -> io::Result<()> {
+    if !validate_source_decision(msg) {
+        return Err(invalid_input("invalid source.decision fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 3 v0.2 `source.evict` frame.
+pub fn write_source_evict(writer: &mut impl Write, msg: &SourceEvict) -> io::Result<()> {
+    if !validate_source_evict(msg) {
+        return Err(invalid_input("invalid source.evict fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 3 v0.2 `audio.route` frame.
+pub fn write_audio_route(writer: &mut impl Write, msg: &AudioRoute) -> io::Result<()> {
+    if !validate_audio_route(msg) {
+        return Err(invalid_input("invalid audio.route fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 3 v0.2 `box.action` frame.
+pub fn write_box_action(writer: &mut impl Write, msg: &BoxActionEvent) -> io::Result<()> {
+    if !validate_box_action(msg) {
+        return Err(invalid_input("invalid box.action fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Enforces the Contract 3 v0.2 anti-stuck-key eviction invariant by strictly writing
+/// `input.release_all` before `source.evict` for the same evicted `tile_id`.
+pub fn write_eviction_sequence(
+    writer: &mut impl Write,
+    release_all: &InputReleaseAll,
+    evict: &SourceEvict,
+) -> io::Result<()> {
+    if !validate_input_release_all(release_all)
+        || !validate_source_evict(evict)
+        || release_all.tile_id != evict.tile_id
+    {
+        return Err(invalid_input("invalid eviction sequence"));
+    }
+    writeln!(writer, "{}", release_all.to_ndjson_line())?;
+    writeln!(writer, "{}", evict.to_ndjson_line())
 }
 
 /// Sends the changes from a prepared frame on the command connection.
@@ -201,7 +629,20 @@ impl std::fmt::Display for Coordinate {
 
 #[cfg(test)]
 mod tests {
-    use super::Coordinate;
+    use std::io::{Cursor, ErrorKind};
+
+    use super::{
+        parse_audio_route, parse_box_action, parse_bus_message, parse_input_release_all,
+        parse_source_decision, parse_source_evict, parse_source_request, write_audio_route,
+        write_box_action, write_eviction_sequence, write_input_release_all, write_source_decision,
+        write_source_evict, write_source_request, BusMessage, BusMessages, Coordinate, TileUpdates,
+        MAX_LINE_BYTES,
+    };
+    use crate::{
+        AudioRoute, AudioRouteMode, BoxAction, BoxActionEvent, ConsentAction, ConsentProtocol,
+        EvictReason, InputReleaseAll, SourceDecision, SourceEvict, SourceRequest, TileKind,
+        TILE_CONTROL_BUS_VERSION,
+    };
 
     #[test]
     fn coordinates_match_go_json_rounding_and_notation() {
@@ -214,5 +655,265 @@ mod tests {
         ] {
             assert_eq!(Coordinate(value).to_string(), expected);
         }
+    }
+
+    #[test]
+    fn v02_messages_write_and_parse_roundtrip_and_preserve_eviction_order() {
+        let mut wire = Vec::new();
+        let release_focus = InputReleaseAll::new(0);
+        let req = SourceRequest {
+            v: TILE_CONTROL_BUS_VERSION,
+            req_id: "req-42".to_string(),
+            protocol: ConsentProtocol::Scrcpy,
+            peer_id: "peer-abc".to_string(),
+            label: "Studio \"Tablet\"".to_string(),
+        };
+        let decision = SourceDecision {
+            v: TILE_CONTROL_BUS_VERSION,
+            req_id: "req-42".to_string(),
+            action: ConsentAction::Allow,
+        };
+        let evict_release = InputReleaseAll::new(1);
+        let evict = SourceEvict {
+            v: TILE_CONTROL_BUS_VERSION,
+            tile_id: 1,
+            reason: EvictReason::FifoCapacity,
+            replaced_by_tile_id: 4,
+        };
+        let audio_focus = AudioRoute {
+            v: TILE_CONTROL_BUS_VERSION,
+            mode: AudioRouteMode::Focus,
+            tile_id: 0,
+        };
+        let audio_lock = AudioRoute {
+            v: TILE_CONTROL_BUS_VERSION,
+            mode: AudioRouteMode::Lock,
+            tile_id: 4,
+        };
+        let action = BoxActionEvent::new(BoxAction::BackLong);
+
+        write_input_release_all(&mut wire, &release_focus).unwrap();
+        write_source_request(&mut wire, &req).unwrap();
+        write_source_decision(&mut wire, &decision).unwrap();
+        write_eviction_sequence(&mut wire, &evict_release, &evict).unwrap();
+        write_audio_route(&mut wire, &audio_focus).unwrap();
+        write_audio_route(&mut wire, &audio_lock).unwrap();
+        write_box_action(&mut wire, &action).unwrap();
+
+        let text = String::from_utf8(wire.clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert_eq!(
+            lines[3],
+            r#"{"v":1,"type":"input.release_all","tile_id":1}"#
+        );
+        assert_eq!(
+            lines[4],
+            r#"{"v":1,"type":"source.evict","tile_id":1,"reason":"fifo_capacity","replaced_by_tile_id":4}"#
+        );
+
+        let mut stream = BusMessages::new(Cursor::new(wire));
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::InputReleaseAll(release_focus))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::SourceRequest(req))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::SourceDecision(decision))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::InputReleaseAll(evict_release))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::SourceEvict(evict))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::AudioRoute(audio_focus))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::AudioRoute(audio_lock))
+        );
+        assert_eq!(
+            stream.next_message().unwrap(),
+            Some(BusMessage::BoxAction(action))
+        );
+        assert_eq!(stream.next_message().unwrap(), None);
+    }
+
+    #[test]
+    fn tile_updates_accepts_all_twelve_v02_tile_kinds() {
+        let mut payload = String::new();
+        let kinds = [
+            TileKind::Desktop,
+            TileKind::Android,
+            TileKind::Ios,
+            TileKind::Miracast,
+            TileKind::Local,
+            TileKind::Scrcpy,
+            TileKind::Stream,
+            TileKind::Dlna,
+            TileKind::Moonlight,
+            TileKind::Capture,
+            TileKind::Rdp,
+            TileKind::Vnc,
+        ];
+        for (i, kind) in kinds.iter().enumerate() {
+            payload.push_str(&format!(
+                "{{\"v\":1,\"type\":\"tile.upsert\",\"tile_id\":{},\"kind\":\"{}\",\"label\":\"Source {}\",\"width\":1920,\"height\":1080,\"online\":true,\"audio_active\":false,\"single_window\":false}}\n",
+                i + 1,
+                kind.as_str(),
+                i + 1
+            ));
+        }
+        let mut updates = TileUpdates::new(Cursor::new(payload));
+        for kind in kinds {
+            assert_eq!(updates.next_update().unwrap().unwrap().kind, kind);
+        }
+        assert!(updates.next_update().unwrap().is_none());
+    }
+
+    #[test]
+    fn v02_parsers_and_writers_reject_invalid_fields_and_atomic_eviction_mismatch() {
+        // Eviction sequence rejects mismatched tile_id without writing partial bytes.
+        let mut buf = Vec::new();
+        let err = write_eviction_sequence(
+            &mut buf,
+            &InputReleaseAll::new(2),
+            &SourceEvict {
+                v: TILE_CONTROL_BUS_VERSION,
+                tile_id: 1,
+                reason: EvictReason::FifoCapacity,
+                replaced_by_tile_id: 4,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(buf.is_empty());
+
+        // Self-replacement and tile_id == 0 rejected on source.evict.
+        assert_eq!(
+            write_source_evict(
+                &mut buf,
+                &SourceEvict {
+                    v: TILE_CONTROL_BUS_VERSION,
+                    tile_id: 3,
+                    reason: EvictReason::FifoCapacity,
+                    replaced_by_tile_id: 3,
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            parse_source_evict(
+                br#"{"v":1,"type":"source.evict","tile_id":0,"reason":"revoked","replaced_by_tile_id":0}"#
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidData
+        );
+
+        // audio.route invariants: lock requires tile_id > 0, focus/mix_all require tile_id == 0.
+        assert_eq!(
+            write_audio_route(
+                &mut buf,
+                &AudioRoute {
+                    v: TILE_CONTROL_BUS_VERSION,
+                    mode: AudioRouteMode::Lock,
+                    tile_id: 0,
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            parse_audio_route(br#"{"v":1,"type":"audio.route","mode":"focus","tile_id":1}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_audio_route(br#"{"v":1,"type":"audio.route","mode":"mix_all","tile_id":2}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+
+        // source.request / source.decision req_id (1..=64 printable bytes) & peer_id/label (1..=128 bytes).
+        let long_req_id = "r".repeat(65);
+        assert_eq!(
+            write_source_decision(
+                &mut buf,
+                &SourceDecision {
+                    v: TILE_CONTROL_BUS_VERSION,
+                    req_id: long_req_id,
+                    action: ConsentAction::Deny,
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        for bad_req in [
+            r#"{"v":1,"type":"source.request","req_id":"","protocol":"dlna","peer_id":"p1","label":"TV"}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req 1","protocol":"dlna","peer_id":"p1","label":"TV"}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req\n1","protocol":"dlna","peer_id":"p1","label":"TV"}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"dlna","peer_id":"   ","label":"TV"}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"dlna","peer_id":"p1","label":"   "}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"unknown","peer_id":"p1","label":"TV"}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"dlna","peer_id":"p1","label":"TV","extra":true}"#,
+            r#"{"v":1,"type":"source.request","req_id":"req-1","req_id":"req-2","protocol":"dlna","peer_id":"p1","label":"TV"}"#,
+        ] {
+            assert_eq!(
+                parse_source_request(bad_req.as_bytes()).unwrap_err().kind(),
+                ErrorKind::InvalidData,
+                "expected invalid source.request: {bad_req}"
+            );
+        }
+
+        // Duplicate key, wrong version, unknown field, wrong type, and oversized frame rejection.
+        assert_eq!(
+            parse_input_release_all(
+                br#"{"v":1,"type":"input.release_all","tile_id":1,"tile_id":2}"#
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_source_decision(
+                br#"{"v":2,"type":"source.decision","req_id":"req-1","action":"allow"}"#
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_box_action(br#"{"v":1,"type":"box.action","action":"recenter3_dof"}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_bus_message(br#"{"v":1,"type":"unknown.event"}"#)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        let oversized = vec![b' '; MAX_LINE_BYTES + 1];
+        assert_eq!(
+            parse_bus_message(&oversized).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 }

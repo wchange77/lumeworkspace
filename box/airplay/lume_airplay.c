@@ -59,6 +59,7 @@ typedef struct {
     int height;
     int fps;
     unsigned char pin_mode; /* 0 = open LAN, 1 = 4-digit PIN remembered, 3 = fresh 4-digit PIN */
+    bool consent_required;
     bool no_mdns;
     bool h265_enabled;
 } airplay_config_t;
@@ -84,6 +85,9 @@ typedef struct {
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
     bool mirror_active;
+    bool client_admitted;
+    bool session_evicted;
+    uint64_t conn_epoch;
     int mirror_width;
     int mirror_height;
     int bus_wake_pipe[2];
@@ -91,6 +95,7 @@ typedef struct {
 
     atomic_bool stop;
     atomic_bool tile_hidden;
+    atomic_bool media_admitted;
 } airplay_app_t;
 
 static airplay_app_t g_app;
@@ -199,7 +204,7 @@ static bool drain_media_rx_locked(airplay_app_t *app) {
 }
 
 static bool ensure_media_connected_locked(airplay_app_t *app) {
-    if (app->media_port == 0) {
+    if (!atomic_load(&app->media_admitted) || app->media_port == 0) {
         close_media_locked(app);
         return false;
     }
@@ -265,7 +270,7 @@ static bool send_lau1_frame_locked(airplay_app_t *app, uint8_t codec, bool irap,
  * loopback receiver port opens. Always clears need_irap after replaying the IRAP
  * because iOS AirPlay Mirroring uses an open-ended GOP without PLI/IDR requests. */
 static void try_replay_cached_gop_locked(airplay_app_t *app) {
-    if (atomic_load(&app->stop)) return;
+    if (atomic_load(&app->stop) || !atomic_load(&app->media_admitted)) return;
     if (app->gop_cache.count == 0 || app->media_port == 0) return;
     if (!ensure_media_connected_locked(app)) return;
     for (size_t i = 0; i < app->gop_cache.count; i++) {
@@ -382,7 +387,8 @@ static bool read_line_unix(int fd, int wake_fd, char *buf, size_t cap, int timeo
             while (read(wake_fd, drain, sizeof(drain)) > 0) {}
             if (atomic_load(&g_app.stop)) return false;
             pthread_mutex_lock(&g_app.state_mu);
-            bool active = g_app.mirror_active;
+            bool active = g_app.mirror_active && !g_app.session_evicted &&
+                          (!g_app.cfg.consent_required || g_app.client_admitted);
             pthread_mutex_unlock(&g_app.state_mu);
             if (!active) return false;
         }
@@ -503,7 +509,8 @@ static void run_bus_session(airplay_app_t *app) {
 
     while (!atomic_load(&app->stop)) {
         pthread_mutex_lock(&app->state_mu);
-        bool active = app->mirror_active;
+        bool active = app->mirror_active && !app->session_evicted &&
+                      (!app->cfg.consent_required || app->client_admitted);
         int cur_w = app->mirror_width;
         int cur_h = app->mirror_height;
         pthread_mutex_unlock(&app->state_mu);
@@ -527,14 +534,37 @@ static void run_bus_session(airplay_app_t *app) {
         } else if (strstr(line, "\"type\":\"tile.qos\"")) {
             bool hidden = strstr(line, "\"visibility\":\"hidden\"") != NULL;
             bool was_hidden = atomic_exchange(&app->tile_hidden, hidden);
-            if (was_hidden && !hidden) {
+            if (was_hidden && !hidden && atomic_load(&app->media_admitted)) {
                 pthread_mutex_lock(&app->media_mu);
-                if (app->need_irap || app->media_fd < 0) {
+                if (atomic_load(&app->media_admitted) && (app->need_irap || app->media_fd < 0)) {
                     try_replay_cached_gop_locked(app);
                 }
                 pthread_mutex_unlock(&app->media_mu);
             }
             if (!bus_send_line(fd, "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")) break;
+        } else if (strstr(line, "\"type\":\"source.evict\"")) {
+            (void)bus_send_line(fd, "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n");
+            pthread_mutex_lock(&app->state_mu);
+            app->session_evicted = true;
+            app->mirror_active = false;
+            app->client_admitted = false;
+            app->conn_epoch++;
+            atomic_store(&app->media_admitted, false);
+            pthread_mutex_lock(&app->media_mu);
+            app->media_port = 0;
+            close_media_locked(app);
+            lume_gop_cache_clear(&app->gop_cache);
+            app->cached_params_len = 0;
+            app->need_irap = true;
+            pthread_mutex_unlock(&app->media_mu);
+            pthread_mutex_unlock(&app->state_mu);
+            emit_json_line(app, "{\"event\":\"evicted\"}");
+            /* Cleanly terminate the receiver process so the displaced RAOP/RTSP TCP session
+             * closes immediately and can never re-attach in a FIFO eviction storm. */
+            atomic_store(&app->stop, true);
+            wake_stdin();
+            wake_bus(app);
+            break;
         } else {
             /* lumehub already enforces view-only rejection for TileKindIOS without physical HID. */
             if (!bus_send_line(fd, "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")) break;
@@ -548,10 +578,13 @@ static void *bus_thread_main(void *arg) {
     airplay_app_t *app = (airplay_app_t *)arg;
     while (!atomic_load(&app->stop)) {
         pthread_mutex_lock(&app->state_mu);
-        while (!atomic_load(&app->stop) && !app->mirror_active) {
+        while (!atomic_load(&app->stop) &&
+               !(app->mirror_active && !app->session_evicted &&
+                 (!app->cfg.consent_required || app->client_admitted))) {
             pthread_cond_wait(&app->state_cv, &app->state_mu);
         }
-        bool active = app->mirror_active;
+        bool active = app->mirror_active && !app->session_evicted &&
+                      (!app->cfg.consent_required || app->client_admitted);
         pthread_mutex_unlock(&app->state_mu);
         if (atomic_load(&app->stop)) break;
         if (!active) continue;
@@ -559,7 +592,8 @@ static void *bus_thread_main(void *arg) {
         run_bus_session(app);
         if (!atomic_load(&app->stop)) {
             pthread_mutex_lock(&app->state_mu);
-            bool still_active = app->mirror_active;
+            bool still_active = app->mirror_active && !app->session_evicted &&
+                                (!app->cfg.consent_required || app->client_admitted);
             pthread_mutex_unlock(&app->state_mu);
             if (still_active) {
                 sleep_ms(250);
@@ -569,11 +603,24 @@ static void *bus_thread_main(void *arg) {
     return NULL;
 }
 
+static bool parse_admit_epoch(const char *line, uint64_t *epoch_out) {
+    if (!line || strncmp(line, "ADMIT ", 6) != 0) return false;
+    const char *p = line + 6;
+    if (*p < '1' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (errno != 0 || end == p || *end != '\0' || v == 0ull) return false;
+    *epoch_out = (uint64_t)v;
+    return true;
+}
+
 static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should_quit) {
     uint16_t port = 0;
+    uint64_t admit_epoch = 0;
     if (lume_airplay_parse_port_cmd(line, &port)) {
         pthread_mutex_lock(&app->state_mu);
-        bool active = app->mirror_active;
+        bool active = app->mirror_active && !app->session_evicted;
         pthread_mutex_unlock(&app->state_mu);
 
         pthread_mutex_lock(&app->media_mu);
@@ -582,10 +629,44 @@ static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should
             close_media_locked(app);
             app->need_irap = true;
         }
-        if (port != 0 && active) {
+        if (port != 0 && active && atomic_load(&app->media_admitted)) {
             try_replay_cached_gop_locked(app);
         }
         pthread_mutex_unlock(&app->media_mu);
+    } else if (parse_admit_epoch(line, &admit_epoch)) {
+        bool admitted_now = false;
+        bool active = false;
+        pthread_mutex_lock(&app->state_mu);
+        if (!app->session_evicted && admit_epoch == app->conn_epoch) {
+            app->client_admitted = true;
+            atomic_store(&app->media_admitted, true);
+            active = app->mirror_active;
+            admitted_now = true;
+        }
+        pthread_mutex_unlock(&app->state_mu);
+        if (admitted_now) {
+            wake_bus(app);
+            pthread_mutex_lock(&app->media_mu);
+            if (active && app->media_port != 0 && atomic_load(&app->media_admitted)) {
+                try_replay_cached_gop_locked(app);
+            }
+            pthread_mutex_unlock(&app->media_mu);
+        }
+    } else if (strcmp(line, "REJECT") == 0) {
+        pthread_mutex_lock(&app->state_mu);
+        app->client_admitted = false;
+        app->mirror_active = false;
+        app->conn_epoch++;
+        atomic_store(&app->media_admitted, false);
+        pthread_mutex_lock(&app->media_mu);
+        app->media_port = 0;
+        close_media_locked(app);
+        lume_gop_cache_clear(&app->gop_cache);
+        app->cached_params_len = 0;
+        app->need_irap = true;
+        pthread_mutex_unlock(&app->media_mu);
+        pthread_mutex_unlock(&app->state_mu);
+        wake_bus(app);
     } else if (strncmp(line, "QUIT", 4) == 0) {
         *should_quit = true;
     }
@@ -665,8 +746,10 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     if (atomic_load(&app->stop)) return;
 
     pthread_mutex_lock(&app->state_mu);
+    bool evicted = app->session_evicted;
     bool active = app->mirror_active;
     pthread_mutex_unlock(&app->state_mu);
+    if (evicted) return;
     if (!active) {
         set_mirror_state(app, true, app->cfg.width, app->cfg.height);
     }
@@ -706,6 +789,18 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
             send_buf = app->gop_cache.frames[0].data;
             send_len = app->gop_cache.frames[0].len;
         }
+    }
+
+    /* Fail-closed consent gate: cache latest IRAP/params while awaiting wearer approval,
+     * but never connect or emit any LAU1 media packet until ADMIT has been granted. */
+    if (!atomic_load(&app->media_admitted)) {
+        if (!irap) {
+            lume_gop_cache_append_pframe(&app->gop_cache, codec, ts_us, data->data, len);
+        }
+        close_media_locked(app);
+        app->need_irap = true;
+        pthread_mutex_unlock(&app->media_mu);
+        return;
     }
 
     /* Keep forwarding to the local decoder even while the tile is off-axis (tile_hidden):
@@ -749,6 +844,10 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
 
 static void set_mirror_state(airplay_app_t *app, bool active, int w, int h) {
     pthread_mutex_lock(&app->state_mu);
+    if (active && app->session_evicted) {
+        pthread_mutex_unlock(&app->state_mu);
+        return;
+    }
     bool was_active = app->mirror_active;
     app->mirror_active = active;
     if (w > 0 && h > 0) {
@@ -774,13 +873,39 @@ static void set_mirror_state(airplay_app_t *app, bool active, int w, int h) {
     wake_bus(app);
 }
 
+static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
+    pthread_mutex_lock(&app->state_mu);
+    app->conn_epoch++;
+    uint64_t ep = app->conn_epoch;
+    if (clear_evicted) {
+        app->session_evicted = false;
+    }
+    app->client_admitted = !app->cfg.consent_required;
+    atomic_store(&app->media_admitted, app->client_admitted);
+    if (app->cfg.consent_required) {
+        pthread_mutex_lock(&app->media_mu);
+        close_media_locked(app);
+        lume_gop_cache_clear(&app->gop_cache);
+        app->cached_params_len = 0;
+        app->need_irap = true;
+        pthread_mutex_unlock(&app->media_mu);
+    }
+    pthread_mutex_unlock(&app->state_mu);
+    wake_bus(app);
+    return ep;
+}
+
 static void cb_conn_init(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
-    emit_json_line(app, "{\"event\":\"connected\"}");
+    uint64_t ep = reset_client_consent(app, true);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "{\"event\":\"connected\",\"epoch\":%llu}", (unsigned long long)ep);
+    emit_json_line(app, msg);
 }
 
 static void cb_conn_destroy(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
+    (void)reset_client_consent(app, false);
     set_mirror_state(app, false, 0, 0);
     emit_json_line(app, "{\"event\":\"disconnected\"}");
 }
@@ -788,6 +913,7 @@ static void cb_conn_destroy(void *cls) {
 static void cb_video_reset(void *cls, reset_type_t rt) {
     airplay_app_t *app = (airplay_app_t *)cls;
     if (rt == RESET_TYPE_RTP_SHUTDOWN || rt == RESET_TYPE_NOHOLD) {
+        (void)reset_client_consent(app, false);
         set_mirror_state(app, false, 0, 0);
         emit_json_line(app, "{\"event\":\"disconnected\"}");
     }
@@ -797,17 +923,27 @@ static int cb_video_size(void *cls, video_codec_t codec, unsigned short ws, unsi
                          unsigned short xo, unsigned short yo, unsigned short w, unsigned short h) {
     (void)xo; (void)yo;
     airplay_app_t *app = (airplay_app_t *)cls;
+    pthread_mutex_lock(&app->state_mu);
+    bool evicted = app->session_evicted;
+    uint64_t ep = app->conn_epoch;
+    if (!evicted && ep == 0) {
+        app->conn_epoch = 1;
+        ep = 1;
+    }
+    pthread_mutex_unlock(&app->state_mu);
+    if (evicted) return 0;
+
     int eff_w = (w > 0) ? (int)w : (int)ws;
     int eff_h = (h > 0) ? (int)h : (int)hs;
     if (eff_w <= 0) eff_w = app->cfg.width;
     if (eff_h <= 0) eff_h = app->cfg.height;
     set_mirror_state(app, true, eff_w, eff_h);
 
-    char msg[192];
+    char msg[224];
     const char *cname = (codec == VIDEO_CODEC_H265) ? "h265" : "h264";
     snprintf(msg, sizeof(msg),
-             "{\"event\":\"resized\",\"width\":%d,\"height\":%d,\"codec\":\"%s\"}",
-             eff_w, eff_h, cname);
+             "{\"event\":\"resized\",\"epoch\":%llu,\"width\":%d,\"height\":%d,\"codec\":\"%s\"}",
+             (unsigned long long)ep, eff_w, eff_h, cname);
     emit_json_line(app, msg);
     return 0;
 }
@@ -820,17 +956,19 @@ static void cb_mirror_running(void *cls, bool running) {
 }
 
 static void cb_report_client(void *cls, char *did, char *model, char *name, bool *admit) {
-    (void)did;
     airplay_app_t *app = (airplay_app_t *)cls;
     if (admit) *admit = true;
+    uint64_t ep = reset_client_consent(app, true);
+    char esc_did[128] = {0};
     char esc_name[128] = {0};
     char esc_model[128] = {0};
+    if (did) lume_airplay_json_escape(esc_did, sizeof(esc_did), did, strlen(did));
     if (name) lume_airplay_json_escape(esc_name, sizeof(esc_name), name, strlen(name));
     if (model) lume_airplay_json_escape(esc_model, sizeof(esc_model), model, strlen(model));
-    char msg[320];
+    char msg[512];
     snprintf(msg, sizeof(msg),
-             "{\"event\":\"client\",\"name\":\"%s\",\"model\":\"%s\"}",
-             esc_name, esc_model);
+             "{\"event\":\"client\",\"epoch\":%llu,\"did\":\"%s\",\"name\":\"%s\",\"model\":\"%s\"}",
+             (unsigned long long)ep, esc_did, esc_name, esc_model);
     emit_json_line(app, msg);
 }
 
@@ -985,8 +1123,12 @@ int main(int argc, char **argv) {
             g_app.cfg.no_mdns = true;
         } else if (strcmp(argv[i], "--h265") == 0) {
             g_app.cfg.h265_enabled = true;
+        } else if (strcmp(argv[i], "--consent") == 0) {
+            g_app.cfg.consent_required = true;
         }
     }
+    g_app.client_admitted = !g_app.cfg.consent_required;
+    atomic_store(&g_app.media_admitted, g_app.client_admitted);
 
     if (pipe(g_app.bus_wake_pipe) == 0) {
         fcntl(g_app.bus_wake_pipe[0], F_SETFL, O_NONBLOCK);

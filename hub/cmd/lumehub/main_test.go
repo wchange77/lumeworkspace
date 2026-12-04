@@ -299,7 +299,7 @@ func TestDaemonPairingDeliveryAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { hidListener.Close() })
-	s.start(t, "-hid", "3@"+ios.Pin()+"=tcp:"+hidListener.Addr().String())
+	s.start(t, "-max-slots", "6", "-hid", "3@"+ios.Pin()+"=tcp:"+hidListener.Addr().String())
 	_ = hidListener.SetDeadline(time.Now().Add(3 * time.Second))
 	hid, err := hidListener.AcceptTCP()
 	if err != nil {

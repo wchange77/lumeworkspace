@@ -51,12 +51,92 @@ internal data class SourceStatus(
     val online: Boolean,
     val focused: Boolean,
     val qos: String,
+    val slotIndex: Int = -1,
 )
 
 internal enum class SourceState { CONNECTING, NOT_SHOWN, FOCUS, IN_VIEW, PAUSED, OFFLINE }
 
+/** All 11 non-local Contract 3 v0.2 source kinds. */
+internal val HUB_SOURCE_KINDS: Set<String> = setOf(
+    "desktop",
+    "android",
+    "ios",
+    "miracast",
+    "scrcpy",
+    "stream",
+    "dlna",
+    "moonlight",
+    "capture",
+    "rdp",
+    "vnc",
+)
+
+/** Default 3-screen surround capacity; expandable up to [MAX_VIDEO_SOURCES] (6). */
+internal const val DEFAULT_SLOT_LIMIT = 3
+
 /** The renderer binds video receivers for at most this many online sources. */
 internal const val MAX_VIDEO_SOURCES = 6
+
+/** Strictly 3-second top toast duration for FIFO slot eviction notices. */
+internal const val FIFO_EVICTION_TOAST_MS = 3_000L
+
+/** Contract 3 v0.2 multi-screen audio routing modes. */
+internal enum class AudioRouteMode(val wireName: String) {
+    FOCUS("focus"),
+    MIX_ALL("mix_all"),
+    LOCK("lock"),
+    ;
+
+    fun next(): AudioRouteMode = when (this) {
+        FOCUS -> MIX_ALL
+        MIX_ALL -> LOCK
+        LOCK -> FOCUS
+    }
+
+    companion object {
+        fun fromWire(value: String?): AudioRouteMode =
+            entries.firstOrNull { it.wireName == value } ?: FOCUS
+    }
+}
+
+internal data class AudioRouteState(
+    val mode: AudioRouteMode = AudioRouteMode.FOCUS,
+    val tileId: Int = 0,
+) {
+    /** Enforces Contract 3 invariant: `tile_id` is `0` unless `mode == LOCK`. */
+    fun normalized(): AudioRouteState =
+        if (mode == AudioRouteMode.LOCK) {
+            if (tileId != 0) this else AudioRouteState(AudioRouteMode.FOCUS, 0)
+        } else {
+            AudioRouteState(mode, 0)
+        }
+}
+
+internal data class EvictionNotice(
+    val seq: Long,
+    val tileId: Int,
+    val label: String,
+    val replacedByTileId: Int,
+    val reason: String,
+)
+
+/**
+ * Deduplicates Hub `last_eviction` poll snapshots by monotonic `seq` so 1 Hz polling
+ * triggers the 3-second eviction toast at most once per real eviction event.
+ */
+internal class FifoEvictionTracker {
+    private var lastSeenSeq: Long = 0L
+
+    fun accept(notice: EvictionNotice?): EvictionNotice? {
+        if (notice == null || notice.seq <= 0L || notice.seq <= lastSeenSeq) return null
+        lastSeenSeq = notice.seq
+        return notice
+    }
+
+    fun reset() {
+        lastSeenSeq = 0L
+    }
+}
 
 /**
  * [receiving] is true once the box has a video receiver bound for the source; [canReceive]
@@ -82,7 +162,12 @@ internal const val HUD_AUTO_COLLAPSE_MS = 8_000L
 
 /**
  * The control panel folds into the status capsule only while screens are streaming,
- * no pairing code is on show, and nobody has touched a control for [HUD_AUTO_COLLAPSE_MS].
+ * no pairing code or modal overlay is on show, and nobody has touched a control for [HUD_AUTO_COLLAPSE_MS].
  */
-internal fun shouldAutoCollapse(panelOpen: Boolean, streaming: Boolean, pairingActive: Boolean, idleMs: Long): Boolean =
-    panelOpen && streaming && !pairingActive && idleMs >= HUD_AUTO_COLLAPSE_MS
+internal fun shouldAutoCollapse(
+    panelOpen: Boolean,
+    streaming: Boolean,
+    pairingActive: Boolean,
+    idleMs: Long,
+    modalActive: Boolean = false,
+): Boolean = panelOpen && streaming && !pairingActive && !modalActive && idleMs >= HUD_AUTO_COLLAPSE_MS

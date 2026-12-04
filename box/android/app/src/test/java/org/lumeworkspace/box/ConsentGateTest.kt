@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package org.lumeworkspace.box
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConsentGateTest {
+    @Test fun wireNamesAndDefaultSelectionMatchContract() {
+        assertEquals("allow", ConsentDecisionAction.ALLOW.wireName)
+        assertEquals("allow_remember", ConsentDecisionAction.ALLOW_REMEMBER.wireName)
+        assertEquals("deny", ConsentDecisionAction.DENY.wireName)
+
+        val gate = ConsentGateController()
+        val req = ConsentRequest("req-1", "airplay", "peer-1", "Living Room Phone")
+        val queued = gate.enqueue(req) as ConsentEnqueueResult.Queued
+        assertTrue(queued.becameActive)
+        assertEquals(ConsentDecisionAction.ALLOW, gate.selectedAction)
+        assertEquals(0, gate.selectedButtonIndex)
+
+        // Left at 0 clamps safely on ALLOW; Right moves ALLOW -> ALLOW_REMEMBER -> DENY.
+        assertEquals(ConsentDecisionAction.ALLOW, gate.moveSelection(-1))
+        assertEquals(ConsentDecisionAction.ALLOW_REMEMBER, gate.moveSelection(1))
+        assertEquals(ConsentDecisionAction.DENY, gate.moveSelection(1))
+        assertEquals(ConsentDecisionAction.DENY, gate.moveSelection(1))
+        assertEquals(ConsentDecisionAction.ALLOW_REMEMBER, gate.moveSelection(-1))
+        assertEquals(ConsentDecisionAction.ALLOW, gate.moveSelection(-1))
+    }
+
+    @Test fun rememberAutoAllowsSameProtocolPeerAndForgetRevokes() {
+        val gate = ConsentGateController()
+        val req1 = ConsentRequest("req-1", "airplay", "phone-a", "Alice Phone")
+        assertTrue(gate.enqueue(req1) is ConsentEnqueueResult.Queued)
+        gate.moveSelection(1) // ALLOW_REMEMBER
+        val resolved = gate.confirmSelected()
+        assertNotNull(resolved)
+        assertEquals(ConsentDecisionAction.ALLOW_REMEMBER, resolved!!.action)
+        assertTrue(resolved.rememberedChanged)
+        assertTrue(gate.isRemembered("airplay", "phone-a"))
+        assertFalse(gate.isRemembered("dlna", "phone-a"))
+
+        // Second request from same protocol + peerId auto-allows without showing a card.
+        val req2 = ConsentRequest("req-2", "AIRPLAY", "phone-a", "Alice Phone")
+        val auto = gate.enqueue(req2)
+        assertTrue(auto is ConsentEnqueueResult.AutoAllowed)
+        assertNull(gate.activeRequest)
+
+        // Same peerId on a different protocol still requires explicit consent.
+        val dlnaReq = ConsentRequest("req-3", "dlna", "phone-a", "Alice Phone")
+        assertTrue(gate.enqueue(dlnaReq) is ConsentEnqueueResult.Queued)
+        assertEquals(ConsentDecisionAction.DENY, gate.denyActive()!!.action)
+        assertNull(gate.activeRequest)
+
+        // Forgetting revokes auto-allow.
+        assertTrue(gate.forget("airplay", "phone-a"))
+        assertFalse(gate.isRemembered("airplay", "phone-a"))
+        val req4 = ConsentRequest("req-4", "airplay", "phone-a", "Alice Phone")
+        assertTrue(gate.enqueue(req4) is ConsentEnqueueResult.Queued)
+    }
+
+    @Test fun enforcesBoundedQueueOf16AndDeduplicatesByReqId() {
+        val gate = ConsentGateController()
+        for (i in 1..20) {
+            val res = gate.enqueue(ConsentRequest("req-$i", "miracast", "peer-$i", "Device $i"))
+            if (i <= ConsentGateController.MAX_PENDING_REQUESTS) {
+                assertTrue("Expected queued at $i", res is ConsentEnqueueResult.Queued)
+            } else {
+                assertTrue("Expected ignored above cap at $i", res is ConsentEnqueueResult.Ignored)
+            }
+        }
+        assertEquals(16, gate.pendingCount)
+        assertTrue(gate.enqueue(ConsentRequest("req-1", "miracast", "peer-1", "Device 1")) is ConsentEnqueueResult.Ignored)
+    }
+
+    @Test fun reconcileHubPendingPreservesAirPlayAndAutoAllowsRemembered() {
+        val gate = ConsentGateController(
+            initialRemembered = listOf(RememberedPeer("trusted-peer", "dlna", "Media Tablet")),
+        )
+        gate.enqueue(ConsentRequest("airplay:1", "airplay", "iphone-1", "Living Room iPhone"))
+
+        val autoAllowed = gate.reconcileHubPending(
+            listOf(
+                ConsentRequest("hub-1", "dlna", "trusted-peer", "Media Tablet"),
+                ConsentRequest("hub-2", "miracast", "guest-laptop", "Guest Laptop"),
+            ),
+        )
+        assertEquals(1, autoAllowed.size)
+        assertEquals("hub-1", autoAllowed[0].reqId)
+        assertEquals(2, gate.pendingCount)
+        assertEquals("airplay:1", gate.activeRequest!!.reqId)
+
+        // When Hub drops hub-2, reconciliation clears it while preserving airplay:1.
+        gate.reconcileHubPending(emptyList())
+        assertEquals(1, gate.pendingCount)
+        assertEquals("airplay:1", gate.activeRequest!!.reqId)
+
+        assertTrue(gate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX))
+        assertFalse(gate.hasPending)
+    }
+
+    @Test fun jsonPersistenceRoundTripsEscapedFieldsAndHandlesCorruption() {
+        val peers = listOf(
+            RememberedPeer("peer\"1\\x", "airplay", "Alice's \"iPhone\" 16"),
+            RememberedPeer("peer-2", "dlna", "客厅电视"),
+        )
+        val encoded = encodeRememberedPeersJson(peers)
+        val decoded = decodeRememberedPeersJson(encoded)
+        assertEquals(peers, decoded)
+
+        assertTrue(decodeRememberedPeersJson(null).isEmpty())
+        assertTrue(decodeRememberedPeersJson("").isEmpty())
+        assertTrue(decodeRememberedPeersJson("{not-an-array").isEmpty())
+        assertTrue(decodeRememberedPeersJson("[{\"peer_id\":\"a\"").isEmpty())
+    }
+
+    @Test fun anonymousWildcardPeerIdCanNeverBeRememberedOrAutoAllowed() {
+        assertFalse(ConsentGateController.isRememberablePeerId(null))
+        assertFalse(ConsentGateController.isRememberablePeerId(""))
+        assertFalse(ConsentGateController.isRememberablePeerId("   "))
+        assertFalse(ConsentGateController.isRememberablePeerId("airplay-client"))
+        assertFalse(ConsentGateController.isRememberablePeerId("AIRPLAY-CLIENT"))
+        assertTrue(ConsentGateController.isRememberablePeerId("02:11:22:33:44:55"))
+
+        val (didPeer, didRememberable) = ConsentGateController.airplayPeerIdentity("02:11:22:33:44:55", "Phone", "iPhone17,2")
+        assertEquals("02:11:22:33:44:55", didPeer)
+        assertTrue(didRememberable)
+
+        val (anonPeer, anonRememberable) = ConsentGateController.airplayPeerIdentity("", "", "")
+        assertEquals(ConsentGateController.ANONYMOUS_AIRPLAY_PEER_ID, anonPeer)
+        assertFalse(anonRememberable)
+
+        // Even if pre-seeded or injected via persisted JSON, anonymous wildcard IDs are stripped.
+        assertTrue(
+            decodeRememberedPeersJson("""[{"peer_id":"airplay-client","protocol":"airplay","label":"Anon"}]""").isEmpty(),
+        )
+        val gate = ConsentGateController(
+            initialRemembered = listOf(RememberedPeer("airplay-client", "airplay", "Anon")),
+        )
+        assertFalse(gate.isRemembered("airplay", "airplay-client"))
+        assertTrue(gate.rememberedPeers().isEmpty())
+
+        // Attempting ALLOW_REMEMBER on an anonymous peer downgrades to ALLOW and never persists.
+        val req1 = ConsentRequest("airplay:1", "airplay", "airplay-client", "iPhone", rememberable = true)
+        val queued1 = gate.enqueue(req1) as ConsentEnqueueResult.Queued
+        assertFalse(queued1.request.rememberable)
+        // D-pad navigation skips ALLOW_REMEMBER on non-rememberable prompts.
+        assertEquals(ConsentDecisionAction.DENY, gate.moveSelection(1))
+        assertEquals(ConsentDecisionAction.ALLOW, gate.moveSelection(-1))
+
+        val resolved = gate.decide(ConsentDecisionAction.ALLOW_REMEMBER)!!
+        assertEquals(ConsentDecisionAction.ALLOW, resolved.action)
+        assertFalse(resolved.rememberedChanged)
+        assertTrue(gate.rememberedPeers().isEmpty())
+
+        // A second anonymous connection MUST still prompt (never AutoAllowed).
+        val req2 = ConsentRequest("airplay:2", "airplay", "airplay-client", "Other Phone", rememberable = false)
+        assertTrue(gate.enqueue(req2) is ConsentEnqueueResult.Queued)
+    }
+
+    @Test fun reqIdRequiresPrintableNonWhitespaceAscii() {
+        val gate = ConsentGateController()
+        assertFalse(ConsentGateController.isValidReqId(""))
+        assertFalse(ConsentGateController.isValidReqId("req 1"))
+        assertFalse(ConsentGateController.isValidReqId(" req-1"))
+        assertFalse(ConsentGateController.isValidReqId("req\t1"))
+        assertFalse(ConsentGateController.isValidReqId("req\n1"))
+        assertFalse(ConsentGateController.isValidReqId("请求-1"))
+        assertFalse(ConsentGateController.isValidReqId("a".repeat(65)))
+        assertTrue(ConsentGateController.isValidReqId("req-1_ok:42"))
+
+        assertEquals(
+            ConsentEnqueueResult.Ignored,
+            gate.enqueue(ConsentRequest("bad req", "dlna", "peer-1", "TV")),
+        )
+        assertEquals(
+            ConsentEnqueueResult.Ignored,
+            gate.enqueue(ConsentRequest("请求-1", "dlna", "peer-1", "TV")),
+        )
+        assertFalse(gate.hasPending)
+    }
+}

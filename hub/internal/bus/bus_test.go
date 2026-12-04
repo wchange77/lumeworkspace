@@ -188,6 +188,7 @@ func TestTileUpsertQoSPauseResumeAndSingleFocusArbitration(t *testing.T) {
 	var inputLog []InputEvent
 
 	srv, sockPath := startTestServer(t, store, Hooks{
+		MaxActiveSlots: MaxSurroundSlots,
 		OnQoSDispatch: func(d QoSDispatch) {
 			mu.Lock()
 			qosLog = append(qosLog, d)
@@ -444,6 +445,7 @@ func TestBusMultiClientConcurrency(t *testing.T) {
 
 	var srv *Server
 	srv, sockPath := startTestServer(t, store, Hooks{
+		MaxActiveSlots: MaxSurroundSlots,
 		OnFocusChange: func(_ FocusChange) {
 			// Safe read of server state inside hook must never deadlock.
 			_ = srv.FocusedTileID()

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ CONTRACT_FILES = (
     "rtc/include/lume_frame_ingress.h",
     "box/crates/pose/src/lib.rs",
     "box/crates/scene/src/lib.rs",
+    "box/crates/scene/src/tile_bus.rs",
     "hub/internal/bus/protocol.go",
 )
 
@@ -176,6 +178,111 @@ class VerifyContractsTest(unittest.TestCase):
             vmap.write_text("{\n  local: *;\n};\n", encoding="utf-8")
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("RTC Android C ABI drift" in e for e in errors), errors)
+
+    def test_detects_contract3_v02_tile_kind_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            proto = root / "hub/internal/bus/protocol.go"
+            txt = proto.read_text(encoding="utf-8")
+            proto.write_text(
+                re.sub(r'TileKindScrcpy\s+TileKind\s*=\s*"scrcpy"', "// removed", txt),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("TileKind drift" in e for e in errors), errors)
+
+    def test_detects_contract3_v02_audio_route_key_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            proto = root / "hub/internal/bus/protocol.go"
+            proto.write_text(
+                proto.read_text(encoding="utf-8").replace('`json:"mode"`', '`json:"audio_mode"`', 1),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("audio.route keys drift" in e for e in errors), errors)
+
+    def test_detects_contract3_v02_source_evict_enum_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            scene = root / "box/crates/scene/src/lib.rs"
+            scene.write_text(
+                scene.read_text(encoding="utf-8").replace('"fifo_capacity"', '"fifo_replaced"'),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("EvictReason drift" in e for e in errors), errors)
+
+    def test_detects_contract3_v02_kotlin_box_action_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            rel = "box/android/app/src/main/java/org/lumeworkspace/box/BoxInputStateMachine.kt"
+            src = REPO_ROOT / rel
+            self.assertTrue(src.is_file(), f"missing {rel}")
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            dst.write_text(
+                dst.read_text(encoding="utf-8").replace('"recenter_3dof"', '"recenter_drift"'),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Kotlin BoxAction drift" in e for e in errors), errors)
+
+    def test_detects_contract3_v02_rust_frame_key_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            tb = root / "box/crates/scene/src/tile_bus.rs"
+            tb.write_text(
+                tb.read_text(encoding="utf-8").replace("replaced_by_tile_id: u32,", "replaced_tile: u32,", 1),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("source.evict keys drift" in e for e in errors), errors)
+
+    def test_detects_contract3_v02_kotlin_status_and_consent_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            for rel in (
+                "box/android/app/src/main/java/org/lumeworkspace/box/BoxStatus.kt",
+                "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt",
+            ):
+                src = REPO_ROOT / rel
+                self.assertTrue(src.is_file(), f"missing {rel}")
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            st = root / "box/android/app/src/main/java/org/lumeworkspace/box/BoxStatus.kt"
+            st.write_text(
+                st.read_text(encoding="utf-8").replace('"vnc",', '"vnc_drift",', 1).replace('MIX_ALL("mix_all")', 'MIX_ALL("mix")', 1),
+                encoding="utf-8",
+            )
+            cg = root / "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt"
+            cg.write_text(
+                cg.read_text(encoding="utf-8").replace('ALLOW_REMEMBER("allow_remember")', 'ALLOW_REMEMBER("remember")', 1),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Kotlin HUB_SOURCE_KINDS drift" in e for e in errors), errors)
+            self.assertTrue(any("Kotlin AudioRouteMode drift" in e for e in errors), errors)
+            self.assertTrue(any("Kotlin ConsentDecisionAction drift" in e for e in errors), errors)
+
+    def test_contract3_checks_still_run_when_contract1_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            hdr = root / "rtc/include/lume_frame_ingress.h"
+            hdr.write_text(
+                hdr.read_text(encoding="utf-8").replace("int64_t native_handle;", "int32_t native_handle;"),
+                encoding="utf-8",
+            )
+            proto = root / "hub/internal/bus/protocol.go"
+            proto.write_text(
+                proto.read_text(encoding="utf-8").replace('`json:"mode"`', '`json:"audio_mode"`', 1),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("LumeFrameDescriptor drift" in e for e in errors), errors)
+            self.assertTrue(any("audio.route keys drift" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

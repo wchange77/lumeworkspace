@@ -35,11 +35,15 @@
 #include <stdint.h>
 
 #include "lume_frame_ingress.h"
+#include "lume_gop_shadow.h"
 #include "lume_tile_qos.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Bounded seq -> (capture_ts_us, media_pts_us) correlation ring size. */
+#define LUME_DECODE_INGRESS_PTS_RING_SIZE 32u
 
 typedef struct LumeDecodeIngress LumeDecodeIngress;
 
@@ -49,7 +53,7 @@ typedef struct LumeDecodeIngress LumeDecodeIngress;
 typedef void (*LumeIdrRequestFn)(void* ctx, uint32_t tile_id, uint32_t reason, uint32_t attempt);
 
 typedef struct LumeDecodeIngressConfig {
-    const char* backend;         /* "mediacodec" (Android, or tests with the fake NDK) */
+    const char* backend;         /* "mediacodec" (Android/fake NDK) or "cpu_shm" (headless host E2E) */
     uint32_t tile_id;
     uint32_t codec;              /* LUME_CODEC_H264 = 1, LUME_CODEC_H265 = 2 */
     uint32_t width;              /* initial coded size; in-band changes are followed */
@@ -59,6 +63,8 @@ typedef struct LumeDecodeIngressConfig {
     LumeTileVisibility initial;  /* Contract 3 visibility at start */
     LumeIdrRequestFn request_idr; /* required */
     void* ctx;
+    bool enable_gop_shadow;       /* retain bounded 1-GOP shadow buffer (<= 4 MiB) for fast catch-up */
+    uint32_t gop_shadow_max_bytes; /* 0 = LUME_GOP_SHADOW_MAX_BYTES (4 MiB) */
 } LumeDecodeIngressConfig;
 
 typedef struct LumeDecodeIngressStats {
@@ -74,6 +80,10 @@ typedef struct LumeDecodeIngressStats {
     uint64_t ready_p50_us;
     uint64_t ready_p99_us;
     uint64_t ready_max_us;
+    uint64_t dropped_nonref_budget; /* peripheral non-ref AUs dropped by pixel/s budget */
+    uint64_t shadow_catchups;       /* fast catch-up replays started on hidden -> visible */
+    uint64_t shadow_catchup_frames; /* shadow GOP frames replayed through decoder */
+    uint64_t shadow_overflow_drops; /* shadow GOPs discarded due to hard memory cap */
 } LumeDecodeIngressStats;
 
 /* Opens the decoder if visible and starts the output thread. pool must outlive the
@@ -85,12 +95,13 @@ int lume_decode_ingress_create(const LumeDecodeIngressConfig* cfg, LumeFramePool
  * time in microseconds, which the platform turns into int64 nanoseconds. */
 #define LUME_DECODE_INGRESS_MAX_SEQ ((1ull << 53) - 1u)
 
-/* One complete Annex-B access unit. seq is strictly increasing per tile and
- * at most LUME_DECODE_INGRESS_MAX_SEQ; capture_ts_us uses CLOCK_MONOTONIC.
- * Returns 0 when decoded, a positive LumeQosAuVerdict when refused by policy
- * (hidden, gated, stale), -EINVAL / -ERANGE for bad arguments, or -errno when
- * the decoder rejected it (the tile then gates to the next IDR). -EAGAIN
- * includes recovery in progress, and -EIO means recovery was exhausted. */
+/* One complete Annex-B access unit with decoupled capture_ts_us and true
+ * media_pts_us. Stores seq -> (capture_ts_us, media_pts_us) in the 32-slot
+ * ring so decoder presentationTimeUs never overwrites true media PTS. */
+int lume_decode_ingress_push_au_pts(LumeDecodeIngress* in, uint64_t seq, uint64_t capture_ts_us,
+                                    uint64_t media_pts_us, const uint8_t* au, size_t len);
+
+/* Compatibility wrapper passing media_pts_us = capture_ts_us. */
 int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au,
                                 size_t len);
 
@@ -98,6 +109,9 @@ int lume_decode_ingress_push_au(LumeDecodeIngress* in, uint64_t seq, uint64_t ca
 void lume_decode_ingress_set_visibility(LumeDecodeIngress* in, LumeTileVisibility v);
 
 void lume_decode_ingress_get_stats(LumeDecodeIngress* in, LumeDecodeIngressStats* out);
+
+/* Snapshots 1-GOP shadow buffer stats if enabled; returns false if disabled or invalid. */
+bool lume_decode_ingress_get_shadow_stats(LumeDecodeIngress* in, LumeGopShadowStats* out);
 
 /* Stops output and releases the codec (idempotent). Renderer leases stay valid. */
 void lume_decode_ingress_stop(LumeDecodeIngress* in);

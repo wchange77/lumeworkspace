@@ -379,12 +379,277 @@ static void test_timed_s16_and_detached_slot_reuse(void) {
     lume_audio_bus_destroy(bus);
 }
 
+/* Verify Contract 5 LumeAudioFrame ingress & LumeTileLatencyReport A/V sync alignment. */
+static void test_contract5_audio_frame_and_latency_report(void) {
+    _Static_assert(LUME_AUDIO_FRAME_ABI_VERSION == 1u, "Contract 5 ABI version must be 1");
+    _Static_assert(LUME_AUDIO_CODEC_PCM_F32 == 1, "PCM_F32 == 1");
+    _Static_assert(LUME_AUDIO_CODEC_PCM_S16 == 2, "PCM_S16 == 2");
+    _Static_assert(LUME_AUDIO_CODEC_OPUS == 3, "OPUS == 3");
+
+    LumeAudioBusConfig cfg;
+    lume_audio_bus_config_init(&cfg);
+    cfg.ring_capacity_frames = 16384u;
+
+    LumeAudioBus *bus = NULL;
+    CHECK(lume_audio_bus_create(&cfg, &bus) == LUME_AUDIO_OK, "create contract5 bus");
+    CHECK(lume_audio_bus_attach_tile(bus, 3u) == LUME_AUDIO_OK, "attach tile 3");
+    CHECK(lume_audio_bus_set_focused_tile(bus, 3u) == LUME_AUDIO_OK, "focus tile 3");
+
+    /* 1. LumeTileLatencyReport validation, clamping at 500,000 us, and sum check. */
+    LumeTileLatencyReport rep = {0};
+    CHECK(lume_audio_bus_report_tile_latency(NULL, &rep) == -EINVAL, "reject NULL bus");
+    CHECK(lume_audio_bus_report_tile_latency(bus, NULL) == -EINVAL, "reject NULL report");
+    CHECK(lume_audio_bus_report_tile_latency(bus, &rep) == -EINVAL, "reject tile_id == 0");
+
+    rep.tile_id = 99u;
+    rep.decode_ready_us = 12000u;
+    rep.sensor_to_scanout_us = 8000u;
+    rep.tile_latency_us = 20000u;
+    CHECK(lume_audio_bus_report_tile_latency(bus, &rep) == -ENOENT, "reject missing tile");
+
+    rep.tile_id = 3u;
+    rep.tile_latency_us = 99999u; /* inconsistent with 12000 + 8000 */
+    CHECK(lume_audio_bus_report_tile_latency(bus, &rep) == -EINVAL, "reject inconsistent sum");
+
+    /* Overflow clamp: 400,000 + 250,000 -> clamped to 500,000 us (also allow tile_latency_us == 0). */
+    rep.decode_ready_us = 400000u;
+    rep.sensor_to_scanout_us = 250000u;
+    rep.tile_latency_us = 0u;
+    CHECK(lume_audio_bus_report_tile_latency(bus, &rep) == LUME_AUDIO_OK, "clamp auto-sum > 500ms");
+    uint32_t lat = 0u;
+    CHECK(lume_audio_bus_get_tile_latency_us(bus, 3u, &lat) == LUME_AUDIO_OK &&
+              lat == LUME_AUDIO_MAX_TILE_LATENCY_US,
+          "clamped to 500,000 us");
+
+    /* Exact sum with pre-filled tile_latency_us: 25 ms decode + 15 ms scanout = 40 ms. */
+    rep.decode_ready_us = 25000u;
+    rep.sensor_to_scanout_us = 15000u;
+    rep.tile_latency_us = 40000u;
+    CHECK(lume_audio_bus_report_tile_latency(bus, &rep) == LUME_AUDIO_OK, "inject 40 ms report");
+    CHECK(lume_audio_bus_get_tile_latency_us(bus, 3u, &lat) == LUME_AUDIO_OK && lat == 40000u,
+          "tile latency updated to 40,000 us");
+
+    /* 2. Contract 5 LumeAudioFrame validation (rate, channels, reserved, codec, data_bytes). */
+    float f32_buf[240 * 2];
+    int16_t s16_buf[240 * 2];
+    fill_sine_f32(f32_buf, 240u, 440.0, 0.5, 0u);
+    for (size_t i = 0u; i < 240u; i++) {
+        s16_buf[i * 2u] = 12000;
+        s16_buf[i * 2u + 1u] = -12000;
+    }
+
+    size_t written = 0u;
+    LumeAudioFrame bad = {
+        .tile_id = 3u,
+        .sample_rate_hz = 44100u, /* invalid rate */
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_PCM_F32,
+        .pts_us = 1000000ULL,
+        .data = f32_buf,
+        .data_bytes = sizeof(f32_buf),
+        .frames = 240u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &bad, &written) == -EINVAL && written == 0u,
+          "reject 44.1 kHz");
+
+    bad.sample_rate_hz = 48000u;
+    bad.channels = 1u;
+    CHECK(lume_audio_bus_push_contract_frame(bus, &bad, &written) == -EINVAL, "reject mono");
+
+    bad.channels = 2u;
+    bad.reserved = 1u;
+    CHECK(lume_audio_bus_push_contract_frame(bus, &bad, &written) == -EINVAL, "reject reserved != 0");
+
+    bad.reserved = 0u;
+    bad.data_bytes = sizeof(f32_buf) - 4u;
+    CHECK(lume_audio_bus_push_contract_frame(bus, &bad, &written) == -EINVAL, "reject mismatched bytes");
+
+    bad.data_bytes = sizeof(f32_buf);
+    bad.codec = (LumeAudioCodec)99;
+    CHECK(lume_audio_bus_push_contract_frame(bus, &bad, &written) == -EINVAL, "reject unknown codec");
+
+    uint8_t opus_pkt[16] = {0xF8, 0x01, 0x02};
+    LumeAudioFrame opus_frame = {
+        .tile_id = 3u,
+        .sample_rate_hz = 48000u,
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_OPUS,
+        .pts_us = 1000000ULL,
+        .data = opus_pkt,
+        .data_bytes = sizeof(opus_pkt),
+        .frames = 960u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &opus_frame, &written) == -ENOTSUP,
+          "OPUS returns -ENOTSUP cleanly");
+
+    /* 3. Valid PCM_S16 unaligned buffer safety under UBSan. */
+    uint8_t unaligned_s16[sizeof(s16_buf) + 1u];
+    memcpy(unaligned_s16 + 1u, s16_buf, sizeof(s16_buf));
+    LumeAudioFrame s16_frame = {
+        .tile_id = 3u,
+        .sample_rate_hz = 48000u,
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_PCM_S16,
+        .pts_us = 1000000ULL,
+        .data = unaligned_s16 + 1u,
+        .data_bytes = sizeof(s16_buf),
+        .frames = 240u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &s16_frame, &written) == LUME_AUDIO_OK &&
+              written == 240u,
+          "push unaligned PCM_S16 contract frame");
+
+    /* 4. End-to-end A/V sync convergence using Contract 5 LumeAudioFrame (PCM_F32) + 40 ms latency report. */
+    CHECK(lume_audio_bus_detach_tile(bus, 3u) == LUME_AUDIO_OK, "reset tile 3");
+    CHECK(lume_audio_bus_attach_tile(bus, 3u) == LUME_AUDIO_OK, "reattach tile 3");
+    CHECK(lume_audio_bus_report_tile_latency(bus, &rep) == LUME_AUDIO_OK, "re-inject 40 ms report");
+
+    const uint64_t base_us = 8000000ULL;
+    const size_t block = 240u;
+    float out_buf[240 * 2];
+    uint64_t prod_frames = 0u;
+    for (int i = 0; i < 12; i++) {
+        fill_sine_f32(f32_buf, block, 440.0, 0.5, prod_frames);
+        LumeAudioFrame cf = {
+            .tile_id = 3u,
+            .sample_rate_hz = 48000u,
+            .channels = 2u,
+            .reserved = 0u,
+            .codec = LUME_AUDIO_CODEC_PCM_F32,
+            .pts_us = base_us + (prod_frames * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE,
+            .data = f32_buf,
+            .data_bytes = sizeof(f32_buf),
+            .frames = (uint32_t)block,
+        };
+        CHECK(lume_audio_bus_push_contract_frame(bus, &cf, &written) == LUME_AUDIO_OK &&
+                  written == block,
+              "contract5 preroll push");
+        prod_frames += block;
+    }
+
+    for (uint64_t b = 0u; b < 2400u; b++) {
+        uint64_t out_ts_us = base_us + (b * block * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE;
+        CHECK(lume_audio_bus_render_at_f32(bus, out_buf, block, out_ts_us) == block, "render_at");
+        fill_sine_f32(f32_buf, block, 440.0, 0.5, prod_frames);
+        LumeAudioFrame cf = {
+            .tile_id = 3u,
+            .sample_rate_hz = 48000u,
+            .channels = 2u,
+            .reserved = 0u,
+            .codec = LUME_AUDIO_CODEC_PCM_F32,
+            .pts_us = base_us + (prod_frames * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE,
+            .data = f32_buf,
+            .data_bytes = sizeof(f32_buf),
+            .frames = (uint32_t)block,
+        };
+        CHECK(lume_audio_bus_push_contract_frame(bus, &cf, &written) == LUME_AUDIO_OK &&
+                  written == block,
+              "contract5 steady push");
+        prod_frames += block;
+    }
+
+    LumeAudioTileStats ts;
+    CHECK(lume_audio_bus_get_tile_stats(bus, 3u, &ts) == LUME_AUDIO_OK, "final contract5 stats");
+    CHECK(ts.latency_us == 40000u, "40 ms latency retained");
+    CHECK(llabs((long long)ts.last_skew_us) <= LUME_AUDIO_SYNC_DEADBAND_US,
+          "contract5 latency report converged inside +-2 ms deadband");
+    CHECK(ts.resync_count == 0u, "converged smoothly via micro-resampling");
+
+    lume_audio_bus_destroy(bus);
+}
+
+/* P2-4 regression: unaligned multi-chunk overrun accounting & saturating PTS arithmetic. */
+static void test_unaligned_contract5_overrun_and_pts_saturation(void) {
+    LumeAudioBusConfig cfg;
+    lume_audio_bus_config_init(&cfg);
+    cfg.ring_capacity_frames = 1024u;
+
+    LumeAudioBus *bus = NULL;
+    CHECK(lume_audio_bus_create(&cfg, &bus) == LUME_AUDIO_OK, "create p2-4 bus");
+    CHECK(lume_audio_bus_attach_tile(bus, 4u) == LUME_AUDIO_OK, "attach tile 4");
+    CHECK(lume_audio_bus_set_focused_tile(bus, 4u) == LUME_AUDIO_OK, "focus tile 4");
+
+    /* 1. Unaligned multi-chunk PCM_F32 overrun: 724 prefilled -> 300 free; push 600 -> 300 written, 300 overrun. */
+    float fill_f32[724 * 2];
+    fill_sine_f32(fill_f32, 724u, 440.0, 0.25, 0u);
+    size_t w = 0u;
+    CHECK(lume_audio_bus_push_f32(bus, 4u, fill_f32, 724u, &w) == LUME_AUDIO_OK && w == 724u,
+          "prefill 724 frames");
+
+    float big_f32[600 * 2];
+    fill_sine_f32(big_f32, 600u, 440.0, 0.25, 724u);
+    uint8_t unaligned_f32[sizeof(big_f32) + 1u];
+    memcpy(unaligned_f32 + 1u, big_f32, sizeof(big_f32));
+    LumeAudioFrame cf32 = {
+        .tile_id = 4u,
+        .sample_rate_hz = 48000u,
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_PCM_F32,
+        .pts_us = UINT64_MAX - 10ULL, /* Exercises saturating PTS across chunks */
+        .data = unaligned_f32 + 1u,
+        .data_bytes = sizeof(big_f32),
+        .frames = 600u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &cf32, &w) == LUME_AUDIO_OK && w == 300u,
+          "unaligned f32 partial write 300/600");
+
+    LumeAudioTileStats ts;
+    CHECK(lume_audio_bus_get_tile_stats(bus, 4u, &ts) == LUME_AUDIO_OK, "f32 overrun stats");
+    CHECK(ts.overrun_frames == 300u, "unaligned f32 counted ALL 300 dropped frames including trailing chunks");
+
+    /* Render cleanly against saturated UINT64_MAX PTS without UBSan or NaN. */
+    float out_buf[256 * 2];
+    CHECK(lume_audio_bus_render_at_f32(bus, out_buf, 256u, 5000000ULL) == 256u,
+          "render after saturated f32 pts");
+
+    /* 2. Unaligned multi-chunk PCM_S16 overrun: reset slot, prefill 724, push 600 -> 300 written, 300 overrun. */
+    CHECK(lume_audio_bus_detach_tile(bus, 4u) == LUME_AUDIO_OK, "detach tile 4");
+    CHECK(lume_audio_bus_render_at_f32(bus, out_buf, 256u, 5005333ULL) == 256u, "sync detached slot");
+    CHECK(lume_audio_bus_attach_tile(bus, 5u) == LUME_AUDIO_OK, "attach tile 5");
+    CHECK(lume_audio_bus_set_focused_tile(bus, 5u) == LUME_AUDIO_OK, "focus tile 5");
+    CHECK(lume_audio_bus_push_f32(bus, 5u, fill_f32, 724u, &w) == LUME_AUDIO_OK && w == 724u,
+          "prefill tile 5 724 frames");
+
+    int16_t big_s16[600 * 2];
+    for (size_t i = 0u; i < 600u; i++) {
+        big_s16[i * 2u] = 8000;
+        big_s16[i * 2u + 1u] = -8000;
+    }
+    uint8_t unaligned_s16[sizeof(big_s16) + 1u];
+    memcpy(unaligned_s16 + 1u, big_s16, sizeof(big_s16));
+    LumeAudioFrame cs16 = {
+        .tile_id = 5u,
+        .sample_rate_hz = 48000u,
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_PCM_S16,
+        .pts_us = UINT64_MAX - 5ULL,
+        .data = unaligned_s16 + 1u,
+        .data_bytes = sizeof(big_s16),
+        .frames = 600u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &cs16, &w) == LUME_AUDIO_OK && w == 300u,
+          "unaligned s16 partial write 300/600");
+    CHECK(lume_audio_bus_get_tile_stats(bus, 5u, &ts) == LUME_AUDIO_OK, "s16 overrun stats");
+    CHECK(ts.overrun_frames == 300u, "unaligned s16 counted ALL 300 dropped frames including trailing chunks");
+    CHECK(lume_audio_bus_render_at_f32(bus, out_buf, 256u, 5010666ULL) == 256u,
+          "render after saturated s16 pts");
+
+    lume_audio_bus_destroy(bus);
+}
+
 int main(void) {
     test_latency_compensation_40ms();
     run_clock_drift_case(+2000);
     run_clock_drift_case(-2000);
     test_gross_skew_recovery();
     test_timed_s16_and_detached_slot_reuse();
+    test_contract5_audio_frame_and_latency_report();
+    test_unaligned_contract5_overrun_and_pts_saturation();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_audio_avsync: %d FAILURE(S)\n", g_failures);

@@ -144,3 +144,96 @@ bool lume_annexb_is_key(const uint8_t* au, size_t len, uint32_t codec) {
     }
     return false;
 }
+
+bool lume_annexb_is_nonref(const uint8_t* au, size_t len, uint32_t codec) {
+    if (au == NULL || len == 0) {
+        return false;
+    }
+    bool saw_vcl = false;
+    size_t sc;
+    size_t p = next_nal(au, len, 0, &sc);
+    while (p < len) {
+        size_t next_sc;
+        size_t np = next_nal(au, len, p, &next_sc);
+        size_t n = next_sc - p;
+        const uint8_t* nal = au + p;
+        if (codec == LUME_CODEC_H265) {
+            if (n < 2) {
+                return false;
+            }
+            int t = (nal[0] >> 1) & 0x3f;
+            if (t == 32 || t == 33 || t == 34) {
+                return false; /* VPS/SPS/PPS must never be dropped */
+            }
+            if (t < 32) {
+                bool forbidden = (nal[0] & 0x80) != 0;
+                bool bad_tid = (nal[1] & 7) == 0;
+                bool nonref_type = (t == 0 || t == 2 || t == 4 || t == 6 || t == 8);
+                if (forbidden || bad_tid || !nonref_type) {
+                    return false;
+                }
+                saw_vcl = true;
+            }
+        } else if (codec == LUME_CODEC_H264) {
+            if (n < 1) {
+                return false;
+            }
+            int t = nal[0] & 0x1f;
+            if (t == 7 || t == 8 || t == 13 || t == 15) {
+                return false; /* SPS/PPS must never be dropped */
+            }
+            if (t >= 1 && t <= 5) {
+                bool forbidden = (nal[0] & 0x80) != 0;
+                bool nonref_idc = (nal[0] & 0x60) == 0;
+                if (forbidden || t == 5 || !nonref_idc) {
+                    return false;
+                }
+                saw_vcl = true;
+            }
+        } else {
+            return false;
+        }
+        p = np;
+    }
+    return saw_vcl;
+}
+
+bool lume_annexb_is_param_only(const uint8_t* au, size_t len, uint32_t codec) {
+    if (au == NULL || len == 0) {
+        return false;
+    }
+    bool saw_param = false;
+    size_t sc;
+    size_t p = next_nal(au, len, 0, &sc);
+    while (p < len) {
+        size_t next_sc;
+        size_t np = next_nal(au, len, p, &next_sc);
+        size_t n = next_sc - p;
+        const uint8_t* nal = au + p;
+        if (codec == LUME_CODEC_H265) {
+            if (n >= 2) {
+                int t = (nal[0] >> 1) & 0x3f;
+                if (t < 32) {
+                    return false;
+                }
+                if (t == 32 || t == 33 || t == 34) {
+                    saw_param = true;
+                }
+            }
+        } else if (codec == LUME_CODEC_H264) {
+            if (n >= 1) {
+                int t = nal[0] & 0x1f;
+                if (t >= 1 && t <= 5) {
+                    return false;
+                }
+                if (t == 7 || t == 8 || t == 13 || t == 15) {
+                    saw_param = true;
+                }
+            }
+        } else {
+            return false;
+        }
+        p = np;
+    }
+    return saw_param;
+}

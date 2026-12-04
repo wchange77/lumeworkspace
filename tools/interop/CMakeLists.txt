@@ -17,6 +17,8 @@ add_library(lume_interop_core STATIC
     ${REPO_ROOT}/rtc/src/frame_pool.c
     ${REPO_ROOT}/rtc/src/annexb.c
     ${REPO_ROOT}/rtc/src/tile_qos.c
+    ${REPO_ROOT}/rtc/src/tile_fence.c
+    ${REPO_ROOT}/rtc/src/gop_shadow.c
     ${REPO_ROOT}/rtc/src/au_wire.c
     ${REPO_ROOT}/rtc/src/au_receiver.c
     ${REPO_ROOT}/rtc/src/tile_scheduler.c

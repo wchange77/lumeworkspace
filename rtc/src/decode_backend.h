@@ -46,6 +46,15 @@ typedef struct LumeDecBackend {
 } LumeDecBackend;
 
 extern const LumeDecBackend lume_backend_null; /* tests only: CPU_SHM frames, no decoding */
+#ifdef LUME_HAVE_CPU_SHM
+extern const LumeDecBackend lume_backend_cpu_shm; /* portable headless E2E CPU_SHM backend */
+int lume_cpu_shm_activate(void* dec);
+void lume_cpu_shm_set_codec(void* dec, uint32_t codec);
+int lume_cpu_shm_park(void* dec);
+void lume_cpu_shm_suspend(void* dec);
+int lume_cpu_shm_recover(void* dec, bool flush);
+void lume_cpu_shm_set_min_render_seq(void* dec, uint64_t min_seq);
+#endif
 #ifdef LUME_HAVE_RKMPP
 extern const LumeDecBackend lume_backend_rkmpp;
 #endif
@@ -60,6 +69,8 @@ void lume_mediacodec_set_codec(void* dec, uint32_t codec);
 int lume_mediacodec_park(void* dec);
 void lume_mediacodec_suspend(void* dec);
 int lume_mediacodec_recover(void* dec, bool flush);
+/* Suppresses surface rendering for seq < min_seq during shadow GOP fast catch-up. */
+void lume_mediacodec_set_min_render_seq(void* dec, uint64_t min_seq);
 #endif
 
 #endif /* LUME_DECODE_BACKEND_H */

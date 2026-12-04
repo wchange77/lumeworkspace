@@ -84,6 +84,7 @@ typedef struct McDec {
      * counter, so asynchronous callbacks cannot accumulate and make the wait
      * for a later frame return early. */
     bool image_notified;
+    _Atomic uint64_t min_render_seq;
     McImage images[MC_MAX_IMAGES];
 } McDec;
 
@@ -142,11 +143,13 @@ void lume_mediacodec_suspend(void* p) {
         d->codec = NULL;
         d->started = false;
     }
+    atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
     drain_reader(d);
 }
 
 int lume_mediacodec_park(void* p) {
     McDec* d = p;
+    atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
     if (d->codec == NULL || !d->started) {
         drain_reader(d);
         return -EINVAL;
@@ -285,8 +288,16 @@ void lume_mediacodec_set_codec(void* p, uint32_t codec) {
     d->opts.codec = codec;
 }
 
+void lume_mediacodec_set_min_render_seq(void* p, uint64_t min_seq) {
+    McDec* d = p;
+    if (d != NULL) {
+        atomic_store_explicit(&d->min_render_seq, min_seq, memory_order_release);
+    }
+}
+
 int lume_mediacodec_recover(void* p, bool flush) {
     McDec* d = p;
+    atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
     if (flush && d->codec != NULL) {
         return AMediaCodec_flush(d->codec) == AMEDIA_OK ? 0 : -EIO;
     }
@@ -329,6 +340,7 @@ static int mc_open(const LumeDecOpts* o, void** out) {
     if (d->opts.codec == LUME_CODEC_ANY) {
         d->opts.codec = 0;
     }
+    atomic_init(&d->min_render_seq, 0u);
     d->listener = (AImageReader_ImageListener){d, on_image};
     *out = d;
     return 0;
@@ -469,6 +481,16 @@ static int mc_get_frame(void* p, LumeDecFrame* out, int timeout_ms) {
         if (idx >= 0) {
             bool render = (info.flags & (AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM |
                                          AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) == 0;
+            if (render) {
+                uint64_t min_seq = atomic_load_explicit(&d->min_render_seq, memory_order_acquire);
+                if (min_seq != 0u && info.presentationTimeUs >= 0) {
+                    if ((uint64_t)info.presentationTimeUs < min_seq) {
+                        render = false; /* Non-output fast-forward catch-up */
+                    } else {
+                        atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
+                    }
+                }
+            }
             pthread_mutex_lock(&d->mu);
             d->image_notified = false; /* reset before the render whose image we wait for */
             pthread_mutex_unlock(&d->mu);

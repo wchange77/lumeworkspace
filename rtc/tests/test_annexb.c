@@ -182,11 +182,50 @@ static void test_random_streams(void) {
     }
 }
 
+static void test_nonref_and_param_detection(void) {
+    /* H.264: nal_ref_idc == 0 on slice (type 1..4) is non-ref; IDR/SPS/PPS/ref slice are kept. */
+    static const uint8_t h264_nonref_b[] = {0, 0, 0, 1, 0x01, 0x9A, 0x55};
+    static const uint8_t h264_nonref_aud[] = {0, 0, 0, 1, 0x09, 0xF0, 0, 0, 1, 0x01, 0x9A};
+    static const uint8_t h264_ref_p[] = {0, 0, 0, 1, 0x41, 0x9A, 0x55};
+    static const uint8_t h264_idr[] = {0, 0, 0, 1, 0x65, 0x88, 0x55};
+    static const uint8_t h264_sps_pps_nonref[] = {0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x68, 0xEE, 0, 0, 1, 0x01, 0x9A};
+    static const uint8_t h264_param_only[] = {0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x68, 0xEE};
+    static const uint8_t h264_forbidden[] = {0, 0, 0, 1, 0x81, 0x9A};
+
+    EXPECT(lume_annexb_is_nonref(h264_nonref_b, sizeof h264_nonref_b, LUME_CODEC_H264));
+    EXPECT(lume_annexb_is_nonref(h264_nonref_aud, sizeof h264_nonref_aud, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_nonref(h264_ref_p, sizeof h264_ref_p, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_nonref(h264_idr, sizeof h264_idr, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_nonref(h264_sps_pps_nonref, sizeof h264_sps_pps_nonref, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_nonref(h264_param_only, sizeof h264_param_only, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_nonref(h264_forbidden, sizeof h264_forbidden, LUME_CODEC_H264));
+    EXPECT(lume_annexb_is_param_only(h264_param_only, sizeof h264_param_only, LUME_CODEC_H264));
+    EXPECT(!lume_annexb_is_param_only(h264_idr, sizeof h264_idr, LUME_CODEC_H264));
+
+    /* H.265: TRAIL_N=0, TSA_N=2, STSA_N=4, RADL_N=6, RASL_N=8 are non-ref; *_R, IRAP, VPS/SPS/PPS kept. */
+    const uint8_t nonref_types[] = {0, 2, 4, 6, 8};
+    for (size_t i = 0; i < sizeof nonref_types; ++i) {
+        uint8_t au[] = {0, 0, 0, 1, (uint8_t)(nonref_types[i] << 1), 0x01, 0x80};
+        EXPECT(lume_annexb_is_nonref(au, sizeof au, LUME_CODEC_H265));
+    }
+    const uint8_t ref_types[] = {1, 3, 5, 7, 9, 19, 20, 21};
+    for (size_t i = 0; i < sizeof ref_types; ++i) {
+        uint8_t au[] = {0, 0, 0, 1, (uint8_t)(ref_types[i] << 1), 0x01, 0x80};
+        EXPECT(!lume_annexb_is_nonref(au, sizeof au, LUME_CODEC_H265));
+    }
+    static const uint8_t h265_param_only[] = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 1, 0x44, 0x01, 0xC1};
+    static const uint8_t h265_vps_plus_nonref[] = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 1, 0x00, 0x01, 0x80};
+    EXPECT(lume_annexb_is_param_only(h265_param_only, sizeof h265_param_only, LUME_CODEC_H265));
+    EXPECT(!lume_annexb_is_nonref(h265_param_only, sizeof h265_param_only, LUME_CODEC_H265));
+    EXPECT(!lume_annexb_is_nonref(h265_vps_plus_nonref, sizeof h265_vps_plus_nonref, LUME_CODEC_H265));
+}
+
 int main(void) {
     test_h264_aud_multislice_sei();
     test_h264_no_aud();
     test_h265_irap_kinds();
     test_degenerate_inputs();
+    test_nonref_and_param_detection();
     test_random_streams();
     if (failures) {
         fprintf(stderr, "test_annexb: %d failure(s)\n", failures);

@@ -36,6 +36,27 @@ add_library(lume_tile_qos STATIC src/tile_qos.c)
 target_include_directories(lume_tile_qos PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_options(lume_tile_qos PRIVATE ${LUME_RTC_WARNINGS})
 
+# Dual-fence tile reclamation guard (portable C11).
+add_library(lume_tile_fence STATIC src/tile_fence.c)
+target_include_directories(lume_tile_fence PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_options(lume_tile_fence PRIVATE ${LUME_RTC_WARNINGS})
+
+# Bounded 1-GOP shadow buffer for zero-install streams (<= 4 MiB hard cap).
+add_library(lume_gop_shadow STATIC src/gop_shadow.c)
+target_include_directories(lume_gop_shadow
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(lume_gop_shadow PRIVATE lume_annexb)
+target_compile_options(lume_gop_shadow PRIVATE ${LUME_RTC_WARNINGS})
+
+# Same-host secure low-latency media transport (AF_UNIX SEQPACKET/shm + peer UID auth).
+add_library(lume_local_media_transport STATIC src/local_media_transport.c)
+target_include_directories(lume_local_media_transport
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(lume_local_media_transport PUBLIC lume_tile_qos Threads::Threads PRIVATE lume_annexb)
+target_compile_options(lume_local_media_transport PRIVATE ${LUME_RTC_WARNINGS})
+
 # LAU1 network AU receiver: bring-up transport before MiniRTC (portable POSIX sockets).
 add_library(lume_au_receiver STATIC src/au_receiver.c src/au_wire.c)
 target_include_directories(lume_au_receiver
@@ -53,7 +74,8 @@ target_compile_options(lume-au-send PRIVATE ${LUME_RTC_WARNINGS})
 # AMediaCodec -> AImageReader -> AHardwareBuffer backend. Public NDK only, API 28+.
 if(ANDROID)
     # Everything below ends up in liblume_rtc.so.
-    set_target_properties(lume_frame_ingress lume_annexb lume_tile_qos lume_au_receiver
+    set_target_properties(lume_frame_ingress lume_annexb lume_tile_qos lume_tile_fence
+        lume_gop_shadow lume_local_media_transport lume_au_receiver
         PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(lume_decode_ingress STATIC src/decode_ingress.c src/backend_mediacodec.c)
     set_target_properties(lume_decode_ingress PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -62,7 +84,7 @@ if(ANDROID)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(lume_decode_ingress PRIVATE LUME_HAVE_MEDIACODEC=1)
     target_link_libraries(lume_decode_ingress
-        PUBLIC lume_frame_ingress lume_tile_qos Threads::Threads
+        PUBLIC lume_frame_ingress lume_tile_qos lume_gop_shadow Threads::Threads
         PRIVATE lume_annexb mediandk nativewindow)
     target_compile_options(lume_decode_ingress PRIVATE ${LUME_RTC_WARNINGS})
 
@@ -71,7 +93,7 @@ if(ANDROID)
     add_library(lume_rtc_android SHARED src/rtc_android.c src/lume_rtc_jni.c src/tile_scheduler.c)
     set_target_properties(lume_rtc_android PROPERTIES OUTPUT_NAME lume_rtc)
     target_include_directories(lume_rtc_android PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-    target_link_libraries(lume_rtc_android PRIVATE lume_decode_ingress lume_au_receiver)
+    target_link_libraries(lume_rtc_android PRIVATE lume_decode_ingress lume_tile_fence lume_au_receiver lume_annexb)
     target_link_options(lume_rtc_android PRIVATE -Wl,--no-undefined
         -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
     set_property(TARGET lume_rtc_android APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
@@ -148,30 +170,53 @@ if(LUME_RTC_BUILD_TESTS)
         # The real Android backend and ingress, built against a fake NDK so the
         # AHardwareBuffer lifecycle and QoS behaviour run on Linux/macOS CI.
         add_executable(test_mediacodec_ingress tests/test_mediacodec_ingress.c src/decode_ingress.c
-                       src/backend_mediacodec.c tests/fake_ndk/fake_ndk.c)
+                       src/backend_mediacodec.c src/backend_cpu_shm.c tests/fake_ndk/fake_ndk.c)
         target_include_directories(test_mediacodec_ingress BEFORE PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_definitions(test_mediacodec_ingress PRIVATE LUME_HAVE_MEDIACODEC=1 LUME_DECODE_INGRESS_TEST_HOOK=1)
-        target_link_libraries(test_mediacodec_ingress PRIVATE lume_frame_ingress lume_tile_qos lume_annexb
+        target_compile_definitions(test_mediacodec_ingress PRIVATE LUME_HAVE_MEDIACODEC=1 LUME_HAVE_CPU_SHM=1 LUME_DECODE_INGRESS_TEST_HOOK=1)
+        target_link_libraries(test_mediacodec_ingress PRIVATE lume_frame_ingress lume_tile_qos lume_gop_shadow lume_annexb
                               Threads::Threads)
         target_compile_options(test_mediacodec_ingress PRIVATE ${LUME_RTC_WARNINGS})
         add_test(NAME mediacodec_ingress COMMAND test_mediacodec_ingress)
         set_tests_properties(mediacodec_ingress PROPERTIES TIMEOUT 60)
 
         # LAU1 receiver over real loopback sockets, alone and feeding the tile
-        # (lume_rtc_android.h -> ingress -> backend) on the fake NDK.
+        # (lume_rtc_android.h -> ingress -> backend) on the fake NDK + cpu_shm.
         add_library(lume_rtc_host STATIC src/rtc_android.c src/decode_ingress.c
-                    src/backend_mediacodec.c src/tile_scheduler.c tests/fake_ndk/fake_ndk.c)
+                    src/backend_mediacodec.c src/backend_cpu_shm.c src/tile_scheduler.c tests/fake_ndk/fake_ndk.c)
         target_include_directories(lume_rtc_host BEFORE PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk/include
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_ndk
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_definitions(lume_rtc_host PRIVATE LUME_HAVE_MEDIACODEC=1)
-        target_link_libraries(lume_rtc_host PUBLIC lume_au_receiver lume_frame_ingress lume_tile_qos lume_annexb
-                              Threads::Threads)
+        target_compile_definitions(lume_rtc_host PRIVATE LUME_HAVE_MEDIACODEC=1 LUME_HAVE_CPU_SHM=1)
+        target_link_libraries(lume_rtc_host PUBLIC lume_au_receiver lume_frame_ingress
+                              lume_tile_qos lume_tile_fence lume_gop_shadow lume_annexb Threads::Threads)
         target_compile_options(lume_rtc_host PRIVATE ${LUME_RTC_WARNINGS})
+
+        # Same-host secure local media transport (AF_UNIX + shm + peer UID auth + latest-GOP ring).
+        add_executable(test_local_media_transport tests/test_local_media_transport.c src/local_media_transport.c)
+        target_include_directories(test_local_media_transport PRIVATE include src)
+        target_compile_definitions(test_local_media_transport PRIVATE LUME_LOCAL_MEDIA_TEST_HOOK=1)
+        target_link_libraries(test_local_media_transport PRIVATE lume_rtc_host)
+        target_compile_options(test_local_media_transport PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME local_media_transport COMMAND test_local_media_transport)
+        set_tests_properties(local_media_transport PROPERTIES TIMEOUT 60)
+
+        # 1-GOP shadow buffer (<= 4 MiB) + fast catch-up (< 100 ms) + concurrent hide/resume.
+        add_executable(test_gop_shadow tests/test_gop_shadow.c)
+        target_link_libraries(test_gop_shadow PRIVATE lume_rtc_host)
+        target_compile_options(test_gop_shadow PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME gop_shadow COMMAND test_gop_shadow)
+        set_tests_properties(gop_shadow PROPERTIES TIMEOUT 60)
+
+        # Decoupled 32-slot PTS ring, cpu_shm E2E, RK3566 px/s budget non-ref drop, dual-fence reclamation.
+        add_executable(test_pts_and_fence tests/test_pts_and_fence.c)
+        target_link_libraries(test_pts_and_fence PRIVATE lume_rtc_host)
+        target_compile_options(test_pts_and_fence PRIVATE ${LUME_RTC_WARNINGS})
+        add_test(NAME pts_and_fence COMMAND test_pts_and_fence)
+        set_tests_properties(pts_and_fence PROPERTIES TIMEOUT 60)
 
         add_executable(test_au_receiver tests/test_au_receiver.c)
         target_link_libraries(test_au_receiver PRIVATE lume_rtc_host)

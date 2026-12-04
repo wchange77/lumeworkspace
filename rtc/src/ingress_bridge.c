@@ -217,6 +217,7 @@ static void handle_frame(LumeIngressBridge* b, const LumeWireFrame* m, ssize_t n
     d.native_handle = fd;
     d.release_cb = bridge_release_cb;
     d.release_ctx = b;
+    d.media_pts_us = m->capture_ts_us;
 
     /* No bridge lock here: the pool may call bridge_release_cb (supersede). */
     LumePoolStatus s = lume_frame_pool_submit_direct(b->pool, &d);

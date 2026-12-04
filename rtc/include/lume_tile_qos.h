@@ -55,10 +55,11 @@ typedef enum LumeQosIdrReason {
 } LumeQosIdrReason;
 
 typedef enum LumeQosAuVerdict {
-    LUME_QOS_AU_DECODE = 0, /* hand it to the decoder */
-    LUME_QOS_AU_HIDDEN = 1, /* tile hidden: no decode work */
-    LUME_QOS_AU_GATED = 2,  /* waiting for an IRAP after loss/resume/error */
-    LUME_QOS_AU_STALE = 3   /* repeated or backwards seq */
+    LUME_QOS_AU_DECODE = 0,        /* hand it to the decoder */
+    LUME_QOS_AU_HIDDEN = 1,        /* tile hidden: no decode work */
+    LUME_QOS_AU_GATED = 2,         /* waiting for an IRAP after loss/resume/error */
+    LUME_QOS_AU_STALE = 3,         /* repeated or backwards seq */
+    LUME_QOS_AU_BUDGET_DROPPED = 4 /* peripheral non-ref AU dropped by pixel/s budget */
 } LumeQosAuVerdict;
 
 /* What the caller must do after a call; all-zero means nothing. */
@@ -84,6 +85,7 @@ typedef struct LumeTileQosStats {
     uint64_t resume_last_us;
     uint64_t resume_max_us;
     uint64_t resume_sum_us;
+    uint64_t aus_budget_dropped; /* peripheral non-ref AUs dropped to satisfy pixel/s budget */
 } LumeTileQosStats;
 
 /* Fields are private; the struct is public so owners can embed it. */
@@ -133,6 +135,15 @@ void lume_tile_qos_frame_done(LumeTileQos* q, bool shown, uint64_t now_us);
 
 /* IDR retry timer: call at or after lume_tile_qos_deadline_us(). */
 LumeQosActions lume_tile_qos_poll(LumeTileQos* q, uint64_t now_us);
+
+/* Records an intentionally dropped peripheral non-reference AU so expect_seq
+ * advances without opening a false gap gate. */
+void lume_tile_qos_note_nonref_dropped(LumeTileQos* q, uint64_t seq);
+
+/* Opens the gate for shadow-GOP fast catch-up: intermediate frames with
+ * seq < target_seq are suppressed from output while target_seq and later
+ * frames are delivered to the pool. */
+void lume_tile_qos_begin_shadow_catchup(LumeTileQos* q, uint64_t target_seq);
 
 /* Next time lume_tile_qos_poll() has work, or UINT64_MAX. */
 uint64_t lume_tile_qos_deadline_us(const LumeTileQos* q);

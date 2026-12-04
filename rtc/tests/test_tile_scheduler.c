@@ -113,7 +113,10 @@ static void create_source(Source* s, uint32_t id) {
         .height = id == 1 ? 1080 : 720, .initial = LUME_TILE_HIDDEN,
     };
     s->id = id;
-    LumeVideoTransport video = {s, source_start, source_visibility, source_idr, source_stop};
+    LumeVideoTransport video = {
+        .ctx = s, .start = source_start, .set_visibility = source_visibility,
+        .request_idr = source_idr, .stop = source_stop, .start_pts = NULL,
+    };
     CHECK(lume_rtc_tile_create_with_transport(&cfg, &video, &s->tile) == 0);
 }
 

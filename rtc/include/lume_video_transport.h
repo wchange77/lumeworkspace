@@ -17,6 +17,10 @@ extern "C" {
  * The sink returns 0, a positive QoS refusal or a negative errno. */
 typedef int (*LumeVideoAuSinkFn)(void* ctx, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au, size_t len);
 
+/* Optional PTS-preserving sink carrying decoupled capture_ts_us and true media_pts_us. */
+typedef int (*LumeVideoAuPtsSinkFn)(void* ctx, uint64_t seq, uint64_t capture_ts_us,
+                                    uint64_t media_pts_us, const uint8_t* au, size_t len);
+
 /* The tile copies this table and borrows ctx until destroy succeeds.
  * start/visibility/stop run on the tile control thread. stop is idempotent
  * and joins all sink calls, including on rollback after a failed start.
@@ -30,6 +34,8 @@ typedef struct LumeVideoTransport {
     void (*set_visibility)(void* ctx, LumeTileVisibility visibility);
     void (*request_idr)(void* ctx, uint32_t tile_id, uint32_t reason, uint32_t attempt);
     void (*stop)(void* ctx);
+    /* Optional PTS-preserving start (NULL falls back to start()). */
+    int (*start_pts)(void* ctx, LumeVideoAuPtsSinkFn sink, void* sink_ctx);
 } LumeVideoTransport;
 
 #ifdef __cplusplus

@@ -768,20 +768,24 @@ class MainActivity : Activity() {
         ioExecutor.execute {
             var failureMessage = R.string.identity_unavailable
             try {
-                val identity = store.loadOrCreateIdentity()
+                val prepared = store.prepareEnrollmentIdentity()
                 failureMessage = R.string.pair_failed
                 val record = PairingClient().enrollWithCode(
                     host = hub.host,
                     port = hub.port,
                     code = code,
                     label = label,
-                    identity = identity,
+                    identity = prepared.identity,
                     tileId = tileId,
                 )
                 failureMessage = R.string.pair_save_failed
-                store.savePairedHub(record)
+                store.commitPairedEnrollment(prepared, record)
+                val updatedDeviceLine = formatDeviceLine(prepared.identity.deviceId)
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
+                    deviceLine = updatedDeviceLine
+                    identityErrorView.text = ""
+                    identityErrorView.visibility = View.GONE
                     setPairingButtonsInFlight(inFlight = false, quickFlow = true)
                     resetPairingFields()
                     clearPairingFeedback()
@@ -812,6 +816,7 @@ class MainActivity : Activity() {
         pairButton.text = getString(
             if (inFlight && !quickFlow) R.string.pair_in_progress else R.string.pair_button,
         )
+        forgetButton.isEnabled = !inFlight
         renderDiscoveredHubs()
     }
 
@@ -946,14 +951,18 @@ class MainActivity : Activity() {
             // Name the right cause: a missing identity is not a network or code problem.
             var failureMessage = R.string.identity_unavailable
             try {
-                val identity = store.loadOrCreateIdentity()
+                val prepared = store.prepareEnrollmentIdentity()
                 failureMessage = R.string.pair_failed
-                val record = PairingClient().enroll(target, identity)
+                val record = PairingClient().enroll(target, prepared.identity)
                 // The code is spent now; a failure from here on is this phone's storage.
                 failureMessage = R.string.pair_save_failed
-                store.savePairedHub(record)
+                store.commitPairedEnrollment(prepared, record)
+                val updatedDeviceLine = formatDeviceLine(prepared.identity.deviceId)
                 runOnUiThread {
                     if (isDestroyed || isFinishing) return@runOnUiThread
+                    deviceLine = updatedDeviceLine
+                    identityErrorView.text = ""
+                    identityErrorView.visibility = View.GONE
                     setPairingButtonsInFlight(inFlight = false, quickFlow = false)
                     // Wipe one-time pairing code and stale endpoint inputs immediately after enrollment.
                     resetPairingFields()
@@ -976,7 +985,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirmForgetPairedHub() {
-        if (isDestroyed || isFinishing) return
+        if (isDestroyed || isFinishing || pairingInFlight) return
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.forget_title)
             .setMessage(R.string.forget_message)
@@ -1049,12 +1058,16 @@ class MainActivity : Activity() {
     }
 
     private fun forgetPairedHub() {
+        if (pairingInFlight) return
         stopScreenCapture()
         ioExecutor.execute {
             store.clearPairedHub()
             runOnUiThread {
                 if (isDestroyed || isFinishing) return@runOnUiThread
                 isPaired = false
+                deviceLine = ""
+                identityErrorView.text = ""
+                identityErrorView.visibility = View.GONE
                 pairingExpanded = true
                 castPermissionDenied = false
                 startCastButton.isEnabled = false
@@ -1084,13 +1097,17 @@ class MainActivity : Activity() {
         startService(stopIntent)
     }
 
+    private fun formatDeviceLine(deviceId: String): String {
+        val bridge = getString(if (MobileTouchBridge.isNativeLoaded()) R.string.bridge_ready else R.string.bridge_fallback)
+        return getString(R.string.device_id, deviceId.take(16), bridge)
+    }
+
     private fun refreshLocalIdentityAndState() {
         ioExecutor.execute {
             var failure: String? = null
             val idText = try {
                 val id = store.loadOrCreateIdentity()
-                val bridge = getString(if (MobileTouchBridge.isNativeLoaded()) R.string.bridge_ready else R.string.bridge_fallback)
-                getString(R.string.device_id, id.deviceId.take(16), bridge)
+                formatDeviceLine(id.deviceId)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load or create device identity: ${e.javaClass.simpleName}")
                 failure = withDetail(getString(R.string.identity_unavailable), e)

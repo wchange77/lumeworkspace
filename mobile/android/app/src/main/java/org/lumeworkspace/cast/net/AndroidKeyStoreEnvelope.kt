@@ -43,10 +43,10 @@ class AndroidKeyStoreEnvelope(
         return cipher.doFinal(ciphertext)
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
+    private fun getOrCreateSecretKey(): SecretKey = synchronized(keystoreLock) {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = ks.getKey(keyAlias, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) return@synchronized existing
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
@@ -59,10 +59,11 @@ class AndroidKeyStoreEnvelope(
             .setRandomizedEncryptionRequired(true)
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        return@synchronized generator.generateKey()
     }
 
     companion object {
+        private val keystoreLock = Any()
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val DEFAULT_KEY_ALIAS = "org.lumeworkspace.cast.identity.aes256"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

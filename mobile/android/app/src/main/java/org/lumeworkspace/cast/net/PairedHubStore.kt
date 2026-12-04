@@ -5,8 +5,10 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Arrays
 
 /**
  * Persisted paired Hub identity stored in app-private storage.
@@ -69,6 +71,27 @@ class PairedHubStore(
     private val baseDir: File,
     private val envelope: PrivateStorageEnvelope = PassthroughEnvelope,
 ) {
+    /**
+     * Freshly generated and pre-sealed enrollment identity kept in memory until the Hub
+     * confirms enrollment (HTTP 201), verifying Keystore health before spending a one-time
+     * pairing code and keeping any existing paired Hub intact on failure.
+     */
+    class PreparedEnrollmentIdentity internal constructor(
+        val identity: Ed25519Identity,
+        sealedBundle: ByteArray,
+    ) {
+        private val sealedBundle: ByteArray = sealedBundle.copyOf()
+
+        init {
+            require(this.sealedBundle.isNotEmpty()) { "Sealed identity bundle must not be empty" }
+        }
+
+        internal fun copySealedBundle(): ByteArray = sealedBundle.copyOf()
+
+        override fun toString(): String =
+            "PreparedEnrollmentIdentity(deviceId=${identity.deviceId.take(12)}...)"
+    }
+
     private val identityFile = File(baseDir, "identity.key")
     private val hubRecordFile = File(baseDir, "paired_hub.json")
 
@@ -77,15 +100,68 @@ class PairedHubStore(
         if (identityFile.isFile) {
             val raw = identityFile.readBytes()
             val unsealed = envelope.unseal(raw)
-            return Ed25519Identity.fromPrivateBundle(unsealed)
+            return try {
+                Ed25519Identity.fromPrivateBundle(unsealed)
+            } finally {
+                Arrays.fill(unsealed, 0)
+            }
         }
         val created = Ed25519Identity.generate()
-        val sealed = envelope.seal(created.exportPrivateBundle())
+        val bundle = created.exportPrivateBundle()
+        val sealed = try {
+            envelope.seal(bundle)
+        } finally {
+            Arrays.fill(bundle, 0)
+        }
         writeAtomicPrivate(identityFile, sealed)
         return created
     }
 
+    /**
+     * Generates a fresh client identity and pre-seals it through [envelope] without modifying
+     * persisted files on disk yet. Call [commitPairedEnrollment] once the Hub confirms enrollment.
+     */
+    fun prepareEnrollmentIdentity(): PreparedEnrollmentIdentity {
+        val created = Ed25519Identity.generate()
+        val bundle = created.exportPrivateBundle()
+        val sealed = try {
+            synchronized(storeLock) {
+                envelope.seal(bundle)
+            }
+        } finally {
+            Arrays.fill(bundle, 0)
+        }
+        return PreparedEnrollmentIdentity(created, sealed)
+    }
+
     fun loadPairedHub(): PairedHubRecord? = synchronized(storeLock) {
+        loadPairedHubLocked()
+    }
+
+    /**
+     * Atomically loads both the paired Hub record and its matching local client identity under
+     * one lock. Returns `null` when unpaired (without auto-creating an orphan `identity.key`),
+     * and throws [IOException] if the paired Hub record exists without a matching identity.
+     */
+    fun loadPairedHubWithIdentity(): Pair<PairedHubRecord, Ed25519Identity>? = synchronized(storeLock) {
+        val record = loadPairedHubLocked() ?: return@synchronized null
+        if (!identityFile.isFile) {
+            throw IOException("Device identity missing for paired Hub")
+        }
+        val raw = identityFile.readBytes()
+        val unsealed = envelope.unseal(raw)
+        val identity = try {
+            Ed25519Identity.fromPrivateBundle(unsealed)
+        } finally {
+            Arrays.fill(unsealed, 0)
+        }
+        if (identity.deviceId != record.deviceId) {
+            throw IOException("Device identity does not match paired Hub record")
+        }
+        record to identity
+    }
+
+    private fun loadPairedHubLocked(): PairedHubRecord? {
         if (!hubRecordFile.isFile) return null
         val text = hubRecordFile.readText(StandardCharsets.UTF_8)
         val obj = JSONObject(text)
@@ -137,6 +213,63 @@ class PairedHubStore(
 
     fun savePairedHub(record: PairedHubRecord) = synchronized(storeLock) {
         ensurePrivateDir()
+        writeAtomicPrivate(hubRecordFile, encodeHubRecord(record))
+    }
+
+    /**
+     * Atomically commits both the newly enrolled identity and paired Hub record after Hub
+     * enrollment succeeds. Stages both temp files before moving either into place, rejects
+     * mismatched device IDs, and restores any prior identity if moving the Hub record fails.
+     */
+    fun commitPairedEnrollment(
+        prepared: PreparedEnrollmentIdentity,
+        record: PairedHubRecord,
+    ) = synchronized(storeLock) {
+        require(record.deviceId == prepared.identity.deviceId) {
+            "Paired Hub record deviceId does not match prepared enrollment identity"
+        }
+        ensurePrivateDir()
+        val sealedIdentity = prepared.copySealedBundle()
+        val previousIdentity = try {
+            if (identityFile.isFile) identityFile.readBytes() else null
+        } catch (e: Exception) {
+            Arrays.fill(sealedIdentity, 0)
+            throw e
+        }
+        try {
+            val hubBytes = encodeHubRecord(record)
+            val identityTmp = stageTempFile(sealedIdentity)
+            val hubTmp = try {
+                stageTempFile(hubBytes)
+            } catch (e: Exception) {
+                runCatching { identityTmp.delete() }
+                throw e
+            }
+            try {
+                moveTempIntoPlace(identityTmp, identityFile)
+            } catch (e: Exception) {
+                runCatching { hubTmp.delete() }
+                throw e
+            }
+            try {
+                moveTempIntoPlace(hubTmp, hubRecordFile)
+            } catch (e: Exception) {
+                if (previousIdentity != null) {
+                    runCatching { writeAtomicPrivate(identityFile, previousIdentity) }
+                } else {
+                    runCatching { identityFile.delete() }
+                }
+                throw e
+            }
+        } finally {
+            Arrays.fill(sealedIdentity, 0)
+            if (previousIdentity != null) {
+                Arrays.fill(previousIdentity, 0)
+            }
+        }
+    }
+
+    private fun encodeHubRecord(record: PairedHubRecord): ByteArray {
         val obj = JSONObject().apply {
             put("version", STORE_VERSION)
             put("hub_host", record.hubHost)
@@ -150,12 +283,20 @@ class PairedHubStore(
             put("media_transport", record.mediaTransport.wireName)
             put("paired_at_ms", record.pairedAtMs)
         }
-        writeAtomicPrivate(hubRecordFile, (obj.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8))
+        return (obj.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
     }
 
+    /**
+     * Forgets the paired Hub and removes the local client identity key (matching iOS `unpair()`),
+     * so re-pairing with the same Hub uses a fresh keypair instead of colliding with an existing
+     * or revoked device ID in the Hub trust store.
+     */
     fun clearPairedHub() = synchronized(storeLock) {
         if (hubRecordFile.exists()) {
             hubRecordFile.delete()
+        }
+        if (identityFile.exists()) {
+            identityFile.delete()
         }
     }
 
@@ -167,28 +308,41 @@ class PairedHubStore(
     }
 
     private fun writeAtomicPrivate(target: File, data: ByteArray) {
+        val tmp = stageTempFile(data)
+        moveTempIntoPlace(tmp, target)
+    }
+
+    private fun stageTempFile(data: ByteArray): File {
         val tmp = File.createTempFile(".lume-", ".tmp", baseDir)
         try {
             restrictOwnerOnly(tmp, isDir = false)
             tmp.writeBytes(data)
             restrictOwnerOnly(tmp, isDir = false)
-            Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-            restrictOwnerOnly(target, isDir = false)
-        } catch (e: IOException) {
-            // Fallback for filesystems that disallow ATOMIC_MOVE across mounts.
+            return tmp
+        } catch (e: Exception) {
             if (tmp.exists()) {
-                try {
-                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                    restrictOwnerOnly(target, isDir = false)
-                    return
-                } catch (_: IOException) {
-                    tmp.delete()
-                }
+                tmp.delete()
+            }
+            throw e
+        }
+    }
+
+    private fun moveTempIntoPlace(tmp: File, target: File) {
+        try {
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            restrictOwnerOnly(target, isDir = false)
+        } catch (e: Exception) {
+            if (tmp.exists()) {
+                tmp.delete()
             }
             throw e
         }

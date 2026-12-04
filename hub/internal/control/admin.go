@@ -55,6 +55,7 @@ type PairInfo struct {
 
 type OwnerStatus struct {
 	ListenAddress string           `json:"listen_address,omitempty"`
+	PairingActive bool             `json:"pairing_active"`
 	Tiles         []bus.TileStatus `json:"tiles"`
 	PhysicalHID   []bus.HIDStatus  `json:"physical_hid"`
 }
@@ -92,6 +93,7 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		if err != nil {
 			break
 		}
+		g.clearPAKESessions()
 		p := &PairInfo{Code: win.Code, HubPin: g.hub.Pin(), ExpiresAt: win.ExpiresAt, Addresses: lanAddresses(listen, interfaceIPs())}
 		candidates := p.Addresses
 		if len(candidates) == 0 && listen != nil && listen.IP.IsLoopback() {
@@ -106,7 +108,7 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		resp.Pair = p
 	case "status":
 		tiles, hid := g.bus.OperatorStatus()
-		resp.Status = &OwnerStatus{Tiles: tiles, PhysicalHID: hid}
+		resp.Status = &OwnerStatus{PairingActive: g.pairs.IsOpen(), Tiles: tiles, PhysicalHID: hid}
 		if listen != nil {
 			resp.Status.ListenAddress = listen.String()
 		}
@@ -136,9 +138,13 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 	case "open":
 		var win pairing.Window
 		win, err = g.pairs.Open()
+		if err == nil {
+			g.clearPAKESessions()
+		}
 		resp.Code, resp.HubPin, resp.ExpiresAt = win.Code, g.hub.Pin(), win.ExpiresAt
 	case "close":
 		g.pairs.Close()
+		g.clearPAKESessions()
 	case "trust-local":
 		err = g.store.Add(pairing.Device{
 			ID: req.DeviceID, Label: req.Label, PublicKey: ed25519.PublicKey(req.PublicKey),

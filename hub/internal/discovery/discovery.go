@@ -64,12 +64,28 @@ func randomNonce() (string, error) {
 }
 
 type Server struct {
-	Identity *pairing.Identity
-	Trust    *pairing.TrustStore
-	TLSPort  uint16
+	Identity    *pairing.Identity
+	Trust       *pairing.TrustStore
+	TLSPort     uint16
+	PairingOpen func() bool
+	HubName     string
 }
 
 func (s Server) respond(packet []byte, sender *net.UDPAddr, local net.IP, now time.Time, pending map[queryKey]challenge) []byte {
+	return s.respondWithLimiter(packet, sender, local, now, pending, nil)
+}
+
+func (s Server) respondWithLimiter(packet []byte, sender *net.UDPAddr, local net.IP, now time.Time, pending map[queryKey]challenge, rl *beaconLimiter) []byte {
+	// Fast-path: in pairing-beacon-only mode with pairing closed, drop packets before JSON decoding.
+	if s.Trust == nil && (s.PairingOpen == nil || !s.PairingOpen()) {
+		return nil
+	}
+	if reply, handled := s.respondPairing(packet, sender, local, now, rl); handled {
+		return reply
+	}
+	if s.Trust == nil || s.Identity == nil {
+		return nil
+	}
 	var q hello
 	if json.Unmarshal(packet, &q) != nil || len(q.Nonce) != 32 || len(q.Peer) != 64 {
 		return nil
@@ -144,6 +160,14 @@ func (s Server) run(ctx context.Context, ifaces []string,
 	lookup func(string) (*net.Interface, net.IP, *net.IPNet),
 	open func(*net.Interface, net.IP) (*net.UDPConn, *net.UDPConn, error),
 ) {
+	s.runDynamic(ctx, func() []string { return ifaces }, lookup, open)
+}
+
+func (s Server) runDynamic(ctx context.Context,
+	listIfaces func() []string,
+	lookup func(string) (*net.Interface, net.IP, *net.IPNet),
+	open func(*net.Interface, net.IP) (*net.UDPConn, *net.UDPConn, error),
+) {
 	type bound struct {
 		ip    string
 		index int
@@ -161,6 +185,18 @@ func (s Server) run(ctx context.Context, ifaces []string,
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
+		ifaces := listIfaces()
+		wanted := make(map[string]bool, len(ifaces))
+		for _, name := range ifaces {
+			wanted[name] = true
+		}
+		for name, cur := range links {
+			if !wanted[name] {
+				cur.stop()
+				<-cur.done
+				delete(links, name)
+			}
+		}
 		for _, name := range ifaces {
 			if ctx.Err() != nil {
 				return
@@ -209,6 +245,7 @@ func (s Server) serve(ctx context.Context, ln, out *net.UDPConn, ip net.IP, subn
 	stop := context.AfterFunc(ctx, func() { ln.Close(); out.Close() })
 	defer stop()
 	pending := make(map[queryKey]challenge)
+	beaconRL := newBeaconLimiter()
 	buf := make([]byte, 513)
 	for ctx.Err() == nil {
 		n, addr, err := ln.ReadFromUDP(buf)
@@ -218,7 +255,10 @@ func (s Server) serve(ctx context.Context, ln, out *net.UDPConn, ip net.IP, subn
 		if n > 512 || !subnet.Contains(addr.IP) {
 			continue
 		}
-		if raw := s.respond(buf[:n], addr, ip, time.Now(), pending); raw != nil {
+		if s.Trust == nil && (s.PairingOpen == nil || !s.PairingOpen()) {
+			continue
+		}
+		if raw := s.respondWithLimiter(buf[:n], addr, ip, time.Now(), pending, beaconRL); raw != nil {
 			_, _ = out.WriteToUDP(raw, addr)
 		}
 	}

@@ -36,13 +36,16 @@ type Gateway struct {
 	closed bool
 	wg     sync.WaitGroup
 
-	mediaSetup sync.Mutex
-	media      map[uint32]*mediaBinding // guarded by mu
+	mediaSetup    sync.Mutex
+	media         map[uint32]*mediaBinding // guarded by mu
+	pakeSessions  map[string]pakeSession   // guarded by mu
+	pakeWindowGen uint64                   // guarded by mu
 }
 
 func NewGateway(store *pairing.TrustStore, pairs *pairing.Manager, hub *pairing.Identity, b *bus.Server, signaler http.Handler, events *Events) *Gateway {
 	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, events: events,
-		live: make(map[net.Conn]string), media: make(map[uint32]*mediaBinding)}
+		live: make(map[net.Conn]string), media: make(map[uint32]*mediaBinding),
+		pakeSessions: make(map[string]pakeSession)}
 }
 
 type connKey struct{}
@@ -77,6 +80,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/pair" {
 		g.enroll(w, r, pub)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/pair/pake/start" {
+		g.pakeStart(w, r, pub)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/pair/pake/finish" {
+		g.pakeFinish(w, r, pub)
 		return
 	}
 
@@ -118,7 +129,10 @@ func (g *Gateway) enroll(w http.ResponseWriter, r *http.Request, pub ed25519.Pub
 		http.Error(w, "pairing denied", http.StatusForbidden)
 		return
 	}
-	g.events.Publish(Event{Type: "trust.enrolled", DeviceID: dev.ID, Source: bus.TileKind(dev.Kind)})
+	g.clearPAKESessions()
+	if g.events != nil {
+		g.events.Publish(Event{Type: "trust.enrolled", DeviceID: dev.ID, Source: bus.TileKind(dev.Kind)})
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusCreated)
@@ -230,6 +244,8 @@ func forceClose(conn net.Conn) {
 func (g *Gateway) Close() {
 	g.mu.Lock()
 	g.closed = true
+	clear(g.pakeSessions)
+	g.pakeWindowGen++
 	g.mu.Unlock()
 	g.closeMedia("")
 	g.bus.CloseMobileTouch("")

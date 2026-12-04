@@ -351,6 +351,12 @@ jobs:
           sudo xcode-select --switch "$developer_dir"
           xcodebuild -version
 
+      - name: Avoid flaky aria2c DNS resolver on macOS runners
+        shell: bash
+        run: |
+          brew uninstall --ignore-dependencies aria2 2>/dev/null || true
+          sudo rm -f /usr/local/bin/aria2c /opt/homebrew/bin/aria2c
+
       - name: Build macOS ARM64 DMG and smoke test payload
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
@@ -449,6 +455,12 @@ jobs:
           )"
           sudo xcode-select --switch "$developer_dir"
           xcodebuild -version
+
+      - name: Avoid flaky aria2c DNS resolver on macOS runners
+        shell: bash
+        run: |
+          brew uninstall --ignore-dependencies aria2 2>/dev/null || true
+          sudo rm -f /usr/local/bin/aria2c /opt/homebrew/bin/aria2c
 
       - name: Build macOS Intel DMG and smoke test payload
         env:

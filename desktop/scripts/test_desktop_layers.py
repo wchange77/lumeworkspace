@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,16 @@ class DesktopLayersTest(unittest.TestCase):
             build(Path("source"), "0.1.0", "x64", 4, False)
         self.assertIn("--LUME_ENABLE_MIT_VDD=true", run.call_args_list[0].args)
         self.assertIn("--LUME_ENABLE_MIT_VDD=false", run.call_args_list[2].args)
+
+    def test_xmake_configure_retries_transient_failure(self):
+        err = subprocess.CalledProcessError(255, ["xmake", "f"])
+        with patch("build_desktop.sys.platform", "darwin"), \
+                patch("build_desktop.shutil.which", return_value="xmake"), \
+                patch("build_desktop.time.sleep") as sleep, \
+                patch("build_desktop.run", side_effect=[err, None, None]) as run:
+            build(Path("source"), "0.1.0", "x86_64", 4, False)
+        self.assertEqual(run.call_count, 3)
+        sleep.assert_called_once_with(5)
 
     def test_brand_icon_formats(self):
         files = generated_files(self.config)

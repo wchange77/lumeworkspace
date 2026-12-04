@@ -227,6 +227,65 @@ jobs:
           cmake --build build
           ctest --test-dir build --output-on-failure -V
 
+  e2e-integration:
+    name: Cross-Language Headless E2E Integration & HIL Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and E2E Rust artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-e2e-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock', 'tools/e2e/box-runtime/Cargo.toml', 'tools/e2e/box-runtime/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-cargo-
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CMake, Ninja, GCC, and shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build gcc g++ shellcheck
+
+      - name: Run real-process cross-language headless E2E suite (6 loops)
+        run: python3 tools/e2e/run_e2e.py --ci
+
+      - name: Lint and verify HIL scripts (tools/hil/)
+        run: |
+          set -euo pipefail
+          bash -n tools/hil/rk3566_persist_adb.sh
+          bash -n tools/hil/board_smoke.sh
+          shellcheck tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh
+          TMP_HIL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HIL"' EXIT
+          printf 'QAAAALumeCiTestKey0123456789abcdefghijklmnopqrstuvwxyz= ci@runner\n' > "$TMP_HIL/adbkey.pub"
+          printf 'PK\x03\x04ci-dry-run-apk' > "$TMP_HIL/box.apk"
+          tools/hil/rk3566_persist_adb.sh --dry-run --serial CI-TEST-SERIAL --pubkey "$TMP_HIL/adbkey.pub"
+          tools/hil/board_smoke.sh --dry-run --serial CI-TEST-SERIAL --apk "$TMP_HIL/box.apk"
+          tools/hil/board_smoke.sh --self-test
+          python3 -m unittest discover -s tools/hil -p 'test_*.py' -v
+
   changes:
     name: Detect Platform Test Triggers
     runs-on: ubuntu-24.04

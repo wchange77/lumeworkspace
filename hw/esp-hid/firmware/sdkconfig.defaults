@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Default ESP-IDF v5.5 configuration for LumeWorkspace ESP32-S3 HID + CDC-ACM firmware.
+
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_FREERTOS_HZ=1000
+
+# TinyUSB composite device:
+#   ITF 0:   HID Boot Keyboard (no report ID, 8-byte report)
+#   ITF 1:   HID Mouse/Absolute Pointer/Consumer (Report IDs 2, 3, 4)
+#   ITF 2+3: USB CDC-ACM0 (binary 0x57 0xAB lume-esp-hid-v1 framing)
+CONFIG_TINYUSB_HID_COUNT=2
+CONFIG_TINYUSB_CDC_ENABLED=y
+CONFIG_TINYUSB_CDC_COUNT=1
+CONFIG_TINYUSB_CDC_RX_BUFSIZE=512
+CONFIG_TINYUSB_CDC_TX_BUFSIZE=512
+CONFIG_TINYUSB_CDC_EP_BUFSIZE=64
+
+# Open-source Espressif development VID/PID defaults (no proprietary IDs).
+CONFIG_LUME_USB_VID=0x303A
+CONFIG_LUME_USB_PID=0x4004
+CONFIG_LUME_USE_USB_CDC=y
+CONFIG_LUME_BOOTLOADER_1200BPS_TOUCH=y
+CONFIG_LUME_UART_NUM=1
+
+# Keep ESP-IDF diagnostic console on UART0 only (disable secondary USB-Serial/JTAG
+# console while TinyUSB owns the internal USB PHY, and never log onto USB CDC-ACM0).
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

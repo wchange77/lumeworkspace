@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-3.0-only
+menu "LumeWorkspace ESP-HID Firmware"
+
+    config LUME_USB_VID
+        hex "USB Vendor ID (VID)"
+        default 0x303A
+        range 0x0001 0xFFFF
+        help
+            USB Vendor ID reported in the TinyUSB device descriptor.
+            Defaults to the Espressif open-source development VID (0x303A).
+
+    config LUME_USB_PID
+        hex "USB Product ID (PID)"
+        default 0x4004
+        range 0x0001 0xFFFF
+        help
+            USB Product ID reported in the TinyUSB device descriptor.
+            Defaults to 0x4004 for LumeWorkspace composite HID + CDC-ACM firmware.
+
+    config LUME_USE_USB_CDC
+        bool "Carry binary framing over TinyUSB CDC-ACM0"
+        default y
+        depends on TINYUSB_CDC_ENABLED
+        help
+            When enabled, the binary 0x57 0xAB lume-esp-hid-v1 framing protocol
+            runs over USB CDC-ACM0 on the same USB-C port as USB HID Keyboard
+            and Mouse/Absolute Pointer/Consumer interfaces.
+            Disable to read/write binary frames on a hardware UART instead.
+
+    config LUME_BOOTLOADER_1200BPS_TOUCH
+        bool "Enable 1200-bps CDC DTR touch to enter USB ROM bootloader"
+        default y
+        depends on LUME_USE_USB_CDC
+        help
+            When enabled, a DTR falling edge while CDC-ACM line coding is set to
+            1200 bps releases all HID inputs and reboots the ESP32-S3 into the
+            USB ROM download bootloader for buttonless firmware updates.
+
+    config LUME_UART_NUM
+        int "Hardware UART port number (when USB CDC is disabled)"
+        default 1
+        range 0 2
+        help
+            ESP32-S3 UART peripheral index used for lume-esp-hid-v1 framing
+            when CONFIG_LUME_USE_USB_CDC is disabled. Defaults to UART1 so it
+            does not collide with the ESP-IDF diagnostic console on UART0.
+
+    config LUME_UART_TX_GPIO
+        int "Hardware UART TX GPIO (-1 = UART_PIN_NO_CHANGE)"
+        default -1
+        range -1 48
+        help
+            TX GPIO pin assigned via uart_set_pin() when CONFIG_LUME_USE_USB_CDC
+            is disabled. Set to -1 to leave the default pin routing unchanged.
+
+    config LUME_UART_RX_GPIO
+        int "Hardware UART RX GPIO (-1 = UART_PIN_NO_CHANGE)"
+        default -1
+        range -1 48
+        help
+            RX GPIO pin assigned via uart_set_pin() when CONFIG_LUME_USE_USB_CDC
+            is disabled. Set to -1 to leave the default pin routing unchanged.
+
+endmenu

@@ -134,6 +134,16 @@ static int test_pcm_s16_and_f32_box_audio_bus_loopback(void) {
     CHECK(lume_audio_bus_render_s16(bus, rendered_s16, 240u) == 240u);
     CHECK(rendered_s16[200u * 2u] > 10000);
 
+    /* Gross skew (>250 ms = LUME_AUDIO_SYNC_GROSS_SKEW_US) triggers clean PTS re-anchor! */
+    uint64_t jumped_us = t0_us + 500000ULL;
+    LumeAudioFrame f_reanchored;
+    CHECK(lume_ml_audio_submit_pcm_s16(&ap, pcm_s16, 240u, jumped_us, &f_reanchored) == 0);
+    CHECK(f_reanchored.pts_us == jumped_us);
+    LumeAudioFrame f_next;
+    CHECK(lume_ml_audio_submit_pcm_s16(&ap, pcm_s16, 240u, jumped_us + 5000ULL, &f_next) == 0);
+    CHECK(f_next.pts_us == jumped_us + 5000ULL);
+
+    lume_ml_audio_destroy(&ap);
     lume_audio_bus_destroy(bus);
     return 0;
 }
@@ -164,6 +174,7 @@ static int test_opus_decoded_and_passthrough(void) {
     lume_ml_audio_get_stats(&ap, &st);
     CHECK(st.opus_packets_in == 1u);
     CHECK(st.pcm_frames_pushed == 240u);
+    lume_ml_audio_destroy(&ap);
     lume_audio_bus_destroy(bus);
 
     /* 2. Opus without decoder callback -> valid Contract 5 LUME_AUDIO_CODEC_OPUS frame forwarded */
@@ -182,6 +193,7 @@ static int test_opus_decoded_and_passthrough(void) {
     CHECK(cap.last_pts_us == t0);
     CHECK(cap.last_frames == 240u);
     CHECK(cap.last_bytes == sizeof(opus_pkt));
+    lume_ml_audio_destroy(&raw_ap);
     return 0;
 }
 

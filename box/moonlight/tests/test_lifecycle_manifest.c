@@ -22,7 +22,7 @@
 
 static int test_manifest_file_and_strict_validation(void) {
     LumeMlAdapterManifest mf;
-    CHECK(lume_ml_manifest_load_file(LUME_ML_MANIFEST_PATH, &mf) == 0);
+    CHECK(lume_ml_manifest_load_file("adapter-manifest.json", &mf) == 0);
     CHECK(strcmp(mf.adapter, "moonlight") == 0);
     CHECK(strcmp(mf.activation, "on_demand") == 0);
     CHECK(strcmp(mf.isolation, "separate_process") == 0);
@@ -58,7 +58,7 @@ static int test_manifest_file_and_strict_validation(void) {
 
 static int test_lifecycle_transitions_and_ceilings(void) {
     LumeMlAdapterManifest mf;
-    CHECK(lume_ml_manifest_load_file(LUME_ML_MANIFEST_PATH, &mf) == 0);
+    CHECK(lume_ml_manifest_load_file("adapter-manifest.json", &mf) == 0);
 
     LumeMlLifecycle lc;
     uint64_t t = 10000ULL;
@@ -128,9 +128,87 @@ static int test_lifecycle_transitions_and_ceilings(void) {
     return 0;
 }
 
+static int test_contract3_bus_strict_parser_and_unicode(void) {
+    LumeMlBusMsg msg;
+
+    /* 1. ack with error_code, error, and nonce matches tile-control-bus.schema.json */
+    const char *ack_full =
+        "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"state_rev\":7,"
+        "\"error_code\":\"stale_state_rev\",\"error\":\"state changed\",\"nonce\":\"n-123\"}";
+    CHECK(lume_ml_bus_parse_line(ack_full, strlen(ack_full), &msg) == 0);
+    CHECK(msg.type == LUME_ML_BUS_ACK);
+    CHECK(!msg.ack_ok);
+    CHECK(msg.state_rev == 7u);
+    CHECK(strcmp(msg.error_code, "stale_state_rev") == 0);
+    CHECK(strcmp(msg.error, "state changed") == 0);
+    CHECK(strcmp(msg.nonce, "n-123") == 0);
+
+    const char *ack_min = "{\"v\":1,\"type\":\"ack\",\"ok\":true,\"state_rev\":8}";
+    CHECK(lume_ml_bus_parse_line(ack_min, strlen(ack_min), &msg) == 0);
+    CHECK(msg.type == LUME_ML_BUS_ACK && msg.ack_ok && msg.state_rev == 8u);
+    CHECK(msg.error[0] == '\0' && msg.nonce[0] == '\0');
+
+    /* 2. additionalProperties: false per message type (cross-message extra keys rejected) */
+    const char *bad_rel =
+        "{\"v\":1,\"type\":\"input.release_all\",\"tile_id\":1,\"base_rev\":0,\"code\":65}";
+    CHECK(lume_ml_bus_parse_line(bad_rel, strlen(bad_rel), &msg) == -EBADMSG);
+
+    const char *bad_evict =
+        "{\"v\":1,\"type\":\"source.evict\",\"tile_id\":1,\"reason\":\"revoked\","
+        "\"replaced_by_tile_id\":0,\"base_rev\":0}";
+    CHECK(lume_ml_bus_parse_line(bad_evict, strlen(bad_evict), &msg) == -EBADMSG);
+
+    const char *bad_ack =
+        "{\"v\":1,\"type\":\"ack\",\"ok\":true,\"state_rev\":1,\"tile_id\":1}";
+    CHECK(lume_ml_bus_parse_line(bad_ack, strlen(bad_ack), &msg) == -EBADMSG);
+
+    const char *bad_dec =
+        "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"r1\",\"action\":\"allow\","
+        "\"base_rev\":0,\"reason\":\"revoked\"}";
+    CHECK(lume_ml_bus_parse_line(bad_dec, strlen(bad_dec), &msg) == -EBADMSG);
+
+    const char *bad_qos =
+        "{\"v\":1,\"type\":\"tile.qos\",\"tile_id\":1,\"visibility\":\"focus\","
+        "\"target_fps\":60,\"max_width\":1920,\"max_bitrate_kbps\":10000,\"ok\":true}";
+    CHECK(lume_ml_bus_parse_line(bad_qos, strlen(bad_qos), &msg) == -EBADMSG);
+
+    const char *bad_ev =
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"key\",\"nx\":0,\"ny\":0,"
+        "\"code\":65,\"down\":true,\"nonce\":\"extra\"}";
+    CHECK(lume_ml_bus_parse_line(bad_ev, strlen(bad_ev), &msg) == -EBADMSG);
+
+    /* 3. Non-ASCII \uXXXX and UTF-16 surrogate pair decoding in input.event text */
+    const char *uni_esc =
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,"
+        "\"code\":0,\"down\":false,\"text\":\"\\u4e2d\\u6587\\uD83D\\uDE00\"}";
+    CHECK(lume_ml_bus_parse_line(uni_esc, strlen(uni_esc), &msg) == 0);
+    CHECK(msg.type == LUME_ML_BUS_INPUT_EVENT);
+    CHECK(msg.input_event.kind == LUME_ML_INPUT_TEXT);
+    static const char k_expected_utf8[] = "\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x98\x80";
+    CHECK(strcmp(msg.input_event.text, k_expected_utf8) == 0);
+
+    /* Reject malformed lone surrogate and embedded NUL escape */
+    const char *lone_hi =
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,"
+        "\"code\":0,\"down\":false,\"text\":\"\\uD800\"}";
+    CHECK(lume_ml_bus_parse_line(lone_hi, strlen(lone_hi), &msg) == -EBADMSG);
+
+    const char *lone_lo =
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,"
+        "\"code\":0,\"down\":false,\"text\":\"\\uDC00\"}";
+    CHECK(lume_ml_bus_parse_line(lone_lo, strlen(lone_lo), &msg) == -EBADMSG);
+
+    const char *nul_esc =
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,"
+        "\"code\":0,\"down\":false,\"text\":\"ab\\u0000cd\"}";
+    CHECK(lume_ml_bus_parse_line(nul_esc, strlen(nul_esc), &msg) == -EBADMSG);
+    return 0;
+}
+
 int main(void) {
     if (test_manifest_file_and_strict_validation() != 0) return 1;
     if (test_lifecycle_transitions_and_ceilings() != 0) return 1;
+    if (test_contract3_bus_strict_parser_and_unicode() != 0) return 1;
     printf("test_lifecycle_manifest: PASS\n");
     return 0;
 }

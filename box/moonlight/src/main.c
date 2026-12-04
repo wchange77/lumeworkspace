@@ -110,21 +110,34 @@ static int run_self_test(void) {
 
     LumeMlAdapter ad;
     uint64_t t0 = 10000ULL;
-    if (lume_ml_adapter_init(&ad, &acfg, t0) != 0) goto cleanup_dir;
+    if (lume_ml_adapter_init(&ad, &acfg, t0) != 0) {
+        lume_ml_mock_backend_destroy(&mock);
+        goto cleanup_dir;
+    }
 
     char req_json[512];
     if (lume_ml_adapter_open_session(&ad, "req-rogue", "sunshine-selftest", "DevPC",
                                      "127.0.0.1", k_rogue_cert, sizeof(k_rogue_cert) - 1u,
                                      LUME_ML_CODEC_H265, t0, req_json, sizeof(req_json)) != -EACCES) {
         fprintf(stderr, "self-test: rogue cert was not rejected fail-closed\n");
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
 
     if (lume_ml_adapter_open_session(&ad, "req-ok", "sunshine-selftest", "DevPC",
                                      "127.0.0.1", k_server_cert, sizeof(k_server_cert) - 1u,
                                      LUME_ML_CODEC_H265, t0, req_json, sizeof(req_json)) != 0) {
-        fprintf(stderr, "self-test: verified session failed to open\n");
-        goto cleanup_dir;
+        fprintf(stderr, "self-test: verified session request failed\n");
+        goto cleanup_ad;
+    }
+    if (ad.session_connected) {
+        fprintf(stderr, "self-test: session connected before Contract 3 consent decision\n");
+        goto cleanup_ad;
+    }
+    const char *allow_msg = "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req-ok\",\"action\":\"allow\",\"base_rev\":0}";
+    if (lume_ml_adapter_handle_bus_line(&ad, allow_msg, strlen(allow_msg), t0 + 5u) != 0 ||
+        !ad.session_connected) {
+        fprintf(stderr, "self-test: session failed to start after allow decision\n");
+        goto cleanup_ad;
     }
 
     const char *key_down = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":3,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":65,\"down\":true}";
@@ -132,26 +145,26 @@ static int run_self_test(void) {
     if (lume_ml_adapter_handle_bus_line(&ad, key_down, strlen(key_down), t0 + 10u) != 0 ||
         lume_ml_adapter_handle_bus_line(&ad, evict_msg, strlen(evict_msg), t0 + 20u) != 0) {
         fprintf(stderr, "self-test: input/evict bus flow failed\n");
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
 
     if (lume_ml_adapter_try_reclaim(&ad) != -EBUSY) {
         fprintf(stderr, "self-test: dual-fence reclaimed prematurely with single fence\n");
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
     (void)lume_ml_adapter_mark_render_frames_released(&ad);
     if (lume_ml_adapter_try_reclaim(&ad) != 0 || !ad.reclaimed) {
         fprintf(stderr, "self-test: dual-fence failed deterministic reclamation\n");
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
 
     /* 4. Contract 5 audio bus push & render smoke check. */
     LumeAudioBus *bus = NULL;
-    if (lume_audio_bus_create(NULL, &bus) != 0) goto cleanup_dir;
+    if (lume_audio_bus_create(NULL, &bus) != 0) goto cleanup_ad;
     if (lume_audio_bus_attach_tile(bus, 3u) != 0 ||
         lume_audio_bus_set_focused_tile(bus, 3u) != 0) {
         lume_audio_bus_destroy(bus);
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
     LumeMlAudioConfig aucfg;
     memset(&aucfg, 0, sizeof(aucfg));
@@ -164,9 +177,11 @@ static int run_self_test(void) {
     if (lume_ml_audio_init(&ap, &aucfg) != 0 ||
         lume_ml_audio_submit_pcm_s16(&ap, pcm, 240u, lume_ml_mono_us(), &af) != 0 ||
         af.sample_rate_hz != LUME_AUDIO_SAMPLE_RATE || af.channels != LUME_AUDIO_CHANNELS) {
+        lume_ml_audio_destroy(&ap);
         lume_audio_bus_destroy(bus);
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
+    lume_ml_audio_destroy(&ap);
     lume_audio_bus_destroy(bus);
 
     /* 5. Contract 6 idle timeout -> draining -> stopped. */
@@ -178,7 +193,7 @@ static int run_self_test(void) {
                                rss_mb, open_fds, &hb_due, &hb) != 0 ||
         ad.lifecycle.state != LUME_ML_STATE_DRAINING) {
         fprintf(stderr, "self-test: idle timeout did not transition to draining\n");
-        goto cleanup_dir;
+        goto cleanup_ad;
     }
     lume_ml_lifecycle_mark_stopped(&ad.lifecycle);
 
@@ -187,6 +202,9 @@ static int run_self_test(void) {
            ops.name, lume_ml_has_limelight_backend() ? "true" : "false");
     rc = 0;
 
+cleanup_ad:
+    lume_ml_adapter_destroy(&ad);
+    lume_ml_mock_backend_destroy(&mock);
 cleanup_dir:
     {
         char fpath[256];

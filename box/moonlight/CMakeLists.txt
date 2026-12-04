@@ -129,11 +129,10 @@ if(LUME_MOONLIGHT_BUILD_TESTS AND NOT ANDROID)
 
     add_executable(test_ml_lifecycle_manifest tests/test_lifecycle_manifest.c)
     target_include_directories(test_ml_lifecycle_manifest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(test_ml_lifecycle_manifest PRIVATE
-        LUME_ML_MANIFEST_PATH="${CMAKE_CURRENT_SOURCE_DIR}/adapter-manifest.json"
-    )
     target_link_libraries(test_ml_lifecycle_manifest PRIVATE lume_moonlight)
     target_compile_options(test_ml_lifecycle_manifest PRIVATE ${LUME_ML_WARNINGS})
-    add_test(NAME moonlight_lifecycle_manifest COMMAND test_ml_lifecycle_manifest)
+    add_test(NAME moonlight_lifecycle_manifest
+             COMMAND test_ml_lifecycle_manifest
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(moonlight_lifecycle_manifest PROPERTIES TIMEOUT 30)
 endif()

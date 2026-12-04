@@ -4,6 +4,7 @@
 
 #include "lume_ml_backend.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -47,6 +48,8 @@ typedef struct LumeMlGamepadState {
 typedef void (*LumeMlReleaseAllFlushedCb)(void *ctx, uint32_t tile_id, uint32_t released_items);
 
 typedef struct LumeMlInputTracker {
+    pthread_mutex_t mu;
+    bool mu_init;
     uint32_t tile_id;
     uint32_t ref_width;
     uint32_t ref_height;
@@ -57,7 +60,7 @@ typedef struct LumeMlInputTracker {
     int16_t held_keys[LUME_ML_MAX_HELD_KEYS];
     size_t held_key_count;
     uint8_t modifiers;
-    uint8_t held_mouse_buttons; /* bits 0..4 => LUME_ML_BTN_LEFT..LUME_ML_BTN_X2 */
+    uint8_t held_mouse_buttons; /* bits 0..4 => Contract 3 codes 0..4 (LEFT, RIGHT, MIDDLE, X1, X2) */
     LumeMlGamepadState gamepad;
     bool gamepad_active;
 
@@ -75,6 +78,7 @@ int lume_ml_input_init(LumeMlInputTracker *tr,
                        const LumeMlBackendOps *backend,
                        LumeMlReleaseAllFlushedCb on_flushed,
                        void *on_flushed_ctx);
+void lume_ml_input_destroy(LumeMlInputTracker *tr);
 
 int lume_ml_input_handle_event(LumeMlInputTracker *tr, const LumeMlInputEvent *ev);
 int lume_ml_input_handle_gamepad(LumeMlInputTracker *tr, const LumeMlGamepadState *gp);

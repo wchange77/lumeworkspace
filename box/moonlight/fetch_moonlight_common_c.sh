@@ -45,6 +45,19 @@ while (( $# )); do
     esac
 done
 
+# Reject dangerous --out targets (empty, root, dot, parent traversal).
+[[ -n "$out_dir" ]] || die "unsafe empty --out path"
+norm_out="$out_dir"
+while [[ "$norm_out" != "/" && "$norm_out" == */ ]]; do
+    norm_out="${norm_out%/}"
+done
+case "$norm_out" in
+    ""|"/"|"."|".."|*/..|../*|*/../*)
+        die "refusing unsafe --out path '$out_dir'"
+        ;;
+esac
+out_dir="$norm_out"
+
 [[ -f "$pin_file" ]] || die "pin file not found: $pin_file"
 
 # Parse KEY=VALUE safely without executing arbitrary shell code.
@@ -72,11 +85,14 @@ expected_sha=$(read_pin_value "MOONLIGHT_COMMON_C_SHA256")
 license_id=$(read_pin_value "UPSTREAM_LICENSE")
 
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "invalid commit SHA '$commit' in $pin_file"
-[[ "$asset" =~ ^[A-Za-z0-9._-]+$ && "$asset" != "." && "$asset" != ".." ]] || die "unsafe asset filename '$asset' in $pin_file"
 [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || die "invalid SHA-256 checksum in $pin_file"
-[[ "$url" =~ ^https://github\.com/moonlight-stream/moonlight-common-c/archive/[0-9a-f]{40}\.tar\.gz$ ]] || die "unexpected URL in $pin_file"
 
 expected_prefix="moonlight-common-c-${commit}"
+expected_asset="${expected_prefix}.tar.gz"
+expected_url="https://github.com/moonlight-stream/moonlight-common-c/archive/${commit}.tar.gz"
+
+[[ "$asset" == "$expected_asset" ]] || die "asset '$asset' does not match commit '$commit' (expected '$expected_asset')"
+[[ "$url" == "$expected_url" ]] || die "url '$url' does not match commit '$commit' (expected '$expected_url')"
 
 if (( dry_run )); then
     printf 'project=moonlight-stream/moonlight-common-c\ncommit=%s\nlicense=%s\nasset=%s\nurl=%s\nsha256=%s\nout=%s\n' \
@@ -86,6 +102,7 @@ fi
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v tar >/dev/null 2>&1 || die "tar is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required for safe tar archive validation"
 
 sha_tool=""
 if command -v sha256sum >/dev/null 2>&1; then
@@ -117,27 +134,33 @@ if [[ "$actual_sha" != "$expected_sha" ]]; then
     die "SHA-256 mismatch for $asset (expected $expected_sha, got $actual_sha)"
 fi
 
-# Validate archive entries before extraction: reject absolute paths, path traversal,
-# symlinks/hardlinks/devices, and any entry outside the expected commit root prefix.
-while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    mode=${line%% *}
-    path=${line##* }
-    case "$mode" in
-        -*|d*) ;;
-        *) die "refusing non-regular/non-dir tar entry (mode=$mode, path=$path)" ;;
-    esac
-    case "$path" in
-        /*|*../*|*/..|..|"")
-            die "refusing unsafe archive path '$path'"
-            ;;
-        "${expected_prefix}"|"${expected_prefix}/"*)
-            ;;
-        *)
-            die "refusing unexpected root archive path '$path' (expected ${expected_prefix}/...)"
-            ;;
-    esac
-done < <(tar -tvzf "$tarball")
+# Strictly validate every tar member via Python tarfile (immune to spaces in paths,
+# absolute paths, '..' traversal, symlinks, hardlinks, FIFOs, and device nodes).
+python3 - "$tarball" "$expected_prefix" <<'PY'
+import sys
+import tarfile
+
+tarball, expected_prefix = sys.argv[1], sys.argv[2]
+with tarfile.open(tarball, "r:gz") as tf:
+    members = tf.getmembers()
+    if not members:
+        raise SystemExit("fetch_moonlight_common_c: empty archive")
+    for m in members:
+        name = m.name
+        if not name or name.startswith("/") or "\\" in name:
+            raise SystemExit(f"fetch_moonlight_common_c: unsafe archive path {name!r}")
+        parts = name.split("/")
+        if any(p in ("", "..") for p in parts if p != "") or ".." in parts:
+            raise SystemExit(f"fetch_moonlight_common_c: path traversal in {name!r}")
+        if name != expected_prefix and not name.startswith(expected_prefix + "/"):
+            raise SystemExit(
+                f"fetch_moonlight_common_c: unexpected root entry {name!r} (expected {expected_prefix}/...)"
+            )
+        if not (m.isfile() or m.isdir()):
+            raise SystemExit(
+                f"fetch_moonlight_common_c: refusing non-regular/non-dir tar member {name!r} (type={m.type!r})"
+            )
+PY
 
 extract_dir="$work_dir/extract"
 mkdir -p -- "$extract_dir"
@@ -148,7 +171,7 @@ src_root="$extract_dir/$expected_prefix"
 
 parent_dir=$(dirname -- "$out_dir")
 mkdir -p -- "$parent_dir"
-if [[ -e "$out_dir" ]]; then
+if [[ -e "$out_dir" || -L "$out_dir" ]]; then
     rm -rf -- "$out_dir"
 fi
 mv -- "$src_root" "$out_dir"

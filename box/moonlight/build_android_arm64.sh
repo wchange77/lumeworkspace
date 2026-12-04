@@ -11,9 +11,11 @@ ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 work=${LUME_MOONLIGHT_WORK:-"$script_dir/build-android-arm64"}
 out=${LUME_MOONLIGHT_OUT:-}
 api=${LUME_MOONLIGHT_ANDROID_API:-28}
+moonlight_dir=${LUME_MOONLIGHT_COMMON_C_DIR:-}
+moonlight_lib=${LUME_MOONLIGHT_COMMON_C_LIB:-}
 
 usage() {
-    echo 'Usage: build_android_arm64.sh [--ndk DIR] [--work DIR] [--out FILE] [--api LEVEL]'
+    echo 'Usage: build_android_arm64.sh [--ndk DIR] [--work DIR] [--out FILE] [--api LEVEL] [--moonlight-dir DIR] [--moonlight-lib FILE]'
 }
 
 die() {
@@ -23,13 +25,15 @@ die() {
 
 while (( $# )); do
     case "$1" in
-        --ndk|--work|--out|--api)
+        --ndk|--work|--out|--api|--moonlight-dir|--moonlight-lib)
             [[ ${2:-} != -* && -n ${2:-} ]] || die "missing value for $1"
             case "$1" in
                 --ndk) ndk="$2" ;;
                 --work) work="$2" ;;
                 --out) out="$2" ;;
                 --api) api="$2" ;;
+                --moonlight-dir) moonlight_dir="$2" ;;
+                --moonlight-lib) moonlight_lib="$2" ;;
             esac
             shift 2
             ;;
@@ -50,6 +54,22 @@ if [[ -z "$out" ]]; then
     out="$work/liblumemoonlight.so"
 fi
 ndk=$(cd -- "$ndk" && pwd)
+
+extra_cflags=()
+extra_ldflags=()
+if [[ -n "$moonlight_dir" ]]; then
+    moonlight_dir=$(cd -- "$moonlight_dir" && pwd)
+    [[ -f "$moonlight_dir/src/Limelight.h" ]] || die "--moonlight-dir missing src/Limelight.h: $moonlight_dir"
+    extra_cflags+=(-DLUME_HAVE_MOONLIGHT_COMMON_C=1 "-I$moonlight_dir/src")
+    if [[ -n "$moonlight_lib" ]]; then
+        [[ -f "$moonlight_lib" ]] || die "--moonlight-lib not found: $moonlight_lib"
+        extra_ldflags+=("$moonlight_lib")
+    elif [[ -f "$moonlight_dir/build-android-arm64/libmoonlight-common-c.a" ]]; then
+        extra_ldflags+=("$moonlight_dir/build-android-arm64/libmoonlight-common-c.a")
+    else
+        die "--moonlight-dir specified without prebuilt ARM64 static library; pass --moonlight-lib /path/to/libmoonlight-common-c.a"
+    fi
+fi
 
 uname_s=$(uname -s)
 host=""
@@ -114,6 +134,7 @@ for src in "${srcs[@]}"; do
         -I"$repo_root/rtc/src" \
         -I"$repo_root/box/audio/include" \
         -I"$repo_root/box/audio/src" \
+        "${extra_cflags[@]}" \
         -c "$src" -o "$obj"
     objs+=("$obj")
     idx=$((idx + 1))
@@ -121,6 +142,7 @@ done
 
 "$cc" -fPIE -pie -Wl,-z,max-page-size=16384 \
     "${objs[@]}" \
+    "${extra_ldflags[@]}" \
     -lm \
     -o "$out"
 

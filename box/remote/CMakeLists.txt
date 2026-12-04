@@ -64,9 +64,6 @@ target_link_libraries(lume_remote_experimental PUBLIC Threads::Threads)
 target_compile_options(lume_remote_experimental PRIVATE ${LUME_REMOTE_WARNINGS})
 
 add_executable(lume-remote-experimental src/main.c)
-target_compile_definitions(lume-remote-experimental PRIVATE
-    LUME_REMOTE_MANIFEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/manifests"
-)
 target_link_libraries(lume-remote-experimental PRIVATE lume_remote_experimental)
 target_compile_options(lume-remote-experimental PRIVATE ${LUME_REMOTE_WARNINGS})
 
@@ -76,13 +73,11 @@ if(LUME_REMOTE_BUILD_TESTS AND NOT ANDROID)
     add_executable(test_remote_manifests_and_isolation
         tests/test_remote_manifests_and_isolation.c
     )
-    target_compile_definitions(test_remote_manifests_and_isolation PRIVATE
-        LUME_REMOTE_MANIFEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/manifests"
-        LUME_REMOTE_CMAKELISTS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
-    )
     target_link_libraries(test_remote_manifests_and_isolation PRIVATE lume_remote_experimental)
     target_compile_options(test_remote_manifests_and_isolation PRIVATE ${LUME_REMOTE_WARNINGS})
-    add_test(NAME remote_manifests_and_isolation COMMAND test_remote_manifests_and_isolation)
+    add_test(NAME remote_manifests_and_isolation
+             COMMAND test_remote_manifests_and_isolation
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(remote_manifests_and_isolation PROPERTIES TIMEOUT 30)
 
     add_executable(test_remote_evict_and_fence
@@ -90,6 +85,8 @@ if(LUME_REMOTE_BUILD_TESTS AND NOT ANDROID)
     )
     target_link_libraries(test_remote_evict_and_fence PRIVATE lume_remote_experimental)
     target_compile_options(test_remote_evict_and_fence PRIVATE ${LUME_REMOTE_WARNINGS})
-    add_test(NAME remote_evict_and_fence COMMAND test_remote_evict_and_fence)
+    add_test(NAME remote_evict_and_fence
+             COMMAND test_remote_evict_and_fence
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(remote_evict_and_fence PROPERTIES TIMEOUT 30)
 endif()

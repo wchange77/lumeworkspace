@@ -4,6 +4,7 @@
 
 #include "lume_audio_bus.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,6 +44,8 @@ typedef struct LumeMlAudioStats {
 } LumeMlAudioStats;
 
 typedef struct LumeMlAudioPipeline {
+    pthread_mutex_t mu;
+    bool mu_init;
     uint32_t tile_id;
     uint32_t samples_per_frame;
     LumeAudioBus *audio_bus;
@@ -57,6 +60,7 @@ typedef struct LumeMlAudioPipeline {
 } LumeMlAudioPipeline;
 
 int lume_ml_audio_init(LumeMlAudioPipeline *ap, const LumeMlAudioConfig *cfg);
+void lume_ml_audio_destroy(LumeMlAudioPipeline *ap);
 void lume_ml_audio_reset_clock(LumeMlAudioPipeline *ap);
 
 /* Ingest 48 kHz stereo PCM_S16 frames, stamp CLOCK_MONOTONIC us PTS, and deliver Contract 5 LumeAudioFrame. */

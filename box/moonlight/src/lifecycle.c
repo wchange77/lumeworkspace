@@ -155,17 +155,84 @@ static int jhex(unsigned char c) {
     return -1;
 }
 
+static int jparse_hex4(const char *p, const char *end, uint32_t *out) {
+    if ((size_t)(end - p) < 4u) return -EBADMSG;
+    uint32_t cp = 0u;
+    for (int i = 0; i < 4; i++) {
+        int n = jhex((unsigned char)p[i]);
+        if (n < 0) return -EBADMSG;
+        cp = (cp << 4) | (uint32_t)n;
+    }
+    *out = cp;
+    return 0;
+}
+
+static int jappend_utf8(uint32_t cp, char *out, size_t cap, size_t *w) {
+    uint8_t tmp[4];
+    size_t n = 0u;
+    if (cp == 0u || cp > 0x10FFFFu) return -EBADMSG;
+    if (cp >= 0xD800u && cp <= 0xDFFFu) return -EBADMSG;
+    if (cp < 0x80u) {
+        tmp[0] = (uint8_t)cp;
+        n = 1u;
+    } else if (cp < 0x800u) {
+        tmp[0] = (uint8_t)(0xC0u | (cp >> 6));
+        tmp[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 2u;
+    } else if (cp < 0x10000u) {
+        tmp[0] = (uint8_t)(0xE0u | (cp >> 12));
+        tmp[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 3u;
+    } else {
+        tmp[0] = (uint8_t)(0xF0u | (cp >> 18));
+        tmp[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        tmp[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 4u;
+    }
+    if (out && cap > 0u) {
+        if (*w + n >= cap) return -EMSGSIZE;
+        memcpy(out + *w, tmp, n);
+        *w += n;
+    }
+    return 0;
+}
+
 static int jparse_str(JsonCur *c, char *out, size_t cap) {
     jskip(c);
     if (c->p >= c->end || *c->p != '"') return -EBADMSG;
     c->p++;
     size_t w = 0u;
     while (c->p < c->end && *c->p != '"') {
-        unsigned char ch = (unsigned char)*c->p++;
+        unsigned char ch = (unsigned char)*c->p;
         if (ch < 0x20u) return -EBADMSG;
         if (ch == '\\') {
+            c->p++;
             if (c->p >= c->end) return -EBADMSG;
             char esc = *c->p++;
+            if (esc == 'u') {
+                uint32_t u1 = 0u;
+                if (jparse_hex4(c->p, c->end, &u1) != 0) return -EBADMSG;
+                c->p += 4;
+                uint32_t cp = u1;
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    if ((size_t)(c->end - c->p) < 6u || c->p[0] != '\\' || c->p[1] != 'u') {
+                        return -EBADMSG;
+                    }
+                    c->p += 2;
+                    uint32_t u2 = 0u;
+                    if (jparse_hex4(c->p, c->end, &u2) != 0) return -EBADMSG;
+                    c->p += 4;
+                    if (u2 < 0xDC00u || u2 > 0xDFFFu) return -EBADMSG;
+                    cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    return -EBADMSG;
+                }
+                int rc = jappend_utf8(cp, out, cap, &w);
+                if (rc != 0) return rc;
+                continue;
+            }
             switch (esc) {
                 case '"':  ch = '"';  break;
                 case '\\': ch = '\\'; break;
@@ -175,22 +242,28 @@ static int jparse_str(JsonCur *c, char *out, size_t cap) {
                 case 'n':  ch = '\n'; break;
                 case 'r':  ch = '\r'; break;
                 case 't':  ch = '\t'; break;
-                case 'u': {
-                    if ((size_t)(c->end - c->p) < 4u) return -EBADMSG;
-                    uint32_t cp = 0u;
-                    for (int i = 0; i < 4; i++) {
-                        int n = jhex((unsigned char)c->p[i]);
-                        if (n < 0) return -EBADMSG;
-                        cp = (cp << 4) | (uint32_t)n;
-                    }
-                    c->p += 4;
-                    if (cp == 0u || cp > 0x7Fu) return -EBADMSG;
-                    ch = (unsigned char)cp;
-                    break;
-                }
                 default: return -EBADMSG;
             }
+            if (out && cap > 0u) {
+                if (w + 1u >= cap) return -EMSGSIZE;
+                out[w++] = (char)ch;
+            }
+            continue;
         }
+        if (ch >= 0x80u) {
+            size_t seq_len = 0u;
+            if (!valid_utf8_seq((const unsigned char *)c->p, (size_t)(c->end - c->p), &seq_len)) {
+                return -EBADMSG;
+            }
+            if (out && cap > 0u) {
+                if (w + seq_len >= cap) return -EMSGSIZE;
+                memcpy(out + w, c->p, seq_len);
+                w += seq_len;
+            }
+            c->p += seq_len;
+            continue;
+        }
+        c->p++;
         if (out && cap > 0u) {
             if (w + 1u >= cap) return -EMSGSIZE;
             out[w++] = (char)ch;
@@ -893,6 +966,12 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
             } else if (strcmp(key, "error_code") == 0) {
                 bit = 1u << 20;
                 if (jparse_str(&c, msg.error_code, sizeof(msg.error_code)) != 0) return -EBADMSG;
+            } else if (strcmp(key, "error") == 0) {
+                bit = 1u << 21;
+                if (jparse_str(&c, msg.error, sizeof(msg.error)) != 0) return -EBADMSG;
+            } else if (strcmp(key, "nonce") == 0) {
+                bit = 1u << 22;
+                if (jparse_str(&c, msg.nonce, sizeof(msg.nonce)) != 0) return -EBADMSG;
             } else {
                 return -EBADMSG; /* Strict additionalProperties: false */
             }
@@ -910,7 +989,26 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
         return -EBADMSG;
     }
 
+    /* Per-message-type strict allowed key bitmasks matching docs/contracts/tile-control-bus.schema.json
+     * (enforces additionalProperties: false even for keys belonging to OTHER message types). */
+    const uint32_t k_allow_input_event =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 7) | (1u << 8) |
+        (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12);
+    const uint32_t k_allow_input_release_all =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 13);
+    const uint32_t k_allow_source_evict =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6);
+    const uint32_t k_allow_source_decision =
+        (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) | (1u << 13);
+    const uint32_t k_allow_tile_qos =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 13) | (1u << 15) |
+        (1u << 16) | (1u << 17) | (1u << 18);
+    const uint32_t k_allow_ack =
+        (1u << 0) | (1u << 1) | (1u << 14) | (1u << 19) |
+        (1u << 20) | (1u << 21) | (1u << 22);
+
     if (strcmp(type_str, "input.event") == 0) {
+        if ((seen & ~k_allow_input_event) != 0u) return -EBADMSG;
         if (!has_tid || msg.tile_id == 0u || !has_nx || !has_ny || !has_code || !has_down) {
             return -EBADMSG;
         }
@@ -927,9 +1025,11 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
         }
         msg.type = LUME_ML_BUS_INPUT_EVENT;
     } else if (strcmp(type_str, "input.release_all") == 0) {
+        if ((seen & ~k_allow_input_release_all) != 0u) return -EBADMSG;
         if (!has_tid) return -EBADMSG;
         msg.type = LUME_ML_BUS_INPUT_RELEASE_ALL;
     } else if (strcmp(type_str, "source.evict") == 0) {
+        if ((seen & ~k_allow_source_evict) != 0u) return -EBADMSG;
         if (!has_tid || msg.tile_id == 0u || !has_rep) return -EBADMSG;
         if (msg.replaced_by_tile_id != 0u && msg.replaced_by_tile_id == msg.tile_id) return -EBADMSG;
         if (strcmp(reason_str, "fifo_capacity") == 0)       msg.evict_reason = LUME_ML_EVICT_FIFO_CAPACITY;
@@ -938,6 +1038,7 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
         else return -EBADMSG;
         msg.type = LUME_ML_BUS_SOURCE_EVICT;
     } else if (strcmp(type_str, "source.decision") == 0) {
+        if ((seen & ~k_allow_source_decision) != 0u) return -EBADMSG;
         if (!valid_req_id(msg.req_id)) return -EBADMSG;
         if (strcmp(action_str, "allow") == 0)               msg.consent_action = LUME_ML_CONSENT_ALLOW;
         else if (strcmp(action_str, "allow_remember") == 0) msg.consent_action = LUME_ML_CONSENT_ALLOW_REMEMBER;
@@ -945,6 +1046,7 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
         else return -EBADMSG;
         msg.type = LUME_ML_BUS_SOURCE_DECISION;
     } else if (strcmp(type_str, "tile.qos") == 0) {
+        if ((seen & ~k_allow_tile_qos) != 0u) return -EBADMSG;
         if (!has_tid || msg.tile_id == 0u || !has_fps || !has_w || !has_br) return -EBADMSG;
         if (strcmp(msg.visibility, "focus") != 0 &&
             strcmp(msg.visibility, "peripheral") != 0 &&
@@ -953,7 +1055,9 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
         }
         msg.type = LUME_ML_BUS_TILE_QOS;
     } else if (strcmp(type_str, "ack") == 0) {
+        if ((seen & ~k_allow_ack) != 0u) return -EBADMSG;
         if (!has_ok) return -EBADMSG;
+        if ((seen & (1u << 14)) != 0u && msg.state_rev == 0u) return -EBADMSG;
         msg.type = LUME_ML_BUS_ACK;
     } else {
         return -EPROTONOSUPPORT;

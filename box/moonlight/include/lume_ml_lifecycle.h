@@ -129,6 +129,8 @@ typedef struct LumeMlBusMsg {
     uint32_t max_bitrate_kbps;
     bool ack_ok;
     char error_code[64];
+    char error[256];
+    char nonce[128];
 } LumeMlBusMsg;
 
 const char *lume_ml_adapter_state_str(LumeMlAdapterState state);

@@ -21,6 +21,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,7 @@
 #endif
 
 #define ML_LAU1_KEY_REQ_BYTES (LUME_AU_HEADER_BYTES + 8u)
+#define ML_PTS_REANCHOR_JUMP_US 5000000ULL /* Re-anchor on >5 s forward jump or backwards reset */
 
 typedef struct MlQueuedAu {
     uint64_t seq;
@@ -43,10 +45,15 @@ typedef struct MlQueuedAu {
 } MlQueuedAu;
 
 struct LumeMlVideoPipeline {
+    /* Lock hierarchy: NEVER hold state_mu while acquiring io_mu or invoking sink_cb / socket I/O. */
+    pthread_mutex_t state_mu;
+    pthread_mutex_t io_mu;
+
     uint32_t tile_id;
     uint32_t stream_id;
     LumeMlVideoCodec codec;
     LumeMlVideoEgressMode egress_mode;
+    size_t max_single_au_bytes;
 
     LumeLocalMediaSender *local_tx;
     int lau1_fd;
@@ -65,6 +72,12 @@ struct LumeMlVideoPipeline {
     uint64_t next_seq;
     bool awaiting_idr;
     bool pending_idr_request;
+
+    /* CLOCK_MONOTONIC anchor for Sunshine/Moonlight relative presentationTimeUs. */
+    bool pts_anchored;
+    uint64_t pts_src_origin_us;
+    uint64_t pts_mono_origin_us;
+    uint64_t pts_last_src_us;
 
     /* Cached codec parameter sets (Annex-B SPS/PPS/VPS or AV1 Sequence Header OBU). */
     uint8_t vps[LUME_ML_VIDEO_PARAM_MAX_BYTES];
@@ -124,6 +137,16 @@ static bool has_annexb_start_code(const uint8_t *buf, size_t len) {
     return false;
 }
 
+static bool entry_needs_start_code(LumeMlVideoCodec codec, const LumeMlBufferEntry *e) {
+    if (codec == LUME_ML_CODEC_AV1 || !e || !e->data || e->length == 0u) return false;
+    if (e->buffer_type == LUME_ML_BUFFER_TYPE_VPS ||
+        e->buffer_type == LUME_ML_BUFFER_TYPE_SPS ||
+        e->buffer_type == LUME_ML_BUFFER_TYPE_PPS) {
+        return !has_annexb_start_code(e->data, e->length);
+    }
+    return false;
+}
+
 static void store_param_set(uint8_t dst[LUME_ML_VIDEO_PARAM_MAX_BYTES],
                             size_t *dst_len,
                             const uint8_t *src,
@@ -160,13 +183,13 @@ static size_t find_start_code(const uint8_t *b, size_t len, size_t i, size_t *sc
     return len;
 }
 
-static void scan_annexb_params(LumeMlVideoPipeline *vp,
-                               const uint8_t *buf,
-                               size_t len,
-                               bool *saw_vps,
-                               bool *saw_sps,
-                               bool *saw_pps,
-                               bool *saw_idr) {
+static void scan_annexb_params_locked(LumeMlVideoPipeline *vp,
+                                      const uint8_t *buf,
+                                      size_t len,
+                                      bool *saw_vps,
+                                      bool *saw_sps,
+                                      bool *saw_pps,
+                                      bool *saw_idr) {
     size_t sc = 0u;
     size_t p = find_start_code(buf, len, 0u, &sc);
     while (p < len) {
@@ -225,16 +248,16 @@ static bool read_leb128(const uint8_t *buf, size_t len, size_t *off, uint64_t *v
     return false;
 }
 
-static void scan_av1_obus(LumeMlVideoPipeline *vp,
-                          const uint8_t *buf,
-                          size_t len,
-                          bool *saw_seq_hdr,
-                          bool *saw_keyframe) {
+static void scan_av1_obus_locked(LumeMlVideoPipeline *vp,
+                                 const uint8_t *buf,
+                                 size_t len,
+                                 bool *saw_seq_hdr,
+                                 bool *saw_keyframe) {
     size_t off = 0u;
     while (off < len) {
         size_t obu_start = off;
         uint8_t hdr = buf[off++];
-        if ((hdr & 0x80u) != 0u) break; /* forbidden bit */
+        if ((hdr & 0x80u) != 0u) break;
         uint8_t obu_type = (hdr >> 3) & 0x0Fu;
         bool has_ext = (hdr & 0x04u) != 0u;
         bool has_size = (hdr & 0x02u) != 0u;
@@ -250,14 +273,12 @@ static void scan_av1_obus(LumeMlVideoPipeline *vp,
             payload_len = (size_t)sz;
         }
         size_t obu_end = off + payload_len;
-        if (obu_type == 1u) { /* OBU_SEQUENCE_HEADER */
+        if (obu_type == 1u) {
             store_param_set(vp->av1_seq_hdr, &vp->av1_seq_hdr_len,
                             buf + obu_start, obu_end - obu_start, false,
                             &vp->stats.param_sets_cached);
             if (saw_seq_hdr) *saw_seq_hdr = true;
         } else if ((obu_type == 3u || obu_type == 6u) && payload_len >= 1u) {
-            /* OBU_FRAME_HEADER (3) or OBU_FRAME (6):
-             * bit 7 = show_existing_frame (0 => coded frame), bits 6..5 = frame_type (0 => KEY_FRAME). */
             uint8_t fb = buf[off];
             bool show_existing = (fb & 0x80u) != 0u;
             uint8_t ftype = (fb >> 5) & 0x03u;
@@ -269,7 +290,7 @@ static void scan_av1_obus(LumeMlVideoPipeline *vp,
     }
 }
 
-static void gop_queue_clear(LumeMlVideoPipeline *vp, bool count_evictions) {
+static void gop_queue_clear_locked(LumeMlVideoPipeline *vp, bool count_evictions) {
     for (uint32_t i = 0u; i < vp->ring_count; i++) {
         uint32_t idx = (vp->ring_head + i) % vp->max_gop_frames;
         free(vp->ring[idx].data);
@@ -284,6 +305,35 @@ static void gop_queue_clear(LumeMlVideoPipeline *vp, bool count_evictions) {
     vp->ring_bytes = 0u;
     vp->stats.queued_frames = 0u;
     vp->stats.queued_bytes = 0u;
+}
+
+static uint64_t compute_monotonic_media_pts_locked(LumeMlVideoPipeline *vp,
+                                                   uint64_t capture_ts_us,
+                                                   uint64_t src_pts_us) {
+    if (!vp->pts_anchored) {
+        vp->pts_anchored = true;
+        vp->pts_src_origin_us = src_pts_us;
+        vp->pts_mono_origin_us = capture_ts_us;
+        vp->pts_last_src_us = src_pts_us;
+        return capture_ts_us;
+    }
+
+    /* If caller never populates presentation_time_us (repeatedly 0), follow capture_ts_us. */
+    if (src_pts_us == 0u && vp->pts_last_src_us == 0u) {
+        return capture_ts_us;
+    }
+
+    /* Backwards jump or >5s discontinuity => re-anchor cleanly into CLOCK_MONOTONIC domain. */
+    if (src_pts_us < vp->pts_last_src_us ||
+        (src_pts_us - vp->pts_last_src_us) > ML_PTS_REANCHOR_JUMP_US) {
+        vp->pts_src_origin_us = src_pts_us;
+        vp->pts_mono_origin_us = capture_ts_us;
+        vp->pts_last_src_us = src_pts_us;
+        return capture_ts_us;
+    }
+
+    vp->pts_last_src_us = src_pts_us;
+    return vp->pts_mono_origin_us + (src_pts_us - vp->pts_src_origin_us);
 }
 
 int lume_ml_video_create(const LumeMlVideoConfig *cfg, LumeMlVideoPipeline **out) {
@@ -302,6 +352,9 @@ int lume_ml_video_create(const LumeMlVideoConfig *cfg, LumeMlVideoPipeline **out
     LumeMlVideoPipeline *vp = (LumeMlVideoPipeline *)calloc(1u, sizeof(*vp));
     if (!vp) return -ENOMEM;
 
+    (void)pthread_mutex_init(&vp->state_mu, NULL);
+    (void)pthread_mutex_init(&vp->io_mu, NULL);
+
     vp->tile_id = cfg->tile_id;
     vp->stream_id = cfg->stream_id ? cfg->stream_id : 1u;
     vp->codec = cfg->codec;
@@ -311,8 +364,11 @@ int lume_ml_video_create(const LumeMlVideoConfig *cfg, LumeMlVideoPipeline **out
     vp->sink_ctx = cfg->sink_ctx;
     vp->max_gop_frames = max_frames;
     vp->max_gop_bytes = max_bytes;
+    vp->max_single_au_bytes = LUME_ML_VIDEO_MAX_AU_BYTES;
     vp->ring = (MlQueuedAu *)calloc(max_frames, sizeof(*vp->ring));
     if (!vp->ring) {
+        pthread_mutex_destroy(&vp->io_mu);
+        pthread_mutex_destroy(&vp->state_mu);
         free(vp);
         return -ENOMEM;
     }
@@ -328,18 +384,27 @@ int lume_ml_video_create(const LumeMlVideoConfig *cfg, LumeMlVideoPipeline **out
             lume_ml_video_destroy(vp);
             return -EINVAL;
         }
+        /* Default D2 slot size >= 1 MiB (LUME_LOCAL_MEDIA_DEFAULT_MAX_AU) so large IDRs never
+         * hit -EMSGSIZE against the 256 KiB sender fallback. */
+        uint32_t slot_bytes = cfg->d2_slot_bytes ? cfg->d2_slot_bytes : LUME_LOCAL_MEDIA_DEFAULT_MAX_AU;
+        uint32_t ring_slots = cfg->d2_ring_slots ? cfg->d2_ring_slots : LUME_LOCAL_MEDIA_DEFAULT_SLOTS;
+        if (slot_bytes > LUME_LOCAL_MEDIA_LIMIT_MAX_AU) {
+            lume_ml_video_destroy(vp);
+            return -EINVAL;
+        }
         LumeLocalMediaSenderConfig scfg;
         memset(&scfg, 0, sizeof(scfg));
         scfg.socket_path = cfg->d2_unix_socket_path;
         scfg.tile_id = cfg->tile_id;
         scfg.codec = rtc_codec;
-        scfg.ring_slots = cfg->d2_ring_slots;
-        scfg.slot_bytes = cfg->d2_slot_bytes;
+        scfg.ring_slots = ring_slots;
+        scfg.slot_bytes = slot_bytes;
         rc = lume_local_media_sender_connect(&scfg, &vp->local_tx);
         if (rc != 0) {
             lume_ml_video_destroy(vp);
             return rc;
         }
+        vp->max_single_au_bytes = slot_bytes;
     } else if (cfg->egress_mode == LUME_ML_VIDEO_EGRESS_LAU1_TCP) {
         uint32_t rtc_codec = 0u;
         int rc = map_codec_to_rtc(cfg->codec, &rtc_codec);
@@ -358,6 +423,7 @@ int lume_ml_video_create(const LumeMlVideoConfig *cfg, LumeMlVideoPipeline **out
             return fd;
         }
         vp->lau1_fd = fd;
+        vp->max_single_au_bytes = LUME_AU_DEFAULT_MAX_AU;
     } else if (cfg->egress_mode != LUME_ML_VIDEO_EGRESS_SINK_ONLY) {
         lume_ml_video_destroy(vp);
         return -EINVAL;
@@ -369,9 +435,7 @@ int lume_ml_video_create(const LumeMlVideoConfig *cfg, LumeMlVideoPipeline **out
 
 void lume_ml_video_destroy(LumeMlVideoPipeline *vp) {
     if (!vp) return;
-    gop_queue_clear(vp, false);
-    free(vp->ring);
-    vp->ring = NULL;
+    pthread_mutex_lock(&vp->io_mu);
     if (vp->local_tx) {
         lume_local_media_sender_close(vp->local_tx);
         vp->local_tx = NULL;
@@ -380,59 +444,112 @@ void lume_ml_video_destroy(LumeMlVideoPipeline *vp) {
         close(vp->lau1_fd);
         vp->lau1_fd = -1;
     }
+    pthread_mutex_unlock(&vp->io_mu);
+
+    pthread_mutex_lock(&vp->state_mu);
+    gop_queue_clear_locked(vp, false);
+    free(vp->ring);
+    vp->ring = NULL;
+    pthread_mutex_unlock(&vp->state_mu);
+
+    pthread_mutex_destroy(&vp->io_mu);
+    pthread_mutex_destroy(&vp->state_mu);
     free(vp);
 }
 
 int lume_ml_video_submit_du(LumeMlVideoPipeline *vp, const LumeMlDecodeUnit *du) {
     if (!vp || !du || !du->buffer_list) return LUME_ML_DR_NEED_IDR;
-    vp->stats.decode_units_in++;
 
-    /* Check peer KEY_REQUEST backchannel non-blockingly. */
+    /* Non-blocking peer KEY_REQUEST poll BEFORE acquiring state_mu (strict lock ordering). */
     (void)lume_ml_video_poll_key_request(vp, 0);
+
+    /* Step 1: Assemble raw decode-unit payload contiguously (adding Annex-B 00 00 00 01
+     * prefix for any raw VPS/SPS/PPS entry without start code) so cross-entry start codes
+     * and NAL headers are inspected accurately BEFORE awaiting_idr gating and GOP eviction. */
+    size_t max_au = vp->max_single_au_bytes;
+    if (vp->max_gop_bytes < max_au) max_au = vp->max_gop_bytes;
+
+    size_t raw_total = 0u;
+    size_t entry_count = 0u;
+    for (const LumeMlBufferEntry *e = du->buffer_list; e != NULL; e = e->next) {
+        entry_count++;
+        if (entry_count > LUME_ML_MAX_DECODE_UNIT_ENTRIES) {
+            pthread_mutex_lock(&vp->state_mu);
+            vp->stats.decode_units_in++;
+            vp->awaiting_idr = true;
+            vp->stats.awaiting_idr = true;
+            vp->stats.idr_requests_out++;
+            pthread_mutex_unlock(&vp->state_mu);
+            return LUME_ML_DR_NEED_IDR;
+        }
+        if (!e->data || e->length == 0u) continue;
+        size_t add_prefix = entry_needs_start_code(vp->codec, e) ? 4u : 0u;
+        if (e->length > max_au || add_prefix > max_au - e->length ||
+            raw_total > max_au - (e->length + add_prefix)) {
+            pthread_mutex_lock(&vp->state_mu);
+            vp->stats.decode_units_in++;
+            vp->awaiting_idr = true;
+            vp->stats.awaiting_idr = true;
+            vp->stats.idr_requests_out++;
+            pthread_mutex_unlock(&vp->state_mu);
+            return LUME_ML_DR_NEED_IDR;
+        }
+        raw_total += add_prefix + e->length;
+    }
+
+    if (raw_total == 0u) {
+        pthread_mutex_lock(&vp->state_mu);
+        vp->stats.decode_units_in++;
+        pthread_mutex_unlock(&vp->state_mu);
+        return LUME_ML_DR_OK;
+    }
+
+    uint8_t *assembled = (uint8_t *)malloc(raw_total);
+    if (!assembled) {
+        pthread_mutex_lock(&vp->state_mu);
+        vp->stats.decode_units_in++;
+        vp->awaiting_idr = true;
+        vp->stats.awaiting_idr = true;
+        vp->stats.idr_requests_out++;
+        pthread_mutex_unlock(&vp->state_mu);
+        return LUME_ML_DR_NEED_IDR;
+    }
+
+    size_t aoff = 0u;
+    for (const LumeMlBufferEntry *e = du->buffer_list; e != NULL; e = e->next) {
+        if (!e->data || e->length == 0u) continue;
+        if (entry_needs_start_code(vp->codec, e)) {
+            assembled[aoff++] = 0u;
+            assembled[aoff++] = 0u;
+            assembled[aoff++] = 0u;
+            assembled[aoff++] = 1u;
+        }
+        memcpy(assembled + aoff, e->data, e->length);
+        aoff += e->length;
+    }
+
+    /* Step 2: Inspect complete contiguous AU under state_mu (parameter caching + IDR detection
+     * BEFORE awaiting_idr gate, parameter prepending, and old-GOP eviction). */
+    pthread_mutex_lock(&vp->state_mu);
+    vp->stats.decode_units_in++;
 
     bool saw_vps = false;
     bool saw_sps = false;
     bool saw_pps = false;
     bool saw_av1_seq = false;
     bool saw_idr = (du->frame_type == LUME_ML_FRAME_TYPE_IDR);
-    size_t raw_total = 0u;
 
-    for (const LumeMlBufferEntry *e = du->buffer_list; e != NULL; e = e->next) {
-        if (!e->data || e->length == 0u) continue;
-        if (e->length > LUME_ML_VIDEO_MAX_AU_BYTES || raw_total > LUME_ML_VIDEO_MAX_AU_BYTES - e->length) {
-            vp->awaiting_idr = true;
-            vp->stats.awaiting_idr = true;
-            vp->stats.idr_requests_out++;
-            return LUME_ML_DR_NEED_IDR;
-        }
-        raw_total += e->length;
-
-        if (vp->codec == LUME_ML_CODEC_AV1) {
-            scan_av1_obus(vp, e->data, e->length, &saw_av1_seq, &saw_idr);
-        } else {
-            if (e->buffer_type == LUME_ML_BUFFER_TYPE_VPS) {
-                store_param_set(vp->vps, &vp->vps_len, e->data, e->length, true,
-                                &vp->stats.param_sets_cached);
-                saw_vps = true;
-            } else if (e->buffer_type == LUME_ML_BUFFER_TYPE_SPS) {
-                store_param_set(vp->sps, &vp->sps_len, e->data, e->length, true,
-                                &vp->stats.param_sets_cached);
-                saw_sps = true;
-            } else if (e->buffer_type == LUME_ML_BUFFER_TYPE_PPS) {
-                store_param_set(vp->pps, &vp->pps_len, e->data, e->length, true,
-                                &vp->stats.param_sets_cached);
-                saw_pps = true;
-            } else {
-                scan_annexb_params(vp, e->data, e->length, &saw_vps, &saw_sps, &saw_pps, &saw_idr);
-            }
+    if (vp->codec == LUME_ML_CODEC_AV1) {
+        scan_av1_obus_locked(vp, assembled, aoff, &saw_av1_seq, &saw_idr);
+    } else {
+        scan_annexb_params_locked(vp, assembled, aoff, &saw_vps, &saw_sps, &saw_pps, &saw_idr);
+        uint32_t rtc_c = (vp->codec == LUME_ML_CODEC_H265) ? LUME_CODEC_H265 : LUME_CODEC_H264;
+        if (!saw_idr && lume_annexb_is_key(assembled, aoff, rtc_c)) {
+            saw_idr = true;
         }
     }
 
-    if (raw_total == 0u) {
-        return LUME_ML_DR_OK;
-    }
-
-    /* Compute extra parameter-set prepend bytes for IDR frames missing in-band headers. */
+    /* Compute parameter-set prepend size for IDR frames missing in-band headers. */
     size_t prepend_bytes = 0u;
     if (saw_idr) {
         if (vp->codec == LUME_ML_CODEC_H264) {
@@ -447,163 +564,178 @@ int lume_ml_video_submit_du(LumeMlVideoPipeline *vp, const LumeMlDecodeUnit *du)
         }
     }
 
-    size_t total_len = prepend_bytes + raw_total;
-    if (total_len > LUME_ML_VIDEO_MAX_AU_BYTES || total_len > vp->max_gop_bytes) {
+    size_t total_len = prepend_bytes + aoff;
+    if (total_len > max_au) {
         vp->awaiting_idr = true;
         vp->stats.awaiting_idr = true;
         vp->stats.idr_requests_out++;
+        pthread_mutex_unlock(&vp->state_mu);
+        free(assembled);
         return LUME_ML_DR_NEED_IDR;
     }
 
-    /* If we are awaiting an IDR (after backpressure or peer KEY_REQUEST), safely drop
-     * non-keyframes and keep signaling DR_NEED_IDR until a fresh keyframe arrives. */
+    /* Awaiting-IDR gating: drop non-keyframes and keep returning DR_NEED_IDR. */
     if (!saw_idr && (vp->awaiting_idr || vp->pending_idr_request)) {
         vp->stats.dropped_non_key_backpressure++;
         vp->stats.idr_requests_out++;
+        pthread_mutex_unlock(&vp->state_mu);
+        free(assembled);
         return LUME_ML_DR_NEED_IDR;
     }
 
     if (saw_idr) {
-        /* Latest-1-GOP invariant: a fresh IDR replaces any older queued GOP. */
         if (vp->ring_count > 0u) {
-            gop_queue_clear(vp, true);
+            gop_queue_clear_locked(vp, true);
         }
         vp->awaiting_idr = false;
         vp->pending_idr_request = false;
         vp->stats.awaiting_idr = false;
         vp->stats.keyframes_in++;
     } else {
-        /* Backpressure overflow on non-keyframe: drop stale non-keyframe(s), enter
-         * awaiting_idr gate, and request IDR from Sunshine (DR_NEED_IDR). */
         if (vp->ring_count >= vp->max_gop_frames ||
             vp->ring_bytes + total_len > vp->max_gop_bytes) {
             vp->stats.dropped_non_key_backpressure++;
             vp->awaiting_idr = true;
             vp->stats.awaiting_idr = true;
             vp->stats.idr_requests_out++;
+            pthread_mutex_unlock(&vp->state_mu);
+            free(assembled);
             return LUME_ML_DR_NEED_IDR;
         }
     }
 
-    uint8_t *au = (uint8_t *)malloc(total_len);
-    if (!au) {
-        vp->awaiting_idr = true;
-        vp->stats.awaiting_idr = true;
-        vp->stats.idr_requests_out++;
-        return LUME_ML_DR_NEED_IDR;
-    }
-
-    size_t off = 0u;
+    uint8_t *final_au = assembled;
     if (prepend_bytes > 0u) {
+        final_au = (uint8_t *)malloc(total_len);
+        if (!final_au) {
+            vp->awaiting_idr = true;
+            vp->stats.awaiting_idr = true;
+            vp->stats.idr_requests_out++;
+            pthread_mutex_unlock(&vp->state_mu);
+            free(assembled);
+            return LUME_ML_DR_NEED_IDR;
+        }
+        size_t off = 0u;
         vp->stats.param_sets_prepended++;
         if (vp->codec == LUME_ML_CODEC_H264) {
-            if (!saw_sps && vp->sps_len > 0u) {
-                memcpy(au + off, vp->sps, vp->sps_len);
-                off += vp->sps_len;
-            }
-            if (!saw_pps && vp->pps_len > 0u) {
-                memcpy(au + off, vp->pps, vp->pps_len);
-                off += vp->pps_len;
-            }
+            if (!saw_sps && vp->sps_len > 0u) { memcpy(final_au + off, vp->sps, vp->sps_len); off += vp->sps_len; }
+            if (!saw_pps && vp->pps_len > 0u) { memcpy(final_au + off, vp->pps, vp->pps_len); off += vp->pps_len; }
         } else if (vp->codec == LUME_ML_CODEC_H265) {
-            if (!saw_vps && vp->vps_len > 0u) {
-                memcpy(au + off, vp->vps, vp->vps_len);
-                off += vp->vps_len;
-            }
-            if (!saw_sps && vp->sps_len > 0u) {
-                memcpy(au + off, vp->sps, vp->sps_len);
-                off += vp->sps_len;
-            }
-            if (!saw_pps && vp->pps_len > 0u) {
-                memcpy(au + off, vp->pps, vp->pps_len);
-                off += vp->pps_len;
-            }
+            if (!saw_vps && vp->vps_len > 0u) { memcpy(final_au + off, vp->vps, vp->vps_len); off += vp->vps_len; }
+            if (!saw_sps && vp->sps_len > 0u) { memcpy(final_au + off, vp->sps, vp->sps_len); off += vp->sps_len; }
+            if (!saw_pps && vp->pps_len > 0u) { memcpy(final_au + off, vp->pps, vp->pps_len); off += vp->pps_len; }
         } else if (vp->codec == LUME_ML_CODEC_AV1) {
             if (!saw_av1_seq && vp->av1_seq_hdr_len > 0u) {
-                memcpy(au + off, vp->av1_seq_hdr, vp->av1_seq_hdr_len);
+                memcpy(final_au + off, vp->av1_seq_hdr, vp->av1_seq_hdr_len);
                 off += vp->av1_seq_hdr_len;
             }
         }
+        memcpy(final_au + off, assembled, aoff);
+        free(assembled);
     }
 
-    for (const LumeMlBufferEntry *e = du->buffer_list; e != NULL; e = e->next) {
-        if (!e->data || e->length == 0u) continue;
-        memcpy(au + off, e->data, e->length);
-        off += e->length;
-    }
-
-    /* Double-check H.264/H.265 keyframe status with rtc/annexb.c. */
-    if (!saw_idr && (vp->codec == LUME_ML_CODEC_H264 || vp->codec == LUME_ML_CODEC_H265)) {
-        uint32_t rtc_c = (vp->codec == LUME_ML_CODEC_H265) ? LUME_CODEC_H265 : LUME_CODEC_H264;
-        if (lume_annexb_is_key(au, off, rtc_c)) {
-            saw_idr = true;
-            vp->stats.keyframes_in++;
-        }
-    }
+    uint64_t capture_ts_us = du->receive_time_us ? du->receive_time_us : lume_ml_mono_us();
+    uint64_t media_pts_us = compute_monotonic_media_pts_locked(vp, capture_ts_us, du->presentation_time_us);
 
     uint32_t tail = (vp->ring_head + vp->ring_count) % vp->max_gop_frames;
     MlQueuedAu *slot = &vp->ring[tail];
     slot->seq = ++vp->next_seq;
-    slot->capture_ts_us = du->receive_time_us ? du->receive_time_us : lume_ml_mono_us();
-    slot->media_pts_us = du->presentation_time_us ? du->presentation_time_us : slot->capture_ts_us;
+    slot->capture_ts_us = capture_ts_us;
+    slot->media_pts_us = media_pts_us;
     slot->is_key = saw_idr;
-    slot->data = au;
-    slot->len = off;
+    slot->data = final_au;
+    slot->len = total_len;
 
     vp->ring_count++;
-    vp->ring_bytes += off;
+    vp->ring_bytes += total_len;
     vp->stats.aus_queued++;
     vp->stats.queued_frames = vp->ring_count;
     vp->stats.queued_bytes = vp->ring_bytes;
+    pthread_mutex_unlock(&vp->state_mu);
     return LUME_ML_DR_OK;
 }
 
 int lume_ml_video_flush(LumeMlVideoPipeline *vp, uint32_t max_frames) {
     if (!vp) return -EINVAL;
     uint32_t flushed = 0u;
-    while (vp->ring_count > 0u && (max_frames == 0u || flushed < max_frames)) {
-        MlQueuedAu *slot = &vp->ring[vp->ring_head];
-        int rc = 0;
 
-        if (vp->egress_mode == LUME_ML_VIDEO_EGRESS_D2_LOCAL_SHM && vp->local_tx) {
-            uint32_t flags = slot->is_key ? LUME_LOCAL_MEDIA_FLAG_KEY : 0u;
-            rc = lume_local_media_sender_send_au(vp->local_tx, slot->seq,
-                                                 slot->capture_ts_us, slot->media_pts_us,
-                                                 slot->data, slot->len, flags);
-        } else if (vp->egress_mode == LUME_ML_VIDEO_EGRESS_LAU1_TCP && vp->lau1_fd >= 0) {
-            LumeAuHeader hdr;
-            memset(&hdr, 0, sizeof(hdr));
-            hdr.type = LUME_AU_PKT_AU;
-            hdr.codec = (vp->codec == LUME_ML_CODEC_H265) ? (uint8_t)LUME_CODEC_H265 : (uint8_t)LUME_CODEC_H264;
-            hdr.flags = slot->is_key ? LUME_AU_FLAG_KEY : 0u;
-            hdr.tile_id = vp->tile_id;
-            hdr.stream_id = vp->stream_id;
-            hdr.seq = slot->seq;
-            hdr.capture_ts_us = slot->capture_ts_us;
-            rc = lume_au_send(vp->lau1_fd, LUME_AU_TRANSPORT_TCP, &hdr, slot->data, slot->len, 0u);
+    for (;;) {
+        if (max_frames != 0u && flushed >= max_frames) break;
+
+        MlQueuedAu item;
+        memset(&item, 0, sizeof(item));
+        pthread_mutex_lock(&vp->state_mu);
+        if (vp->ring_count == 0u) {
+            pthread_mutex_unlock(&vp->state_mu);
+            break;
         }
-
-        if (rc == 0 && vp->sink_cb) {
-            rc = vp->sink_cb(vp->sink_ctx, slot->seq, slot->capture_ts_us, slot->media_pts_us,
-                             vp->codec, slot->is_key, slot->data, slot->len);
-        }
-
-        free(slot->data);
-        slot->data = NULL;
-        vp->ring_bytes -= slot->len;
-        slot->len = 0u;
+        item = vp->ring[vp->ring_head];
+        vp->ring[vp->ring_head].data = NULL;
+        vp->ring[vp->ring_head].len = 0u;
+        vp->ring_bytes -= item.len;
         vp->ring_head = (vp->ring_head + 1u) % vp->max_gop_frames;
         vp->ring_count--;
         vp->stats.queued_frames = vp->ring_count;
         vp->stats.queued_bytes = vp->ring_bytes;
+        LumeMlVideoAuSinkFn sink_cb = vp->sink_cb;
+        void *sink_ctx = vp->sink_ctx;
+        LumeMlVideoCodec codec = vp->codec;
+        LumeMlVideoEgressMode mode = vp->egress_mode;
+        uint32_t tile_id = vp->tile_id;
+        uint32_t stream_id = vp->stream_id;
+        pthread_mutex_unlock(&vp->state_mu);
+
+        /* Perform I/O and external sink callback strictly WITHOUT holding state_mu. */
+        int rc = 0;
+        if (mode == LUME_ML_VIDEO_EGRESS_D2_LOCAL_SHM) {
+            pthread_mutex_lock(&vp->io_mu);
+            if (vp->local_tx) {
+                uint32_t flags = item.is_key ? LUME_LOCAL_MEDIA_FLAG_KEY : 0u;
+                rc = lume_local_media_sender_send_au(vp->local_tx, item.seq,
+                                                     item.capture_ts_us, item.media_pts_us,
+                                                     item.data, item.len, flags);
+            } else {
+                rc = -EPIPE;
+            }
+            pthread_mutex_unlock(&vp->io_mu);
+        } else if (mode == LUME_ML_VIDEO_EGRESS_LAU1_TCP) {
+            pthread_mutex_lock(&vp->io_mu);
+            if (vp->lau1_fd >= 0) {
+                LumeAuHeader hdr;
+                memset(&hdr, 0, sizeof(hdr));
+                hdr.type = LUME_AU_PKT_AU;
+                hdr.codec = (codec == LUME_ML_CODEC_H265) ? (uint8_t)LUME_CODEC_H265 : (uint8_t)LUME_CODEC_H264;
+                hdr.flags = item.is_key ? LUME_AU_FLAG_KEY : 0u;
+                hdr.tile_id = tile_id;
+                hdr.stream_id = stream_id;
+                hdr.seq = item.seq;
+                hdr.capture_ts_us = item.capture_ts_us;
+                rc = lume_au_send(vp->lau1_fd, LUME_AU_TRANSPORT_TCP, &hdr, item.data, item.len, 0u);
+            } else {
+                rc = -EPIPE;
+            }
+            pthread_mutex_unlock(&vp->io_mu);
+        }
+
+        if (rc == 0 && sink_cb) {
+            rc = sink_cb(sink_ctx, item.seq, item.capture_ts_us, item.media_pts_us,
+                         codec, item.is_key, item.data, item.len);
+        }
+
+        free(item.data);
 
         if (rc != 0) {
+            pthread_mutex_lock(&vp->state_mu);
             vp->stats.send_errors++;
             vp->awaiting_idr = true;
             vp->stats.awaiting_idr = true;
+            pthread_mutex_unlock(&vp->state_mu);
             return rc;
         }
+
+        pthread_mutex_lock(&vp->state_mu);
         vp->stats.aus_flushed++;
+        pthread_mutex_unlock(&vp->state_mu);
         flushed++;
     }
     return (int)flushed;
@@ -612,82 +744,100 @@ int lume_ml_video_flush(LumeMlVideoPipeline *vp, uint32_t max_frames) {
 int lume_ml_video_poll_key_request(LumeMlVideoPipeline *vp, int timeout_ms) {
     if (!vp) return -EINVAL;
 
-    if (vp->egress_mode == LUME_ML_VIDEO_EGRESS_D2_LOCAL_SHM && vp->local_tx) {
-        LumeLocalMediaKeyRequest kr;
-        int rc = lume_local_media_sender_poll_key_request(vp->local_tx, &kr, timeout_ms);
-        if (rc == 1) {
-            vp->pending_idr_request = true;
-            vp->awaiting_idr = true;
-            vp->stats.awaiting_idr = true;
-            vp->stats.idr_requests_from_peer++;
+    int got_kr = 0;
+    if (vp->egress_mode == LUME_ML_VIDEO_EGRESS_D2_LOCAL_SHM) {
+        pthread_mutex_lock(&vp->io_mu);
+        if (vp->local_tx) {
+            LumeLocalMediaKeyRequest kr;
+            got_kr = lume_local_media_sender_poll_key_request(vp->local_tx, &kr, timeout_ms);
         }
-        return rc;
+        pthread_mutex_unlock(&vp->io_mu);
+    } else if (vp->egress_mode == LUME_ML_VIDEO_EGRESS_LAU1_TCP) {
+        pthread_mutex_lock(&vp->io_mu);
+        if (vp->lau1_fd >= 0) {
+            struct pollfd pfd;
+            pfd.fd = vp->lau1_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr;
+            do {
+                pr = poll(&pfd, 1, timeout_ms);
+            } while (pr < 0 && errno == EINTR);
+            if (pr < 0) {
+                got_kr = -errno;
+            } else if (pr > 0) {
+                if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                    got_kr = -EIO;
+                } else if ((pfd.revents & POLLIN) == 0) {
+                    got_kr = ((pfd.revents & POLLHUP) != 0) ? -ECONNRESET : 0;
+                } else {
+                    while (vp->key_rx_used < ML_LAU1_KEY_REQ_BYTES) {
+                        ssize_t n;
+                        do {
+                            n = recv(vp->lau1_fd,
+                                     vp->key_rx_buf + vp->key_rx_used,
+                                     ML_LAU1_KEY_REQ_BYTES - vp->key_rx_used,
+                                     MSG_DONTWAIT);
+                        } while (n < 0 && errno == EINTR);
+                        if (n < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                got_kr = 0;
+                                break;
+                            }
+                            vp->key_rx_used = 0u;
+                            got_kr = -errno;
+                            break;
+                        }
+                        if (n == 0) {
+                            vp->key_rx_used = 0u;
+                            got_kr = -ECONNRESET;
+                            break;
+                        }
+                        vp->key_rx_used += (size_t)n;
+                    }
+                    if (vp->key_rx_used == ML_LAU1_KEY_REQ_BYTES) {
+                        vp->key_rx_used = 0u;
+                        LumeAuKeyRequest kr;
+                        int prc = lume_au_parse_key_request(vp->key_rx_buf, ML_LAU1_KEY_REQ_BYTES, &kr);
+                        got_kr = (prc == 0) ? 1 : prc;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&vp->io_mu);
     }
 
-    if (vp->egress_mode == LUME_ML_VIDEO_EGRESS_LAU1_TCP && vp->lau1_fd >= 0) {
-        struct pollfd pfd;
-        pfd.fd = vp->lau1_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr;
-        do {
-            pr = poll(&pfd, 1, timeout_ms);
-        } while (pr < 0 && errno == EINTR);
-        if (pr < 0) return -errno;
-        if (pr == 0) return 0;
-        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return -EIO;
-        if ((pfd.revents & POLLIN) == 0) {
-            return ((pfd.revents & POLLHUP) != 0) ? -ECONNRESET : 0;
-        }
-
-        while (vp->key_rx_used < ML_LAU1_KEY_REQ_BYTES) {
-            ssize_t n;
-            do {
-                n = recv(vp->lau1_fd,
-                         vp->key_rx_buf + vp->key_rx_used,
-                         ML_LAU1_KEY_REQ_BYTES - vp->key_rx_used,
-                         MSG_DONTWAIT);
-            } while (n < 0 && errno == EINTR);
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-                vp->key_rx_used = 0u;
-                return -errno;
-            }
-            if (n == 0) {
-                vp->key_rx_used = 0u;
-                return -ECONNRESET;
-            }
-            vp->key_rx_used += (size_t)n;
-        }
-        vp->key_rx_used = 0u;
-        LumeAuKeyRequest kr;
-        int rc = lume_au_parse_key_request(vp->key_rx_buf, ML_LAU1_KEY_REQ_BYTES, &kr);
-        if (rc != 0) return rc;
+    if (got_kr == 1) {
+        pthread_mutex_lock(&vp->state_mu);
         vp->pending_idr_request = true;
         vp->awaiting_idr = true;
         vp->stats.awaiting_idr = true;
         vp->stats.idr_requests_from_peer++;
-        return 1;
+        pthread_mutex_unlock(&vp->state_mu);
     }
-
-    return 0;
+    return got_kr;
 }
 
 bool lume_ml_video_has_cached_params(const LumeMlVideoPipeline *vp) {
     if (!vp) return false;
+    LumeMlVideoPipeline *mut = (LumeMlVideoPipeline *)(uintptr_t)vp;
+    pthread_mutex_lock(&mut->state_mu);
+    bool ok = false;
     if (vp->codec == LUME_ML_CODEC_H264) {
-        return vp->sps_len > 0u && vp->pps_len > 0u;
+        ok = vp->sps_len > 0u && vp->pps_len > 0u;
+    } else if (vp->codec == LUME_ML_CODEC_H265) {
+        ok = vp->vps_len > 0u && vp->sps_len > 0u && vp->pps_len > 0u;
+    } else if (vp->codec == LUME_ML_CODEC_AV1) {
+        ok = vp->av1_seq_hdr_len > 0u;
     }
-    if (vp->codec == LUME_ML_CODEC_H265) {
-        return vp->vps_len > 0u && vp->sps_len > 0u && vp->pps_len > 0u;
-    }
-    if (vp->codec == LUME_ML_CODEC_AV1) {
-        return vp->av1_seq_hdr_len > 0u;
-    }
-    return false;
+    pthread_mutex_unlock(&mut->state_mu);
+    return ok;
 }
 
 void lume_ml_video_get_stats(const LumeMlVideoPipeline *vp, LumeMlVideoStats *out) {
     if (!vp || !out) return;
+    LumeMlVideoPipeline *mut = (LumeMlVideoPipeline *)(uintptr_t)vp;
+    pthread_mutex_lock(&mut->state_mu);
     *out = vp->stats;
+    pthread_mutex_unlock(&mut->state_mu);
 }

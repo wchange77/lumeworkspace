@@ -11,6 +11,10 @@ Standalone, on-demand separate-process C11 Sunshine/Moonlight high-refresh PC st
 - **Audio Pipeline**: Stamps 48 kHz stereo PCM / Opus frames with `CLOCK_MONOTONIC` microsecond PTS and delivers Contract 5 `LumeAudioFrame` into `box/audio/`.
 - **Anti-Stuck-Key Control & Dual-Fence Reclamation**: Consumes Contract 3 `input.event` and gamepad inputs, tracks all held keys/buttons/axes, and enforces `input.release_all` flush **strictly before** `source.evict` ack and disconnect. Reclaims session resources only after both `BUS_EVICTED` and `RENDER_FRAMES_RELEASED` fences (`rtc/include/lume_tile_fence.h`) are satisfied.
 
+## Current Executable Scope
+
+The `lume-moonlight` CLI currently packages the complete C11 protocol/channel adapter library (`lume_moonlight`) together with `--self-test` and `--manifest [FILE]` verification entrypoints. Full `--serve` live Sunshine RTSP/HTTPS pairing/session orchestration will be wired during hardware-in-the-loop (HIL) testing against a real Sunshine host with `-DLUME_MOONLIGHT_COMMON_C_DIR=<path>`.
+
 ## Build & Test
 
 ```bash

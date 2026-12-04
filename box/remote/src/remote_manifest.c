@@ -197,29 +197,35 @@ static bool ascii_icontains(const char *hay, size_t hay_len, const char *needle)
     return false;
 }
 
-static bool line_is_link_directive(const char *line, size_t len) {
-    static const char *const k_dirs[] = {
+static bool is_ident_char(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+static bool ascii_ieq(const char *a, size_t a_len, const char *b) {
+    size_t b_len = strlen(b);
+    if (a_len != b_len) return false;
+    for (size_t i = 0u; i < a_len; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    }
+    return true;
+}
+
+static bool is_link_command(const char *cmd, size_t cmd_len) {
+    static const char *const k_cmds[] = {
         "target_link_libraries",
         "link_libraries",
         "find_library",
         "find_package",
         "pkg_check_modules",
-        "add_subdirectory",
-        "-lfreerdp",
-        "-lvnc",
-        "-ldeskflow",
-        "-lmoonlight",
-        "-luxplay",
-        "-ldns_sd"
+        "add_subdirectory"
     };
-    for (size_t i = 0u; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
-        if (ascii_icontains(line, len, k_dirs[i])) return true;
+    for (size_t i = 0u; i < sizeof(k_cmds) / sizeof(k_cmds[0]); i++) {
+        if (ascii_ieq(cmd, cmd_len, k_cmds[i])) return true;
     }
     return false;
 }
 
-int lume_remote_check_build_text_no_forbidden_links(const char *text, size_t len) {
-    if (!text) return -EINVAL;
+static bool contains_forbidden_lib_token(const char *buf, size_t len) {
     static const char *const k_forbidden[] = {
         "freerdp",
         "libvncserver",
@@ -233,23 +239,121 @@ int lume_remote_check_build_text_no_forbidden_links(const char *text, size_t len
         "mdnsresponder",
         "dns_sd"
     };
-
-    const char *p = text;
-    const char *end = text + len;
-    while (p < end) {
-        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
-        const char *line_end = nl ? nl : end;
-        const char *hash = (const char *)memchr(p, '#', (size_t)(line_end - p));
-        size_t code_len = (size_t)((hash ? hash : line_end) - p);
-
-        if (code_len > 0u && line_is_link_directive(p, code_len)) {
-            for (size_t i = 0u; i < sizeof(k_forbidden) / sizeof(k_forbidden[0]); i++) {
-                if (ascii_icontains(p, code_len, k_forbidden[i])) {
-                    return -EPERM;
-                }
-            }
-        }
-        p = nl ? (nl + 1) : end;
+    for (size_t i = 0u; i < sizeof(k_forbidden) / sizeof(k_forbidden[0]); i++) {
+        if (ascii_icontains(buf, len, k_forbidden[i])) return true;
     }
+    return false;
+}
+
+static bool contains_forbidden_lflag(const char *buf, size_t len) {
+    static const char *const k_flags[] = {
+        "-lfreerdp",
+        "-lvnc",
+        "-ldeskflow",
+        "-lmoonlight",
+        "-luxplay",
+        "-ldns_sd"
+    };
+    for (size_t i = 0u; i < sizeof(k_flags) / sizeof(k_flags[0]); i++) {
+        if (ascii_icontains(buf, len, k_flags[i])) return true;
+    }
+    return false;
+}
+
+int lume_remote_check_build_text_no_forbidden_links(const char *text, size_t len) {
+    if (!text) return -EINVAL;
+
+    /* Strip '#' comments (outside quoted strings) into a clean scan buffer so multi-line
+     * CMake commands like target_link_libraries(app PRIVATE\n  deskflow\n) are inspected whole. */
+    char *clean = (char *)malloc(len + 1u);
+    if (!clean) return -ENOMEM;
+
+    size_t clen = 0u;
+    bool in_quote = false;
+    bool in_comment = false;
+    for (size_t i = 0u; i < len; i++) {
+        char ch = text[i];
+        if (in_comment) {
+            if (ch == '\n') {
+                in_comment = false;
+                clean[clen++] = '\n';
+            }
+            continue;
+        }
+        if (in_quote) {
+            clean[clen++] = ch;
+            if (ch == '\\' && i + 1u < len) {
+                clean[clen++] = text[++i];
+            } else if (ch == '"') {
+                in_quote = false;
+            }
+            continue;
+        }
+        if (ch == '#') {
+            in_comment = true;
+            continue;
+        }
+        if (ch == '"') {
+            in_quote = true;
+        }
+        clean[clen++] = ch;
+    }
+    clean[clen] = '\0';
+
+    /* Catch any raw -l<forbidden> linker flag anywhere in non-comment build text. */
+    if (contains_forbidden_lflag(clean, clen)) {
+        free(clean);
+        return -EPERM;
+    }
+
+    /* Parse multi-line CMake command invocations: <ident> [ws] '(' <nested balanced body> ')'. */
+    size_t i = 0u;
+    while (i < clen) {
+        if (!is_ident_char((unsigned char)clean[i])) {
+            i++;
+            continue;
+        }
+        size_t cmd_start = i;
+        while (i < clen && is_ident_char((unsigned char)clean[i])) i++;
+        size_t cmd_len = i - cmd_start;
+
+        size_t j = i;
+        while (j < clen && (clean[j] == ' ' || clean[j] == '\t' || clean[j] == '\r' || clean[j] == '\n')) {
+            j++;
+        }
+        if (j >= clen || clean[j] != '(') {
+            continue;
+        }
+
+        /* Collect full balanced argument body across arbitrarily many lines. */
+        size_t body_start = j + 1u;
+        size_t k = body_start;
+        int depth = 1;
+        bool q = false;
+        while (k < clen && depth > 0) {
+            char c = clean[k];
+            if (q) {
+                if (c == '\\' && k + 1u < clen) {
+                    k += 2u;
+                    continue;
+                }
+                if (c == '"') q = false;
+            } else {
+                if (c == '"') q = true;
+                else if (c == '(') depth++;
+                else if (c == ')') depth--;
+            }
+            k++;
+        }
+        size_t body_end = (depth == 0 && k > body_start) ? (k - 1u) : clen;
+        if (is_link_command(clean + cmd_start, cmd_len) &&
+            contains_forbidden_lib_token(clean + body_start, body_end - body_start)) {
+            free(clean);
+            return -EPERM;
+        }
+        i = k;
+    }
+
+    free(clean);
     return 0;
 }

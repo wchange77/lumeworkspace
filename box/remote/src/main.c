@@ -11,20 +11,42 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage (Tier 2 experimental process-isolated remote plugin harness):\n"
-            "  lume-remote-experimental --self-test\n"
+            "  lume-remote-experimental --self-test [--manifests-dir DIR]\n"
             "  lume-remote-experimental --validate-manifest FILE\n"
             "  lume-remote-experimental --help\n");
 }
 
-static int run_self_test(void) {
-    static const char *const k_files[3] = {
-        LUME_REMOTE_MANIFEST_DIR "/freerdp-manifest.json",
-        LUME_REMOTE_MANIFEST_DIR "/vnc-manifest.json",
-        LUME_REMOTE_MANIFEST_DIR "/deskflow-manifest.json"
+static bool dir_has_manifests(const char *dir) {
+    if (!dir || dir[0] == '\0') return false;
+    char probe[512];
+    int n = snprintf(probe, sizeof(probe), "%s/freerdp-manifest.json", dir);
+    if (n <= 0 || (size_t)n >= sizeof(probe)) return false;
+    struct stat st;
+    return stat(probe, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int run_self_test(const char *manifests_dir_override) {
+    const char *mdir = manifests_dir_override;
+    if (!mdir) {
+        if (dir_has_manifests("manifests")) {
+            mdir = "manifests";
+        } else if (dir_has_manifests("box/remote/manifests")) {
+            mdir = "box/remote/manifests";
+        } else {
+            fprintf(stderr, "self-test: manifests directory not found (pass --manifests-dir DIR)\n");
+            return 1;
+        }
+    }
+
+    static const char *const k_names[3] = {
+        "freerdp-manifest.json",
+        "vnc-manifest.json",
+        "deskflow-manifest.json"
     };
     static const LumeRemoteBackendKind k_kinds[3] = {
         LUME_REMOTE_KIND_RDP,
@@ -34,9 +56,12 @@ static int run_self_test(void) {
 
     LumeRemoteManifest manifests[3];
     for (size_t i = 0u; i < 3u; i++) {
-        if (lume_remote_manifest_load_file(k_files[i], &manifests[i]) != 0 ||
+        char path[512];
+        int n = snprintf(path, sizeof(path), "%s/%s", mdir, k_names[i]);
+        if (n <= 0 || (size_t)n >= sizeof(path) ||
+            lume_remote_manifest_load_file(path, &manifests[i]) != 0 ||
             lume_remote_verify_manifest_for_kind(k_kinds[i], &manifests[i]) != 0) {
-            fprintf(stderr, "self-test: manifest validation failed for %s\n", k_files[i]);
+            fprintf(stderr, "self-test: manifest validation failed for %s\n", path);
             return 1;
         }
     }
@@ -76,7 +101,8 @@ static int run_self_test(void) {
     /* Verify input.release_all strictly before source.evict & dual-fence reclamation */
     if (lume_remote_session_key_event(&sess, 0x41u, true) != 0 ||
         lume_remote_session_mouse_btn(&sess, 0u, true) != 0 ||
-        lume_remote_session_handle_evict(&sess, 1u, 1050ULL) != 0) {
+        lume_remote_session_handle_evict(&sess, 1u, 1050ULL) != 0 ||
+        sess.active_auth_strength != LUME_REMOTE_AUTH_NONE) {
         fprintf(stderr, "self-test: evict flow failed\n");
         return 1;
     }
@@ -107,27 +133,45 @@ int main(int argc, char **argv) {
         print_usage(stderr);
         return 2;
     }
+    bool do_self_test = false;
+    const char *manifests_dir = NULL;
+    const char *validate_file = NULL;
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(stdout);
             return 0;
         }
         if (strcmp(argv[i], "--self-test") == 0) {
-            return run_self_test();
+            do_self_test = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--manifests-dir") == 0 && i + 1 < argc) {
+            manifests_dir = argv[++i];
+            continue;
         }
         if (strcmp(argv[i], "--validate-manifest") == 0 && i + 1 < argc) {
-            LumeRemoteManifest m;
-            if (lume_remote_manifest_load_file(argv[++i], &m) != 0) {
-                fprintf(stderr, "lume-remote-experimental: invalid manifest\n");
-                return 1;
-            }
-            printf("{\"ok\":true,\"adapter\":\"%s\",\"isolation\":\"%s\",\"auth_strength\":\"%s\"}\n",
-                   m.adapter, m.isolation, m.auth_strength);
-            return 0;
+            validate_file = argv[++i];
+            continue;
         }
         fprintf(stderr, "lume-remote-experimental: unknown argument: %s\n", argv[i]);
         print_usage(stderr);
         return 2;
     }
-    return 0;
+
+    if (validate_file) {
+        LumeRemoteManifest m;
+        if (lume_remote_manifest_load_file(validate_file, &m) != 0) {
+            fprintf(stderr, "lume-remote-experimental: invalid manifest\n");
+            return 1;
+        }
+        printf("{\"ok\":true,\"adapter\":\"%s\",\"isolation\":\"%s\",\"auth_strength\":\"%s\"}\n",
+               m.adapter, m.isolation, m.auth_strength);
+        return 0;
+    }
+    if (do_self_test) {
+        return run_self_test(manifests_dir);
+    }
+    print_usage(stderr);
+    return 2;
 }

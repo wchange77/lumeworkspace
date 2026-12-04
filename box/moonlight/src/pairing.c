@@ -52,6 +52,8 @@ static bool path_is_safe(const char *path) {
     if (!path || path[0] == '\0') return false;
     size_t len = strlen(path);
     if (len >= LUME_ML_STORE_PATH_MAX - 32u) return false;
+    /* Reject trailing '/' to prevent lstat("symlink/") dereference bypass and root "/". */
+    if (path[len - 1u] == '/') return false;
     for (size_t i = 0u; i < len; i++) {
         unsigned char c = (unsigned char)path[i];
         if (c < 0x20u || c == 0x7Fu || c == '\\') return false;
@@ -112,27 +114,56 @@ int lume_ml_cert_fingerprint_hex(const uint8_t *cert_bytes,
     return 0;
 }
 
+static int open_trusted_dir_nofollow(const char *dir_path, bool create_if_missing,
+                                     bool enforce_strict_mode) {
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int dir_fd = open(dir_path, flags);
+    if (dir_fd < 0) {
+        if (errno == ELOOP || errno == ENOTDIR) return -EPERM;
+        if (errno == ENOENT && create_if_missing) {
+            if (mkdir(dir_path, 0700) != 0 && errno != EEXIST) {
+                return -errno;
+            }
+            dir_fd = open(dir_path, flags);
+            if (dir_fd < 0) {
+                return (errno == ELOOP || errno == ENOTDIR) ? -EPERM : -errno;
+            }
+        } else {
+            return -errno;
+        }
+    }
+
+    struct stat st;
+    if (fstat(dir_fd, &st) != 0) {
+        int err = errno;
+        close(dir_fd);
+        return -err;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(dir_fd);
+        return -EPERM;
+    }
+    if (enforce_strict_mode) {
+        if ((st.st_mode & 0077) != 0) {
+            close(dir_fd);
+            return -EPERM;
+        }
+    } else {
+        if (fchmod(dir_fd, 0700) != 0) {
+            int err = errno;
+            close(dir_fd);
+            return -err;
+        }
+    }
+    return dir_fd;
+}
+
 int lume_ml_trust_store_init(LumeMlTrustStore *store, const char *dir_path) {
     if (!store || !path_is_safe(dir_path)) return -EINVAL;
 
-    struct stat st;
-    if (lstat(dir_path, &st) == 0) {
-        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-            return -EPERM;
-        }
-        if (chmod(dir_path, 0700) != 0) {
-            return -errno;
-        }
-    } else if (errno == ENOENT) {
-        if (mkdir(dir_path, 0700) != 0) {
-            return -errno;
-        }
-        if (chmod(dir_path, 0700) != 0) {
-            return -errno;
-        }
-    } else {
-        return -errno;
-    }
+    int dir_fd = open_trusted_dir_nofollow(dir_path, true, false);
+    if (dir_fd < 0) return dir_fd;
+    close(dir_fd);
 
     memset(store, 0, sizeof(*store));
     int n1 = snprintf(store->store_dir, sizeof(store->store_dir), "%s", dir_path);
@@ -145,20 +176,33 @@ int lume_ml_trust_store_init(LumeMlTrustStore *store, const char *dir_path) {
 }
 
 int lume_ml_trust_store_load(LumeMlTrustStore *store) {
-    if (!store || store->store_file[0] == '\0') return -EINVAL;
+    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
     store->count = 0u;
 
-    struct stat st;
-    if (lstat(store->store_file, &st) != 0) {
-        if (errno == ENOENT) return 0;
-        return -errno;
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, true);
+    if (dir_fd < 0) return dir_fd;
+
+    int fd = openat(dir_fd, "trusted_hosts.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int open_err = errno;
+    close(dir_fd);
+    if (fd < 0) {
+        if (open_err == ENOENT) return 0;
+        if (open_err == ELOOP) return -EPERM;
+        return -open_err;
     }
-    if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    /* Fail-closed integrity: must be a regular file owned by euid with zero group/other bits (0600). */
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+        close(fd);
         return -EPERM;
     }
 
-    int fd = open(store->store_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -errno;
     FILE *fp = fdopen(fd, "r");
     if (!fp) {
         int err = errno;
@@ -241,29 +285,45 @@ static int write_all_exact(int fd, const char *buf, size_t len) {
 int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
     if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
 
-    struct stat dir_st;
-    if (lstat(store->store_dir, &dir_st) != 0 || S_ISLNK(dir_st.st_mode) || !S_ISDIR(dir_st.st_mode)) {
-        return -EPERM;
-    }
-    if (chmod(store->store_dir, 0700) != 0) {
-        return -errno;
-    }
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, false);
+    if (dir_fd < 0) return dir_fd;
 
-    struct stat file_st;
-    if (lstat(store->store_file, &file_st) == 0 && S_ISLNK(file_st.st_mode)) {
+    struct stat target_st;
+    if (fstatat(dir_fd, "trusted_hosts.tsv", &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(target_st.st_mode)) {
+        close(dir_fd);
         return -EPERM;
     }
 
-    char tmp_path[LUME_ML_STORE_PATH_MAX + 32u];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s/trusted_hosts.tmp.XXXXXX", store->store_dir);
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return -ENAMETOOLONG;
+    char tmp_name[64];
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint8_t rnd[8];
+        char hex[17];
+        if (lume_ml_random_bytes(rnd, sizeof(rnd)) != 0) {
+            close(dir_fd);
+            return -EIO;
+        }
+        lume_ml_hex_encode(rnd, sizeof(rnd), hex);
+        snprintf(tmp_name, sizeof(tmp_name), "trusted_hosts.tmp.%s", hex);
+        fd = openat(dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            int err = errno;
+            close(dir_fd);
+            return -err;
+        }
+    }
+    if (fd < 0) {
+        close(dir_fd);
+        return -EEXIST;
+    }
 
-    int fd = mkstemp(tmp_path);
-    if (fd < 0) return -errno;
     if (fchmod(fd, 0600) != 0) {
         int err = errno;
         close(fd);
-        unlink(tmp_path);
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        close(dir_fd);
         return -err;
     }
 
@@ -293,14 +353,18 @@ int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
         rc = -errno;
     }
     if (rc != 0) {
-        unlink(tmp_path);
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        close(dir_fd);
         return rc;
     }
-    if (rename(tmp_path, store->store_file) != 0) {
+    if (renameat(dir_fd, tmp_name, dir_fd, "trusted_hosts.tsv") != 0) {
         int err = errno;
-        unlink(tmp_path);
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        close(dir_fd);
         return -err;
     }
+    (void)fsync(dir_fd);
+    close(dir_fd);
     return 0;
 }
 

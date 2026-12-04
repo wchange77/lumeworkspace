@@ -83,16 +83,86 @@ const char *lume_remote_state_str(LumeRemoteAdapterState st) {
 }
 
 static bool valid_token_arg(const char *s, size_t max_len) {
-    if (!s || s[0] == '\0') return false;
+    if (!s || s[0] == '\0' || s[0] == '-') return false;
     size_t len = strlen(s);
     if (len > max_len) return false;
     for (size_t i = 0u; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':';
+                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
         if (!ok) return false;
     }
     return true;
+}
+
+static bool valid_host_arg(const char *s, size_t max_len) {
+    if (!s || s[0] == '\0' || s[0] == '-' || s[0] == '.') return false;
+    size_t len = strlen(s);
+    if (len > max_len) return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':';
+        if (!ok) return false;
+        if (c == '.' && i + 1u < len && s[i + 1u] == '.') return false;
+    }
+    return true;
+}
+
+static bool valid_utf8_seq_r(const unsigned char *s, size_t rem, size_t *out_len) {
+    if (!s || rem == 0u || !out_len) return false;
+    unsigned char b0 = s[0];
+    if (b0 < 0x80u) { *out_len = 1u; return true; }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (rem < 2u || (s[1] & 0xC0u) != 0x80u) return false;
+        *out_len = 2u; return true;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (rem < 3u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return false;
+        if (b0 == 0xE0u && s[1] < 0xA0u) return false;
+        if (b0 == 0xEDu && s[1] >= 0xA0u) return false;
+        *out_len = 3u; return true;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (rem < 4u || (s[1] & 0xC0u) != 0x80u ||
+            (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return false;
+        if (b0 == 0xF0u && s[1] < 0x90u) return false;
+        if (b0 == 0xF4u && s[1] > 0x8Fu) return false;
+        *out_len = 4u; return true;
+    }
+    return false;
+}
+
+static bool valid_c3_label(const char *label) {
+    if (!label || label[0] == '\0') return false;
+    size_t len = strlen(label);
+    if (len > 128u) return false;
+    bool has_non_space = false;
+    size_t i = 0u;
+    while (i < len) {
+        unsigned char c = (unsigned char)label[i];
+        if (c < 0x20u || c == 0x7Fu) return false;
+        if (c != ' ') has_non_space = true;
+        size_t slen = 0u;
+        if (!valid_utf8_seq_r((const unsigned char *)label + i, len - i, &slen)) return false;
+        i += slen;
+    }
+    return has_non_space;
+}
+
+static size_t json_escape_label(char *dst, size_t cap, const char *src) {
+    size_t out = 0u;
+    for (const char *p = src; *p != '\0' && out + 1u < cap; p++) {
+        if (*p == '"' || *p == '\\') {
+            if (out + 2u >= cap) break;
+            dst[out++] = '\\';
+            dst[out++] = *p;
+        } else {
+            dst[out++] = *p;
+        }
+    }
+    dst[out] = '\0';
+    return out;
 }
 
 static bool valid_sha256_hex(const char *s) {
@@ -137,14 +207,15 @@ int lume_remote_build_launch_plan(const LumeRemoteLaunchRequest *req, LumeRemote
     if (!req || !out) return -EINVAL;
     const LumeRemotePluginSpec *spec = lume_remote_get_spec(req->kind);
     if (!spec) return -EINVAL;
-    if (!valid_token_arg(req->host, 128u) || req->port == 0u) return -EINVAL;
+    if (!valid_host_arg(req->host, 128u) || req->port == 0u) return -EINVAL;
 
     memset(out, 0, sizeof(*out));
     out->kind = req->kind;
 
     char buf[LUME_REMOTE_ARG_MAX];
     if (req->kind == LUME_REMOTE_KIND_RDP) {
-        /* Fail-closed NLA + TLS verification: never escalate to cryptographic without verified TLS pin. */
+        /* Fail-closed NLA + pinned TLS verification: strictly uses /cert:deny +
+         * /cert:fingerprint:sha256:<hex> (NEVER /cert:tofu or /cert:ignore). */
         if (!req->nla_tls_verified || !valid_sha256_hex(req->tls_cert_sha256_hex)) {
             out->granted_auth_strength = LUME_REMOTE_AUTH_NONE;
             return -EACCES;
@@ -154,8 +225,8 @@ int lume_remote_build_launch_plan(const LumeRemoteLaunchRequest *req, LumeRemote
         if (snprintf(buf, sizeof(buf), "/v:%s:%u", req->host, (unsigned)req->port) >= (int)sizeof(buf) ||
             !push_arg(out, buf)) return -ENOBUFS;
         if (!push_arg(out, "/sec:nla")) return -ENOBUFS;
-        if (!push_arg(out, "/cert:tofu")) return -ENOBUFS;
-        if (snprintf(buf, sizeof(buf), "/cert-fingerprint:sha256:%s", req->tls_cert_sha256_hex) >= (int)sizeof(buf) ||
+        if (!push_arg(out, "/cert:deny")) return -ENOBUFS;
+        if (snprintf(buf, sizeof(buf), "/cert:fingerprint:sha256:%s", req->tls_cert_sha256_hex) >= (int)sizeof(buf) ||
             !push_arg(out, buf)) return -ENOBUFS;
         if (req->username && req->username[0] != '\0') {
             if (!valid_token_arg(req->username, 64u)) return -EINVAL;
@@ -176,18 +247,19 @@ int lume_remote_build_launch_plan(const LumeRemoteLaunchRequest *req, LumeRemote
             return -EACCES;
         }
         if (!push_arg(out, spec->primary_binary)) return -ENOBUFS;
-        if (!push_arg(out, "--host")) return -ENOBUFS;
-        if (!push_arg(out, req->host)) return -ENOBUFS;
+        if (!push_arg(out, "--auth-mode") || !push_arg(out, "token")) return -ENOBUFS;
         if (snprintf(buf, sizeof(buf), "%u", (unsigned)req->port) >= (int)sizeof(buf) ||
             !push_arg(out, "--port") || !push_arg(out, buf)) return -ENOBUFS;
-        if (!push_arg(out, "--auth-mode") || !push_arg(out, "token")) return -ENOBUFS;
+        /* Option terminator '--' prevents host values from being interpreted as CLI flags. */
+        if (!push_arg(out, "--") || !push_arg(out, req->host)) return -ENOBUFS;
         /* VNC never escalates beyond token auth_strength. */
         out->granted_auth_strength = LUME_REMOTE_AUTH_TOKEN;
         return 0;
     }
 
     if (req->kind == LUME_REMOTE_KIND_DESKFLOW) {
-        /* GPL-2.0-only external process boundary with mandatory TLS fingerprint pinning. */
+        /* GPL-2.0-only external process boundary with mandatory TLS fingerprint pinning
+         * (paired with 0600 trusted-servers SHA-256 trust store managed by the launcher). */
         if (!valid_sha256_hex(req->tls_cert_sha256_hex)) {
             out->granted_auth_strength = LUME_REMOTE_AUTH_NONE;
             return -EACCES;
@@ -198,6 +270,7 @@ int lume_remote_build_launch_plan(const LumeRemoteLaunchRequest *req, LumeRemote
         if (!push_arg(out, "--enable-crypto")) return -ENOBUFS;
         if (snprintf(buf, sizeof(buf), "--tls-fingerprint=%s", req->tls_cert_sha256_hex) >= (int)sizeof(buf) ||
             !push_arg(out, buf)) return -ENOBUFS;
+        if (!push_arg(out, "--")) return -ENOBUFS;
         if (snprintf(buf, sizeof(buf), "%s:%u", req->host, (unsigned)req->port) >= (int)sizeof(buf) ||
             !push_arg(out, buf)) return -ENOBUFS;
         out->granted_auth_strength = LUME_REMOTE_AUTH_CRYPTOGRAPHIC;
@@ -216,21 +289,20 @@ int lume_remote_format_tile_upsert(LumeRemoteBackendKind kind,
                                    bool audio_active,
                                    char *out,
                                    size_t out_cap) {
-    if (!out || out_cap == 0u || tile_id == 0u || !label || label[0] == '\0') return -EINVAL;
+    if (!out || out_cap == 0u || tile_id == 0u || !valid_c3_label(label)) return -EINVAL;
     const LumeRemotePluginSpec *spec = lume_remote_get_spec(kind);
     if (!spec || spec->tile_kind[0] == '\0') return -EINVAL;
     if (online && (width == 0u || height == 0u)) return -EINVAL;
 
-    for (const unsigned char *p = (const unsigned char *)label; *p != '\0'; p++) {
-        if (*p < 0x20u || *p == 0x7Fu || *p == '"' || *p == '\\') return -EINVAL;
-    }
+    char esc_label[260];
+    (void)json_escape_label(esc_label, sizeof(esc_label), label);
 
     int n = snprintf(
         out, out_cap,
         "{\"v\":%u,\"type\":\"tile.upsert\",\"tile_id\":%u,\"kind\":\"%s\","
         "\"label\":\"%s\",\"width\":%u,\"height\":%u,\"online\":%s,"
         "\"audio_active\":%s,\"single_window\":false}",
-        LUME_REMOTE_BUS_VERSION, tile_id, spec->tile_kind, label, width, height,
+        LUME_REMOTE_BUS_VERSION, tile_id, spec->tile_kind, esc_label, width, height,
         online ? "true" : "false", audio_active ? "true" : "false");
     if (n < 0 || (size_t)n >= out_cap) {
         out[0] = '\0';
@@ -420,6 +492,7 @@ int lume_remote_session_handle_evict(LumeRemoteSession *s, uint32_t evict_reason
         s->process_running = false;
         rec_audit(s, LUME_REMOTE_AUDIT_PROCESS_TERMINATED, 0u);
     }
+    s->active_auth_strength = LUME_REMOTE_AUTH_NONE;
     s->state = LUME_REMOTE_STATE_DRAINING;
     s->idle_since_ms = now_ms;
     return 0;

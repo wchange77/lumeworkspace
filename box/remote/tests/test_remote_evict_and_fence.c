@@ -65,11 +65,16 @@ static int test_release_all_before_evict_and_dual_fence_order_a(void) {
     CHECK(lume_remote_session_mouse_btn(&s, 0u, true) == 0);
     CHECK(lume_remote_session_mouse_btn(&s, 2u, true) == 0);
 
-    /* Evict -> MUST release all held keys/buttons -> flush release_all -> ack evict -> terminate process */
+    /* Evict -> MUST release all held keys/buttons -> flush release_all -> ack evict -> terminate process
+     * and reset active_auth_strength to NONE. */
     CHECK(lume_remote_session_handle_evict(&s, 2u, 1050ULL) == 0);
     CHECK(s.held_key_count == 0u);
     CHECK(s.held_mouse_buttons == 0u);
     CHECK(!s.process_running);
+    CHECK(s.active_auth_strength == LUME_REMOTE_AUTH_NONE);
+    char hb_after[512];
+    CHECK(lume_remote_format_heartbeat(&s, 1060ULL, 16u, 8u, hb_after, sizeof(hb_after)) == 0);
+    CHECK(strstr(hb_after, "\"auth_strength\":\"none\"") != NULL);
 
     uint64_t seq_last_release = 0u;
     uint64_t seq_flushed = 0u;
@@ -135,6 +140,7 @@ static int test_dual_fence_order_b_and_heartbeat(void) {
     CHECK(hit.count == 0u);
 
     CHECK(lume_remote_session_handle_evict(&s, 1u, 2200ULL) == 0);
+    CHECK(s.active_auth_strength == LUME_REMOTE_AUTH_NONE);
     CHECK(lume_remote_session_try_reclaim(&s) == 0);
     CHECK(hit.count == 1u && hit.tile_id == 42u);
     CHECK(lume_remote_session_try_reclaim(&s) == -EALREADY);

@@ -10,6 +10,7 @@
 #include "lume_ml_video.h"
 #include "lume_tile_fence.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -38,41 +39,57 @@ typedef struct LumeMlAuditEvent {
 
 typedef void (*LumeMlReclaimFn)(void *ctx, uint32_t tile_id);
 
+typedef int (*LumeMlRngFn)(uint8_t *out, size_t len);
+
 typedef struct LumeMlAdapterConfig {
     uint32_t tile_id;
     uint32_t width;
     uint32_t height;
     uint32_t fps;
     uint32_t bitrate_kbps;
+    uint32_t packet_size;                  /* 0 = default 1024 */
+    uint32_t encryption_flags;             /* 0 = default LUME_ML_ENCFLG_ALL */
+    const char *server_app_version;        /* NULL = default "7.1.431.0" */
     const LumeMlAdapterManifest *manifest; /* NULL = default Contract 6 manifest */
     const LumeMlTrustStore *trust_store;   /* Required for cryptographic session admission */
     const LumeMlBackendOps *backend;       /* Required (mock or Limelight) */
     LumeMlVideoPipeline *video;            /* Optional video pipeline */
     LumeMlAudioPipeline *audio;            /* Optional audio pipeline */
+    LumeMlRngFn rng_fn;                    /* Optional CSPRNG override (NULL = lume_ml_random_bytes) */
     uint64_t *shared_seq_counter;          /* Optional shared monotonic counter for audit ordering */
     LumeMlReclaimFn on_reclaimed;
     void *on_reclaimed_ctx;
 } LumeMlAdapterConfig;
 
 typedef struct LumeMlAdapter {
+    pthread_mutex_t mu;
+    bool mu_init;
     uint32_t tile_id;
     uint32_t width;
     uint32_t height;
     uint32_t fps;
     uint32_t bitrate_kbps;
+    uint32_t packet_size;
+    uint32_t encryption_flags;
+    char server_app_version[32];
     const LumeMlTrustStore *trust_store;
     const LumeMlBackendOps *backend;
     LumeMlVideoPipeline *video;
     LumeMlAudioPipeline *audio;
+    LumeMlRngFn rng_fn;
 
     LumeMlLifecycle lifecycle;
     LumeMlInputTracker input;
     LumeTileFence fence;
 
     bool peer_verified;
+    bool consent_pending;
     bool session_connected;
     bool focused;
     uint32_t outstanding_render_frames;
+    char pending_req_id[LUME_ML_REQ_ID_MAX + 1u];
+    char pending_server_addr[128];
+    LumeMlVideoCodec pending_codec;
     char verified_host_id[LUME_ML_HOST_ID_MAX + 1u];
     char verified_server_fp[LUME_ML_SHA256_HEX_LEN + 1u];
 
@@ -87,10 +104,13 @@ typedef struct LumeMlAdapter {
 } LumeMlAdapter;
 
 int lume_ml_adapter_init(LumeMlAdapter *ad, const LumeMlAdapterConfig *cfg, uint64_t now_ms);
+void lume_ml_adapter_destroy(LumeMlAdapter *ad);
 
-/* Fail-closed session establishment:
- * Verifies presented_server_cert against trust_store for host_id BEFORE emitting
- * Contract 3 source.request with auth_strength:"cryptographic" or starting stream. */
+/* Fail-closed Contract 3 consent initiation:
+ * Verifies presented_server_cert against trust_store for host_id, emits Contract 3
+ * source.request (auth_strength:"cryptographic") with req_id, and holds the session
+ * in consent_pending state until a matching source.decision ("allow"/"allow_remember")
+ * arrives via lume_ml_adapter_handle_bus_line(). Does NOT start streaming beforehand. */
 int lume_ml_adapter_open_session(LumeMlAdapter *ad,
                                  const char *req_id,
                                  const char *host_id,

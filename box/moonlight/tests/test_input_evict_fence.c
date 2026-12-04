@@ -12,6 +12,7 @@
 #include "lume_ml_adapter.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,22 +91,35 @@ static int test_input_and_release_all_before_evict_ordering(void) {
     CHECK(lume_ml_adapter_open_session(&ad, "req-in", "pc-input-test", "Workstation",
                                        "127.0.0.1", k_srv, sizeof(k_srv) - 1u,
                                        LUME_ML_CODEC_H264, 1000ULL, req_json, sizeof(req_json)) == 0);
+    /* Contract 3 consent gate: session MUST NOT connect until matching allow decision */
+    CHECK(!ad.session_connected);
+    const char *allow = "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req-in\",\"action\":\"allow\",\"base_rev\":0}";
+    CHECK(lume_ml_adapter_handle_bus_line(&ad, allow, strlen(allow), 1005ULL) == 0);
+    CHECK(ad.session_connected);
 
-    /* Exercise all Contract 3 input.event kinds + gamepad */
+    /* Exercise all Contract 3 input.event kinds + gamepad.
+     * Contract 3 mouse buttons: 0=LEFT, 1=RIGHT, 2=MIDDLE, 3=X1, 4=X2. */
     const char *evs[] = {
         "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"pointer_abs\",\"nx\":0.5,\"ny\":0.5,\"code\":0,\"down\":false}",
         "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"pointer_rel\",\"nx\":12,\"ny\":-8,\"code\":0,\"down\":false}",
         "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"wheel\",\"nx\":0,\"ny\":3,\"code\":0,\"down\":false}",
         "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"text\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false,\"text\":\"hello\"}",
-        /* Hold Shift (0x10), W (0x57), Left Mouse (1), Right Mouse (3) */
-        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":16,\"down\":true}",
+        /* Hold VK_LSHIFT (0xA0=160), W (0x57=87), VK_LCONTROL (0xA2=162), D (0x44=68),
+         * Left Mouse (code=0 -> LUME_ML_BTN_LEFT=1), Right Mouse (code=1 -> LUME_ML_BTN_RIGHT=3). */
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":160,\"down\":true}",
         "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":87,\"down\":true}",
-        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"mouse_btn\",\"nx\":0,\"ny\":0,\"code\":1,\"down\":true}",
-        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"mouse_btn\",\"nx\":0,\"ny\":0,\"code\":3,\"down\":true}"
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":162,\"down\":true}",
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":68,\"down\":true}",
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"mouse_btn\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":true}",
+        "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"mouse_btn\",\"nx\":0,\"ny\":0,\"code\":1,\"down\":true}"
     };
     for (size_t i = 0u; i < sizeof(evs) / sizeof(evs[0]); i++) {
         CHECK(lume_ml_adapter_handle_bus_line(&ad, evs[i], strlen(evs[i]), 1010ULL) == 0);
     }
+
+    /* Invalid mouse button code=5 must be rejected */
+    const char *bad_btn = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":11,\"kind\":\"mouse_btn\",\"nx\":0,\"ny\":0,\"code\":5,\"down\":true}";
+    CHECK(lume_ml_adapter_handle_bus_line(&ad, bad_btn, strlen(bad_btn), 1011ULL) == -EINVAL);
 
     LumeMlGamepadState gp = {0};
     gp.button_flags = 0x1000 | 0x0100; /* A + LB */
@@ -123,7 +137,12 @@ static int test_input_and_release_all_before_evict_ordering(void) {
 
     CHECK(!lume_ml_input_has_active_holds(&ad.input));
     CHECK(!ad.session_connected);
-    CHECK(ad.input.keys_force_released == 2u);
+    CHECK(!ad.peer_verified);
+    CHECK(!ad.focused);
+    CHECK(ad.lifecycle.active_auth_strength == LUME_ML_AUTH_NONE);
+    CHECK(ad.lifecycle.active_tiles == 0u);
+    CHECK(ad.lifecycle.state == LUME_ML_STATE_IDLE);
+    CHECK(ad.input.keys_force_released == 4u);
     CHECK(ad.input.mouse_btns_force_released == 2u);
     CHECK(ad.input.gamepad_force_resets == 1u);
 
@@ -141,13 +160,22 @@ static int test_input_and_release_all_before_evict_ordering(void) {
     CHECK(seq_disconnected > seq_evict_acked);
 
     /* Verify EVERY key-up, mouse-btn-release, and controller-zero happened STRICTLY BEFORE
-     * release_all_flushed, which happened STRICTLY BEFORE source.evict ack and backend STOP! */
+     * release_all_flushed, which happened STRICTLY BEFORE source.evict ack and backend STOP!
+     * Also verify true two-pass release_all: ALL non-modifier keys (W, D) released strictly
+     * BEFORE ALL modifier keys (VK_LSHIFT, VK_LCONTROL). */
     uint32_t key_ups = 0u, btn_rels = 0u, gp_zeros = 0u;
+    uint64_t max_non_mod_key_seq = 0u;
+    uint64_t min_mod_key_seq = UINT64_MAX;
     uint64_t seq_backend_stop = 0u;
     for (size_t i = pre_evict_events; i < mock.event_count; i++) {
         const LumeMlMockEvent *e = &mock.events[i];
         if (e->kind == LUME_ML_MOCK_EV_KEY && e->b == LUME_ML_KEY_ACTION_UP) {
             CHECK(e->seq < seq_release_flushed);
+            if (e->a == 0xA0 || e->a == 0xA2) {
+                if (e->seq < min_mod_key_seq) min_mod_key_seq = e->seq;
+            } else {
+                if (e->seq > max_non_mod_key_seq) max_non_mod_key_seq = e->seq;
+            }
             key_ups++;
         } else if (e->kind == LUME_ML_MOCK_EV_MOUSE_BTN && e->a == LUME_ML_BTN_ACTION_RELEASE) {
             CHECK(e->seq < seq_release_flushed);
@@ -159,12 +187,109 @@ static int test_input_and_release_all_before_evict_ordering(void) {
             seq_backend_stop = e->seq;
         }
     }
-    CHECK(key_ups == 2u);
+    CHECK(key_ups == 4u);
     CHECK(btn_rels == 2u);
     CHECK(gp_zeros == 1u);
+    CHECK(max_non_mod_key_seq > 0u);
+    CHECK(min_mod_key_seq != UINT64_MAX);
+    CHECK(max_non_mod_key_seq < min_mod_key_seq);
     CHECK(seq_backend_stop > seq_evict_acked);
 
+    /* Verify Contract 6 idle timeout triggers after evict resets active_tiles=0 */
+    bool hb_due = false;
+    LumeMlHeartbeat hb;
+    CHECK(lume_ml_lifecycle_tick(&ad.lifecycle, 1020ULL + 30000ULL, 16u, 8u, &hb_due, &hb) == 0);
+    CHECK(ad.lifecycle.state == LUME_ML_STATE_DRAINING);
+    CHECK(ad.lifecycle.stop_reason == LUME_ML_STOP_IDLE_TIMEOUT);
+
+    lume_ml_adapter_destroy(&ad);
+    lume_ml_mock_backend_destroy(&mock);
     cleanup_store(tmp_dir, &store);
+    return 0;
+}
+
+static int test_modifier_refcount_mouse_mapping_and_send_rollback(void) {
+    LumeMlMockBackend mock;
+    LumeMlBackendOps ops;
+    lume_ml_mock_backend_init(&mock, NULL, &ops);
+    mock.connected = true;
+
+    LumeMlInputTracker tr;
+    CHECK(lume_ml_input_init(&tr, 7u, 1920u, 1080u, &ops, NULL, NULL) == 0);
+
+    /* 1. Verify Contract 3 mouse button mapping: 0=LEFT, 1=RIGHT, 2=MIDDLE, 3=X1, 4=X2 */
+    const int expected_ml_btn[5] = {
+        LUME_ML_BTN_LEFT,
+        LUME_ML_BTN_RIGHT,
+        LUME_ML_BTN_MIDDLE,
+        LUME_ML_BTN_X1,
+        LUME_ML_BTN_X2
+    };
+    for (uint32_t code = 0u; code < 5u; code++) {
+        size_t before = mock.event_count;
+        LumeMlInputEvent ev = {0};
+        ev.tile_id = 7u;
+        ev.kind = LUME_ML_INPUT_MOUSE_BTN;
+        ev.code = code;
+        ev.down = true;
+        CHECK(lume_ml_input_handle_event(&tr, &ev) == 0);
+        CHECK(mock.event_count == before + 1u);
+        CHECK(mock.events[before].kind == LUME_ML_MOCK_EV_MOUSE_BTN);
+        CHECK(mock.events[before].a == LUME_ML_BTN_ACTION_PRESS);
+        CHECK(mock.events[before].b == expected_ml_btn[code]);
+    }
+    LumeMlInputEvent bad_btn = {0};
+    bad_btn.tile_id = 7u;
+    bad_btn.kind = LUME_ML_INPUT_MOUSE_BTN;
+    bad_btn.code = 5u;
+    bad_btn.down = true;
+    CHECK(lume_ml_input_handle_event(&tr, &bad_btn) == -EINVAL);
+    CHECK(lume_ml_input_release_all(&tr) == 0);
+    CHECK(!lume_ml_input_has_active_holds(&tr));
+
+    /* 2. Modifier recomputation: holding BOTH VK_LSHIFT (0xA0) and VK_RSHIFT (0xA1),
+     * releasing VK_LSHIFT must keep LUME_ML_MOD_SHIFT until VK_RSHIFT is also released. */
+    LumeMlInputEvent ls_down = { .tile_id = 7u, .kind = LUME_ML_INPUT_KEY, .code = 0xA0u, .down = true };
+    LumeMlInputEvent rs_down = { .tile_id = 7u, .kind = LUME_ML_INPUT_KEY, .code = 0xA1u, .down = true };
+    LumeMlInputEvent ls_up   = { .tile_id = 7u, .kind = LUME_ML_INPUT_KEY, .code = 0xA0u, .down = false };
+    LumeMlInputEvent rs_up   = { .tile_id = 7u, .kind = LUME_ML_INPUT_KEY, .code = 0xA1u, .down = false };
+    CHECK(lume_ml_input_handle_event(&tr, &ls_down) == 0);
+    CHECK(tr.modifiers == LUME_ML_MOD_SHIFT);
+    CHECK(lume_ml_input_handle_event(&tr, &rs_down) == 0);
+    CHECK(tr.modifiers == LUME_ML_MOD_SHIFT);
+    CHECK(lume_ml_input_handle_event(&tr, &ls_up) == 0);
+    CHECK(tr.modifiers == LUME_ML_MOD_SHIFT);
+    CHECK(tr.held_key_count == 1u);
+    CHECK(lume_ml_input_handle_event(&tr, &rs_up) == 0);
+    CHECK(tr.modifiers == 0u);
+    CHECK(tr.held_key_count == 0u);
+
+    /* 3. Backend send failure rollback: failed send_* must NOT corrupt held state */
+    mock.inject_send_error = -EIO;
+    LumeMlInputEvent key_a_down = { .tile_id = 7u, .kind = LUME_ML_INPUT_KEY, .code = 0x41u, .down = true };
+    LumeMlInputEvent btn0_down  = { .tile_id = 7u, .kind = LUME_ML_INPUT_MOUSE_BTN, .code = 0u, .down = true };
+    LumeMlGamepadState gp = { .button_flags = 0x1000, .left_trigger = 128u };
+    CHECK(lume_ml_input_handle_event(&tr, &key_a_down) == -EIO);
+    CHECK(tr.held_key_count == 0u && tr.modifiers == 0u);
+    CHECK(lume_ml_input_handle_event(&tr, &btn0_down) == -EIO);
+    CHECK(tr.held_mouse_buttons == 0u);
+    CHECK(lume_ml_input_handle_gamepad(&tr, &gp) == -EIO);
+    CHECK(!tr.gamepad_active);
+
+    /* Press succeeds when healthy, then failed release preserves held tracking for retry */
+    mock.inject_send_error = 0;
+    CHECK(lume_ml_input_handle_event(&tr, &key_a_down) == 0);
+    CHECK(tr.held_key_count == 1u);
+    mock.inject_send_error = -EIO;
+    LumeMlInputEvent key_a_up = { .tile_id = 7u, .kind = LUME_ML_INPUT_KEY, .code = 0x41u, .down = false };
+    CHECK(lume_ml_input_handle_event(&tr, &key_a_up) == -EIO);
+    CHECK(tr.held_key_count == 1u);
+    mock.inject_send_error = 0;
+    CHECK(lume_ml_input_release_all(&tr) == 0);
+    CHECK(tr.held_key_count == 0u);
+
+    lume_ml_input_destroy(&tr);
+    lume_ml_mock_backend_destroy(&mock);
     return 0;
 }
 
@@ -194,6 +319,9 @@ static int test_focus_loss_and_dual_fence_both_orders(void) {
         CHECK(lume_ml_adapter_open_session(&ad, "req-a", "pc-input-test", "Workstation",
                                            "127.0.0.1", k_srv, sizeof(k_srv) - 1u,
                                            LUME_ML_CODEC_H265, 2000ULL, req_json, sizeof(req_json)) == 0);
+        const char *allow_a = "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req-a\",\"action\":\"allow\",\"base_rev\":0}";
+        CHECK(lume_ml_adapter_handle_bus_line(&ad, allow_a, strlen(allow_a), 2001ULL) == 0);
+        CHECK(ad.session_connected);
 
         /* Focus loss via tile.qos peripheral flushes held key and rejects input while unfocused */
         const char *kdown = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":21,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":65,\"down\":true}";
@@ -226,6 +354,8 @@ static int test_focus_loss_and_dual_fence_both_orders(void) {
         CHECK(rec.last_tile_id == 21u);
         CHECK(lume_ml_adapter_try_reclaim(&ad) == -EALREADY);
         CHECK(rec.reclaim_count == 1u);
+        lume_ml_adapter_destroy(&ad);
+        lume_ml_mock_backend_destroy(&mock);
     }
 
     /* --- Order B: RENDER_FRAMES_RELEASED first, then BUS_EVICTED --- */
@@ -248,6 +378,9 @@ static int test_focus_loss_and_dual_fence_both_orders(void) {
         CHECK(lume_ml_adapter_open_session(&ad, "req-b", "pc-input-test", "Workstation",
                                            "127.0.0.1", k_srv, sizeof(k_srv) - 1u,
                                            LUME_ML_CODEC_H265, 3000ULL, req_json, sizeof(req_json)) == 0);
+        const char *allow_b = "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req-b\",\"action\":\"allow_remember\",\"base_rev\":0}";
+        CHECK(lume_ml_adapter_handle_bus_line(&ad, allow_b, strlen(allow_b), 3001ULL) == 0);
+        CHECK(ad.session_connected);
 
         /* Fence 1: RENDER_FRAMES_RELEASED first -> MUST NOT reclaim yet */
         (void)lume_ml_adapter_mark_render_frames_released(&ad);
@@ -262,15 +395,198 @@ static int test_focus_loss_and_dual_fence_both_orders(void) {
         CHECK(rec.last_tile_id == 22u);
         CHECK(lume_ml_adapter_try_reclaim(&ad) == -EALREADY);
         CHECK(rec.reclaim_count == 1u);
+        lume_ml_adapter_destroy(&ad);
+        lume_ml_mock_backend_destroy(&mock);
     }
 
     cleanup_store(tmp_dir, &store);
     return 0;
 }
 
+typedef struct {
+    LumeMlMockBackend *mock;
+    LumeMlAdapter *ad;
+    LumeMlVideoPipeline *vp;
+    uint32_t video_frames_emitted;
+    uint32_t audio_frames_emitted;
+} StressCtx;
+
+static int stress_video_sink(void *ctx,
+                             uint64_t seq,
+                             uint64_t capture_ts_us,
+                             uint64_t media_pts_us,
+                             LumeMlVideoCodec codec,
+                             bool is_key,
+                             const uint8_t *au,
+                             size_t au_len) {
+    StressCtx *sc = (StressCtx *)ctx;
+    (void)seq;
+    (void)capture_ts_us;
+    (void)media_pts_us;
+    (void)codec;
+    (void)is_key;
+    (void)au;
+    (void)au_len;
+    __atomic_add_fetch(&sc->video_frames_emitted, 1u, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int stress_audio_sink(void *ctx, const LumeAudioFrame *frame) {
+    StressCtx *sc = (StressCtx *)ctx;
+    (void)frame;
+    __atomic_add_fetch(&sc->audio_frames_emitted, 1u, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static void *video_stress_thread(void *arg) {
+    StressCtx *sc = (StressCtx *)arg;
+    static const uint8_t sps[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1F};
+    static const uint8_t pps[] = {0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80};
+    static const uint8_t idr[] = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xAA, 0xBB};
+    static const uint8_t pfr[] = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33, 0x44, 0x55};
+    for (int i = 0; i < 200; i++) {
+        bool is_idr = (i % 10 == 0);
+        LumeMlBufferEntry e_sps = { sps, sizeof(sps), LUME_ML_BUFFER_TYPE_SPS, NULL };
+        LumeMlBufferEntry e_pps = { pps, sizeof(pps), LUME_ML_BUFFER_TYPE_PPS, NULL };
+        LumeMlBufferEntry e_pic = { is_idr ? idr : pfr, is_idr ? sizeof(idr) : sizeof(pfr),
+                                    LUME_ML_BUFFER_TYPE_PICDATA, NULL };
+        LumeMlDecodeUnit du = {0};
+        du.frame_number = i + 1;
+        du.frame_type = is_idr ? LUME_ML_FRAME_TYPE_IDR : LUME_ML_FRAME_TYPE_PFRAME;
+        du.presentation_time_us = (uint64_t)i * 8333ULL;
+        if (is_idr) {
+            e_sps.next = &e_pps;
+            e_pps.next = &e_pic;
+            du.buffer_list = &e_sps;
+            du.full_length = sizeof(sps) + sizeof(pps) + sizeof(idr);
+        } else {
+            du.buffer_list = &e_pic;
+            du.full_length = sizeof(pfr);
+        }
+        (void)lume_ml_mock_inject_video(sc->mock, &du);
+        if (i % 10 == 5) {
+            (void)lume_ml_video_flush(sc->vp, 0u);
+        }
+    }
+    (void)lume_ml_video_flush(sc->vp, 0u);
+    return NULL;
+}
+
+static void *audio_stress_thread(void *arg) {
+    StressCtx *sc = (StressCtx *)arg;
+    int16_t pcm[240 * 2];
+    for (size_t i = 0u; i < 240u * 2u; i++) pcm[i] = (int16_t)(i & 0x7FF);
+    for (int i = 0; i < 200; i++) {
+        (void)lume_ml_mock_inject_audio(sc->mock, (const uint8_t *)pcm, sizeof(pcm), false);
+    }
+    return NULL;
+}
+
+static void *control_stress_thread(void *arg) {
+    StressCtx *sc = (StressCtx *)arg;
+    const char *kdown = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":33,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":87,\"down\":true}";
+    const char *kup   = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":33,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":87,\"down\":false}";
+    const char *rel   = "{\"v\":1,\"type\":\"input.release_all\",\"tile_id\":33,\"base_rev\":1}";
+    const char *perip = "{\"v\":1,\"type\":\"tile.qos\",\"tile_id\":33,\"visibility\":\"peripheral\",\"target_fps\":15,\"max_width\":960,\"max_bitrate_kbps\":3000}";
+    const char *focus = "{\"v\":1,\"type\":\"tile.qos\",\"tile_id\":33,\"visibility\":\"focus\",\"target_fps\":120,\"max_width\":1920,\"max_bitrate_kbps\":20000}";
+    const char *evict = "{\"v\":1,\"type\":\"source.evict\",\"tile_id\":33,\"reason\":\"operator_close\",\"replaced_by_tile_id\":0}";
+    for (int i = 0; i < 100; i++) {
+        (void)lume_ml_adapter_handle_bus_line(sc->ad, kdown, strlen(kdown), 5000ULL + (uint64_t)i);
+        (void)lume_ml_adapter_handle_bus_line(sc->ad, kup, strlen(kup), 5000ULL + (uint64_t)i);
+        if (i % 15 == 0) {
+            (void)lume_ml_adapter_handle_bus_line(sc->ad, perip, strlen(perip), 5000ULL + (uint64_t)i);
+            (void)lume_ml_adapter_handle_bus_line(sc->ad, focus, strlen(focus), 5000ULL + (uint64_t)i);
+        }
+        if (i % 20 == 0) {
+            (void)lume_ml_adapter_handle_bus_line(sc->ad, rel, strlen(rel), 5000ULL + (uint64_t)i);
+        }
+        if (i == 75) {
+            (void)lume_ml_adapter_handle_bus_line(sc->ad, evict, strlen(evict), 5100ULL);
+        }
+    }
+    return NULL;
+}
+
+static int test_concurrent_video_audio_input_evict(void) {
+    static const uint8_t k_srv[] = "SERVER-CERT-CONCURRENCY-TEST";
+    char tmp_dir[128];
+    LumeMlTrustStore store;
+    CHECK(setup_paired_store(tmp_dir, sizeof(tmp_dir), &store, k_srv, sizeof(k_srv) - 1u) == 0);
+
+    LumeMlMockBackend mock;
+    LumeMlBackendOps ops;
+    lume_ml_mock_backend_init(&mock, NULL, &ops);
+
+    StressCtx sc = {0};
+
+    LumeMlVideoConfig vcfg = {0};
+    vcfg.tile_id = 33u;
+    vcfg.stream_id = 33u;
+    vcfg.codec = LUME_ML_CODEC_H264;
+    vcfg.egress_mode = LUME_ML_VIDEO_EGRESS_SINK_ONLY;
+    vcfg.sink_cb = stress_video_sink;
+    vcfg.sink_ctx = &sc;
+    LumeMlVideoPipeline *vp = NULL;
+    CHECK(lume_ml_video_create(&vcfg, &vp) == 0);
+
+    LumeMlAudioConfig acfg_au = {0};
+    acfg_au.tile_id = 33u;
+    acfg_au.frame_sink_cb = stress_audio_sink;
+    acfg_au.frame_sink_ctx = &sc;
+    LumeMlAudioPipeline ap;
+    CHECK(lume_ml_audio_init(&ap, &acfg_au) == 0);
+
+    LumeMlAdapterConfig acfg = {0};
+    acfg.tile_id = 33u;
+    acfg.width = 1920u;
+    acfg.height = 1080u;
+    acfg.fps = 120u;
+    acfg.trust_store = &store;
+    acfg.backend = &ops;
+    acfg.video = vp;
+    acfg.audio = &ap;
+
+    LumeMlAdapter ad;
+    CHECK(lume_ml_adapter_init(&ad, &acfg, 5000ULL) == 0);
+    char req_json[512];
+    CHECK(lume_ml_adapter_open_session(&ad, "req-stress", "pc-input-test", "Workstation",
+                                       "127.0.0.1", k_srv, sizeof(k_srv) - 1u,
+                                       LUME_ML_CODEC_H264, 5000ULL, req_json, sizeof(req_json)) == 0);
+    const char *allow = "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req-stress\",\"action\":\"allow\",\"base_rev\":0}";
+    CHECK(lume_ml_adapter_handle_bus_line(&ad, allow, strlen(allow), 5001ULL) == 0);
+    CHECK(ad.session_connected);
+
+    sc.mock = &mock;
+    sc.ad = &ad;
+    sc.vp = vp;
+
+    pthread_t tv, ta, tc;
+    CHECK(pthread_create(&tv, NULL, video_stress_thread, &sc) == 0);
+    CHECK(pthread_create(&ta, NULL, audio_stress_thread, &sc) == 0);
+    CHECK(pthread_create(&tc, NULL, control_stress_thread, &sc) == 0);
+    CHECK(pthread_join(tv, NULL) == 0);
+    CHECK(pthread_join(ta, NULL) == 0);
+    CHECK(pthread_join(tc, NULL) == 0);
+
+    CHECK(__atomic_load_n(&sc.video_frames_emitted, __ATOMIC_RELAXED) > 0u);
+    CHECK(__atomic_load_n(&sc.audio_frames_emitted, __ATOMIC_RELAXED) > 0u);
+    CHECK(!ad.session_connected);
+    CHECK(!lume_ml_input_has_active_holds(&ad.input));
+
+    lume_ml_adapter_teardown(&ad, LUME_ML_STOP_EVICTED, 5200ULL);
+    lume_ml_video_destroy(vp);
+    lume_ml_audio_destroy(&ap);
+    lume_ml_adapter_destroy(&ad);
+    lume_ml_mock_backend_destroy(&mock);
+    cleanup_store(tmp_dir, &store);
+    return 0;
+}
+
 int main(void) {
     if (test_input_and_release_all_before_evict_ordering() != 0) return 1;
+    if (test_modifier_refcount_mouse_mapping_and_send_rollback() != 0) return 1;
     if (test_focus_loss_and_dual_fence_both_orders() != 0) return 1;
+    if (test_concurrent_video_audio_input_evict() != 0) return 1;
     printf("test_input_evict_fence: PASS\n");
     return 0;
 }

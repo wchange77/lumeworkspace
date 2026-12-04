@@ -9,31 +9,146 @@
 #include "lume_ml_backend.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef LUME_HAVE_MOONLIGHT_COMMON_C
 #include <Limelight.h>
 #endif
 
-/* ---- Built-in Mock / Loopback Backend ---- */
+/* ---- Stream Config Validation & >64 Slice Dispatcher ---- */
 
-static uint64_t mock_next_seq(LumeMlMockBackend *m) {
+static bool bytes_all_zero(const uint8_t *buf, size_t len) {
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        acc = (uint8_t)(acc | buf[i]);
+    }
+    return acc == 0u;
+}
+
+static uint32_t default_scm_for_codec(LumeMlVideoCodec codec) {
+    switch (codec) {
+        case LUME_ML_CODEC_AV1:  return LUME_ML_SCM_AV1_MAIN8 | LUME_ML_SCM_HEVC | LUME_ML_SCM_H264;
+        case LUME_ML_CODEC_H265: return LUME_ML_SCM_HEVC | LUME_ML_SCM_H264;
+        case LUME_ML_CODEC_H264:
+        default:                 return LUME_ML_SCM_H264;
+    }
+}
+
+int lume_ml_stream_config_prepare(const LumeMlStreamConfig *in, LumeMlStreamConfig *out) {
+    if (!in || !out) return -EINVAL;
+    if (!in->server_address || in->server_address[0] == '\0') return -EINVAL;
+    if (in->width == 0u || in->height == 0u || in->fps == 0u || in->bitrate_kbps == 0u) {
+        return -EINVAL;
+    }
+    if (in->codec != LUME_ML_CODEC_H264 &&
+        in->codec != LUME_ML_CODEC_H265 &&
+        in->codec != LUME_ML_CODEC_AV1) {
+        return -EINVAL;
+    }
+    if (bytes_all_zero(in->aes_key, sizeof(in->aes_key)) ||
+        bytes_all_zero(in->aes_iv, sizeof(in->aes_iv))) {
+        return -EINVAL;
+    }
+
+    LumeMlStreamConfig prep = *in;
+    if (!prep.server_app_version || prep.server_app_version[0] == '\0') {
+        prep.server_app_version = LUME_ML_DEFAULT_APP_VERSION;
+    }
+    if (prep.server_codec_mode_support == 0u) {
+        prep.server_codec_mode_support = default_scm_for_codec(prep.codec);
+    }
+    if (prep.packet_size == 0u) {
+        prep.packet_size = LUME_ML_DEFAULT_PACKET_SIZE;
+    }
+    if (prep.packet_size < LUME_ML_MIN_PACKET_SIZE ||
+        prep.packet_size > LUME_ML_MAX_PACKET_SIZE) {
+        return -EINVAL;
+    }
+    if (prep.encryption_flags == 0u) {
+        prep.encryption_flags = LUME_ML_ENCFLG_ALL;
+    }
+    if (prep.streaming_remotely != LUME_ML_STREAM_CFG_AUTO &&
+        prep.streaming_remotely != LUME_ML_STREAM_CFG_LOCAL &&
+        prep.streaming_remotely != LUME_ML_STREAM_CFG_REMOTE) {
+        return -EINVAL;
+    }
+
+    *out = prep;
+    return 0;
+}
+
+int lume_ml_backend_dispatch_slices(int frame_number,
+                                    int frame_type,
+                                    uint64_t receive_time_us,
+                                    uint64_t enqueue_time_us,
+                                    uint64_t presentation_time_us,
+                                    const uint8_t *const *slice_ptrs,
+                                    const size_t *slice_lens,
+                                    const int *slice_types,
+                                    size_t slice_count,
+                                    int (*submit_cb)(void *ctx, const LumeMlDecodeUnit *du),
+                                    void *submit_ctx) {
+    if (!submit_cb || !slice_ptrs || !slice_lens || !slice_types) {
+        return LUME_ML_DR_NEED_IDR;
+    }
+    if (slice_count == 0u || slice_count > LUME_ML_MAX_DECODE_UNIT_ENTRIES) {
+        return LUME_ML_DR_NEED_IDR;
+    }
+
+    LumeMlBufferEntry stack_entries[64];
+    LumeMlBufferEntry *entries = stack_entries;
+    LumeMlBufferEntry *heap_entries = NULL;
+    if (slice_count > 64u) {
+        heap_entries = (LumeMlBufferEntry *)calloc(slice_count, sizeof(*heap_entries));
+        if (!heap_entries) return LUME_ML_DR_NEED_IDR;
+        entries = heap_entries;
+    }
+
+    size_t full_len = 0u;
+    for (size_t i = 0u; i < slice_count; i++) {
+        entries[i].data = slice_ptrs[i];
+        entries[i].length = slice_lens[i];
+        entries[i].buffer_type = slice_types[i];
+        entries[i].next = (i + 1u < slice_count) ? &entries[i + 1u] : NULL;
+        full_len += slice_lens[i];
+    }
+
+    LumeMlDecodeUnit du;
+    memset(&du, 0, sizeof(du));
+    du.frame_number = frame_number;
+    du.frame_type = frame_type;
+    du.receive_time_us = receive_time_us;
+    du.enqueue_time_us = enqueue_time_us;
+    du.presentation_time_us = presentation_time_us;
+    du.full_length = full_len;
+    du.buffer_list = &entries[0];
+
+    int rc = submit_cb(submit_ctx, &du);
+    free(heap_entries);
+    return rc;
+}
+
+/* ---- Built-in Thread-Safe Mock / Loopback Backend ---- */
+
+static uint64_t mock_next_seq_locked(LumeMlMockBackend *m) {
     if (m->shared_seq_counter) {
-        return ++(*m->shared_seq_counter);
+        return __atomic_add_fetch(m->shared_seq_counter, 1u, __ATOMIC_SEQ_CST);
     }
     return ++m->local_seq_counter;
 }
 
-static void mock_record(LumeMlMockBackend *m,
-                        LumeMlMockEventKind kind,
-                        int32_t a, int32_t b, int32_t c, int32_t d,
-                        int32_t e, int32_t f, int32_t g,
-                        const char *text, size_t text_len) {
+static void mock_record_locked(LumeMlMockBackend *m,
+                               LumeMlMockEventKind kind,
+                               int32_t a, int32_t b, int32_t c, int32_t d,
+                               int32_t e, int32_t f, int32_t g,
+                               const char *text, size_t text_len) {
     if (!m || m->event_count >= LUME_ML_MOCK_MAX_EVENTS) return;
     LumeMlMockEvent *ev = &m->events[m->event_count++];
     memset(ev, 0, sizeof(*ev));
-    ev->seq = mock_next_seq(m);
+    ev->seq = mock_next_seq_locked(m);
     ev->kind = kind;
     ev->a = a;
     ev->b = b;
@@ -52,27 +167,40 @@ static void mock_record(LumeMlMockBackend *m,
 static int mock_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStreamCallbacks *cbs) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
     if (!m || !cfg || !cbs) return -EINVAL;
-    m->last_cfg = *cfg;
+
+    LumeMlStreamConfig prep;
+    int rc = lume_ml_stream_config_prepare(cfg, &prep);
+    if (rc != 0) return rc;
+
+    pthread_mutex_lock(&m->mu);
+    m->last_cfg = prep;
     m->cbs = *cbs;
     m->connected = true;
-    mock_record(m, LUME_ML_MOCK_EV_START, (int32_t)cfg->width, (int32_t)cfg->height,
-                (int32_t)cfg->fps, (int32_t)cfg->codec, 0, 0, 0, NULL, 0u);
-    if (m->cbs.on_video_setup) {
-        int rc = m->cbs.on_video_setup(m->cbs.ctx, cfg->codec, cfg->width, cfg->height, cfg->fps);
+    mock_record_locked(m, LUME_ML_MOCK_EV_START, (int32_t)prep.width, (int32_t)prep.height,
+                       (int32_t)prep.fps, (int32_t)prep.codec, 0, 0, 0, NULL, 0u);
+    LumeMlStreamCallbacks local_cbs = m->cbs;
+    pthread_mutex_unlock(&m->mu);
+
+    if (local_cbs.on_video_setup) {
+        rc = local_cbs.on_video_setup(local_cbs.ctx, prep.codec, prep.width, prep.height, prep.fps);
         if (rc != 0) {
+            pthread_mutex_lock(&m->mu);
             m->connected = false;
+            pthread_mutex_unlock(&m->mu);
             return rc;
         }
     }
-    if (m->cbs.on_audio_init) {
-        int rc = m->cbs.on_audio_init(m->cbs.ctx, 48000u, 2u, 240u);
+    if (local_cbs.on_audio_init) {
+        rc = local_cbs.on_audio_init(local_cbs.ctx, 48000u, 2u, 240u);
         if (rc != 0) {
+            pthread_mutex_lock(&m->mu);
             m->connected = false;
+            pthread_mutex_unlock(&m->mu);
             return rc;
         }
     }
-    if (m->cbs.on_connection_started) {
-        m->cbs.on_connection_started(m->cbs.ctx);
+    if (local_cbs.on_connection_started) {
+        local_cbs.on_connection_started(local_cbs.ctx);
     }
     return 0;
 }
@@ -80,53 +208,124 @@ static int mock_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStre
 static void mock_stop(void *ctx) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
     if (!m) return;
-    mock_record(m, LUME_ML_MOCK_EV_STOP, 0, 0, 0, 0, 0, 0, 0, NULL, 0u);
-    if (m->connected) {
-        m->connected = false;
-        if (m->cbs.on_video_cleanup) m->cbs.on_video_cleanup(m->cbs.ctx);
-        if (m->cbs.on_audio_cleanup) m->cbs.on_audio_cleanup(m->cbs.ctx);
+    pthread_mutex_lock(&m->mu);
+    mock_record_locked(m, LUME_ML_MOCK_EV_STOP, 0, 0, 0, 0, 0, 0, 0, NULL, 0u);
+    bool was_connected = m->connected;
+    m->connected = false;
+    LumeMlStreamCallbacks local_cbs = m->cbs;
+    pthread_mutex_unlock(&m->mu);
+
+    if (was_connected) {
+        if (local_cbs.on_video_cleanup) local_cbs.on_video_cleanup(local_cbs.ctx);
+        if (local_cbs.on_audio_cleanup) local_cbs.on_audio_cleanup(local_cbs.ctx);
     }
 }
 
 static int mock_send_key(void *ctx, int16_t key_code, int8_t action, int8_t modifiers) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_KEY, key_code, action, modifiers, 0, 0, 0, 0, NULL, 0u);
+    if (!m) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_KEY, key_code, action, modifiers, 0, 0, 0, 0, NULL, 0u);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
 static int mock_send_mouse_move(void *ctx, int16_t dx, int16_t dy) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_MOUSE_MOVE, dx, dy, 0, 0, 0, 0, 0, NULL, 0u);
+    if (!m) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_MOUSE_MOVE, dx, dy, 0, 0, 0, 0, 0, NULL, 0u);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
 static int mock_send_mouse_pos(void *ctx, int16_t x, int16_t y, int16_t ref_w, int16_t ref_h) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_MOUSE_POS, x, y, ref_w, ref_h, 0, 0, 0, NULL, 0u);
+    if (!m) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_MOUSE_POS, x, y, ref_w, ref_h, 0, 0, 0, NULL, 0u);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
 static int mock_send_mouse_btn(void *ctx, int8_t action, int button) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_MOUSE_BTN, action, button, 0, 0, 0, 0, 0, NULL, 0u);
+    if (!m) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_MOUSE_BTN, action, button, 0, 0, 0, 0, 0, NULL, 0u);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
 static int mock_send_scroll(void *ctx, int8_t scroll_clicks) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_SCROLL, scroll_clicks, 0, 0, 0, 0, 0, 0, NULL, 0u);
+    if (!m) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_SCROLL, scroll_clicks, 0, 0, 0, 0, 0, 0, NULL, 0u);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
 static int mock_send_text(void *ctx, const char *text, size_t len) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected || !text) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_TEXT, (int32_t)len, 0, 0, 0, 0, 0, 0, text, len);
+    if (!m || !text) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_TEXT, (int32_t)len, 0, 0, 0, 0, 0, 0, text, len);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
@@ -139,10 +338,21 @@ static int mock_send_controller(void *ctx,
                                 int16_t right_stick_x,
                                 int16_t right_stick_y) {
     LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
-    if (!m || !m->connected) return -ENOTCONN;
-    mock_record(m, LUME_ML_MOCK_EV_CONTROLLER, button_flags, (int32_t)left_trigger,
-                (int32_t)right_trigger, left_stick_x, left_stick_y,
-                right_stick_x, right_stick_y, NULL, 0u);
+    if (!m) return -EINVAL;
+    pthread_mutex_lock(&m->mu);
+    if (!m->connected) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOTCONN;
+    }
+    if (m->inject_send_error != 0) {
+        int err = m->inject_send_error;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    mock_record_locked(m, LUME_ML_MOCK_EV_CONTROLLER, button_flags, (int32_t)left_trigger,
+                       (int32_t)right_trigger, left_stick_x, left_stick_y,
+                       right_stick_x, right_stick_y, NULL, 0u);
+    pthread_mutex_unlock(&m->mu);
     return 0;
 }
 
@@ -151,6 +361,8 @@ void lume_ml_mock_backend_init(LumeMlMockBackend *mock,
                                LumeMlBackendOps *out_ops) {
     if (!mock || !out_ops) return;
     memset(mock, 0, sizeof(*mock));
+    (void)pthread_mutex_init(&mock->mu, NULL);
+    mock->mu_init = true;
     mock->shared_seq_counter = shared_seq_counter;
     out_ops->name = "mock-loopback";
     out_ops->ctx = mock;
@@ -165,30 +377,52 @@ void lume_ml_mock_backend_init(LumeMlMockBackend *mock,
     out_ops->send_controller_event = mock_send_controller;
 }
 
-int lume_ml_mock_inject_video(LumeMlMockBackend *mock, const LumeMlDecodeUnit *du) {
-    if (!mock || !mock->connected || !du || !mock->cbs.on_video_decode_unit) {
-        return -EINVAL;
+void lume_ml_mock_backend_destroy(LumeMlMockBackend *mock) {
+    if (!mock) return;
+    if (mock->mu_init) {
+        pthread_mutex_destroy(&mock->mu);
+        mock->mu_init = false;
     }
-    int rc = mock->cbs.on_video_decode_unit(mock->cbs.ctx, du);
+}
+
+int lume_ml_mock_inject_video(LumeMlMockBackend *mock, const LumeMlDecodeUnit *du) {
+    if (!mock || !du) return -EINVAL;
+    pthread_mutex_lock(&mock->mu);
+    bool conn = mock->connected;
+    LumeMlStreamCallbacks local_cbs = mock->cbs;
+    pthread_mutex_unlock(&mock->mu);
+    if (!conn || !local_cbs.on_video_decode_unit) return -EINVAL;
+
+    int rc = local_cbs.on_video_decode_unit(local_cbs.ctx, du);
+    pthread_mutex_lock(&mock->mu);
     mock->last_decode_unit_rc = rc;
     if (rc == LUME_ML_DR_NEED_IDR) {
         mock->idr_requests_observed++;
     }
+    pthread_mutex_unlock(&mock->mu);
     return rc;
 }
 
 int lume_ml_mock_inject_audio(LumeMlMockBackend *mock, const uint8_t *data, size_t len, bool is_opus) {
-    if (!mock || !mock->connected || !data || len == 0u || !mock->cbs.on_audio_packet) {
-        return -EINVAL;
-    }
-    mock->cbs.on_audio_packet(mock->cbs.ctx, data, len, is_opus);
+    if (!mock || !data || len == 0u) return -EINVAL;
+    pthread_mutex_lock(&mock->mu);
+    bool conn = mock->connected;
+    LumeMlStreamCallbacks local_cbs = mock->cbs;
+    pthread_mutex_unlock(&mock->mu);
+    if (!conn || !local_cbs.on_audio_packet) return -EINVAL;
+
+    local_cbs.on_audio_packet(local_cbs.ctx, data, len, is_opus);
     return 0;
 }
 
 void lume_ml_mock_inject_disconnect(LumeMlMockBackend *mock, int error_code) {
     if (!mock) return;
-    if (mock->cbs.on_connection_terminated) {
-        mock->cbs.on_connection_terminated(mock->cbs.ctx, error_code);
+    pthread_mutex_lock(&mock->mu);
+    mock->connected = false;
+    LumeMlStreamCallbacks local_cbs = mock->cbs;
+    pthread_mutex_unlock(&mock->mu);
+    if (local_cbs.on_connection_terminated) {
+        local_cbs.on_connection_terminated(local_cbs.ctx, error_code);
     }
 }
 
@@ -196,7 +430,16 @@ void lume_ml_mock_inject_disconnect(LumeMlMockBackend *mock, int error_code) {
 
 #ifdef LUME_HAVE_MOONLIGHT_COMMON_C
 
+static pthread_mutex_t g_li_mu = PTHREAD_MUTEX_INITIALIZER;
 static LumeMlStreamCallbacks g_li_cbs;
+
+static LumeMlStreamCallbacks li_snapshot_cbs(void) {
+    LumeMlStreamCallbacks snap;
+    pthread_mutex_lock(&g_li_mu);
+    snap = g_li_cbs;
+    pthread_mutex_unlock(&g_li_mu);
+    return snap;
+}
 
 static LumeMlVideoCodec li_format_to_codec(int video_format) {
     if ((video_format & VIDEO_FORMAT_MASK_AV1) != 0) return LUME_ML_CODEC_AV1;
@@ -207,32 +450,52 @@ static LumeMlVideoCodec li_format_to_codec(int video_format) {
 static int li_dr_setup(int video_format, int width, int height, int redraw_rate, void *context, int dr_flags) {
     (void)context;
     (void)dr_flags;
-    if (!g_li_cbs.on_video_setup) return 0;
-    return g_li_cbs.on_video_setup(g_li_cbs.ctx, li_format_to_codec(video_format),
-                                   (uint32_t)width, (uint32_t)height, (uint32_t)redraw_rate);
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (!cbs.on_video_setup) return 0;
+    return cbs.on_video_setup(cbs.ctx, li_format_to_codec(video_format),
+                              (uint32_t)width, (uint32_t)height, (uint32_t)redraw_rate);
 }
 
 static void li_dr_start(void) {}
 static void li_dr_stop(void) {}
 
 static void li_dr_cleanup(void) {
-    if (g_li_cbs.on_video_cleanup) g_li_cbs.on_video_cleanup(g_li_cbs.ctx);
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (cbs.on_video_cleanup) cbs.on_video_cleanup(cbs.ctx);
 }
 
 static int li_dr_submit_decode_unit(PDECODE_UNIT du) {
-    if (!du || !g_li_cbs.on_video_decode_unit) return DR_OK;
-    /* Translate linked LENTRY list (bounded stack array for fast zero-alloc bridge). */
-    LumeMlBufferEntry entries[64];
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (!du || !cbs.on_video_decode_unit) return DR_OK;
+
+    /* Count linked buffers first; fail closed on empty or excessive chains (>4096). */
     size_t count = 0u;
-    for (PLENTRY e = du->bufferList; e != NULL && count < 64u; e = e->next) {
-        entries[count].data = (const uint8_t *)e->data;
-        entries[count].length = (e->length > 0) ? (size_t)e->length : 0u;
-        entries[count].buffer_type = e->bufferType;
-        entries[count].next = NULL;
-        if (count > 0u) entries[count - 1u].next = &entries[count];
+    for (PLENTRY e = du->bufferList; e != NULL; e = e->next) {
         count++;
+        if (count > LUME_ML_MAX_DECODE_UNIT_ENTRIES) {
+            return DR_NEED_IDR;
+        }
     }
     if (count == 0u) return DR_NEED_IDR;
+
+    /* Fast path: <= 64 slices on stack; > 64 slices dynamically allocated (zero silent truncation). */
+    LumeMlBufferEntry stack_entries[64];
+    LumeMlBufferEntry *entries = stack_entries;
+    LumeMlBufferEntry *heap_entries = NULL;
+    if (count > 64u) {
+        heap_entries = (LumeMlBufferEntry *)calloc(count, sizeof(*heap_entries));
+        if (!heap_entries) return DR_NEED_IDR;
+        entries = heap_entries;
+    }
+
+    size_t idx = 0u;
+    for (PLENTRY e = du->bufferList; e != NULL && idx < count; e = e->next, idx++) {
+        entries[idx].data = (const uint8_t *)e->data;
+        entries[idx].length = (e->length > 0) ? (size_t)e->length : 0u;
+        entries[idx].buffer_type = e->bufferType;
+        entries[idx].next = (idx + 1u < count) ? &entries[idx + 1u] : NULL;
+    }
+
     LumeMlDecodeUnit ml_du;
     memset(&ml_du, 0, sizeof(ml_du));
     ml_du.frame_number = du->frameNumber;
@@ -242,7 +505,9 @@ static int li_dr_submit_decode_unit(PDECODE_UNIT du) {
     ml_du.presentation_time_us = du->presentationTimeUs;
     ml_du.full_length = (du->fullLength > 0) ? (size_t)du->fullLength : 0u;
     ml_du.buffer_list = &entries[0];
-    int rc = g_li_cbs.on_video_decode_unit(g_li_cbs.ctx, &ml_du);
+
+    int rc = cbs.on_video_decode_unit(cbs.ctx, &ml_du);
+    free(heap_entries);
     return (rc == LUME_ML_DR_OK) ? DR_OK : DR_NEED_IDR;
 }
 
@@ -251,59 +516,83 @@ static int li_ar_init(int audio_config, const POPUS_MULTISTREAM_CONFIGURATION op
     (void)audio_config;
     (void)context;
     (void)ar_flags;
-    if (!g_li_cbs.on_audio_init) return 0;
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (!cbs.on_audio_init) return 0;
     uint32_t rate = opus_cfg ? (uint32_t)opus_cfg->sampleRate : 48000u;
     uint16_t ch = opus_cfg ? (uint16_t)opus_cfg->channelCount : 2u;
     uint32_t spf = opus_cfg ? (uint32_t)opus_cfg->samplesPerFrame : 240u;
-    return g_li_cbs.on_audio_init(g_li_cbs.ctx, rate, ch, spf);
+    return cbs.on_audio_init(cbs.ctx, rate, ch, spf);
 }
 
 static void li_ar_start(void) {}
 static void li_ar_stop(void) {}
 
 static void li_ar_cleanup(void) {
-    if (g_li_cbs.on_audio_cleanup) g_li_cbs.on_audio_cleanup(g_li_cbs.ctx);
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (cbs.on_audio_cleanup) cbs.on_audio_cleanup(cbs.ctx);
 }
 
 static void li_ar_decode_and_play(char *sample_data, int sample_length) {
-    if (!sample_data || sample_length <= 0 || !g_li_cbs.on_audio_packet) return;
-    g_li_cbs.on_audio_packet(g_li_cbs.ctx, (const uint8_t *)sample_data, (size_t)sample_length, true);
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (!sample_data || sample_length <= 0 || !cbs.on_audio_packet) return;
+    cbs.on_audio_packet(cbs.ctx, (const uint8_t *)sample_data, (size_t)sample_length, true);
 }
 
 static void li_cl_started(void) {
-    if (g_li_cbs.on_connection_started) g_li_cbs.on_connection_started(g_li_cbs.ctx);
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (cbs.on_connection_started) cbs.on_connection_started(cbs.ctx);
 }
 
 static void li_cl_terminated(int error_code) {
-    if (g_li_cbs.on_connection_terminated) g_li_cbs.on_connection_terminated(g_li_cbs.ctx, error_code);
+    LumeMlStreamCallbacks cbs = li_snapshot_cbs();
+    if (cbs.on_connection_terminated) cbs.on_connection_terminated(cbs.ctx, error_code);
 }
 
 static int li_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStreamCallbacks *cbs) {
     (void)ctx;
-    if (!cfg || !cbs || !cfg->server_address) return -EINVAL;
+    if (!cfg || !cbs) return -EINVAL;
+
+    LumeMlStreamConfig prep;
+    int rc = lume_ml_stream_config_prepare(cfg, &prep);
+    if (rc != 0) return rc;
+
+    pthread_mutex_lock(&g_li_mu);
     g_li_cbs = *cbs;
+    pthread_mutex_unlock(&g_li_mu);
 
     SERVER_INFORMATION srv;
     LiInitializeServerInformation(&srv);
-    srv.address = cfg->server_address;
-    srv.rtspSessionUrl = cfg->rtsp_session_url;
+    srv.address = prep.server_address;
+    srv.serverInfoAppVersion = prep.server_app_version;
+    srv.rtspSessionUrl = prep.rtsp_session_url;
+    srv.serverCodecModeSupport = (int)prep.server_codec_mode_support;
 
     STREAM_CONFIGURATION sc;
     LiInitializeStreamConfiguration(&sc);
-    sc.width = (int)cfg->width;
-    sc.height = (int)cfg->height;
-    sc.fps = (int)cfg->fps;
-    sc.bitrate = (int)cfg->bitrate_kbps;
+    sc.width = (int)prep.width;
+    sc.height = (int)prep.height;
+    sc.fps = (int)prep.fps;
+    sc.bitrate = (int)prep.bitrate_kbps;
+    sc.packetSize = (int)prep.packet_size;
+    sc.clientRefreshRateX100 = (int)(prep.fps * 100u);
+    if (prep.streaming_remotely == LUME_ML_STREAM_CFG_LOCAL) {
+        sc.streamingRemotely = STREAM_CFG_LOCAL;
+    } else if (prep.streaming_remotely == LUME_ML_STREAM_CFG_REMOTE) {
+        sc.streamingRemotely = STREAM_CFG_REMOTE;
+    } else {
+        sc.streamingRemotely = STREAM_CFG_AUTO;
+    }
+    sc.encryptionFlags = (int)prep.encryption_flags;
     sc.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
-    if (cfg->codec == LUME_ML_CODEC_AV1) {
+    if (prep.codec == LUME_ML_CODEC_AV1) {
         sc.supportedVideoFormats = VIDEO_FORMAT_AV1_MAIN8;
-    } else if (cfg->codec == LUME_ML_CODEC_H265) {
+    } else if (prep.codec == LUME_ML_CODEC_H265) {
         sc.supportedVideoFormats = VIDEO_FORMAT_H265;
     } else {
         sc.supportedVideoFormats = VIDEO_FORMAT_H264;
     }
-    memcpy(sc.remoteInputAesKey, cfg->aes_key, sizeof(sc.remoteInputAesKey));
-    memcpy(sc.remoteInputAesIv, cfg->aes_iv, sizeof(sc.remoteInputAesIv));
+    memcpy(sc.remoteInputAesKey, prep.aes_key, sizeof(sc.remoteInputAesKey));
+    memcpy(sc.remoteInputAesIv, prep.aes_iv, sizeof(sc.remoteInputAesIv));
 
     DECODER_RENDERER_CALLBACKS dr;
     LiInitializeVideoCallbacks(&dr);
@@ -334,6 +623,9 @@ static int li_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStream
 static void li_stop(void *ctx) {
     (void)ctx;
     LiStopConnection();
+    pthread_mutex_lock(&g_li_mu);
+    memset(&g_li_cbs, 0, sizeof(g_li_cbs));
+    pthread_mutex_unlock(&g_li_mu);
 }
 
 static int li_send_key(void *ctx, int16_t key_code, int8_t action, int8_t modifiers) {

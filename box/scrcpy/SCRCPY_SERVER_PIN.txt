@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pinned upstream Genymobile/scrcpy server release metadata (no binary JAR is committed to git).
+
+UPSTREAM_PROJECT=Genymobile/scrcpy
+UPSTREAM_REPO=https://github.com/Genymobile/scrcpy
+UPSTREAM_LICENSE=Apache-2.0
+UPSTREAM_COPYRIGHT="Copyright (C) 2018 Genymobile; Copyright (C) 2018-2026 Romain Vimont"
+
+# Compatible with scrcpy-server v3.1+ protocol (new_display, start_app, UHID v3, list_apps).
+# v3.3.4 includes the upstream --list-apps Looper fix for Android 14+.
+SCRCPY_SERVER_VERSION=3.3.4
+SCRCPY_SERVER_ASSET=scrcpy-server-v3.3.4
+SCRCPY_SERVER_URL=https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4
+SCRCPY_SERVER_SHA256=8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e
+DEVICE_DEST_PATH=/data/local/tmp/scrcpy-server
+
+# Reproducible fetch, verify, and deploy commands:
+#
+#   curl -fsSL -o /tmp/scrcpy-server-v3.3.4 \
+#     https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4
+#
+#   # Linux:
+#   printf '%s  %s\n' \
+#     8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e \
+#     /tmp/scrcpy-server-v3.3.4 | sha256sum -c -
+#
+#   # macOS:
+#   printf '%s  %s\n' \
+#     8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e \
+#     /tmp/scrcpy-server-v3.3.4 | shasum -a 256 -c -
+#
+#   # Push to target Android phone before starting a lume-scrcpy session:
+#   adb -s <SERIAL> push /tmp/scrcpy-server-v3.3.4 /data/local/tmp/scrcpy-server

@@ -17,6 +17,7 @@ It builds upon and integrates the following upstream open-source projects and pl
 | **UxPlay** | https://github.com/FDH2/UxPlay | F. Duncanh, RPiPlay & AirPlay Server Contributors | `GPL-3.0-or-later` | Built-in AirPlay Mirroring receiver core (`box/airplay/`) statically compiled into the Android ARM64 `liblumeairplay.so` helper |
 | **libplist** | https://github.com/libimobiledevice/libplist | Nikias Bassen, Jonathan Beck & libimobiledevice Contributors | `LGPL-2.1-or-later` | Apple binary/XML property list parser used by `box/airplay/` |
 | **OpenSSL (`libcrypto`)** | https://github.com/openssl/openssl | The OpenSSL Project Authors | `Apache-2.0` | Cryptographic primitives (AES, SRP, Curve25519, Ed25519) statically linked into `box/airplay/` |
+| **scrcpy (`scrcpy-server`)** | https://github.com/Genymobile/scrcpy | Copyright (C) 2018 Genymobile; Copyright (C) 2018-2026 Romain Vimont | `Apache-2.0` | Optional runtime server deployed to `/data/local/tmp/scrcpy-server` on Android phones (pinned by SHA-256 in `box/scrcpy/SCRCPY_SERVER_PIN.txt`, not bundled in git), driven by LumeWorkspace's thin C11 client (`box/scrcpy/`) for virtual display single-app casting and UHID input |
 
 ## Non-GPL Platform Utility Notice (Upstream Bundled)
 

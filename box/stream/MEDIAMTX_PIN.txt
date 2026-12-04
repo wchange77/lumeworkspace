@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pinned upstream bluenviron/mediamtx release metadata (no binary is committed to git).
+
+UPSTREAM_PROJECT=bluenviron/mediamtx
+UPSTREAM_REPO=https://github.com/bluenviron/mediamtx
+UPSTREAM_LICENSE=MIT
+UPSTREAM_COPYRIGHT="Copyright (c) 2023-2026 Alessandro Ros & MediaMTX Contributors"
+
+MEDIAMTX_VERSION=1.22.1
+MEDIAMTX_TAG=v1.22.1
+
+MEDIAMTX_LINUX_AMD64_ASSET=mediamtx_v1.22.1_linux_amd64.tar.gz
+MEDIAMTX_LINUX_AMD64_URL=https://github.com/bluenviron/mediamtx/releases/download/v1.22.1/mediamtx_v1.22.1_linux_amd64.tar.gz
+MEDIAMTX_LINUX_AMD64_SHA256=654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13
+
+MEDIAMTX_LINUX_ARM64_ASSET=mediamtx_v1.22.1_linux_arm64.tar.gz
+MEDIAMTX_LINUX_ARM64_URL=https://github.com/bluenviron/mediamtx/releases/download/v1.22.1/mediamtx_v1.22.1_linux_arm64.tar.gz
+MEDIAMTX_LINUX_ARM64_SHA256=8e87db9faa4f875a1edbae708cfc817ded30ea24a0a249a7f30ae46015d53bf7
+
+# Reproducible fetch and SHA-256 verification:
+#   bash box/stream/fetch_mediamtx.sh --arch amd64 --out /var/lib/lumeworkspace/bin
+#   bash box/stream/fetch_mediamtx.sh --arch arm64 --out /var/lib/lumeworkspace/bin

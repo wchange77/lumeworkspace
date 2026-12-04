@@ -1,0 +1,243 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if !defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "lume_stream_discovery.h"
+#include "lume_stream_handoff.h"
+#include "stream_internal.h"
+
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_failures = 0;
+
+#define CHECK(expr)                                                               \
+    do {                                                                          \
+        if (!(expr)) {                                                            \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);       \
+            g_failures++;                                                         \
+        }                                                                         \
+    } while (0)
+
+typedef struct HandoffLog {
+    LumeHandoffPipelineOp ops[16];
+    double pos[16];
+    double rate[16];
+    size_t count;
+} HandoffLog;
+
+static int on_handoff_dispatch(void *ctx,
+                               LumeHandoffPipelineOp op,
+                               const LumeHandoffTileState *st) {
+    HandoffLog *log = (HandoffLog *)ctx;
+    if (log->count < 16u) {
+        log->ops[log->count] = op;
+        log->pos[log->count] = st->pos_sec;
+        log->rate[log->count] = st->rate;
+    }
+    log->count++;
+    return 0;
+}
+
+typedef struct HandoffServerArg {
+    LumeHandoffReceiver *rx;
+    int expected_reqs;
+} HandoffServerArg;
+
+static void *handoff_server_thread(void *arg) {
+    HandoffServerArg *a = (HandoffServerArg *)arg;
+    for (int i = 0; i < a->expected_reqs; i++) {
+        (void)lume_handoff_receiver_poll_once(a->rx, 2000);
+    }
+    return NULL;
+}
+
+static void test_airplay_handoff_unix_socket(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] == '\0' || strlen(tmp) > 48u) tmp = "/tmp";
+    char sock_path[96];
+    snprintf(sock_path, sizeof(sock_path), "%s/lume_ho_%u.sock", tmp, (unsigned)(getpid() & 0xFFFFu));
+
+    HandoffLog log;
+    memset(&log, 0, sizeof(log));
+    LumeHandoffReceiver rx;
+    lume_handoff_receiver_init(&rx, LUME_URL_FLAG_DENY_METADATA, on_handoff_dispatch, &log);
+    CHECK(lume_handoff_receiver_bind(&rx, sock_path) == 0);
+
+    HandoffServerArg sarg = { &rx, 6 };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, handoff_server_thread, &sarg) == 0);
+
+    char ack[256];
+    /* 1. Valid play command */
+    const char *play_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"https://media.example/video.m3u8?k=1&v=2\",\"pos\":12.5,\"rate\":1.0,\"tile_id\":9001,\"epoch\":2}";
+    CHECK(lume_handoff_send_line(sock_path, play_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":true") != NULL);
+
+    /* 2. Valid scrub command */
+    const char *scrub_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"scrub\","
+        "\"pos\":45.0,\"tile_id\":9001,\"epoch\":3}";
+    CHECK(lume_handoff_send_line(sock_path, scrub_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":true") != NULL);
+
+    /* 3. Valid rate=0 (pause) */
+    const char *pause_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"rate\","
+        "\"rate\":0.0,\"tile_id\":9001,\"epoch\":4}";
+    CHECK(lume_handoff_send_line(sock_path, pause_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":true") != NULL);
+
+    /* 4. Stale epoch rejected */
+    const char *stale_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"rate\","
+        "\"rate\":1.0,\"tile_id\":9001,\"epoch\":1}";
+    CHECK(lume_handoff_send_line(sock_path, stale_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":false") != NULL);
+    CHECK(strstr(ack, "stale_epoch") != NULL);
+
+    /* 5. Invalid file:// URL rejected */
+    const char *bad_url_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"file:///etc/passwd\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":9001,\"epoch\":5}";
+    CHECK(lume_handoff_send_line(sock_path, bad_url_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":false") != NULL);
+
+    /* 6. Valid stop command */
+    const char *stop_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"stop\","
+        "\"tile_id\":9001,\"epoch\":6}";
+    CHECK(lume_handoff_send_line(sock_path, stop_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":true") != NULL);
+
+    pthread_join(th, NULL);
+    lume_handoff_receiver_close(&rx);
+
+    CHECK(log.count == 4u);
+    CHECK(log.ops[0] == LUME_HANDOFF_OP_START_PULL);
+    CHECK(fabs(log.pos[0] - 12.5) < 0.01);
+    CHECK(log.ops[1] == LUME_HANDOFF_OP_SEEK_PULL);
+    CHECK(fabs(log.pos[1] - 45.0) < 0.01);
+    CHECK(log.ops[2] == LUME_HANDOFF_OP_PAUSE);
+    CHECK(log.ops[3] == LUME_HANDOFF_OP_STOP);
+    CHECK(rx.accepted_cmds == 4u);
+    CHECK(rx.rejected_cmds == 2u);
+}
+
+static void test_hud_favorites_and_discovery_projection(void) {
+    /* Exact box/crates/hud/src/favorites.rs schema including duplicate URL, bad scheme,
+     * and blank title (must auto-derive title). */
+    const char *favs_json =
+        "["
+        "{\"id\":\"fav-1\",\"title\":\"Studio Cam\",\"url\":\"RTSP://198.51.100.10:8554/cam1\"},"
+        "{\"id\":\"fav-2\",\"title\":\"Duplicate URL\",\"url\":\"rtsp://198.51.100.10:8554/cam1\"},"
+        "{\"id\":\"fav-3\",\"title\":\"Forbidden File\",\"url\":\"file:///etc/passwd\"},"
+        "{\"id\":\"fav-1\",\"title\":\"\",\"url\":\"srt://203.0.113.5:8890/feed\"}"
+        "]";
+
+    LumeHudFavorite favs[LUME_HUD_MAX_FAVORITES];
+    size_t fav_count = 0u;
+    CHECK(lume_hud_parse_favorites_json(favs_json, strlen(favs_json),
+                                        favs, LUME_HUD_MAX_FAVORITES, &fav_count) == 0);
+    CHECK(fav_count == 2u);
+    CHECK(strcmp(favs[0].id, "fav-1") == 0);
+    CHECK(strcmp(favs[0].title, "Studio Cam") == 0);
+    CHECK(strcmp(favs[0].url, "rtsp://198.51.100.10:8554/cam1") == 0);
+    /* Duplicate id "fav-1" must be auto-reassigned to unique id, and empty title auto-derived. */
+    CHECK(strcmp(favs[1].id, "fav-1") != 0);
+    CHECK(strcmp(favs[1].title, "203.0.113.5:8890/feed") == 0);
+    CHECK(strcmp(favs[1].url, "srt://203.0.113.5:8890/feed") == 0);
+
+    /* Enforce MAX_FAVORITES = 32 cap. */
+    char big_favs[8192];
+    size_t pos = 0u;
+    big_favs[pos++] = '[';
+    for (int i = 0; i < 40; i++) {
+        pos += (size_t)snprintf(big_favs + pos, sizeof(big_favs) - pos,
+                                "%s{\"id\":\"f%d\",\"title\":\"Cam %d\",\"url\":\"rtsp://198.51.100.10:8554/c%d\"}",
+                                i > 0 ? "," : "", i, i, i);
+    }
+    big_favs[pos++] = ']';
+    big_favs[pos] = '\0';
+    size_t capped_count = 0u;
+    CHECK(lume_hud_parse_favorites_json(big_favs, pos, favs, LUME_HUD_MAX_FAVORITES, &capped_count) == 0);
+    CHECK(capped_count == LUME_HUD_MAX_FAVORITES);
+
+    /* Re-parse 2-item favorites for projection test. */
+    CHECK(lume_hud_parse_favorites_json(favs_json, strlen(favs_json),
+                                        favs, LUME_HUD_MAX_FAVORITES, &fav_count) == 0);
+
+    /* Parse Avahi parsable output (zero mDNSResponder). */
+    const char *avahi_out =
+        "+;eth0;IPv4;Ignored;_rtsp._tcp;local\n"
+        "=;eth0;IPv4;Lab\\032Camera;_rtsp._tcp;local;cam.local;198.51.100.11;554;\"path=/main\"\n"
+        "=;eth0;IPv4;OBS\\032Push;_rtmp._tcp;local;obs.local;198.51.100.12;1935;\"path=/live\"\n";
+    LumeDiscoveredStream avahi_items[8];
+    size_t avahi_count = 0u;
+    CHECK(lume_discovery_parse_avahi_parsable(avahi_out, strlen(avahi_out),
+                                              avahi_items, 8u, &avahi_count) == 0);
+    CHECK(avahi_count == 2u);
+    CHECK(strcmp(avahi_items[0].title, "Lab Camera") == 0);
+    CHECK(strcmp(avahi_items[0].url, "rtsp://198.51.100.11:554/main") == 0);
+    CHECK(strcmp(avahi_items[1].url, "rtmp://198.51.100.12:1935/live") == 0);
+
+    /* MediaMTX active path matching favorite #0. */
+    LumeMediaMtxPath mtx[1];
+    memset(mtx, 0, sizeof(mtx));
+    snprintf(mtx[0].name, sizeof(mtx[0].name), "cam1");
+    snprintf(mtx[0].pull_url, sizeof(mtx[0].pull_url), "rtsp://198.51.100.10:8554/cam1");
+    mtx[0].ready = true;
+
+    /* Active DLNA item. */
+    LumeDlnaDeviceConfig dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    snprintf(dcfg.friendly_name, sizeof(dcfg.friendly_name), "LumeWorkspace Box");
+    snprintf(dcfg.udn, sizeof(dcfg.udn), "uuid:lume-cat-dlna");
+    dcfg.tile_id = 4u;
+    LumeDlnaDmr dmr;
+    CHECK(lume_dlna_dmr_init(&dmr, &dcfg, NULL) == 0);
+    snprintf(dmr.current_uri, sizeof(dmr.current_uri), "https://media.example/dlna.mp4");
+    snprintf(dmr.current_title, sizeof(dmr.current_title), "Phone Cast");
+    dmr.consent_state = LUME_DLNA_CONSENT_ALLOWED;
+
+    LumeStreamCatalog cat;
+    CHECK(lume_discovery_build_catalog(favs, fav_count, mtx, 1u, avahi_items, avahi_count, &dmr, &cat) == 0);
+    CHECK(cat.favorite_count == 2u);
+    CHECK(cat.discovered_count == 4u);
+    CHECK(cat.discovered[0].origin == LUME_ORIGIN_MEDIAMTX);
+    CHECK(cat.discovered[0].is_favorite == true);
+    CHECK(strcmp(cat.discovered[0].favorite_id, "fav-1") == 0);
+    CHECK(cat.discovered[3].origin == LUME_ORIGIN_DLNA);
+    CHECK(cat.discovered[3].ready == true);
+
+    char out_json[8192];
+    size_t out_len = 0u;
+    CHECK(lume_discovery_format_catalog_json(&cat, out_json, sizeof(out_json), &out_len) == 0);
+    CHECK(strstr(out_json, "\"type\":\"stream.catalog\"") != NULL);
+    CHECK(strstr(out_json, "\"origin\":\"mediamtx\"") != NULL);
+    CHECK(strstr(out_json, "\"origin\":\"avahi\"") != NULL);
+    CHECK(strstr(out_json, "\"origin\":\"dlna\"") != NULL);
+    CHECK(strstr(out_json, "\"favorite_id\":\"fav-1\"") != NULL);
+}
+
+int main(void) {
+    test_airplay_handoff_unix_socket();
+    test_hud_favorites_and_discovery_projection();
+    if (g_failures != 0) {
+        fprintf(stderr, "test_handoff_and_discovery: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    printf("test_handoff_and_discovery: OK\n");
+    return 0;
+}

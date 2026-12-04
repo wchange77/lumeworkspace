@@ -3,6 +3,9 @@
 **/target/
 /build/
 **/build/
+**/.cxx/
+**/.build/
+.swiftpm/
 .xmake/
 **/.xmake/
 dist/

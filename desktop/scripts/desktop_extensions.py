@@ -16,6 +16,7 @@ class Seams:
     def __init__(self, root: Path):
         self.root = root
         self.files: dict[str, str] = {}
+        self.generated: dict[str, str] = {}
 
     def load(self, relative: str) -> str:
         if relative not in self.files:
@@ -45,6 +46,11 @@ class Seams:
         for path in sorted(EXTENSIONS.iterdir()):
             target = destination / path.name
             content = path.read_bytes()
+            if not target.exists() or target.read_bytes() != content:
+                target.write_bytes(content)
+        for name, text in sorted(self.generated.items()):
+            target = destination / name
+            content = text.encode("utf-8")
             if not target.exists() or target.read_bytes() != content:
                 target.write_bytes(content)
 
@@ -447,11 +453,434 @@ def upstream_sponsors(p: Seams) -> None:
               "  // LumeWorkspace: upstream donation links removed.\n")
 
 
+HUB_PAIR_BRIDGE_HEADER = r'''// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <limits.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
+
+namespace lume {
+
+inline bool IsValidPairingCode(std::string_view code) {
+  if (code.size() != 6) return false;
+  for (unsigned char c : code) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
+inline bool IsDisallowedLabelCodePoint(uint32_t cp) {
+  if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)) return true;
+  if (cp == 0x061C || cp == 0x200E || cp == 0x200F || cp == 0xFEFF) return true;
+  if ((cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) return true;
+  if (cp == 0x2028 || cp == 0x2029) return true;
+  return false;
+}
+
+inline bool IsLabelSpaceCodePoint(uint32_t cp) {
+  return cp == 0x20 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+         cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+
+inline bool DecodeNextUtf8(std::string_view input, size_t& pos, uint32_t& cp, size_t& seq_len) {
+  if (pos >= input.size()) return false;
+  const uint8_t b0 = static_cast<uint8_t>(input[pos]);
+  if (b0 < 0x80) {
+    cp = b0;
+    seq_len = 1;
+    pos += 1;
+    return true;
+  }
+  if ((b0 & 0xE0) == 0xC0) {
+    if (pos + 2 > input.size()) return false;
+    const uint8_t b1 = static_cast<uint8_t>(input[pos + 1]);
+    if ((b1 & 0xC0) != 0x80) return false;
+    cp = ((static_cast<uint32_t>(b0 & 0x1F)) << 6) | static_cast<uint32_t>(b1 & 0x3F);
+    if (cp < 0x80) return false;
+    seq_len = 2;
+    pos += 2;
+    return true;
+  }
+  if ((b0 & 0xF0) == 0xE0) {
+    if (pos + 3 > input.size()) return false;
+    const uint8_t b1 = static_cast<uint8_t>(input[pos + 1]);
+    const uint8_t b2 = static_cast<uint8_t>(input[pos + 2]);
+    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+    cp = ((static_cast<uint32_t>(b0 & 0x0F)) << 12) |
+         ((static_cast<uint32_t>(b1 & 0x3F)) << 6) | static_cast<uint32_t>(b2 & 0x3F);
+    if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    seq_len = 3;
+    pos += 3;
+    return true;
+  }
+  if ((b0 & 0xF8) == 0xF0) {
+    if (pos + 4 > input.size()) return false;
+    const uint8_t b1 = static_cast<uint8_t>(input[pos + 1]);
+    const uint8_t b2 = static_cast<uint8_t>(input[pos + 2]);
+    const uint8_t b3 = static_cast<uint8_t>(input[pos + 3]);
+    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+    cp = ((static_cast<uint32_t>(b0 & 0x07)) << 18) |
+         ((static_cast<uint32_t>(b1 & 0x3F)) << 12) |
+         ((static_cast<uint32_t>(b2 & 0x3F)) << 6) | static_cast<uint32_t>(b3 & 0x3F);
+    if (cp < 0x10000 || cp > 0x10FFFF) return false;
+    seq_len = 4;
+    pos += 4;
+    return true;
+  }
+  return false;
+}
+
+inline bool IsValidPairingLabel(std::string_view label) {
+  if (label.empty() || label.size() > 128) return false;
+  bool has_visible_char = false;
+  size_t pos = 0;
+  while (pos < label.size()) {
+    uint32_t cp = 0;
+    size_t seq_len = 0;
+    if (!DecodeNextUtf8(label, pos, cp, seq_len)) return false;
+    if (IsDisallowedLabelCodePoint(cp)) return false;
+    if (!IsLabelSpaceCodePoint(cp)) has_visible_char = true;
+  }
+  return has_visible_char;
+}
+
+inline bool IsValidHubAddr(std::string_view addr) {
+  if (addr.size() < 3 || addr.size() > 259) return false;
+  for (unsigned char c : addr) {
+    if (c < 0x21 || c > 0x7E) return false;
+    if (c == '/' || c == '?' || c == '#' || c == '@') return false;
+  }
+  std::string_view host;
+  std::string_view port_str;
+  if (addr.front() == '[') {
+    const size_t close = addr.find(']');
+    if (close == std::string_view::npos || close <= 1 || close + 2 > addr.size() ||
+        addr[close + 1] != ':') {
+      return false;
+    }
+    host = addr.substr(1, close - 1);
+    port_str = addr.substr(close + 2);
+    if (host.find('[') != std::string_view::npos || host.find(']') != std::string_view::npos) {
+      return false;
+    }
+  } else {
+    const size_t colon = addr.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon != addr.rfind(':')) {
+      return false;
+    }
+    host = addr.substr(0, colon);
+    port_str = addr.substr(colon + 1);
+    if (host.find('[') != std::string_view::npos || host.find(']') != std::string_view::npos) {
+      return false;
+    }
+  }
+  if (port_str.empty() || port_str.size() > 5) return false;
+  int port = 0;
+  for (unsigned char c : port_str) {
+    if (c < '0' || c > '9') return false;
+    port = port * 10 + (c - '0');
+  }
+  return port >= 1 && port <= 65535;
+}
+
+inline std::string DefaultDesktopLabel() {
+  std::string raw;
+#ifdef _WIN32
+  wchar_t buf[256] = {};
+  DWORD len = 256;
+  if (GetComputerNameExW(ComputerNameDnsHostname, buf, &len) && len > 0) {
+    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+    if (utf8_len > 0) {
+      raw.resize(static_cast<size_t>(utf8_len));
+      WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(len), raw.data(), utf8_len, nullptr, nullptr);
+    }
+  }
+#else
+  char buf[256] = {};
+  if (gethostname(buf, sizeof(buf) - 1) == 0) {
+    buf[sizeof(buf) - 1] = '\0';
+    raw = buf;
+  }
+#endif
+  std::string cleaned;
+  cleaned.reserve(raw.size() < 128 ? raw.size() : 128);
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    const size_t start = pos;
+    uint32_t cp = 0;
+    size_t seq_len = 0;
+    if (!DecodeNextUtf8(raw, pos, cp, seq_len)) {
+      pos = start + 1;
+      continue;
+    }
+    if (IsDisallowedLabelCodePoint(cp)) continue;
+    if (cleaned.size() + seq_len > 128) break;
+    cleaned.append(raw, start, seq_len);
+  }
+  return IsValidPairingLabel(cleaned) ? cleaned : std::string("LumeWorkspace Desktop");
+}
+
+inline std::optional<std::filesystem::path> FindBundledHubBridge() {
+#ifdef _WIN32
+  std::wstring own(32768, L'\0');
+  const DWORD len = GetModuleFileNameW(nullptr, own.data(), static_cast<DWORD>(own.size()));
+  if (len == 0 || len >= own.size()) return std::nullopt;
+  own.resize(len);
+  const auto candidate = std::filesystem::path(own).parent_path() / L"lume-hubbridge.exe";
+  const DWORD attrs = GetFileAttributesW(candidate.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) return std::nullopt;
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return std::nullopt;
+  }
+  return candidate;
+#else
+  std::string own;
+#ifdef __APPLE__
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (size == 0) return std::nullopt;
+  std::vector<char> raw_path(size + 1, '\0');
+  if (_NSGetExecutablePath(raw_path.data(), &size) != 0) return std::nullopt;
+  char resolved[PATH_MAX] = {};
+  if (realpath(raw_path.data(), resolved) == nullptr) return std::nullopt;
+  own = resolved;
+#else
+  std::vector<char> raw_path(4096, '\0');
+  while (true) {
+    const ssize_t n = readlink("/proc/self/exe", raw_path.data(), raw_path.size());
+    if (n <= 0) return std::nullopt;
+    if (static_cast<size_t>(n) < raw_path.size()) {
+      own.assign(raw_path.data(), static_cast<size_t>(n));
+      break;
+    }
+    if (raw_path.size() >= 65536) return std::nullopt;
+    raw_path.resize(raw_path.size() * 2);
+  }
+#endif
+  const auto candidate = std::filesystem::path(own).parent_path() / "lume-hubbridge";
+  struct stat st = {};
+  if (lstat(candidate.c_str(), &st) != 0) return std::nullopt;
+  if (!S_ISREG(st.st_mode) || access(candidate.c_str(), X_OK) != 0) return std::nullopt;
+  return candidate;
+#endif
+}
+
+#ifdef _WIN32
+inline std::wstring Utf8ToWide(std::string_view input) {
+  if (input.empty()) return {};
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0);
+  if (needed <= 0) return {};
+  std::wstring out(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), out.data(), needed);
+  return out;
+}
+
+inline std::wstring QuoteWindowsArg(std::wstring_view arg) {
+  std::wstring out = L"\"";
+  size_t backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++backslashes;
+    } else if (ch == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(ch);
+      backslashes = 0;
+    }
+  }
+  out.append(backslashes * 2, L'\\');
+  out.push_back(L'"');
+  return out;
+}
+#endif
+
+inline int RunBundledHubBridge(const std::filesystem::path& bridge,
+                               const std::vector<std::string>& args) {
+#ifdef _WIN32
+  std::wstring cmdline = QuoteWindowsArg(bridge.wstring());
+  for (const auto& arg : args) {
+    const std::wstring wide = Utf8ToWide(arg);
+    if (wide.empty() && !arg.empty()) {
+      std::cerr << "Invalid UTF-8 argument for lume-hubbridge.\n";
+      return 2;
+    }
+    cmdline.push_back(L' ');
+    cmdline += QuoteWindowsArg(wide);
+  }
+  std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+  mutable_cmd.push_back(L'\0');
+  STARTUPINFOW si = {};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi = {};
+  if (!CreateProcessW(bridge.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                      nullptr, &si, &pi)) {
+    std::cerr << "Failed to start bundled lume-hubbridge.\n";
+    return 1;
+  }
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return static_cast<int>(code);
+#else
+  std::vector<std::string> owned;
+  owned.reserve(args.size() + 1);
+  owned.push_back(bridge.string());
+  for (const auto& a : args) owned.push_back(a);
+  std::vector<char*> argv;
+  argv.reserve(owned.size() + 1);
+  for (auto& s : owned) argv.push_back(s.data());
+  argv.push_back(nullptr);
+
+  const pid_t pid = fork();
+  if (pid < 0) {
+    std::cerr << "Failed to fork for bundled lume-hubbridge.\n";
+    return 1;
+  }
+  if (pid == 0) {
+    execv(bridge.c_str(), argv.data());
+    _exit(127);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0) return 1;
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
+#endif
+}
+
+inline int RunScanPairCli(int argc, char* argv[]) {
+  (void)argv;
+  if (argc != 2) {
+    std::cerr << "Usage: --scan-pair\n";
+    return 2;
+  }
+  const auto bridge = FindBundledHubBridge();
+  if (!bridge) {
+    std::cerr << "Bundled lume-hubbridge not found next to executable.\n";
+    return 1;
+  }
+  return RunBundledHubBridge(*bridge, {"scan-pair", "--json"});
+}
+
+inline int RunPairCodeCli(int argc, char* argv[]) {
+  if (argc < 3 || !IsValidPairingCode(argv[2])) {
+    std::cerr << "Usage: --pair-code <6-digit> [--addr <host:port>] [--label <name>]\n";
+    return 2;
+  }
+  const std::string code(argv[2]);
+  std::string addr;
+  std::string label;
+  for (int i = 3; i < argc; ++i) {
+    const std::string_view flag(argv[i]);
+    if (flag == "--addr" && i + 1 < argc && addr.empty()) {
+      addr = argv[++i];
+      if (!IsValidHubAddr(addr)) {
+        std::cerr << "Invalid --addr value (expected host:port).\n";
+        return 2;
+      }
+    } else if (flag == "--label" && i + 1 < argc && label.empty()) {
+      label = argv[++i];
+      if (!IsValidPairingLabel(label)) {
+        std::cerr << "Invalid --label value (expected 1..128 printable bytes).\n";
+        return 2;
+      }
+    } else {
+      std::cerr << "Usage: --pair-code <6-digit> [--addr <host:port>] [--label <name>]\n";
+      return 2;
+    }
+  }
+  if (label.empty()) {
+    label = DefaultDesktopLabel();
+  }
+  const auto bridge = FindBundledHubBridge();
+  if (!bridge) {
+    std::cerr << "Bundled lume-hubbridge not found next to executable.\n";
+    return 1;
+  }
+  std::vector<std::string> bridge_args = {"enroll-code", "--code", code};
+  if (!addr.empty()) {
+    bridge_args.push_back("--addr");
+    bridge_args.push_back(addr);
+  }
+  bridge_args.push_back("--label");
+  bridge_args.push_back(label);
+  bridge_args.push_back("--json");
+  return RunBundledHubBridge(*bridge, bridge_args);
+}
+
+}  // namespace lume
+'''
+
+
+def hub_pair_bridge(p: Seams) -> None:
+    """Expose cross-platform --scan-pair and --pair-code CLI bridges to bundled lume-hubbridge."""
+    p.generated["hub_pair_bridge.h"] = HUB_PAIR_BRIDGE_HEADER
+    app = SRC + "app/main.cpp"
+    p.after(app, '#include "lume_ext/vdisplay_win.h"\n#endif\n',
+            '#include "lume_ext/hub_pair_bridge.h"\n')
+    anchor = (
+        '\n#ifdef _WIN32\n'
+        '  if (argc > 1 && std::strcmp(argv[1], "--virtual-displays") == 0) {\n'
+    )
+    pair_dispatch = r'''
+  if (argc > 1 && std::strcmp(argv[1], "--scan-pair") == 0) {
+#ifdef _WIN32
+    EnsureConsoleForCli();
+#endif
+    return lume::RunScanPairCli(argc, argv);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--pair-code") == 0) {
+#ifdef _WIN32
+    EnsureConsoleForCli();
+#endif
+    return lume::RunPairCodeCli(argc, argv);
+  }
+'''
+    p.replace(app, anchor, pair_dispatch + anchor)
+
+
 def apply_extensions(root: Path) -> None:
     provider = Seams(root)
     window_capture(provider)
     input_coexistence(provider)
     virtual_displays(provider)
+    hub_pair_bridge(provider)
     windows_service_startup(provider)
     upstream_sponsors(provider)
     provider.replace("deps/thirdparty/slint/xmake.lua",

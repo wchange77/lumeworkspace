@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config, render_branding_header
 from build_desktop import build
-from desktop_extensions import SRC, Seams, _sponsor_ui, upstream_sponsors
+from desktop_extensions import (
+    HUB_PAIR_BRIDGE_HEADER, SRC, Seams, _sponsor_ui, hub_pair_bridge, upstream_sponsors,
+)
 from desktop_branding import generated_files, replace_once, transform
 from smoke_desktop import scan_payload
 
@@ -158,4 +160,46 @@ class DesktopLayersTest(unittest.TestCase):
         self.assertEqual(transformed, original
                          .replace('{"CrossDesk",', '{"LumeWorkspace",')
                          .replace("アプリCrossDeskを起動", "アプリLumeWorkspaceを起動")
-                         .replace("앱CrossDesk가 종료됩니다", "앱LumeWorkspace가 종료됩니다"))
+                         .replace("앱CrossDesk가 종료됩니다", "앱CrossDesk가 종료됩니다".replace("CrossDesk", "LumeWorkspace")))
+
+    def test_hub_pair_bridge_seam_is_idempotent_and_cross_platform(self):
+        main_cpp = (
+            '#include <iostream>\n'
+            '#include "branding/lume_branding.h"\n'
+            '#ifdef _WIN32\n#include "lume_ext/window_capture_win.h"\n#endif\n'
+            '#ifdef _WIN32\n#include "lume_ext/vdisplay_win.h"\n#endif\n'
+            'int main(int argc, char* argv[]) {\n'
+            '\n#ifdef _WIN32\n'
+            '  if (argc > 1 && std::strcmp(argv[1], "--virtual-displays") == 0) {\n'
+            '    return 0;\n'
+            '  }\n'
+            '#endif\n'
+            '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n'
+            '    return 0;\n'
+            '  }\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / SRC / "app/main.cpp"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(main_cpp, encoding="utf-8")
+
+            snapshots = []
+            for _ in range(2):
+                seams = Seams(root)
+                hub_pair_bridge(seams)
+                seams.write()
+                snapshots.append(target.read_text(encoding="utf-8"))
+
+            self.assertEqual(snapshots[0], snapshots[1])
+            self.assertIn('#include "lume_ext/hub_pair_bridge.h"\n', snapshots[0])
+            self.assertIn('lume::RunScanPairCli(argc, argv)', snapshots[0])
+            self.assertIn('lume::RunPairCodeCli(argc, argv)', snapshots[0])
+            generated = root / SRC / "lume_ext/hub_pair_bridge.h"
+            self.assertTrue(generated.is_file())
+            self.assertEqual(generated.read_text(encoding="utf-8"), HUB_PAIR_BRIDGE_HEADER)
+            self.assertIn('"scan-pair", "--json"', HUB_PAIR_BRIDGE_HEADER)
+            self.assertIn('"enroll-code", "--code"', HUB_PAIR_BRIDGE_HEADER)
+            self.assertNotIn("system(", HUB_PAIR_BRIDGE_HEADER)

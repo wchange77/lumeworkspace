@@ -6,6 +6,10 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Arrays
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 
 /**
@@ -46,6 +50,203 @@ class PairingClient(
             }
         }
         throw lastNetworkError ?: IOException("No reachable Hub candidate addresses")
+    }
+
+    /**
+     * Zero-QR 6-digit SPAKE2-P256 enrollment (`lume-pair-pake-v1`) over TLS 1.3 mTLS:
+     * 1. `POST /v1/pair/pake/start`: verifies Hub server certificate binding (Ed25519 or bound
+     *    P-256 `HubP256BindingOID`), extracts & locks `lockedHubPin`, and confirms JSON `hub_pin`
+     *    equals the TLS-verified `lockedHubPin`.
+     * 2. Verifies Hub's SPAKE2-P256 confirmation MAC (`mac_server` = `cB`) in constant time BEFORE
+     *    calling `/finish` or returning a paired record.
+     * 3. `POST /v1/pair/pake/finish` over TLS 1.3 mTLS strictly locked to the exact same
+     *    `lockedHubPin`, verifying HTTP 201 and matching `device_id` + `hub_pin`.
+     *
+     * Refuses HTTP redirects, enforces bounded response sizes, and always returns
+     * `mediaTransport = MediaTransportKind.HUB_TLS` (zero plaintext fallback).
+     */
+    @Throws(IOException::class)
+    fun enrollWithCode(
+        host: String,
+        port: Int,
+        code: String,
+        label: String = PairingTarget.DEFAULT_LABEL,
+        identity: Ed25519Identity,
+        tileId: Long = PairingTarget.DEFAULT_TILE_ID,
+    ): PairedHubRecord {
+        val cleanCode = code.trim()
+        require(PairingTarget.isValidPairingCode(cleanCode)) {
+            "Pairing code must be exactly 6 ASCII digits"
+        }
+        val cleanLabel = label.trim().ifEmpty { PairingTarget.DEFAULT_LABEL }
+        PairingTarget.validateLabel(cleanLabel)
+        require(tileId in 1L..0xFFFF_FFFFL) { "Tile ID must be a nonzero uint32" }
+
+        val cleanHost = host.trim()
+        require(cleanHost.none { it == '/' || it == '?' || it == '#' || it == '@' }) {
+            "Invalid Hub host"
+        }
+        val endpoint = PairingTarget.parseAndValidateAddress(PairingTarget.formatHostPort(cleanHost, port))
+        val hostHeader = formatHostHeader(endpoint.host, endpoint.port)
+
+        Spake2P256.startClient(cleanCode).use { pake ->
+            val expectedHubPinHolder = AtomicReference<String?>(null)
+
+            // Step 1: POST /v1/pair/pake/start over TLS 1.3 mTLS with Hub cert binding check.
+            val startReqBody = JSONObject().apply {
+                put("pa", pake.publicShareBase64())
+                put("label", cleanLabel)
+                put("kind", ControlProtocol.KIND_ANDROID)
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val (startResponse, lockedHubPin) = PinnedTlsFactory.connectPake(
+                host = endpoint.host,
+                port = endpoint.port,
+                identity = identity,
+                expectedHubPinHolder = expectedHubPinHolder,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+            ).let { (socket, verifiedHubPin) ->
+                socket.use {
+                    postJsonOverTls(it, "/v1/pair/pake/start", hostHeader, startReqBody) to verifiedHubPin
+                }
+            }
+
+            if (startResponse.statusCode != 200) {
+                throw PairingDeniedException("PAKE start rejected by Hub (HTTP ${startResponse.statusCode})")
+            }
+
+            val startJson = try {
+                JSONObject(String(startResponse.body, StandardCharsets.UTF_8))
+            } catch (e: Exception) {
+                throw PairingDeniedException("Malformed PAKE start response from Hub", e)
+            }
+
+            val sessionId = startJson.opt("session_id") as? String ?: ""
+            if (!LanHubDiscovery.isValidNonce(sessionId)) {
+                throw PairingDeniedException("Invalid PAKE session identifier from Hub")
+            }
+
+            val respHubPin = startJson.opt("hub_pin") as? String ?: ""
+            if (!PairingTarget.isValidSha256HexPin(respHubPin)) {
+                throw PairingDeniedException("Invalid Hub pin in PAKE start response")
+            }
+            if (!MessageDigest.isEqual(
+                    Ed25519Identity.decodeHexPin(respHubPin),
+                    Ed25519Identity.decodeHexPin(lockedHubPin),
+                )
+            ) {
+                throw PairingDeniedException("Hub pin in PAKE start response does not match TLS certificate")
+            }
+
+            val pbRaw = startJson.opt("pb") as? String ?: ""
+            val pbBytes = try {
+                Spake2P256.decodeBase64Fixed(pbRaw, Spake2P256.POINT_ENCODED_BYTES)
+            } catch (e: Spake2P256.Spake2Exception) {
+                throw PairingDeniedException("Invalid Hub PAKE public share", e)
+            }
+            val macServerRaw = startJson.opt("mac_server") as? String ?: ""
+            val macServerBytes = try {
+                Spake2P256.decodeBase64Fixed(macServerRaw, Spake2P256.MAC_BYTES)
+            } catch (e: Spake2P256.Spake2Exception) {
+                throw PairingDeniedException("Invalid Hub PAKE confirmation MAC", e)
+            }
+
+            // Step 2: Verify server MAC (cB) in constant time BEFORE calling /finish or saving anything.
+            val macClientBytes = try {
+                pake.finish(
+                    pB = pbBytes,
+                    serverMac = macServerBytes,
+                    clientDeviceIdHex = identity.deviceId,
+                    hubPinHex = lockedHubPin,
+                )
+            } catch (e: Spake2P256.Spake2Exception) {
+                throw PairingDeniedException("PAKE confirmation failed", e)
+            }
+
+            val finishReqBody = try {
+                JSONObject().apply {
+                    put("session_id", sessionId)
+                    put("mac_client", Base64.getEncoder().encodeToString(macClientBytes))
+                }.toString().toByteArray(StandardCharsets.UTF_8)
+            } finally {
+                Arrays.fill(macClientBytes, 0)
+            }
+
+            // Step 3: POST /v1/pair/pake/finish over TLS 1.3 mTLS locked to the exact same lockedHubPin.
+            val finishResponse = PinnedTlsFactory.connectPake(
+                host = endpoint.host,
+                port = endpoint.port,
+                identity = identity,
+                expectedHubPinHolder = expectedHubPinHolder,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+            ).let { (socket, _) ->
+                socket.use {
+                    postJsonOverTls(it, "/v1/pair/pake/finish", hostHeader, finishReqBody)
+                }
+            }
+
+            if (finishResponse.statusCode != 201) {
+                throw PairingDeniedException("PAKE finish rejected by Hub (HTTP ${finishResponse.statusCode})")
+            }
+
+            val finishJson = try {
+                JSONObject(String(finishResponse.body, StandardCharsets.UTF_8))
+            } catch (e: Exception) {
+                throw PairingDeniedException("Malformed PAKE finish response from Hub", e)
+            }
+
+            val returnedDeviceId = finishJson.opt("device_id") as? String ?: ""
+            val returnedHubPin = finishJson.opt("hub_pin") as? String ?: ""
+            if (!PairingTarget.isValidSha256HexPin(returnedDeviceId) ||
+                !PairingTarget.isValidSha256HexPin(returnedHubPin) ||
+                !MessageDigest.isEqual(
+                    Ed25519Identity.decodeHexPin(returnedHubPin),
+                    Ed25519Identity.decodeHexPin(lockedHubPin),
+                ) ||
+                !MessageDigest.isEqual(
+                    Ed25519Identity.decodeHexPin(returnedDeviceId),
+                    Ed25519Identity.decodeHexPin(identity.deviceId),
+                )
+            ) {
+                throw PairingDeniedException("PAKE finish confirmation mismatch: refusing untrusted Hub response")
+            }
+
+            return PairedHubRecord(
+                hubHost = endpoint.host,
+                hubPort = endpoint.port,
+                hubPin = lockedHubPin,
+                deviceId = identity.deviceId,
+                tileId = tileId,
+                label = cleanLabel,
+                mediaHost = endpoint.host,
+                mediaPort = endpoint.port,
+                mediaTransport = MediaTransportKind.HUB_TLS,
+            )
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun postJsonOverTls(
+        socket: javax.net.ssl.SSLSocket,
+        path: String,
+        hostHeader: String,
+        bodyBytes: ByteArray,
+    ): HttpResponse {
+        val out = socket.outputStream
+        val req = buildString {
+            append("POST ").append(path).append(" HTTP/1.1\r\n")
+            append("Host: ").append(hostHeader).append("\r\n")
+            append("Content-Type: application/json\r\n")
+            append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+            append("Connection: close\r\n")
+            append("\r\n")
+        }.toByteArray(StandardCharsets.US_ASCII)
+        out.write(req)
+        out.write(bodyBytes)
+        out.flush()
+        return readHttpResponse(BufferedInputStream(socket.inputStream), MAX_PAIR_RESPONSE_BYTES)
     }
 
     @Throws(IOException::class)
@@ -127,7 +328,7 @@ class PairingClient(
         }
     }
 
-    class PairingDeniedException(message: String) : IOException(message)
+    class PairingDeniedException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     internal data class HttpResponse(
         val statusCode: Int,
@@ -138,6 +339,7 @@ class PairingClient(
     companion object {
         private const val MAX_HEADER_BYTES = 8 * 1024
         private const val MAX_PAIR_RESPONSE_BYTES = 4 * 1024
+        private const val MAX_CHUNK_TRAILER_LINES = 16
 
         internal fun formatHostHeader(host: String, port: Int): String =
             if (host.contains(':')) "[$host]:$port" else "$host:$port"
@@ -171,17 +373,19 @@ class PairingClient(
         }
 
         @Throws(IOException::class)
-        private fun readHttpResponse(input: BufferedInputStream, maxBodyBytes: Int): HttpResponse {
+        internal fun readHttpResponse(input: BufferedInputStream, maxBodyBytes: Int): HttpResponse {
             val (code, headers) = readHttpHeaders(input)
             if (code == 204 || code == 304 || code == 101) {
                 return HttpResponse(code, headers, ByteArray(0))
             }
-            val contentLength = headers["content-length"]?.toIntOrNull()
+            val rawContentLength = headers["content-length"]
+            val rawTransferEncoding = headers["transfer-encoding"]
+            if (rawContentLength != null && rawTransferEncoding != null) {
+                throw IOException("Ambiguous HTTP response with both Content-Length and Transfer-Encoding")
+            }
             val body = ByteArrayOutputStream()
-            if (contentLength != null) {
-                if (contentLength < 0 || contentLength > maxBodyBytes) {
-                    throw IOException("HTTP response body length out of bounds: $contentLength")
-                }
+            if (rawContentLength != null) {
+                val contentLength = parseStrictContentLength(rawContentLength, maxBodyBytes)
                 val buf = ByteArray(contentLength)
                 var read = 0
                 while (read < contentLength) {
@@ -190,20 +394,37 @@ class PairingClient(
                     read += n
                 }
                 body.write(buf)
-            } else if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
+            } else if (rawTransferEncoding != null) {
+                if (!rawTransferEncoding.equals("chunked", ignoreCase = true)) {
+                    throw IOException("Unsupported HTTP Transfer-Encoding")
+                }
                 readChunkedBody(input, body, maxBodyBytes)
             } else {
                 val buf = ByteArray(1024)
                 while (true) {
                     val n = input.read(buf)
                     if (n < 0) break
-                    if (body.size() + n > maxBodyBytes) {
+                    if (n > maxBodyBytes - body.size()) {
                         throw IOException("HTTP response body exceeds $maxBodyBytes bytes")
                     }
                     body.write(buf, 0, n)
                 }
             }
             return HttpResponse(code, headers, body.toByteArray())
+        }
+
+        @Throws(IOException::class)
+        private fun parseStrictContentLength(raw: String, maxBodyBytes: Int): Int {
+            // Reject duplicate (comma-joined), signed, empty, or non-digit Content-Length values.
+            if (raw.isEmpty() || raw.length > 10 || raw.any { it < '0' || it > '9' }) {
+                throw IOException("Invalid HTTP Content-Length header")
+            }
+            val length = raw.toLongOrNull()
+                ?: throw IOException("Invalid HTTP Content-Length header")
+            if (length < 0L || length > maxBodyBytes.toLong()) {
+                throw IOException("HTTP response body length out of bounds: $length")
+            }
+            return length.toInt()
         }
 
         @Throws(IOException::class)
@@ -214,17 +435,30 @@ class PairingClient(
         ) {
             while (true) {
                 val sizeLine = readAsciiLine(input, 64).substringBefore(';').trim()
-                val chunkLen = sizeLine.toIntOrNull(16)
+                if (sizeLine.isEmpty() || sizeLine.length > 8 || sizeLine.any { !isAsciiHex(it) }) {
+                    throw IOException("Malformed chunked transfer encoding")
+                }
+                val chunkLenLong = sizeLine.toLongOrNull(16)
                     ?: throw IOException("Malformed chunked transfer encoding")
-                if (chunkLen == 0) {
-                    while (readAsciiLine(input, 256).isNotEmpty()) {
-                        // skip trailers
+                if (chunkLenLong == 0L) {
+                    var trailerLines = 0
+                    var trailerBytes = 0
+                    while (true) {
+                        val trailer = readAsciiLine(input, 256)
+                        if (trailer.isEmpty()) break
+                        trailerLines++
+                        trailerBytes += trailer.length + 2
+                        if (trailerLines > MAX_CHUNK_TRAILER_LINES || trailerBytes > MAX_HEADER_BYTES) {
+                            throw IOException("HTTP chunked trailers exceed limit")
+                        }
                     }
                     return
                 }
-                if (chunkLen < 0 || out.size() + chunkLen > maxBodyBytes) {
+                val remaining = (maxBodyBytes - out.size()).toLong()
+                if (chunkLenLong < 0L || chunkLenLong > remaining) {
                     throw IOException("Chunked HTTP body exceeds $maxBodyBytes bytes")
                 }
+                val chunkLen = chunkLenLong.toInt()
                 val buf = ByteArray(chunkLen)
                 var read = 0
                 while (read < chunkLen) {
@@ -237,6 +471,9 @@ class PairingClient(
                 if (crlf.isNotEmpty()) throw IOException("Invalid chunk terminator")
             }
         }
+
+        private fun isAsciiHex(c: Char): Boolean =
+            (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F')
 
         @Throws(IOException::class)
         private fun readAsciiLine(input: BufferedInputStream, maxLen: Int): String {

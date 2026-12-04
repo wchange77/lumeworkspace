@@ -1,6 +1,6 @@
 # LumeWorkspace Desktop
 
-桌面端以 CrossDesk 的 `mcp` 分支为基础，按[品牌规范](../docs/BRANDING_SPEC.md)生成 LumeWorkspace。关于页保留 CrossDesk 的 GPL-3.0-only 归属和原作者版权。
+桌面端以 CrossDesk 的 `mcp` 分支为基础，按[品牌规范](../docs/BRANDING_SPEC.md)生成 LumeWorkspace。关于页保留 CrossDesk 的 GPL-3.0-only 归属和原作者版权。上游的赞助入口（赞助商卡片，以及爱发电、Ko-fi、GitHub Sponsors 按钮）在准备源码时去掉，不随 LumeWorkspace 发布；打包冒烟测试会检查安装包里没有这些链接。
 
 ## 构建安装包
 

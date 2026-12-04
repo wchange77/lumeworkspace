@@ -417,7 +417,9 @@ static LumeBoxTilePush tile_push(const LumeBoxEyeView* eye, uint32_t flags) {
 }
 
 static bool draw_layer(BoxVulkan* gpu, const LumeBoxDraw* draw, unsigned layer) {
-    const VkClearColorValue clear = layer == 0 ? (VkClearColorValue){{0.016f, 0.028f, 0.045f, 1.0f}} :
+    // Pure black clears OLED birdbath optics to transparent so screens float cleanly without
+    // illuminating the rectangular display border around the workspace.
+    const VkClearColorValue clear = layer == 0 ? (VkClearColorValue){{0.0f, 0.0f, 0.0f, 1.0f}} :
         (VkClearColorValue){0};
     begin_pass(gpu, gpu->texture_pass, gpu->layers[layer].framebuffer, gpu->size, clear);
     for (uint32_t eye = 0; eye < draw->eye_count; ++eye) {

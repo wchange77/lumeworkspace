@@ -68,11 +68,16 @@ class DisplayModeProfileTest {
         assertEquals(1500f, mapStereoTouchX(1920f + 1500f, 3840, OverlayStereoMode.SBS_FULL), 1e-4f)
     }
 
-    @Test fun displayModePrefRoundTripsAndDefaultsToStereo() {
-        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref(null))
-        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref("unknown"))
-        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref("sbs"))
-        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref("mono"))
+    @Test fun displayModePrefRoundTripsAndDefaultsBySurfaceGeometry() {
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref(null))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref("unknown"))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref(null, 1920, 1080))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref(null, 2560, 1080))
+        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref(null, 2700, 1080))
+        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref(null, 3840, 1080))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.defaultForSurface(-3840, -1080))
+        assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.fromPref("sbs", 1920, 1080))
+        assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.fromPref("mono", 3840, 1080))
         assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.STEREO_SBS.toggled())
         assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.MONO_2D.toggled())
     }
@@ -99,14 +104,20 @@ class DisplayModeProfileTest {
     }
 
     @Test fun workspaceZoomControllerStepsScrollsPersistsAndSupportsLegacyPrefs() {
-        assertEquals(1.15f, WorkspaceZoomController.fromPref(null), 1e-4f)
+        assertEquals(0.80f, WorkspaceZoomController.fromPref(null), 1e-4f)
         assertEquals(1.00f, WorkspaceZoomController.fromPref("compact"), 1e-4f)
         assertEquals(1.15f, WorkspaceZoomController.fromPref("fill"), 1e-4f)
         assertEquals(1.50f, WorkspaceZoomController.fromPref("cinema"), 1e-4f)
         assertEquals(2.50f, WorkspaceZoomController.fromPref("2.50"), 1e-4f)
         assertEquals(3.00f, WorkspaceZoomController.fromPref("9.0"), 1e-4f)
+        assertEquals(0.65f, WorkspaceZoomController.fromPref("0.10"), 1e-4f)
+        assertEquals(0.80f, WorkspaceZoomController.fromPref("NaN"), 1e-4f)
 
         val zoom = WorkspaceZoomController()
+        assertEquals(80, zoom.percent)
+        assertTrue(zoom.step(1))
+        assertEquals(100, zoom.percent)
+        assertTrue(zoom.step(1))
         assertEquals(115, zoom.percent)
         assertTrue(zoom.step(1))
         assertEquals(125, zoom.percent)
@@ -118,8 +129,12 @@ class DisplayModeProfileTest {
         assertTrue(zoom.applyScroll(-1.0f)) // opposite scroll resets accum and zooms out 1 stop
         assertEquals(150, zoom.percent)
         assertTrue(zoom.resetToDefault())
-        assertEquals(115, zoom.percent)
-        assertEquals("1.15", zoom.prefValue())
+        assertEquals(80, zoom.percent)
+        assertEquals("0.80", zoom.prefValue())
+        assertTrue(zoom.step(-1))
+        assertEquals(65, zoom.percent)
+        assertTrue(!zoom.canZoomOut)
+        assertTrue(!zoom.step(-1))
         for (stop in WORKSPACE_ZOOM_STOPS) {
             assertTrue(stop in 0.25f..3.0f)
         }

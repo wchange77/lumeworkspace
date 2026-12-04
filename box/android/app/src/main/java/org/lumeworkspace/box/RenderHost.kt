@@ -47,8 +47,8 @@ internal class RenderHost(
     private var pendingExternalStreamStart = false
     private var pendingSceneRecenter = false
     private var layout = LumeBox.THEATER_ARC
-    private var workspaceDistanceM = WorkspaceFillPreset.FILL.distanceM
-    private var workspaceScale = WorkspaceFillPreset.FILL.scale
+    private var workspaceDistanceM = DEFAULT_WORKSPACE_DISTANCE_M
+    private var workspaceScale = DEFAULT_WORKSPACE_SCALE
     private var displayHFovDeg = DEFAULT_HORIZONTAL_FOV_DEG
     private var displayVFovDeg = 23.51
     private var connected = emptyList<HubTile>()
@@ -642,8 +642,8 @@ internal class RenderHost(
     }
 
     private fun syncAlignmentGeometry() {
-        val standbys = desiredStandbys()
         val orderedWidths = if (hubAttached && connected.isNotEmpty()) {
+            val standbys = desiredStandbys().filter { it.id in activeStandbyIds }
             val leftStandbys = (standbys.size + 1) / 2
             val total = standbys.size + connected.size
             FloatArray(total).also { out ->

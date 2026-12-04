@@ -396,7 +396,7 @@ internal class ExternalHeadAlignment {
     private var tileCount = 3
     private var dualRow = false
     private var tileSlotWidthsM = FloatArray(3) { DEFAULT_TILE_WIDTH_M }
-    private var workspaceScale = WorkspaceFillPreset.FILL.scale
+    private var workspaceScale = DEFAULT_WORKSPACE_SCALE
     private var workspaceDistanceM = DEFAULT_WORKSPACE_DISTANCE_M
     private var displayHFovRad = (DEFAULT_HORIZONTAL_FOV_DEG * PI / 180.0).toFloat()
     private var displayVFovRad = (23.51 * PI / 180.0).toFloat()

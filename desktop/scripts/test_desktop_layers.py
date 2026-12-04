@@ -246,6 +246,7 @@ class DesktopLayersTest(unittest.TestCase):
                 '  const bool mutating =\n'
                 '    return BuildErrorJson("virtual_display_client_not_allowed",\n'
                 '                          ERROR_ACCESS_DENIED);\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {\n  }\n'
                 '  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n  }\n'
                 '  if (crossdesk::ParseVirtualDisplayPlugCommand(command, &mode)) {\n  }\n'
                 '}\n'
@@ -275,13 +276,15 @@ class DesktopLayersTest(unittest.TestCase):
             self.assertIn("set_default(true)", snapshots[0]["apps/desktop/xmake/options.lua"])
             self.assertIn('add_defines("LUME_ENABLE_MIT_VDD", "LUME_MIT_VDD_HELPER")',
                           snapshots[0]["apps/desktop/xmake/targets.lua"])
-            self.assertIn('add_syslinks("Cfgmgr32", "Uuid", "Shell32")',
+            self.assertIn('add_syslinks("Cfgmgr32", "Uuid", "Shell32", "Ole32")',
                           snapshots[0]["apps/desktop/xmake/targets.lua"])
             self.assertNotIn("LUME_MIT_VDD_HELPER", snapshots[0][SRC + "app/main.cpp"])
             vdisplay_hdr = (root / SRC / "lume_ext" / "vdisplay_win.h").read_text(encoding="utf-8")
             self.assertIn("#ifdef LUME_MIT_VDD_HELPER", vdisplay_hdr)
+            self.assertNotIn("kCrossDeskVirtualDisplayStatusCommand", vdisplay_hdr)
             helper_out = snapshots[0][SRC + WIN + "service/session_helper_main.cpp"]
             self.assertIn("lume::VirtualDisplayProviderStatus()", helper_out)
+            self.assertIn("command == lume::kVirtualDisplayStatusCommand", helper_out)
             self.assertNotIn("UsesLegacyVirtualDisplays", helper_out)
             self.assertIn("mit_vdd_sole_provider_required", snapshots[0][legacy_driver_rel])
             self.assertFalse((root / SRC / "lume_ext" / ("usb" + "mmidd_package_win.h")).exists())

@@ -289,7 +289,7 @@ def virtual_displays(p: Seams) -> None:
     p.after("apps/desktop/xmake/targets.lua",
             '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n',
             '            add_defines("LUME_ENABLE_MIT_VDD", "LUME_MIT_VDD_HELPER")\n'
-            '            add_syslinks("Cfgmgr32", "Uuid", "Shell32")\n')
+            '            add_syslinks("Cfgmgr32", "Uuid", "Shell32", "Ole32")\n')
     app = SRC + "app/main.cpp"
     p.after(app, '#include "lume_ext/window_capture_win.h"\n#endif\n',
             '#ifdef _WIN32\n#include "lume_ext/vdisplay_win.h"\n#endif\n')
@@ -378,6 +378,10 @@ def virtual_displays(p: Seams) -> None:
     });
   }
 ''')
+    p.replace(SRC + helper,
+              'if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {',
+              'if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand || '
+              'command == lume::kVirtualDisplayStatusCommand) {')
     unplug = "  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n"
     p.replace(SRC + helper, unplug, '''  if (mutating) {
     return BuildErrorJson("virtual_display_provider_manual_only");

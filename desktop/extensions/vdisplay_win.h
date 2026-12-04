@@ -7,8 +7,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef LUME_MIT_VDD_HELPER
 #include "branding/lume_branding.h"
@@ -25,6 +27,7 @@
 namespace lume {
 
 inline constexpr char kSetDisplayCount[] = "lume-vdisplay-count:";
+inline constexpr char kVirtualDisplayStatusCommand[] = "lume-vdisplay-status";
 
 #ifdef LUME_MIT_VDD_HELPER
 namespace vdisplay_detail {
@@ -141,13 +144,13 @@ inline nlohmann::json DisplayCountRequest(std::string_view value) {
     auto parsed = Json::parse(response, nullptr, false);
     return parsed.is_object() ? parsed : Json{{"ok", false}, {"error", "invalid_service_response"}};
   };
-  if (status_only) return query(kCrossDeskVirtualDisplayStatusCommand);
+  if (status_only) return query(kVirtualDisplayStatusCommand);
   auto response = query(kSetDisplayCount + std::string(value));
   if (!response.value("ok", false)) return response;
   const auto deadline = GetTickCount64() + 90000;
   while (GetTickCount64() < deadline) {
     Sleep(250);
-    response = query(kCrossDeskVirtualDisplayStatusCommand);
+    response = query(kVirtualDisplayStatusCommand);
     if (!response.value("ok", false)) return response;
     if (response.value("busy", false)) continue;
     response["ok"] = response.value("provider", "") == "mit_vdd" &&

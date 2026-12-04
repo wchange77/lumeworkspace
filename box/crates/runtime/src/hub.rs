@@ -182,6 +182,9 @@ struct Ack {
     #[serde(rename = "error")]
     _error: Option<String>,
     nonce: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    state_rev: Option<u64>,
 }
 
 impl LineSocket {
@@ -329,5 +332,39 @@ mod tests {
         };
         let result = socket.request(b"{\"v\":1,\"type\":\"tile.watch\"}\n");
         assert!(matches!(result, Err(error) if error.kind() == ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn ack_accepts_v03_state_rev_and_legacy_ack_without_state_rev() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(
+            concat!(
+                "{\"v\":1,\"type\":\"ack\",\"ok\":true,\"state_rev\":42}\n",
+                "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n",
+                "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"stale_state_rev\",\"error\":\"stale\",\"state_rev\":43}\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut socket = LineSocket {
+            io: BufReader::new(client),
+            line: Vec::new(),
+        };
+
+        let ack_v03 = socket
+            .request(b"{\"v\":1,\"type\":\"tile.watch\"}\n")
+            .expect("Contract 3 v0.3 Ack with state_rev must deserialize");
+        assert_eq!(ack_v03.state_rev, Some(42));
+
+        let ack_legacy = socket
+            .request(b"{\"v\":1,\"type\":\"tile.watch\"}\n")
+            .expect("Legacy Ack without state_rev must deserialize");
+        assert_eq!(ack_legacy.state_rev, None);
+
+        let err_result = socket.request(b"{\"v\":1,\"type\":\"tile.watch\"}\n");
+        assert!(matches!(
+            err_result,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied
+        ));
     }
 }

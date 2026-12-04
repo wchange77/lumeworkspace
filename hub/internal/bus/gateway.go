@@ -147,6 +147,9 @@ func (s *Server) updateGeometry(id uint32, link *sourceLink, viewport *mobile.Vi
 	}
 	ts := s.tiles[id]
 	if size == nil || !size.valid() || (ts.Tile.Width == size.Width && ts.Tile.Height == size.Height) {
+		if changed {
+			s.bumpStateRevLocked()
+		}
 		s.stateMu.Unlock()
 		return
 	}

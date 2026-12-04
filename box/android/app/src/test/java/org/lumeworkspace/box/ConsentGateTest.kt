@@ -15,7 +15,14 @@ class ConsentGateTest {
         assertEquals("deny", ConsentDecisionAction.DENY.wireName)
 
         val gate = ConsentGateController()
-        val req = ConsentRequest("req-1", "airplay", "peer-1", "Living Room Phone")
+        val req = ConsentRequest(
+            "req-1",
+            "airplay",
+            "peer-1",
+            "Living Room Phone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
         val queued = gate.enqueue(req) as ConsentEnqueueResult.Queued
         assertTrue(queued.becameActive)
         assertEquals(ConsentDecisionAction.ALLOW, gate.selectedAction)
@@ -32,7 +39,14 @@ class ConsentGateTest {
 
     @Test fun rememberAutoAllowsSameProtocolPeerAndForgetRevokes() {
         val gate = ConsentGateController()
-        val req1 = ConsentRequest("req-1", "airplay", "phone-a", "Alice Phone")
+        val req1 = ConsentRequest(
+            "req-1",
+            "airplay",
+            "phone-a",
+            "Alice Phone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
         assertTrue(gate.enqueue(req1) is ConsentEnqueueResult.Queued)
         gate.moveSelection(1) // ALLOW_REMEMBER
         val resolved = gate.confirmSelected()
@@ -43,13 +57,27 @@ class ConsentGateTest {
         assertFalse(gate.isRemembered("dlna", "phone-a"))
 
         // Second request from same protocol + peerId auto-allows without showing a card.
-        val req2 = ConsentRequest("req-2", "AIRPLAY", "phone-a", "Alice Phone")
+        val req2 = ConsentRequest(
+            "req-2",
+            "AIRPLAY",
+            "phone-a",
+            "Alice Phone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
         val auto = gate.enqueue(req2)
         assertTrue(auto is ConsentEnqueueResult.AutoAllowed)
         assertNull(gate.activeRequest)
 
         // Same peerId on a different protocol still requires explicit consent.
-        val dlnaReq = ConsentRequest("req-3", "dlna", "phone-a", "Alice Phone")
+        val dlnaReq = ConsentRequest(
+            "req-3",
+            "dlna",
+            "phone-a",
+            "Alice Phone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
         assertTrue(gate.enqueue(dlnaReq) is ConsentEnqueueResult.Queued)
         assertEquals(ConsentDecisionAction.DENY, gate.denyActive()!!.action)
         assertNull(gate.activeRequest)
@@ -57,7 +85,14 @@ class ConsentGateTest {
         // Forgetting revokes auto-allow.
         assertTrue(gate.forget("airplay", "phone-a"))
         assertFalse(gate.isRemembered("airplay", "phone-a"))
-        val req4 = ConsentRequest("req-4", "airplay", "phone-a", "Alice Phone")
+        val req4 = ConsentRequest(
+            "req-4",
+            "airplay",
+            "phone-a",
+            "Alice Phone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
         assertTrue(gate.enqueue(req4) is ConsentEnqueueResult.Queued)
     }
 
@@ -83,7 +118,14 @@ class ConsentGateTest {
 
         val autoAllowed = gate.reconcileHubPending(
             listOf(
-                ConsentRequest("hub-1", "dlna", "trusted-peer", "Media Tablet"),
+                ConsentRequest(
+                    "hub-1",
+                    "dlna",
+                    "trusted-peer",
+                    "Media Tablet",
+                    rememberable = true,
+                    authStrength = AuthStrength.CRYPTOGRAPHIC,
+                ),
                 ConsentRequest("hub-2", "miracast", "guest-laptop", "Guest Laptop"),
             ),
         )
@@ -143,7 +185,14 @@ class ConsentGateTest {
         assertTrue(gate.rememberedPeers().isEmpty())
 
         // Attempting ALLOW_REMEMBER on an anonymous peer downgrades to ALLOW and never persists.
-        val req1 = ConsentRequest("airplay:1", "airplay", "airplay-client", "iPhone", rememberable = true)
+        val req1 = ConsentRequest(
+            "airplay:1",
+            "airplay",
+            "airplay-client",
+            "iPhone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
         val queued1 = gate.enqueue(req1) as ConsentEnqueueResult.Queued
         assertFalse(queued1.request.rememberable)
         // D-pad navigation skips ALLOW_REMEMBER on non-rememberable prompts.
@@ -226,5 +275,22 @@ class ConsentGateTest {
             authStrength = AuthStrength.CRYPTOGRAPHIC,
         )
         assertTrue(gate.enqueue(cryptoReq) is ConsentEnqueueResult.AutoAllowed)
+    }
+
+    @Test fun defaultConsentRequestIsFailClosedWithAuthStrengthNone() {
+        val defaultReq = ConsentRequest("r", "airplay", "p", "L")
+        assertEquals(AuthStrength.NONE, defaultReq.authStrength)
+        assertFalse(defaultReq.rememberable)
+
+        val gate = ConsentGateController(
+            initialRemembered = listOf(RememberedPeer("p", "airplay", "L")),
+        )
+        val enqueued = gate.enqueue(defaultReq) as ConsentEnqueueResult.Queued
+        assertFalse(enqueued.request.rememberable)
+        assertEquals(AuthStrength.NONE, enqueued.request.authStrength)
+        assertEquals(ConsentDecisionAction.DENY, gate.moveSelection(1))
+        val resolved = gate.decide(ConsentDecisionAction.ALLOW_REMEMBER)!!
+        assertEquals(ConsentDecisionAction.ALLOW, resolved.action)
+        assertFalse(resolved.rememberedChanged)
     }
 }

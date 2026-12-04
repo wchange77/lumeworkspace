@@ -2063,3 +2063,152 @@ func TestContract3V03StateRevMonotonicityBaseRevCASAndConcurrency(t *testing.T) 
 		t.Fatalf("focus CAS race results: wins=%d stale=%d (want 1 and %d)", wins.Load(), staleLosses.Load(), racers-1)
 	}
 }
+
+type noopPhysicalInput struct{}
+
+func (noopPhysicalInput) Input(context.Context, InputEvent) error { return nil }
+func (noopPhysicalInput) ReleaseAll(context.Context) error        { return nil }
+
+func TestChangeFocusNotifiesFocusClearedWhenTargetFailsAfterDemotion(t *testing.T) {
+	store := pairing.NewMemoryTrustStore()
+	pub, priv, err := pairing.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"scene", "adapter"} {
+		if err := store.Add(pairing.Device{ID: id, Label: id, PublicKey: pub}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var srv *Server
+	var focusMu sync.Mutex
+	var focusChanges []FocusChange
+	var mode atomic.Int32 // 1 = drop target tile offline during demotion; 2 = revoke controller during demotion
+
+	var sockPath string
+	srv, sockPath = startTestServer(t, store, Hooks{
+		OnFocusChange: func(change FocusChange) {
+			focusMu.Lock()
+			focusChanges = append(focusChanges, change)
+			focusMu.Unlock()
+		},
+		OnQoSDispatch: func(d QoSDispatch) {
+			if d.Directive.TileID != 1 || d.Directive.Visibility == VisibilityFocus {
+				return
+			}
+			switch mode.Load() {
+			case 1:
+				srv.stateMu.Lock()
+				if ts := srv.tiles[2]; ts != nil {
+					ts.Tile.Online = false
+				}
+				srv.stateMu.Unlock()
+			case 2:
+				_ = store.Revoke("scene")
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	scene, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scene.Close()
+	if err := scene.Authenticate(ctx, "scene", priv); err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	if err := adapter.Authenticate(ctx, "adapter", priv); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []uint32{1, 2} {
+		if err := adapter.UpsertTile(ctx, TileUpsert{
+			TileID: id, Kind: TileKindDesktop, Label: fmt.Sprintf("T%d", id), Width: 1920, Height: 1080, Online: true,
+		}); err != nil {
+			t.Fatalf("upsert tile %d: %v", id, err)
+		}
+	}
+
+	// Case 1: Focus tile 1, then switch to tile 2 while tile 2 drops offline right after tile 1 is demoted.
+	if err := scene.SetTileQoS(ctx, TileQoS{
+		TileID: 1, Visibility: VisibilityFocus, TargetFPS: 60, MaxWidth: 1920, MaxBitrateKbps: 12000,
+	}); err != nil {
+		t.Fatalf("focus tile 1: %v", err)
+	}
+	mode.Store(1)
+	assertRemoteErrorCode(t, scene.SetTileQoS(ctx, TileQoS{
+		TileID: 2, Visibility: VisibilityFocus, TargetFPS: 60, MaxWidth: 1920, MaxBitrateKbps: 12000,
+	}), ErrCodeTileOffline)
+	mode.Store(0)
+
+	if srv.FocusedTileID() != 0 {
+		t.Fatalf("expected focusedTileID == 0 after demotion + target offline, got %d", srv.FocusedTileID())
+	}
+	focusMu.Lock()
+	if len(focusChanges) != 2 ||
+		focusChanges[0] != (FocusChange{PreviousTileID: 0, CurrentTileID: 1, Reason: "qos_focus"}) ||
+		focusChanges[1] != (FocusChange{PreviousTileID: 1, CurrentTileID: 0, Reason: "qos_unfocus"}) {
+		t.Fatalf("unexpected focus changes after offline target race: %+v", focusChanges)
+	}
+	focusChanges = nil
+	focusMu.Unlock()
+
+	// Case 2: Bring tile 2 back online, focus tile 1, then revoke controller mid-switch -> still emits (1 -> 0).
+	if err := adapter.UpsertTile(ctx, TileUpsert{
+		TileID: 2, Kind: TileKindDesktop, Label: "T2", Width: 1920, Height: 1080, Online: true,
+	}); err != nil {
+		t.Fatalf("restore tile 2: %v", err)
+	}
+	if err := scene.SetTileQoS(ctx, TileQoS{
+		TileID: 1, Visibility: VisibilityFocus, TargetFPS: 60, MaxWidth: 1920, MaxBitrateKbps: 12000,
+	}); err != nil {
+		t.Fatalf("refocus tile 1: %v", err)
+	}
+	mode.Store(2)
+	assertRemoteErrorCode(t, scene.SetTileQoS(ctx, TileQoS{
+		TileID: 2, Visibility: VisibilityFocus, TargetFPS: 60, MaxWidth: 1920, MaxBitrateKbps: 12000,
+	}), ErrCodeUnauthorized)
+	mode.Store(0)
+
+	if srv.FocusedTileID() != 0 {
+		t.Fatalf("expected focusedTileID == 0 after demotion + revoke, got %d", srv.FocusedTileID())
+	}
+	focusMu.Lock()
+	if len(focusChanges) != 2 ||
+		focusChanges[1] != (FocusChange{PreviousTileID: 1, CurrentTileID: 0, Reason: "qos_unfocus"}) {
+		t.Fatalf("unexpected focus changes after controller revoke race: %+v", focusChanges)
+	}
+	focusMu.Unlock()
+
+	// Also verify BindPhysical and slot compaction advance state_rev.
+	revBeforeBind := srv.StateRev()
+	if err := srv.BindPhysical(99, "adapter", noopPhysicalInput{}); err != nil {
+		t.Fatalf("BindPhysical failed: %v", err)
+	}
+	if srv.StateRev() <= revBeforeBind {
+		t.Fatalf("BindPhysical did not advance state_rev: before=%d after=%d", revBeforeBind, srv.StateRev())
+	}
+
+	// Place tile 2 in slot 3 (outside compacted range 0..2), shrink limit to 2, verify compaction bumps state_rev.
+	srv.stateMu.Lock()
+	srv.maxActiveSlots = 4
+	srv.tiles[1].Tile.Online = false
+	srv.tiles[2].SlotIndex = 3
+	srv.stateMu.Unlock()
+	revBeforeCompact := srv.StateRev()
+	if err := srv.SetSlotLimitWithBaseRev(2, revBeforeCompact); err != nil {
+		t.Fatalf("SetSlotLimitWithBaseRev(2) failed: %v", err)
+	}
+	// SetSlotLimit bumps once for the limit change (+1) and compactSlotsLocked bumps again (+1) when tile 2 moves.
+	if srv.StateRev() < revBeforeCompact+2 {
+		t.Fatalf("slot compaction did not bump state_rev: before=%d after=%d", revBeforeCompact, srv.StateRev())
+	}
+}

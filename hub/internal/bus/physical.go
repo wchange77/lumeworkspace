@@ -31,6 +31,7 @@ func (s *Server) BindPhysical(tileID uint32, owner string, sink PhysicalInput) e
 		return errors.New("bus: invalid or duplicate physical HID binding")
 	}
 	s.physical[tileID] = physicalBinding{owner, sink}
+	s.bumpStateRevLocked()
 	return nil
 }
 

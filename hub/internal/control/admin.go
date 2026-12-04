@@ -240,6 +240,7 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 			return OwnerResponse{Error: "invalid consent protocol", ErrorCode: bus.ErrCodeInvalidPayload, StateRev: g.bus.StateRev()}
 		}
 		if err = bus.ValidatePeerID(req.PeerID); err != nil {
+			err = &bus.RemoteError{Code: bus.ErrCodeInvalidPayload, Message: err.Error(), StateRev: g.bus.StateRev()}
 			break
 		}
 		err = g.bus.ForgetRememberedPeerWithBaseRev(req.Protocol, req.PeerID, req.BaseRev)

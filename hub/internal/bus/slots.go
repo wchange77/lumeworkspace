@@ -106,7 +106,9 @@ func (s *Server) SetSlotLimitWithBaseRev(limit int, baseRev uint64) error {
 	}
 
 	s.stateMu.Lock()
-	s.compactSlotsLocked()
+	if s.compactSlotsLocked() {
+		s.bumpStateRevLocked()
+	}
 	s.stateMu.Unlock()
 	s.slotMu.Unlock()
 
@@ -515,27 +517,37 @@ func (s *Server) allocateSlotLocked(preferred int, selfTileID uint32) int {
 
 // compactSlotsLocked reassigns surviving online non-Local tiles whose SlotIndex
 // fell outside [0, maxActiveSlots) after shrinking the slot limit.
+// Reports whether any tile's slot index changed.
 // Caller holds slotMu and stateMu.Lock.
-func (s *Server) compactSlotsLocked() {
-	var displaced []*TileState
+func (s *Server) compactSlotsLocked() bool {
+	type displacedTile struct {
+		ts      *TileState
+		oldSlot int
+	}
+	var displaced []displacedTile
 	for _, ts := range s.tiles {
 		if !ts.Tile.Online || ts.Tile.Kind == TileKindLocal {
 			continue
 		}
 		if ts.SlotIndex < 0 || ts.SlotIndex >= s.maxActiveSlots {
+			displaced = append(displaced, displacedTile{ts: ts, oldSlot: ts.SlotIndex})
 			ts.SlotIndex = -1
-			displaced = append(displaced, ts)
 		}
 	}
 	sort.Slice(displaced, func(i, j int) bool {
-		if displaced[i].AttachedSeq != displaced[j].AttachedSeq {
-			return displaced[i].AttachedSeq < displaced[j].AttachedSeq
+		if displaced[i].ts.AttachedSeq != displaced[j].ts.AttachedSeq {
+			return displaced[i].ts.AttachedSeq < displaced[j].ts.AttachedSeq
 		}
-		return displaced[i].Tile.TileID < displaced[j].Tile.TileID
+		return displaced[i].ts.Tile.TileID < displaced[j].ts.Tile.TileID
 	})
-	for _, ts := range displaced {
-		ts.SlotIndex = s.allocateSlotLocked(-1, ts.Tile.TileID)
+	moved := false
+	for _, item := range displaced {
+		item.ts.SlotIndex = s.allocateSlotLocked(-1, item.ts.Tile.TileID)
+		if item.ts.SlotIndex != item.oldSlot {
+			moved = true
+		}
 	}
+	return moved
 }
 
 // evictForSlotLocked ensures fewer than maxActiveSlots online remote tiles exist

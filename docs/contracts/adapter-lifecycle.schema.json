@@ -10,7 +10,12 @@
     "protected_core_build_files": [
       "box/Cargo.toml",
       "box/crates/*/Cargo.toml",
+      "box/linux/Cargo.toml",
+      "box/audio/CMakeLists.txt",
+      "box/android/jni/CMakeLists.txt",
+      "box/**/build.rs",
       "rtc/CMakeLists.txt",
+      "rtc/android/CMakeLists.txt",
       "hub/go.mod"
     ],
     "forbidden_core_static_links": [

@@ -55,7 +55,7 @@ flowchart TB
     end
 
     subgraph Core["Shared LumeWorkspace Core (RK3566 / NUC / RK3588)"]
-        HUB["hub/ Zero-Trust Control Plane & TileControlBus v0.2<br/>6-Digit PAKE · Consent Gate · 3-to-6 Tile FIFO Scheduler · Offline NetMode"]
+        HUB["hub/ Zero-Trust Control Plane & TileControlBus v0.3<br/>6-Digit PAKE · Consent Gate · 3-to-6 Tile FIFO Scheduler · Offline NetMode"]
         RTC["rtc/ LAU1 & FrameIngress Decode Pool<br/>Auto H.264/H.265/AV1 · Off-FOV Pause"]
         BOX["box/ Rust 3DoF Spatial Compositor & Button State Machine<br/>3-Screen Surround · Focus Zoom · On-Box HUD/OSK · Multi-Screen Audio"]
     end
@@ -73,7 +73,7 @@ flowchart TB
     S_STR --> A_STR & A_CAP
 
     A_AIR & A_SCR & A_STR & A_MIR & A_MNL & A_CAP -->|"LAU1 / FrameIngress"| RTC
-    A_AIR & A_SCR & A_STR & A_MIR & A_MNL & A_CAP <-->|"TileControlBus v0.2"| HUB
+    A_AIR & A_SCR & A_STR & A_MIR & A_MNL & A_CAP <-->|"TileControlBus v0.3"| HUB
     HUB <--> BOX
     RTC --> BOX
     BOX --> H_3566 & H_NUC & H_3588
@@ -139,7 +139,7 @@ stateDiagram-v2
   5. **Network & Offline Mode**: switch External Wi-Fi (with on-box Wi-Fi picker + OSK) / 5 GHz Offline AP (shows SSID + passphrase) / Miracast Direct / Wired Only.
   6. **Display, Audio & Protocols**: 2D/3D SBS toggle, zoom, 3DoF recenter, audio routing (`focus` / `mix_all` / `lock`), zero-install protocol toggles.
 
-### 4.2 Contract 3 v0.2 Extensions & FIFO Slot Scheduler
+### 4.2 Contract 3 v0.3 Extensions & FIFO Slot Scheduler
 
 Additive, v0.1-compatible NDJSON extensions in [CONTRACTS.md](./CONTRACTS.md):
 - `source.request` (adapter -> box HUD): `{v:1, type:"source.request", req_id, protocol, peer_id, label}` -> triggers Accept / Reject / Remember card.

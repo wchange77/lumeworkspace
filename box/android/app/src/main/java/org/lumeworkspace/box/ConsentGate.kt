@@ -28,8 +28,8 @@ internal data class ConsentRequest(
     val protocol: String,
     val peerId: String,
     val label: String,
-    val rememberable: Boolean = true,
-    val authStrength: AuthStrength = if (rememberable) AuthStrength.CRYPTOGRAPHIC else AuthStrength.NONE,
+    val rememberable: Boolean = false,
+    val authStrength: AuthStrength = AuthStrength.NONE,
 )
 
 internal data class RememberedPeer(

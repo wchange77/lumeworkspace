@@ -34,16 +34,7 @@ struct TileUpdate {
 
 impl TileUpdate {
     fn into_tile(self) -> io::Result<TileDescriptor> {
-        if self.v != TILE_CONTROL_BUS_VERSION
-            || self.r#type != "tile.upsert"
-            || self.tile_id == 0
-            || self.label.trim().is_empty()
-            || self.label.len() > MAX_LABEL_BYTES
-            || (self.online && (self.width == 0 || self.height == 0))
-        {
-            return Err(invalid_data("invalid tile.upsert fields"));
-        }
-        Ok(TileDescriptor {
+        let tile = TileDescriptor {
             tile_id: self.tile_id,
             kind: self.kind,
             label: self.label,
@@ -52,7 +43,14 @@ impl TileUpdate {
             online: self.online,
             audio_active: self.audio_active,
             single_window: self.single_window,
-        })
+        };
+        if self.v != TILE_CONTROL_BUS_VERSION
+            || self.r#type != "tile.upsert"
+            || !validate_tile_descriptor(&tile)
+        {
+            return Err(invalid_data("invalid tile.upsert fields"));
+        }
+        Ok(tile)
     }
 }
 
@@ -227,12 +225,20 @@ fn validate_box_action(msg: &BoxActionEvent) -> bool {
     msg.v == TILE_CONTROL_BUS_VERSION
 }
 
+fn validate_tile_descriptor(tile: &TileDescriptor) -> bool {
+    tile.tile_id != 0
+        && !tile.label.trim().is_empty()
+        && tile.label.len() <= MAX_LABEL_BYTES
+        && (!tile.online || (tile.width != 0 && tile.height != 0))
+}
+
 fn validate_state_snapshot(msg: &StateSnapshot) -> bool {
     msg.v == TILE_CONTROL_BUS_VERSION
         && msg.state_rev > 0
         && msg.slot_limit >= 1
         && (msg.slot_limit as usize) <= MAX_TILES
         && validate_audio_route(&msg.audio_route)
+        && msg.tiles.iter().all(validate_tile_descriptor)
         && msg.pending_requests.iter().all(validate_source_request)
 }
 
@@ -797,7 +803,7 @@ mod tests {
     use crate::{
         AdapterHeartbeat, AdapterState, AudioRoute, AudioRouteMode, AuthStrength, BoxAction,
         BoxActionEvent, ConsentAction, ConsentProtocol, EvictReason, InputReleaseAll,
-        SourceDecision, SourceEvict, SourceRequest, StateSnapshot, TileKind,
+        SourceDecision, SourceEvict, SourceRequest, StateSnapshot, TileDescriptor, TileKind,
         TILE_CONTROL_BUS_VERSION,
     };
 
@@ -1112,6 +1118,49 @@ mod tests {
         let mut snap_buf = Vec::new();
         write_state_snapshot(&mut snap_buf, &snap).unwrap();
         assert_eq!(parse_state_snapshot(&snap_buf).unwrap(), snap);
+
+        // write_state_snapshot MUST reject invalid tile descriptors inside msg.tiles.
+        for bad_tile in [
+            TileDescriptor {
+                tile_id: 0,
+                kind: TileKind::Desktop,
+                label: "Zero ID".to_string(),
+                width: 1920,
+                height: 1080,
+                online: true,
+                audio_active: false,
+                single_window: false,
+            },
+            TileDescriptor {
+                tile_id: 1,
+                kind: TileKind::Desktop,
+                label: "   ".to_string(),
+                width: 1920,
+                height: 1080,
+                online: true,
+                audio_active: false,
+                single_window: false,
+            },
+            TileDescriptor {
+                tile_id: 1,
+                kind: TileKind::Desktop,
+                label: "Online Zero Dim".to_string(),
+                width: 0,
+                height: 1080,
+                online: true,
+                audio_active: false,
+                single_window: false,
+            },
+        ] {
+            let mut bad_snap = snap.clone();
+            bad_snap.tiles.push(bad_tile);
+            assert_eq!(
+                write_state_snapshot(&mut Vec::new(), &bad_snap)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
 
         let hb = AdapterHeartbeat {
             v: TILE_CONTROL_BUS_VERSION,

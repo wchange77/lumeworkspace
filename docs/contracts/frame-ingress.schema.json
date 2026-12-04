@@ -41,7 +41,7 @@
       { "name": "handle_kind", "c_type": "LumeHandleKind", "rust_type": "u32", "offset_64bit": 68, "size_64bit": 4 },
       { "name": "native_handle", "c_type": "int64_t", "rust_type": "i64", "offset_64bit": 72, "size_64bit": 8 },
       { "name": "release_cb", "c_type": "void(*)(void*, uint64_t)", "rust_type": "Option<FrameRelease>", "offset_64bit": 80, "size_64bit": 8 },
-      { "name": "release_ctx", "c_type": "void*", "rust_type": "*mutc_void", "offset_64bit": 88, "size_64bit": 8 },
+      { "name": "release_ctx", "c_type": "void*", "rust_type": "*mut c_void", "offset_64bit": 88, "size_64bit": 8 },
       { "name": "media_pts_us", "c_type": "uint64_t", "rust_type": "u64", "offset_64bit": 96, "size_64bit": 8 }
     ]
   },

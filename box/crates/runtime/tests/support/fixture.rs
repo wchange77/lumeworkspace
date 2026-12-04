@@ -24,6 +24,7 @@ const PROFILE: &str = r#"{
     "eye_offsets_m": [[0,0,0],[0,0,0]]
 }"#;
 const ACK: &[u8] = b"{\"v\":1,\"type\":\"ack\",\"ok\":true}\n";
+const ACK_WITH_STATE_REV: &[u8] = b"{\"v\":1,\"type\":\"ack\",\"ok\":true,\"state_rev\":1}\n";
 
 struct Fixture(PathBuf);
 
@@ -86,7 +87,7 @@ fn authenticate(listener: &UnixListener) -> BufReader<UnixStream> {
         "A".repeat(86)
     )
     );
-    socket.get_mut().write_all(ACK).unwrap();
+    socket.get_mut().write_all(ACK_WITH_STATE_REV).unwrap();
     socket
 }
 
@@ -451,8 +452,13 @@ impl Replay {
     }
 
     fn expect_commands(&self, socket: &mut BufReader<UnixStream>, expected: &[String]) {
-        for line in expected {
-            self.expect_command(socket, line, ACK);
+        for (idx, line) in expected.iter().enumerate() {
+            let ack = if idx % 2 == 0 {
+                ACK_WITH_STATE_REV
+            } else {
+                ACK
+            };
+            self.expect_command(socket, line, ack);
         }
         self.control_only();
     }

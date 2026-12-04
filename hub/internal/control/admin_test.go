@@ -448,6 +448,13 @@ func TestOwnerV03StateRevBaseRevAndAuthStrengthConstraints(t *testing.T) {
 	if !rForget.OK || rForget.StateRev <= rev {
 		t.Fatalf("matching source-forget failed: %+v", rForget)
 	}
+	rev = rForget.StateRev
+	rBadForget := callOwner(OwnerRequest{
+		Action: "source-forget", Protocol: bus.ConsentProtocolAirPlay, PeerID: "bad\npeer",
+	})
+	if rBadForget.OK || rBadForget.ErrorCode != bus.ErrCodeInvalidPayload || rBadForget.StateRev != rev {
+		t.Fatalf("invalid source-forget peer_id got %+v, want invalid_payload rev=%d", rBadForget, rev)
+	}
 
 	// Verify emitted control.Events carry strictly non-decreasing non-zero state_rev.
 	var prevEvRev uint64

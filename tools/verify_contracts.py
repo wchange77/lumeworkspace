@@ -213,16 +213,85 @@ def _extract_go_string_const(text: str, const_name: str) -> str | None:
     return m.group(1) if m else None
 
 
-def _extract_rust_ndjson_keys(text: str, struct_name: str) -> List[str]:
+def _extract_go_prefixed_string_consts(text: str, prefix: str) -> List[str]:
+    cleaned = _strip_slash_comments(text)
+    return re.findall(rf"\b{re.escape(prefix)}[A-Za-z0-9_]+\s*(?:string\s*)?=\s*\"([^\"]+)\"", cleaned)
+
+
+def _extract_rust_fn_body(text: str, struct_name: str, fn_name: str) -> str:
+    cleaned = _strip_c_comments(text)
     m = re.search(
-        rf'impl\s+{re.escape(struct_name)}\s*\{{.*?fn\s+to_ndjson_line.*?format!\s*\(\s*"((?:[^"\\]|\\.)*)"',
-        text,
+        rf"impl\s+{re.escape(struct_name)}\s*\{{.*?fn\s+{re.escape(fn_name)}\b[^{{]*\{{",
+        cleaned,
         flags=re.DOTALL,
     )
     if not m:
+        return ""
+    start = m.end() - 1
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return cleaned[start + 1 : idx]
+    return ""
+
+
+def _extract_rust_ndjson_key_branches(text: str, struct_name: str) -> List[List[str]]:
+    body = _extract_rust_fn_body(text, struct_name, "to_ndjson_line")
+    if not body:
         return []
-    raw_fmt = m.group(1)
-    return re.findall(r'\\"([a-z_]+)\\"\s*:', raw_fmt)
+    branches: List[List[str]] = []
+    for m in re.finditer(r'format!\s*\(\s*"((?:[^"\\]|\\.)*)"', body, flags=re.DOTALL):
+        branches.append(re.findall(r'\\"([a-z_]+)\\"\s*:', m.group(1)))
+    return branches
+
+
+def _extract_rust_ndjson_keys(text: str, struct_name: str) -> List[str]:
+    branches = _extract_rust_ndjson_key_branches(text, struct_name)
+    return branches[0] if branches else []
+
+
+def _check_rust_ndjson_branches(
+    scene_rs: str,
+    rust_struct: str,
+    doc_keys: List[str],
+    msg_type: str,
+    contract_label: str,
+    errors: List[str],
+) -> List[str]:
+    branches = _extract_rust_ndjson_key_branches(scene_rs, rust_struct)
+    if not branches:
+        return []
+    expected_without_base_rev = [k for k in doc_keys if k != "base_rev"]
+    for idx, branch_keys in enumerate(branches):
+        if "base_rev" in doc_keys:
+            if branch_keys not in (doc_keys, expected_without_base_rev):
+                errors.append(
+                    f"{contract_label}: {msg_type} Rust {rust_struct}::to_ndjson_line branch {idx} keys drift: "
+                    f"got={branch_keys}, expected {doc_keys} or {expected_without_base_rev}"
+                )
+        elif branch_keys != doc_keys:
+            errors.append(
+                f"{contract_label}: {msg_type} Rust {rust_struct}::to_ndjson_line branch {idx} keys drift: "
+                f"got={branch_keys}, expected {doc_keys}"
+            )
+    return branches[0]
 
 
 def _extract_rust_private_struct_fields(text: str, struct_name: str) -> List[str]:
@@ -249,25 +318,54 @@ def _strip_slash_comments(text: str) -> str:
     return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
 
 
+def _forbidden_lib_pattern(lib: str) -> re.Pattern[str]:
+    parts = re.split(r"[-_]", lib)
+    token = "[-_]".join(re.escape(part) for part in parts)
+    return re.compile(
+        rf"(?<![A-Za-z0-9_])(?:-l|lib)?{token}[0-9]*(?:\.(?:a|so(?:\.[0-9]+)*|dylib|lib))?(?![A-Za-z0-9_])",
+        flags=re.IGNORECASE,
+    )
+
+
 def _scan_core_gpl_isolation(root: Path, errors: List[str]) -> None:
     targets: List[Path] = []
-    for rel in ("box/Cargo.toml", "rtc/CMakeLists.txt", "hub/go.mod"):
-        p = root / rel
-        if p.is_file():
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p.is_file() and p not in seen:
+            seen.add(p)
             targets.append(p)
+
+    for rel in (
+        "box/Cargo.toml",
+        "box/linux/Cargo.toml",
+        "box/audio/CMakeLists.txt",
+        "box/android/jni/CMakeLists.txt",
+        "rtc/CMakeLists.txt",
+        "rtc/android/CMakeLists.txt",
+        "hub/go.mod",
+    ):
+        _add(root / rel)
     crates_dir = root / "box/crates"
     if crates_dir.is_dir():
-        targets.extend(sorted(crates_dir.glob("*/Cargo.toml")))
+        for p in sorted(crates_dir.glob("*/Cargo.toml")):
+            _add(p)
+    box_dir = root / "box"
+    if box_dir.is_dir():
+        for p in sorted(box_dir.rglob("build.rs")):
+            _add(p)
 
+    compiled_patterns = [(lib, _forbidden_lib_pattern(lib)) for lib in FORBIDDEN_CORE_STATIC_LIBS]
     for path in targets:
         raw = path.read_text(encoding="utf-8")
-        cleaned = _strip_slash_comments(raw) if path.name == "go.mod" else _strip_hash_comments(raw)
+        if path.suffix == ".rs":
+            cleaned = _strip_c_comments(raw)
+        elif path.name == "go.mod":
+            cleaned = _strip_slash_comments(raw)
+        else:
+            cleaned = _strip_hash_comments(raw)
         rel = path.relative_to(root).as_posix()
-        for lib in FORBIDDEN_CORE_STATIC_LIBS:
-            pat = re.compile(
-                rf"(?<![A-Za-z0-9_])(?:-l|lib)?{re.escape(lib)}(?:\.a)?(?![A-Za-z0-9_])",
-                flags=re.IGNORECASE,
-            )
+        for lib, pat in compiled_patterns:
             if pat.search(cleaned):
                 errors.append(
                     f"Contract 6 GPL/APSL isolation violation: core build file {rel} references forbidden upstream library {lib!r}"
@@ -284,6 +382,8 @@ def verify_contracts(root: Path) -> List[str]:
     pose_rs = _read_required(root, "box/crates/pose/src/lib.rs", errors)
     scene_rs = _read_required(root, "box/crates/scene/src/lib.rs", errors)
     tile_bus_rs = _read_required(root, "box/crates/scene/src/tile_bus.rs", errors)
+    runtime_hub_rs = _read_required(root, "box/crates/runtime/src/hub.rs", errors)
+    shell_abi_c = _read_required(root, "box/tools/check-shell-abi.c", errors)
     bus_go = _read_required(root, "hub/internal/bus/protocol.go", errors)
     admin_go = _read_required(root, "hub/internal/control/admin.go", errors)
 
@@ -346,6 +446,20 @@ def verify_contracts(root: Path) -> List[str]:
     elif sch_fields[-1].get("offset_64bit") != 96 or sch_fields[-1].get("c_type") != "uint64_t":
         errors.append(
             f"Contract 1: frame-ingress.schema.json media_pts_us offset/type drift: {sch_fields[-1]}"
+        )
+
+    shell_abi_clean = _strip_c_comments(shell_abi_c)
+    if not re.search(r"_Static_assert\s*\(\s*LUME_FRAME_INGRESS_ABI_VERSION\s*==\s*2u?\b", shell_abi_clean):
+        errors.append(
+            "Contract 1: box/tools/check-shell-abi.c missing LUME_FRAME_INGRESS_ABI_VERSION == 2u assertion"
+        )
+    if not re.search(r"LAYOUT\s*\(\s*LumeFrameDescriptor\s*,\s*104\s*,\s*8\s*\)", shell_abi_clean):
+        errors.append(
+            "Contract 1: box/tools/check-shell-abi.c missing LAYOUT(LumeFrameDescriptor, 104, 8)"
+        )
+    if not re.search(r"FIELD\s*\(\s*LumeFrameDescriptor\s*,\s*media_pts_us\s*,\s*96\s*\)", shell_abi_clean):
+        errors.append(
+            "Contract 1: box/tools/check-shell-abi.c missing FIELD(LumeFrameDescriptor, media_pts_us, 96)"
         )
 
     render_src = root / "box/crates/render/src"
@@ -504,9 +618,26 @@ def verify_contracts(root: Path) -> List[str]:
         if _extract_go_string_const(bus_go, "ErrCodeStaleStateRev") != "stale_state_rev":
             errors.append("Contract 3: Go bus.ErrCodeStaleStateRev must equal 'stale_state_rev'")
 
+        sch_err_codes = (
+            sorted(c3_schema.get("error_codes", []))
+            if isinstance(c3_schema.get("error_codes"), list)
+            else []
+        )
+        go_err_codes = sorted(_extract_go_prefixed_string_consts(bus_go, "ErrCode"))
+        if not sch_err_codes or sch_err_codes != go_err_codes:
+            errors.append(
+                f"Contract 3: error_codes drift: schema={sch_err_codes} vs go={go_err_codes}"
+            )
+
         ack_tags = _extract_go_struct_json_tags(bus_go, "Ack")
         if "state_rev" not in ack_tags:
             errors.append(f"Contract 3: Go bus.Ack missing state_rev field: {ack_tags}")
+
+        runtime_ack_fields = _extract_rust_private_struct_fields(runtime_hub_rs, "Ack")
+        if "state_rev" not in runtime_ack_fields:
+            errors.append(
+                f"Contract 3: box/crates/runtime/src/hub.rs Ack missing state_rev field: {runtime_ack_fields}"
+            )
 
         owner_req_tags = _extract_go_struct_json_tags(admin_go, "OwnerRequest")
         for req_tag in ("auth_strength", "base_rev"):
@@ -593,7 +724,9 @@ def verify_contracts(root: Path) -> List[str]:
 
         doc_qos_keys = list(doc_msgs["tile.qos"].keys())
         sch_qos_keys = list(c3_defs.get("tile.qos", {}).get("properties", {}).keys())
-        rust_qos_keys = _extract_rust_ndjson_keys(scene_rs, "TileQosDirective")
+        rust_qos_keys = _check_rust_ndjson_branches(
+            scene_rs, "TileQosDirective", doc_qos_keys, "tile.qos", "Contract 3", errors
+        )
         rust_qos_frame_keys = _extract_rust_private_struct_fields(tile_bus_rs, "TileQosFrame")
         go_qos_keys = _extract_go_struct_json_tags(bus_go, "TileQoS")
         if not (doc_qos_keys == sch_qos_keys == rust_qos_keys == rust_qos_frame_keys == go_qos_keys):
@@ -624,7 +757,9 @@ def verify_contracts(root: Path) -> List[str]:
         for msg_type, rust_struct, rust_frame, go_struct in c3_structs:
             doc_keys = list(doc_msgs[msg_type].keys())
             sch_keys = list(c3_defs.get(msg_type, {}).get("properties", {}).keys())
-            rust_ser_keys = _extract_rust_ndjson_keys(scene_rs, rust_struct)
+            rust_ser_keys = _check_rust_ndjson_branches(
+                scene_rs, rust_struct, doc_keys, msg_type, "Contract 3", errors
+            )
             rust_de_keys = _extract_rust_private_struct_fields(tile_bus_rs, rust_frame)
             go_keys = _extract_go_struct_json_tags(bus_go, go_struct)
             if not (doc_keys == sch_keys == rust_ser_keys == rust_de_keys == go_keys):
@@ -714,13 +849,32 @@ def verify_contracts(root: Path) -> List[str]:
             )
         doc_hb_keys = list(doc_msgs["adapter.heartbeat"].keys())
         sch_hb_keys = list(c6_defs.get("adapter.heartbeat", {}).get("properties", {}).keys())
-        rust_hb_ser = _extract_rust_ndjson_keys(scene_rs, "AdapterHeartbeat")
+        rust_hb_ser = _check_rust_ndjson_branches(
+            scene_rs, "AdapterHeartbeat", doc_hb_keys, "adapter.heartbeat", "Contract 6", errors
+        )
         rust_hb_de = _extract_rust_private_struct_fields(tile_bus_rs, "AdapterHeartbeatFrame")
         go_hb_keys = _extract_go_struct_json_tags(bus_go, "AdapterHeartbeat")
         if not (doc_hb_keys == sch_hb_keys == rust_hb_ser == rust_hb_de == go_hb_keys):
             errors.append(
                 f"Contract 6: adapter.heartbeat keys drift: docs={doc_hb_keys}, schema={sch_hb_keys}, rust_ser={rust_hb_ser}, rust_de={rust_hb_de}, go={go_hb_keys}"
             )
+
+    protected_files = set(c6_iso.get("protected_core_build_files", [])) if isinstance(c6_iso.get("protected_core_build_files"), list) else set()
+    required_protected = {
+        "box/Cargo.toml",
+        "box/crates/*/Cargo.toml",
+        "box/linux/Cargo.toml",
+        "box/audio/CMakeLists.txt",
+        "box/android/jni/CMakeLists.txt",
+        "box/**/build.rs",
+        "rtc/CMakeLists.txt",
+        "rtc/android/CMakeLists.txt",
+        "hub/go.mod",
+    }
+    if not required_protected.issubset(protected_files):
+        errors.append(
+            f"Contract 6: adapter-lifecycle.schema.json protected_core_build_files missing {sorted(required_protected - protected_files)}"
+        )
 
     _scan_core_gpl_isolation(root, errors)
 

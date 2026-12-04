@@ -25,10 +25,15 @@ CONTRACT_FILES = (
     "box/crates/pose/src/lib.rs",
     "box/crates/scene/src/lib.rs",
     "box/crates/scene/src/tile_bus.rs",
+    "box/crates/runtime/src/hub.rs",
+    "box/tools/check-shell-abi.c",
     "hub/internal/bus/protocol.go",
     "hub/internal/control/admin.go",
     "hub/internal/control/events.go",
     "box/Cargo.toml",
+    "box/linux/Cargo.toml",
+    "box/audio/CMakeLists.txt",
+    "box/crates/runtime/build.rs",
     "box/crates/glasses/Cargo.toml",
     "box/crates/pose/Cargo.toml",
     "box/crates/render/Cargo.toml",
@@ -204,6 +209,15 @@ class VerifyContractsTest(unittest.TestCase):
     def test_detects_contract6_gpl_and_apsl_static_link_violations(self) -> None:
         cases = (
             ("box/crates/render/Cargo.toml", '\nuxplay = "0.1"\n', "uxplay"),
+            ("box/linux/Cargo.toml", '\nfreerdp3 = "0.1"\n', "freerdp"),
+            ("box/audio/CMakeLists.txt", "\ntarget_link_libraries(lume_audio PRIVATE libfreerdp2.so)\n", "freerdp"),
+            (
+                "box/crates/runtime/build.rs",
+                '\nfn extra() { println!("cargo:rustc-link-lib=static=moonlight_common_c"); }\n',
+                "moonlight-common-c",
+            ),
+            ("box/android/jni/CMakeLists.txt", "target_link_libraries(lume_box PRIVATE libdns_sd.dylib)\n", "dns_sd"),
+            ("rtc/android/CMakeLists.txt", "target_link_libraries(lume_rtc PRIVATE -lfreerdp3)\n", "freerdp"),
             ("rtc/CMakeLists.txt", "\ntarget_link_libraries(lume_frame_ingress PRIVATE libdns_sd.a)\n", "dns_sd"),
             ("rtc/CMakeLists.txt", "\nfind_library(MNL moonlight-common-c)\n", "moonlight-common-c"),
             ("hub/go.mod", "\nrequire github.com/example/mediamtx v1.0.0\n", "mediamtx"),
@@ -214,12 +228,73 @@ class VerifyContractsTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as td:
                     root = _copy_contract_fixture(Path(td))
                     target = root / rel
-                    target.write_text(target.read_text(encoding="utf-8") + addition, encoding="utf-8")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    prior = target.read_text(encoding="utf-8") if target.is_file() else ""
+                    target.write_text(prior + addition, encoding="utf-8")
                     errors = verify_contracts.verify_contracts(root)
                     self.assertTrue(
                         any("GPL/APSL isolation violation" in e and lib in e for e in errors),
                         errors,
                     )
+
+    def test_detects_runtime_hub_ack_missing_state_rev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            hub_rs = root / "box/crates/runtime/src/hub.rs"
+            hub_rs.write_text(
+                hub_rs.read_text(encoding="utf-8").replace("state_rev: Option<u64>,", ""),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("box/crates/runtime/src/hub.rs Ack missing state_rev" in e for e in errors),
+                errors,
+            )
+
+    def test_detects_check_shell_abi_frame_descriptor_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            abi_c = root / "box/tools/check-shell-abi.c"
+            abi_c.write_text(
+                abi_c.read_text(encoding="utf-8")
+                .replace("LUME_FRAME_INGRESS_ABI_VERSION == 2u", "LUME_FRAME_INGRESS_ABI_VERSION == 1u")
+                .replace("LAYOUT(LumeFrameDescriptor, 104, 8);", "LAYOUT(LumeFrameDescriptor, 96, 8);")
+                .replace("FIELD(LumeFrameDescriptor, media_pts_us, 96);", ""),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("check-shell-abi.c missing LUME_FRAME_INGRESS_ABI_VERSION == 2u" in e for e in errors), errors)
+            self.assertTrue(any("check-shell-abi.c missing LAYOUT(LumeFrameDescriptor, 104, 8)" in e for e in errors), errors)
+            self.assertTrue(any("check-shell-abi.c missing FIELD(LumeFrameDescriptor, media_pts_us, 96)" in e for e in errors), errors)
+
+    def test_detects_contract3_error_codes_schema_vs_go_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/tile-control-bus.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["error_codes"].remove("tile_offline")
+            sch.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Contract 3: error_codes drift" in e for e in errors), errors)
+
+    def test_detects_rust_to_ndjson_line_else_branch_key_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            scene = root / "box/crates/scene/src/lib.rs"
+            txt = scene.read_text(encoding="utf-8")
+            old_else = (
+                '        } else {\n'
+                '            format!(\n'
+                '                "{{\\"v\\":{},\\"type\\":\\"tile.qos\\",\\"tile_id\\":{},\\"visibility\\":\\"{}\\",\\"target_fps\\":{},\\"max_width\\":{},\\"max_bitrate_kbps\\":{}}}",'
+            )
+            new_else = old_else.replace('\\"max_bitrate_kbps\\"', '\\"bitrate_kbps\\"')
+            self.assertIn(old_else, txt)
+            scene.write_text(txt.replace(old_else, new_else, 1), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("TileQosDirective::to_ndjson_line branch 1 keys drift" in e for e in errors),
+                errors,
+            )
 
     def test_detects_esphid_c_vs_go_opcode_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

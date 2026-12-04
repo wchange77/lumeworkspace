@@ -856,6 +856,7 @@ func (s *Server) changeFocusWithBaseRev(deviceID string, requireAuth bool, msg T
 
 	desired := msg.Visibility == VisibilityFocus
 	checkedBaseRev := false
+	demotedFrom := uint32(0)
 	if desired && start != 0 && start != msg.TileID {
 		unlock := s.lockTile(start)
 		if requireAuth && !s.authorized(deviceID) {
@@ -887,6 +888,7 @@ func (s *Server) changeFocusWithBaseRev(deviceID string, requireAuth bool, msg T
 		if s.focusedTileID == start {
 			held = s.clearTileInputLocked(start)
 			s.focusedTileID = 0
+			demotedFrom = start
 			if priorTS := s.tiles[start]; priorTS != nil {
 				demotePrior = *priorTS
 				demote = demoteDirective(demotePrior)
@@ -912,14 +914,18 @@ func (s *Server) changeFocusWithBaseRev(deviceID string, requireAuth bool, msg T
 	}
 
 	unlock := s.lockTile(msg.TileID)
-	defer unlock()
 	if requireAuth && !s.authorized(deviceID) {
+		unlock()
+		if demotedFrom != 0 {
+			s.notifyFocus(demotedFrom, 0)
+		}
 		return notAuthorized()
 	}
 	s.stateMu.Lock()
 	if !checkedBaseRev {
 		if err := s.checkBaseRevLocked(baseRev); err != nil {
 			s.stateMu.Unlock()
+			unlock()
 			return errToAck(err)
 		}
 	}
@@ -927,11 +933,19 @@ func (s *Server) changeFocusWithBaseRev(deviceID string, requireAuth bool, msg T
 	if !exists {
 		rev := s.stateRev
 		s.stateMu.Unlock()
+		unlock()
+		if demotedFrom != 0 {
+			s.notifyFocus(demotedFrom, 0)
+		}
 		return errAckWithRev(ErrCodeTileNotFound, "tile is not registered", rev)
 	}
 	if desired && !ts.Tile.Online {
 		rev := s.stateRev
 		s.stateMu.Unlock()
+		unlock()
+		if demotedFrom != 0 {
+			s.notifyFocus(demotedFrom, 0)
+		}
 		return errAckWithRev(ErrCodeTileOffline, "cannot focus an offline tile", rev)
 	}
 	prev := *ts
@@ -958,6 +972,7 @@ func (s *Server) changeFocusWithBaseRev(deviceID string, requireAuth bool, msg T
 		s.flushResetInput(msg.TileID, held)
 	}
 	applied := s.deliverAndNotifyQoS(deviceID, prev, msg)
+	unlock()
 	s.notifyFocus(start, nextFocus)
 	if !applied {
 		return errAckWithRev(ErrCodeSourceUnavailable, "QoS retained for reconnect; source did not apply it", s.StateRev())

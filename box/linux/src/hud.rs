@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lume_scene::{
-    AudioRoute, AudioRouteMode, BoxAction, ConsentAction, ConsentProtocol, EvictReason,
-    EvictedTile, SourceDecision, SourceEvict, SourceRequest, TileKind, TILE_CONTROL_BUS_VERSION,
+    AudioRoute, AudioRouteMode, AuthStrength, BoxAction, ConsentAction, ConsentProtocol,
+    EvictReason, EvictedTile, SourceDecision, SourceEvict, SourceRequest, TileKind,
+    TILE_CONTROL_BUS_VERSION,
 };
 
 /// Strictly 3-second top toast duration for FIFO slot eviction notices.
@@ -273,16 +274,19 @@ impl HudMenuState {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::Lock,
                 tile_id: self.audio_locked_tile,
+                base_rev: 0,
             },
             AudioRouteMode::MixAll => AudioRoute {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::MixAll,
                 tile_id: 0,
+                base_rev: 0,
             },
             _ => AudioRoute {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::Focus,
                 tile_id: 0,
+                base_rev: 0,
             },
         }
     }
@@ -294,23 +298,27 @@ impl HudMenuState {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::MixAll,
                 tile_id: 0,
+                base_rev: 0,
             },
             AudioRouteMode::MixAll => match focused_tile_id.filter(|&id| id > 0) {
                 Some(id) => AudioRoute {
                     v: TILE_CONTROL_BUS_VERSION,
                     mode: AudioRouteMode::Lock,
                     tile_id: id,
+                    base_rev: 0,
                 },
                 None => AudioRoute {
                     v: TILE_CONTROL_BUS_VERSION,
                     mode: AudioRouteMode::Focus,
                     tile_id: 0,
+                    base_rev: 0,
                 },
             },
             AudioRouteMode::Lock => AudioRoute {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::Focus,
                 tile_id: 0,
+                base_rev: 0,
             },
         }
     }
@@ -519,13 +527,16 @@ impl ConsentCardController {
             protocol: request.protocol,
             peer_id: clean_peer_id,
             label: clean_label,
+            auth_strength: request.auth_strength,
         };
         if self.recently_resolved_set.contains(&sanitized.req_id)
             || self.pending.iter().any(|(r, _)| r.req_id == sanitized.req_id)
         {
             return ConsentEnqueueResult::Ignored;
         }
-        let can_remember = rememberable && is_rememberable_peer_id(&sanitized.peer_id);
+        let can_remember = rememberable
+            && sanitized.auth_strength == AuthStrength::Cryptographic
+            && is_rememberable_peer_id(&sanitized.peer_id);
         let key = (sanitized.protocol.as_str().to_string(), sanitized.peer_id.clone());
         if can_remember && self.remembered.contains_key(&key) {
             self.record_resolved_id(&sanitized.req_id);
@@ -613,6 +624,7 @@ impl ConsentCardController {
             v: TILE_CONTROL_BUS_VERSION,
             req_id: request.req_id.clone(),
             action: effective,
+            base_rev: 0,
         };
         Some(ConsentResolution {
             request,
@@ -786,6 +798,7 @@ mod tests {
             protocol: ConsentProtocol::Airplay,
             peer_id: "zzz-first-inserted".into(),
             label: long_label,
+            auth_strength: AuthStrength::Cryptographic,
         };
         let ConsentEnqueueResult::Queued { request: queued, .. } = gate.enqueue(req, true) else {
             panic!("expected queued");
@@ -803,6 +816,7 @@ mod tests {
                 protocol: ConsentProtocol::Airplay,
                 peer_id: format!("aaa-{i:02}"),
                 label: format!("Peer {i}"),
+                auth_strength: AuthStrength::Cryptographic,
             };
             gate.enqueue(r, true);
             gate.decide(ConsentAction::AllowRemember).unwrap();
@@ -834,6 +848,7 @@ mod tests {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::Lock,
                 tile_id: 3,
+                base_rev: 0,
             },
             net_mode: "offline_ap".to_string(),
         };

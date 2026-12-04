@@ -2051,19 +2051,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Replace any superseded local AirPlay fallback/earlier card on the same channel so a
         // newly identified remembered peer never leaves an outdated prompt lingering on screen.
         consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)
-        val (peerId, identityRememberable) = ConsentGateController.airplayPeerIdentity(
+        val (peerId, _) = ConsentGateController.airplayPeerIdentity(
             deviceId = status.clientDeviceId,
             clientName = status.clientName,
             clientModel = status.clientModel,
         )
-        val canRemember = status.clientRememberable && identityRememberable
         val displayLabel = status.clientName?.ifBlank { null } ?: getString(R.string.source_kind_ios)
+        // Local AirPlay pairing does not provide hub-verified cryptographic peer identity;
+        // enforce fail-closed AuthStrength.NONE so unauthenticated senders cannot be remembered.
         val request = ConsentRequest(
             reqId = "${ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX}${status.clientSeq}",
             protocol = "airplay",
             peerId = peerId,
             label = displayLabel,
-            rememberable = canRemember,
+            rememberable = false,
+            authStrength = AuthStrength.NONE,
         )
         when (consentGate.enqueue(request)) {
             is ConsentEnqueueResult.AutoAllowed -> {

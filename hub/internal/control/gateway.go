@@ -43,6 +43,9 @@ type Gateway struct {
 }
 
 func NewGateway(store *pairing.TrustStore, pairs *pairing.Manager, hub *pairing.Identity, b *bus.Server, signaler http.Handler, events *Events) *Gateway {
+	if events != nil && b != nil {
+		events.SetStateRevSource(b.StateRev)
+	}
 	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, events: events,
 		live: make(map[net.Conn]string), media: make(map[uint32]*mediaBinding),
 		pakeSessions: make(map[string]pakeSession)}

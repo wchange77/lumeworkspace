@@ -24,6 +24,7 @@ const PROFILE: &str = r#"{
     "eye_offsets_m": [[0,0,0],[0,0,0]]
 }"#;
 const ACK: &[u8] = b"{\"v\":1,\"type\":\"ack\",\"ok\":true}\n";
+const ACK_WITH_STATE_REV: &[u8] = b"{\"v\":1,\"type\":\"ack\",\"ok\":true,\"state_rev\":1}\n";
 
 struct Fixture(PathBuf);
 
@@ -31,9 +32,14 @@ impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base =
+        let name = format!("box-{}-{serial}", std::process::id());
+        let mut base =
             option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let dir = base.join(format!("box-{}-{serial}", std::process::id()));
+        // Keep Unix domain socket paths within macOS's 104-byte sun_path limit (e.g. deep worktrees).
+        if base.join(&name).join("hub.sock").as_os_str().len() >= 100 {
+            base = std::env::temp_dir();
+        }
+        let dir = base.join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("profile.json"), PROFILE).unwrap();
         Self(dir)
@@ -81,7 +87,7 @@ fn authenticate(listener: &UnixListener) -> BufReader<UnixStream> {
         "A".repeat(86)
     )
     );
-    socket.get_mut().write_all(ACK).unwrap();
+    socket.get_mut().write_all(ACK_WITH_STATE_REV).unwrap();
     socket
 }
 
@@ -446,8 +452,13 @@ impl Replay {
     }
 
     fn expect_commands(&self, socket: &mut BufReader<UnixStream>, expected: &[String]) {
-        for line in expected {
-            self.expect_command(socket, line, ACK);
+        for (idx, line) in expected.iter().enumerate() {
+            let ack = if idx % 2 == 0 {
+                ACK_WITH_STATE_REV
+            } else {
+                ACK
+            };
+            self.expect_command(socket, line, ack);
         }
         self.control_only();
     }

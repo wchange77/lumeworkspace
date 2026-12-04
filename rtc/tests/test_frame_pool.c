@@ -27,7 +27,12 @@ _Static_assert(LUME_HANDLE_DXGI_SHARED == 2, "Contract 1: DXGI_SHARED must be 2"
 _Static_assert(LUME_HANDLE_IOSURFACE == 3, "Contract 1: IOSURFACE must be 3");
 _Static_assert(LUME_HANDLE_CPU_SHM == 4, "Contract 1: CPU_SHM must be 4");
 _Static_assert(LUME_HANDLE_AHARDWAREBUFFER == 5, "Contract 1: AHARDWAREBUFFER must be 5");
+_Static_assert(LUME_FRAME_INGRESS_ABI_VERSION == 2u, "Contract 1: ABI version must be 2");
 _Static_assert(LUME_FRAME_POOL_MAX_IN_FLIGHT == 3u, "Contract 1: max 3 in-flight");
+_Static_assert(sizeof(void*) != 8u || sizeof(LumeFrameDescriptor) == 104u,
+               "Contract 1: LumeFrameDescriptor must be 104 bytes on 64-bit");
+_Static_assert(sizeof(void*) != 8u || offsetof(LumeFrameDescriptor, media_pts_us) == 96u,
+               "Contract 1: media_pts_us must be at offset 96 on 64-bit");
 
 #define CHECK(expr)                                                           \
     do {                                                                      \

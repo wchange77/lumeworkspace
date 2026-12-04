@@ -242,6 +242,21 @@ static void test_ndjson_audio_route_codec(void) {
               parsed.mode == LUME_AUDIO_ROUTE_FOCUS && parsed.tile_id == 0u,
           "accept valid JSON unicode escape");
 
+    /* Contract 3 v0.3 optional uint64 base_rev field accepted cleanly. */
+    const char *with_base_rev_zero =
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":0}";
+    CHECK(lume_audio_route_parse_json(with_base_rev_zero, strlen(with_base_rev_zero), &parsed) ==
+                  LUME_AUDIO_OK &&
+              parsed.mode == LUME_AUDIO_ROUTE_FOCUS && parsed.tile_id == 0u,
+          "accept optional base_rev=0");
+
+    const char *with_base_rev_max =
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"lock\",\"tile_id\":3,\"base_rev\":18446744073709551615}\n";
+    CHECK(lume_audio_route_parse_json(with_base_rev_max, strlen(with_base_rev_max), &parsed) ==
+                  LUME_AUDIO_OK &&
+              parsed.mode == LUME_AUDIO_ROUTE_LOCK && parsed.tile_id == 3u,
+          "accept optional uint64_max base_rev");
+
     /* Malformed & Contract-violating JSON strings strictly rejected. */
     const char *bad_json[] = {
         "",
@@ -265,7 +280,13 @@ static void test_ndjson_audio_route_codec(void) {
         "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"extra\":1}",
         "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,}",
         "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0} trailing",
-        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0"
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0",
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":-1}",
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":01}",
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":1.5}",
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":\"5\"}",
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":18446744073709551616}",
+        "{\"v\":1,\"type\":\"audio.route\",\"mode\":\"focus\",\"tile_id\":0,\"base_rev\":1,\"base_rev\":2}"
     };
 
     for (size_t i = 0u; i < sizeof(bad_json) / sizeof(bad_json[0]); i++) {
@@ -274,11 +295,44 @@ static void test_ndjson_audio_route_codec(void) {
     }
 }
 
+static void test_contract5_audio_frame_abi(void) {
+    _Static_assert(LUME_AUDIO_FRAME_ABI_VERSION == 1u, "Contract 5 ABI version == 1");
+    _Static_assert(LUME_AUDIO_SAMPLE_RATE == 48000u, "Contract 5 sample rate == 48000");
+    _Static_assert(LUME_AUDIO_CHANNELS == 2u, "Contract 5 stereo == 2");
+    _Static_assert(LUME_AUDIO_MAX_TILE_LATENCY_US == 500000u, "Contract 5 max latency == 500000 us");
+    _Static_assert(LUME_AUDIO_CODEC_PCM_F32 == 1, "PCM_F32 == 1");
+    _Static_assert(LUME_AUDIO_CODEC_PCM_S16 == 2, "PCM_S16 == 2");
+    _Static_assert(LUME_AUDIO_CODEC_OPUS == 3, "OPUS == 3");
+
+    float sample[2] = {0.25f, -0.25f};
+    LumeAudioFrame f;
+    memset(&f, 0, sizeof(f));
+    f.tile_id = 1u;
+    f.sample_rate_hz = LUME_AUDIO_SAMPLE_RATE;
+    f.channels = LUME_AUDIO_CHANNELS;
+    f.codec = LUME_AUDIO_CODEC_PCM_F32;
+    f.pts_us = 123456u;
+    f.data = sample;
+    f.data_bytes = sizeof(sample);
+    f.frames = 1u;
+    CHECK(f.sample_rate_hz == 48000u && f.channels == 2u && f.codec == LUME_AUDIO_CODEC_PCM_F32,
+          "LumeAudioFrame fields populated cleanly");
+
+    LumeTileLatencyReport r;
+    r.tile_id = 1u;
+    r.decode_ready_us = 14000u;
+    r.sensor_to_scanout_us = 11000u;
+    r.tile_latency_us = r.decode_ready_us + r.sensor_to_scanout_us;
+    CHECK(r.tile_latency_us == 25000u && r.tile_latency_us <= LUME_AUDIO_MAX_TILE_LATENCY_US,
+          "LumeTileLatencyReport latency sum matches Contract 5");
+}
+
 int main(void) {
     test_contract3_validation();
     test_route_modes_and_lock_detach_reattach();
     test_slots_capacity_and_fifo_eviction();
     test_ndjson_audio_route_codec();
+    test_contract5_audio_frame_abi();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_audio_route: %d FAILURE(S)\n", g_failures);

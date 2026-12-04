@@ -40,7 +40,16 @@ type HIDStatus struct {
 
 // OperatorStatus describes the registered slots and actual attached links.
 func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
+	_, tiles, hid, _ := s.OperatorStatusSnapshot()
+	return tiles, hid
+}
+
+// OperatorStatusSnapshot atomically captures a consistent state.snapshot alongside
+// detailed owner diagnostics (tiles, physical HID bindings, and last eviction)
+// under a single stateMu.RLock.
+func (s *Server) OperatorStatusSnapshot() (StateSnapshot, []TileStatus, []HIDStatus, *EvictionRecord) {
 	s.stateMu.RLock()
+	snap := s.stateSnapshotLocked()
 	states := s.tilesLocked()
 	tiles := make([]TileStatus, 0, len(states))
 	for _, ts := range states {
@@ -65,6 +74,11 @@ func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
 	for tileID, binding := range s.physical {
 		bindings[tileID] = binding
 	}
+	var lastEv *EvictionRecord
+	if s.lastEviction != nil {
+		cp := *s.lastEviction
+		lastEv = &cp
+	}
 	s.stateMu.RUnlock()
 	hid := make([]HIDStatus, 0, len(bindings))
 	for tileID, binding := range bindings {
@@ -72,7 +86,7 @@ func (s *Server) OperatorStatus() ([]TileStatus, []HIDStatus) {
 		hid = append(hid, HIDStatus{TileID: tileID, DeviceID: binding.owner, Connected: ok && link.Connected()})
 	}
 	sort.Slice(hid, func(i, j int) bool { return hid[i].TileID < hid[j].TileID })
-	return tiles, hid
+	return snap, tiles, hid, lastEv
 }
 
 // OnlineSources reports owners with at least one attached tile.

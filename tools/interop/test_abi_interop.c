@@ -9,6 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "lume_android_glue.h"
+#include "lume_audio_bus.h"
 #include "lume_box_android.h"
 #include "lume_direct_capture.h"
 #include "lume_ehid_bridge.h"
@@ -21,14 +22,21 @@
 #include "fake_ndk.h"
 
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
-_Static_assert(sizeof(LumeFrameDescriptor) == 96, "Contract 1 LumeFrameDescriptor must be 96 bytes on 64-bit");
+_Static_assert(LUME_FRAME_INGRESS_ABI_VERSION == 2u, "Contract 1 ABI version must be 2");
+_Static_assert(sizeof(LumeFrameDescriptor) == 104, "Contract 1 LumeFrameDescriptor must be 104 bytes on 64-bit");
+_Static_assert(offsetof(LumeFrameDescriptor, media_pts_us) == 96, "Contract 1 media_pts_us offset must be 96 on 64-bit");
 _Static_assert(LUME_HANDLE_IOSURFACE == 3, "Contract 1 LUME_HANDLE_IOSURFACE == 3");
 _Static_assert(LUME_HANDLE_AHARDWAREBUFFER == 5, "Contract 1 LUME_HANDLE_AHARDWAREBUFFER == 5");
+_Static_assert(LUME_AUDIO_FRAME_ABI_VERSION == 1u, "Contract 5 LUME_AUDIO_FRAME_ABI_VERSION == 1");
+_Static_assert(LUME_AUDIO_CODEC_PCM_F32 == 1 && LUME_AUDIO_CODEC_PCM_S16 == 2 && LUME_AUDIO_CODEC_OPUS == 3,
+               "Contract 5 LumeAudioCodec enum values frozen");
+_Static_assert(sizeof(LumeTileLatencyReport) == 16, "Contract 5 LumeTileLatencyReport must be 16 bytes");
 _Static_assert(LUME_BOX_ABI_VERSION == 1, "Box Android C ABI version == 1");
 _Static_assert(LUME_BOX_PANIC == -9, "Box Android C ABI panic code == -9");
 _Static_assert(sizeof(LumeBoxImuSample) == 32, "LumeBoxImuSample C layout must be 32 bytes");

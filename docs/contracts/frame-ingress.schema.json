@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumeworkspace.org/contracts/frame-ingress.schema.json",
+  "title": "LumeWorkspace Contract 1 — FrameIngress C/Rust ABI Manifest (v0.3 / ABI v2)",
+  "contract": "Contract 1 — FrameIngress",
+  "version": "0.3",
+  "abi_version": 2,
+  "max_in_flight_per_tile": 3,
+  "header": "rtc/include/lume_frame_ingress.h",
+  "rust_mirror": "box/crates/render/src/frame.rs",
+  "enums": {
+    "LumePixelFormat": {
+      "LUME_FMT_NV12": 1,
+      "LUME_FMT_P010": 2,
+      "LUME_FMT_BGRA8": 3,
+      "LUME_FMT_RGBA8": 4
+    },
+    "LumeHandleKind": {
+      "LUME_HANDLE_DMABUF_FD": 1,
+      "LUME_HANDLE_DXGI_SHARED": 2,
+      "LUME_HANDLE_IOSURFACE": 3,
+      "LUME_HANDLE_CPU_SHM": 4,
+      "LUME_HANDLE_AHARDWAREBUFFER": 5
+    }
+  },
+  "struct_layout_64bit": {
+    "name": "LumeFrameDescriptor",
+    "size_bytes": 104,
+    "align_bytes": 8,
+    "fields": [
+      { "name": "tile_id", "c_type": "uint32_t", "rust_type": "u32", "offset_64bit": 0, "size_64bit": 4 },
+      { "name": "frame_seq", "c_type": "uint64_t", "rust_type": "u64", "offset_64bit": 8, "size_64bit": 8 },
+      { "name": "capture_ts_us", "c_type": "uint64_t", "rust_type": "u64", "offset_64bit": 16, "size_64bit": 8 },
+      { "name": "decode_done_ts_us", "c_type": "uint64_t", "rust_type": "u64", "offset_64bit": 24, "size_64bit": 8 },
+      { "name": "width", "c_type": "uint32_t", "rust_type": "u32", "offset_64bit": 32, "size_64bit": 4 },
+      { "name": "height", "c_type": "uint32_t", "rust_type": "u32", "offset_64bit": 36, "size_64bit": 4 },
+      { "name": "stride", "c_type": "uint32_t[2]", "rust_type": "[u32;2]", "offset_64bit": 40, "size_64bit": 8 },
+      { "name": "offset", "c_type": "uint32_t[2]", "rust_type": "[u32;2]", "offset_64bit": 48, "size_64bit": 8 },
+      { "name": "modifier", "c_type": "uint64_t", "rust_type": "u64", "offset_64bit": 56, "size_64bit": 8 },
+      { "name": "format", "c_type": "LumePixelFormat", "rust_type": "u32", "offset_64bit": 64, "size_64bit": 4 },
+      { "name": "handle_kind", "c_type": "LumeHandleKind", "rust_type": "u32", "offset_64bit": 68, "size_64bit": 4 },
+      { "name": "native_handle", "c_type": "int64_t", "rust_type": "i64", "offset_64bit": 72, "size_64bit": 8 },
+      { "name": "release_cb", "c_type": "void(*)(void*, uint64_t)", "rust_type": "Option<FrameRelease>", "offset_64bit": 80, "size_64bit": 8 },
+      { "name": "release_ctx", "c_type": "void*", "rust_type": "*mut c_void", "offset_64bit": 88, "size_64bit": 8 },
+      { "name": "media_pts_us", "c_type": "uint64_t", "rust_type": "u64", "offset_64bit": 96, "size_64bit": 8 }
+    ]
+  },
+  "invariants": {
+    "zero_copy_handles": [
+      "LUME_HANDLE_DMABUF_FD",
+      "LUME_HANDLE_DXGI_SHARED",
+      "LUME_HANDLE_IOSURFACE",
+      "LUME_HANDLE_AHARDWAREBUFFER"
+    ],
+    "release_cb_max_block_ms": 1,
+    "pts_clock": "CLOCK_MONOTONIC",
+    "pts_unit": "microseconds",
+    "untimed_pts_value": 0,
+    "forbid_frame_seq_in_decoder_pts": true,
+    "require_bounded_seq_ts_map": true
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "tile_id",
+    "frame_seq",
+    "capture_ts_us",
+    "decode_done_ts_us",
+    "width",
+    "height",
+    "stride",
+    "offset",
+    "modifier",
+    "format",
+    "handle_kind",
+    "native_handle",
+    "media_pts_us"
+  ],
+  "properties": {
+    "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "frame_seq": { "type": "integer", "minimum": 0 },
+    "capture_ts_us": { "type": "integer", "minimum": 0 },
+    "decode_done_ts_us": { "type": "integer", "minimum": 0 },
+    "width": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "height": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "stride": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+    "offset": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+    "modifier": { "type": "integer", "minimum": 0 },
+    "format": { "type": "integer", "enum": [1, 2, 3, 4] },
+    "handle_kind": { "type": "integer", "enum": [1, 2, 3, 4, 5] },
+    "native_handle": { "type": "integer" },
+    "media_pts_us": { "type": "integer", "minimum": 0 }
+  }
+}

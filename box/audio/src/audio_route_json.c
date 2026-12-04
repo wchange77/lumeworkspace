@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * Strict zero-dependency Contract 3 v0.2 `audio.route` NDJSON codec.
+ * Strict zero-dependency Contract 3 v0.2/v0.3 `audio.route` NDJSON codec.
  *
  * Wire format (docs/CONTRACTS.md):
  *   {"v":1,"type":"audio.route","mode":"focus|mix_all|lock","tile_id":N}
+ *   Optional v0.3 field: ,"base_rev":<uint64> (defaults to 0 when omitted)
  *
  * Enforced invariants:
  *   - Exact JSON object syntax (RFC 8259) with optional surrounding whitespace / trailing newline.
@@ -14,6 +15,7 @@
  *   - "tile_id" is a uint32_t satisfying Contract 3 invariants:
  *       focus / mix_all => tile_id == 0
  *       lock            => tile_id > 0
+ *   - Optional "base_rev" is a strict uint64_t (0 = skip optimistic concurrency check).
  */
 
 #include "lume_audio_bus.h"
@@ -200,8 +202,8 @@ static int parse_json_string(JsonCursor *c, char *out_buf, size_t out_cap, size_
     return LUME_AUDIO_ERR_INVALID; /* Unterminated string */
 }
 
-/* Strictly parse a JSON non-negative integer fitting into uint32_t (no leading zeros, no float). */
-static int parse_json_u32(JsonCursor *c, uint32_t *out) {
+/* Strictly parse a JSON non-negative integer fitting into uint64_t (no leading zeros, no float). */
+static int parse_json_u64(JsonCursor *c, uint64_t *out) {
     skip_ws(c);
     if (c->p >= c->end) {
         return LUME_AUDIO_ERR_INVALID;
@@ -227,16 +229,28 @@ static int parse_json_u32(JsonCursor *c, uint32_t *out) {
     while (c->p < c->end) {
         unsigned char ch = (unsigned char)*c->p;
         if (ch >= '0' && ch <= '9') {
-            val = val * 10u + (uint64_t)(ch - '0');
-            if (val > UINT32_MAX) {
+            uint64_t digit = (uint64_t)(ch - '0');
+            if (val > (UINT64_MAX - digit) / 10u) {
                 return LUME_AUDIO_ERR_INVALID;
             }
+            val = val * 10u + digit;
             c->p++;
         } else if (ch == '.' || ch == 'e' || ch == 'E') {
             return LUME_AUDIO_ERR_INVALID;
         } else {
             break;
         }
+    }
+    *out = val;
+    return LUME_AUDIO_OK;
+}
+
+/* Strictly parse a JSON non-negative integer fitting into uint32_t (no leading zeros, no float). */
+static int parse_json_u32(JsonCursor *c, uint32_t *out) {
+    uint64_t val = 0u;
+    int rc = parse_json_u64(c, &val);
+    if (rc != LUME_AUDIO_OK || val > UINT32_MAX) {
+        return LUME_AUDIO_ERR_INVALID;
     }
     *out = (uint32_t)val;
     return LUME_AUDIO_OK;
@@ -259,10 +273,12 @@ int lume_audio_route_parse_json(const char *json, size_t json_len, LumeAudioRout
     bool seen_type = false;
     bool seen_mode = false;
     bool seen_tile_id = false;
+    bool seen_base_rev = false;
 
     uint32_t version = 0u;
     LumeAudioRouteMode mode = LUME_AUDIO_ROUTE_FOCUS;
     uint32_t tile_id = 0u;
+    uint64_t base_rev = 0u;
 
     skip_ws(&c);
     if (c.p >= c.end || *c.p == '}') {
@@ -309,6 +325,11 @@ int lume_audio_route_parse_json(const char *json, size_t json_len, LumeAudioRout
                 return LUME_AUDIO_ERR_INVALID;
             }
             seen_tile_id = true;
+        } else if (key_len == 8u && memcmp(key, "base_rev", 8u) == 0) {
+            if (seen_base_rev || parse_json_u64(&c, &base_rev) != LUME_AUDIO_OK) {
+                return LUME_AUDIO_ERR_INVALID;
+            }
+            seen_base_rev = true;
         } else {
             return LUME_AUDIO_ERR_INVALID; /* Unknown key rejected strictly */
         }
@@ -343,6 +364,7 @@ int lume_audio_route_parse_json(const char *json, size_t json_len, LumeAudioRout
         return LUME_AUDIO_ERR_INVALID;
     }
 
+    (void)base_rev;
     out->mode = mode;
     out->tile_id = tile_id;
     return LUME_AUDIO_OK;

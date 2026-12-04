@@ -33,24 +33,26 @@ const (
 	maxInputTextLen = 1024
 )
 
-// Message types defined by TileControlBus v1 (v0.1 + additive v0.2).
+// Message types defined by TileControlBus v1 (v0.1 + additive v0.2/v0.3 + Contract 6).
 const (
-	TypeAuthChallenge   = "auth.challenge"
-	TypeAuthVerify      = "auth.verify"
-	TypeTileUpsert      = "tile.upsert"
-	TypeTileQoS         = "tile.qos"
-	TypeInputEvent      = "input.event"
-	TypeInputReleaseAll = "input.release_all"
-	TypeTileWatch       = "tile.watch"
-	TypeSourceAttach    = "source.attach"
-	TypeSourcePing      = "source.ping"
-	TypeSourceReset     = "source.reset"
-	TypeSourceRequest   = "source.request"
-	TypeSourceDecision  = "source.decision"
-	TypeSourceEvict     = "source.evict"
-	TypeAudioRoute      = "audio.route"
-	TypeBoxAction       = "box.action"
-	TypeAck             = "ack"
+	TypeAuthChallenge    = "auth.challenge"
+	TypeAuthVerify       = "auth.verify"
+	TypeTileUpsert       = "tile.upsert"
+	TypeTileQoS          = "tile.qos"
+	TypeInputEvent       = "input.event"
+	TypeInputReleaseAll  = "input.release_all"
+	TypeTileWatch        = "tile.watch"
+	TypeSourceAttach     = "source.attach"
+	TypeSourcePing       = "source.ping"
+	TypeSourceReset      = "source.reset"
+	TypeSourceRequest    = "source.request"
+	TypeSourceDecision   = "source.decision"
+	TypeSourceEvict      = "source.evict"
+	TypeAudioRoute       = "audio.route"
+	TypeBoxAction        = "box.action"
+	TypeStateSnapshot    = "state.snapshot"
+	TypeAdapterHeartbeat = "adapter.heartbeat"
+	TypeAck              = "ack"
 )
 
 // Machine-readable rejection codes returned in Ack responses.
@@ -66,6 +68,8 @@ const (
 	ErrCodeSourceUnavailable  = "source_unavailable"
 	ErrCodeRequestNotFound    = "request_not_found"
 	ErrCodeTooManyRequests    = "too_many_requests"
+	ErrCodeRememberForbidden  = "remember_forbidden"
+	ErrCodeStaleStateRev      = "stale_state_rev"
 )
 
 // TileKind identifies the capture/streaming source class for a tile.
@@ -249,6 +253,46 @@ func (a BoxAction) Valid() bool {
 	}
 }
 
+// AuthStrength classifies the identity verification strength of an ingress source peer.
+type AuthStrength string
+
+const (
+	AuthStrengthCryptographic AuthStrength = "cryptographic"
+	AuthStrengthToken         AuthStrength = "token"
+	AuthStrengthNone          AuthStrength = "none"
+)
+
+// Valid reports whether s is a Contract 3 v0.3 auth_strength tier.
+func (s AuthStrength) Valid() bool {
+	switch s {
+	case AuthStrengthCryptographic, AuthStrengthToken, AuthStrengthNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// AdapterState identifies the Contract 6 lifecycle health state of an isolated ingress adapter.
+type AdapterState string
+
+const (
+	AdapterStateStarting AdapterState = "starting"
+	AdapterStateActive   AdapterState = "active"
+	AdapterStateIdle     AdapterState = "idle"
+	AdapterStateDraining AdapterState = "draining"
+	AdapterStateStopped  AdapterState = "stopped"
+)
+
+// Valid reports whether s is a Contract 6 adapter lifecycle state.
+func (s AdapterState) Valid() bool {
+	switch s {
+	case AdapterStateStarting, AdapterStateActive, AdapterStateIdle, AdapterStateDraining, AdapterStateStopped:
+		return true
+	default:
+		return false
+	}
+}
+
 // Envelope carries the common version and type fields present on every NDJSON frame.
 type Envelope struct {
 	V    int    `json:"v"`
@@ -319,6 +363,7 @@ type TileQoS struct {
 	TargetFPS      int        `json:"target_fps"`
 	MaxWidth       int        `json:"max_width"`
 	MaxBitrateKbps int        `json:"max_bitrate_kbps"`
+	BaseRev        uint64     `json:"base_rev,omitempty"`
 }
 
 // Validate checks Contract 3 invariants for tile.qos.
@@ -389,12 +434,13 @@ func (m InputEvent) Validate() error {
 
 func (m InputEvent) isButton() bool { return m.Kind == InputKindKey || m.Kind == InputKindMouseBtn }
 
-// InputReleaseAll is Contract 3 v0.2 message #4 (explicit release of all held inputs).
+// InputReleaseAll is Contract 3 v0.2/v0.3 message #4 (explicit release of all held inputs).
 // TileID == 0 targets the currently focused tile.
 type InputReleaseAll struct {
-	V      int    `json:"v"`
-	Type   string `json:"type"`
-	TileID uint32 `json:"tile_id"`
+	V       int    `json:"v"`
+	Type    string `json:"type"`
+	TileID  uint32 `json:"tile_id"`
+	BaseRev uint64 `json:"base_rev,omitempty"`
 }
 
 // Validate checks Contract 3 invariants for input.release_all.
@@ -408,14 +454,24 @@ func (m InputReleaseAll) Validate() error {
 	return nil
 }
 
-// SourceRequest is Contract 3 v0.2 message #6 (zero-install source consent request).
+// SourceRequest is Contract 3 v0.2/v0.3 message #6 (zero-install source consent request).
 type SourceRequest struct {
-	V        int             `json:"v"`
-	Type     string          `json:"type"`
-	ReqID    string          `json:"req_id"`
-	Protocol ConsentProtocol `json:"protocol"`
-	PeerID   string          `json:"peer_id"`
-	Label    string          `json:"label"`
+	V            int             `json:"v"`
+	Type         string          `json:"type"`
+	ReqID        string          `json:"req_id"`
+	Protocol     ConsentProtocol `json:"protocol"`
+	PeerID       string          `json:"peer_id"`
+	Label        string          `json:"label"`
+	AuthStrength AuthStrength    `json:"auth_strength,omitempty"`
+}
+
+// EffectiveAuthStrength returns the normalized auth strength, defaulting omitted v0.2
+// values safely to AuthStrengthNone (fail-closed; never elevated).
+func (m SourceRequest) EffectiveAuthStrength() AuthStrength {
+	if m.AuthStrength == "" {
+		return AuthStrengthNone
+	}
+	return m.AuthStrength
 }
 
 // Validate checks Contract 3 invariants for source.request.
@@ -438,15 +494,19 @@ func (m SourceRequest) Validate() error {
 	if err := validateTextField("label", m.Label, maxTileLabelLen); err != nil {
 		return err
 	}
+	if m.AuthStrength != "" && !m.AuthStrength.Valid() {
+		return fmt.Errorf("invalid auth_strength %q", m.AuthStrength)
+	}
 	return nil
 }
 
-// SourceDecision is Contract 3 v0.2 message #7 (operator consent decision).
+// SourceDecision is Contract 3 v0.2/v0.3 message #7 (operator consent decision).
 type SourceDecision struct {
-	V      int           `json:"v"`
-	Type   string        `json:"type"`
-	ReqID  string        `json:"req_id"`
-	Action ConsentAction `json:"action"`
+	V       int           `json:"v"`
+	Type    string        `json:"type"`
+	ReqID   string        `json:"req_id"`
+	Action  ConsentAction `json:"action"`
+	BaseRev uint64        `json:"base_rev,omitempty"`
 }
 
 // Validate checks Contract 3 invariants for source.decision.
@@ -495,12 +555,13 @@ func (m SourceEvict) Validate() error {
 	return nil
 }
 
-// AudioRoute is Contract 3 v0.2 message #9 (multi-screen audio routing directive).
+// AudioRoute is Contract 3 v0.2/v0.3 message #9 (multi-screen audio routing directive).
 type AudioRoute struct {
-	V      int            `json:"v"`
-	Type   string         `json:"type"`
-	Mode   AudioRouteMode `json:"mode"`
-	TileID uint32         `json:"tile_id"`
+	V       int            `json:"v"`
+	Type    string         `json:"type"`
+	Mode    AudioRouteMode `json:"mode"`
+	TileID  uint32         `json:"tile_id"`
+	BaseRev uint64         `json:"base_rev,omitempty"`
 }
 
 // Validate checks Contract 3 invariants for audio.route.
@@ -523,11 +584,12 @@ func (m AudioRoute) Validate() error {
 	return nil
 }
 
-// BoxActionEvent is Contract 3 v0.2 message #10 (logical box button abstraction).
+// BoxActionEvent is Contract 3 v0.2/v0.3 message #10 (logical box button abstraction).
 type BoxActionEvent struct {
-	V      int       `json:"v"`
-	Type   string    `json:"type"`
-	Action BoxAction `json:"action"`
+	V       int       `json:"v"`
+	Type    string    `json:"type"`
+	Action  BoxAction `json:"action"`
+	BaseRev uint64    `json:"base_rev,omitempty"`
 }
 
 // Validate checks Contract 3 invariants for box.action.
@@ -544,13 +606,95 @@ func (m BoxActionEvent) Validate() error {
 	return nil
 }
 
+// StateSnapshot is Contract 3 v0.3 message #11 (authoritative hub state snapshot with state_rev).
+type StateSnapshot struct {
+	V               int             `json:"v"`
+	Type            string          `json:"type"`
+	StateRev        uint64          `json:"state_rev"`
+	SlotLimit       int             `json:"slot_limit"`
+	FocusedTileID   uint32          `json:"focused_tile_id"`
+	AudioRoute      AudioRoute      `json:"audio_route"`
+	Tiles           []TileUpsert    `json:"tiles"`
+	PendingRequests []SourceRequest `json:"pending_requests"`
+}
+
+// Validate checks Contract 3 v0.3 invariants for state.snapshot.
+func (m StateSnapshot) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeStateSnapshot {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if m.StateRev == 0 {
+		return errors.New("state_rev must be > 0")
+	}
+	if m.SlotLimit < 1 || m.SlotLimit > MaxSurroundSlots {
+		return fmt.Errorf("slot_limit must be between 1 and %d", MaxSurroundSlots)
+	}
+	if err := m.AudioRoute.Validate(); err != nil {
+		return fmt.Errorf("invalid audio_route: %w", err)
+	}
+	for _, tile := range m.Tiles {
+		if err := tile.Validate(); err != nil {
+			return fmt.Errorf("invalid tile: %w", err)
+		}
+	}
+	for _, req := range m.PendingRequests {
+		if err := req.Validate(); err != nil {
+			return fmt.Errorf("invalid pending_request: %w", err)
+		}
+	}
+	return nil
+}
+
+// AdapterHeartbeat is Contract 6 (AdapterLifecycle) health & resource heartbeat frame.
+type AdapterHeartbeat struct {
+	V            int          `json:"v"`
+	Type         string       `json:"type"`
+	Adapter      string       `json:"adapter"`
+	State        AdapterState `json:"state"`
+	AuthStrength AuthStrength `json:"auth_strength"`
+	IdleMs       uint64       `json:"idle_ms"`
+	RSSMB        uint32       `json:"rss_mb"`
+	OpenFDs      uint32       `json:"open_fds"`
+	ActiveTiles  uint32       `json:"active_tiles"`
+}
+
+// Validate checks Contract 6 invariants for adapter.heartbeat.
+func (m AdapterHeartbeat) Validate() error {
+	if m.V != ProtocolVersion {
+		return fmt.Errorf("unsupported version %d", m.V)
+	}
+	if m.Type != TypeAdapterHeartbeat {
+		return fmt.Errorf("unexpected type %q", m.Type)
+	}
+	if err := validateIdentifier("adapter", m.Adapter, maxRequestIDLen); err != nil {
+		return err
+	}
+	if !m.State.Valid() {
+		return fmt.Errorf("invalid adapter state %q", m.State)
+	}
+	if !m.AuthStrength.Valid() {
+		return fmt.Errorf("invalid auth_strength %q", m.AuthStrength)
+	}
+	if m.ActiveTiles > MaxSurroundSlots {
+		return fmt.Errorf("active_tiles %d exceeds maximum %d", m.ActiveTiles, MaxSurroundSlots)
+	}
+	return nil
+}
+
 func validateRequestID(id string) error {
-	if len(id) == 0 || len(id) > maxRequestIDLen {
-		return fmt.Errorf("req_id must be 1..%d printable ASCII graphic bytes", maxRequestIDLen)
+	return validateIdentifier("req_id", id, maxRequestIDLen)
+}
+
+func validateIdentifier(name, id string, maxLen int) error {
+	if len(id) == 0 || len(id) > maxLen {
+		return fmt.Errorf("%s must be 1..%d printable ASCII graphic bytes", name, maxLen)
 	}
 	for i := 0; i < len(id); i++ {
 		if id[i] < 0x21 || id[i] > 0x7e {
-			return errors.New("req_id must contain only printable ASCII non-space bytes")
+			return fmt.Errorf("%s must contain only printable ASCII non-space bytes", name)
 		}
 	}
 	return nil
@@ -586,6 +730,7 @@ type Ack struct {
 	V         int    `json:"v"`
 	Type      string `json:"type"`
 	OK        bool   `json:"ok"`
+	StateRev  uint64 `json:"state_rev,omitempty"`
 	ErrorCode string `json:"error_code,omitempty"`
 	Error     string `json:"error,omitempty"`
 	Nonce     string `json:"nonce,omitempty"`
@@ -593,8 +738,9 @@ type Ack struct {
 
 // RemoteError represents a structured rejection returned by the TileControlBus server.
 type RemoteError struct {
-	Code    string
-	Message string
+	Code     string
+	Message  string
+	StateRev uint64
 }
 
 func (e *RemoteError) Error() string {
@@ -614,11 +760,26 @@ func okAck() Ack {
 	return Ack{V: ProtocolVersion, Type: TypeAck, OK: true}
 }
 
+func okAckWithRev(rev uint64) Ack {
+	return Ack{V: ProtocolVersion, Type: TypeAck, OK: true, StateRev: rev}
+}
+
 func errAck(code, msg string) Ack {
 	return Ack{
 		V:         ProtocolVersion,
 		Type:      TypeAck,
 		OK:        false,
+		ErrorCode: code,
+		Error:     msg,
+	}
+}
+
+func errAckWithRev(code, msg string, rev uint64) Ack {
+	return Ack{
+		V:         ProtocolVersion,
+		Type:      TypeAck,
+		OK:        false,
+		StateRev:  rev,
 		ErrorCode: code,
 		Error:     msg,
 	}

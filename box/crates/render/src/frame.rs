@@ -1,5 +1,7 @@
 use core::ffi::c_void;
 
+pub const LUME_FRAME_INGRESS_ABI_VERSION: u32 = 2;
+
 pub const LUME_FMT_NV12: u32 = 1;
 pub const LUME_FMT_P010: u32 = 2;
 pub const LUME_FMT_BGRA8: u32 = 3;
@@ -32,6 +34,7 @@ pub struct LumeFrameDescriptor {
     pub native_handle: i64,
     pub release_cb: Option<FrameRelease>,
     pub release_ctx: *mut c_void,
+    pub media_pts_us: u64,
 }
 
 impl LumeFrameDescriptor {
@@ -94,7 +97,7 @@ mod tests {
 
     #[test]
     fn descriptor_matches_the_64_bit_c_layout() {
-        assert_eq!(size_of::<LumeFrameDescriptor>(), 96);
+        assert_eq!(size_of::<LumeFrameDescriptor>(), 104);
         assert_eq!(align_of::<LumeFrameDescriptor>(), 8);
         assert_eq!(
             [
@@ -112,8 +115,9 @@ mod tests {
                 offset_of!(LumeFrameDescriptor, native_handle),
                 offset_of!(LumeFrameDescriptor, release_cb),
                 offset_of!(LumeFrameDescriptor, release_ctx),
+                offset_of!(LumeFrameDescriptor, media_pts_us),
             ],
-            [0, 8, 16, 24, 32, 36, 40, 48, 56, 64, 68, 72, 80, 88]
+            [0, 8, 16, 24, 32, 36, 40, 48, 56, 64, 68, 72, 80, 88, 96]
         );
     }
 }

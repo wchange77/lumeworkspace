@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumeworkspace.org/contracts/adapter-lifecycle.schema.json",
+  "title": "LumeWorkspace Contract 6 — AdapterLifecycle & Isolation Schema (v0.3)",
+  "contract": "Contract 6 — AdapterLifecycle",
+  "version": "0.3",
+  "isolation_policy": {
+    "required_isolation": "separate_process",
+    "non_core_activation": "on_demand",
+    "protected_core_build_files": [
+      "box/Cargo.toml",
+      "box/crates/*/Cargo.toml",
+      "box/linux/Cargo.toml",
+      "box/audio/CMakeLists.txt",
+      "box/android/jni/CMakeLists.txt",
+      "box/**/build.rs",
+      "rtc/CMakeLists.txt",
+      "rtc/android/CMakeLists.txt",
+      "hub/go.mod"
+    ],
+    "forbidden_core_static_links": [
+      "uxplay",
+      "mediamtx",
+      "miraclecast",
+      "moonlight-common-c",
+      "freerdp",
+      "mDNSResponder",
+      "dns_sd"
+    ]
+  },
+  "$defs": {
+    "ActivationPolicy": {
+      "type": "string",
+      "enum": ["on_demand", "always_on"]
+    },
+    "IsolationBoundary": {
+      "const": "separate_process"
+    },
+    "AdapterState": {
+      "type": "string",
+      "enum": ["active", "draining", "idle", "starting", "stopped"]
+    },
+    "AuthStrength": {
+      "type": "string",
+      "enum": ["cryptographic", "none", "token"]
+    },
+    "AdapterManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adapter",
+        "activation",
+        "isolation",
+        "idle_timeout_ms",
+        "heartbeat_interval_ms",
+        "max_rss_mb",
+        "max_fds",
+        "auth_strength"
+      ],
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "activation": { "$ref": "#/$defs/ActivationPolicy" },
+        "isolation": { "$ref": "#/$defs/IsolationBoundary" },
+        "idle_timeout_ms": {
+          "type": "integer",
+          "default": 30000,
+          "minimum": 1000,
+          "maximum": 300000
+        },
+        "heartbeat_interval_ms": {
+          "type": "integer",
+          "default": 2000,
+          "minimum": 500,
+          "maximum": 10000
+        },
+        "max_rss_mb": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 2048
+        },
+        "max_fds": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096
+        },
+        "auth_strength": { "$ref": "#/$defs/AuthStrength" }
+      }
+    },
+    "adapter.heartbeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "adapter", "state", "auth_strength", "idle_ms", "rss_mb", "open_fds", "active_tiles"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "adapter.heartbeat" },
+        "adapter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[!-~]+$"
+        },
+        "state": { "$ref": "#/$defs/AdapterState" },
+        "auth_strength": { "$ref": "#/$defs/AuthStrength" },
+        "idle_ms": { "type": "integer", "minimum": 0 },
+        "rss_mb": { "type": "integer", "minimum": 0 },
+        "open_fds": { "type": "integer", "minimum": 0 },
+        "active_tiles": { "type": "integer", "minimum": 0, "maximum": 6 }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/AdapterManifest" },
+    { "$ref": "#/$defs/adapter.heartbeat" }
+  ]
+}

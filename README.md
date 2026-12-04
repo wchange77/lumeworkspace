@@ -1,17 +1,21 @@
 # LumeWorkspace
 
 **Open-source, low-latency multi-source AR spatial workspace & multi-screen hub.**
-Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3DoF spatial arc — powered by a dedicated Linux ARM64 AR box **or** plugged directly into your Windows/macOS computer.
+Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3DoF spatial arc — powered by a flagship Linux AR box (**RK3588 / NUC**), a lightweight **RK3566 Android ARM64** box, or plugged directly into your **Windows / macOS** computer.
 
-> **中文简介**：LumeWorkspace 是一款**全开源（GPL-3.0-only）**、面向 AR 眼镜硬件的多源空间显示与控制中枢。它以**专用嵌入式 AR 盒子（RK 平台原生 DRM + Vulkan + 3DoF）**为主力形态，同时支持**眼镜直插 Windows / macOS 电脑**，可同时汇聚并操控多台电脑（支持单窗口与虚拟多屏）及手机（Android / iPhone / Miracast）。
+> **中文简介**：LumeWorkspace 是一款**全开源（GPL-3.0-only）**、面向 AR 眼镜硬件的多源空间显示与控制中枢。平台定位统一为三轨协同：
+> - **旗舰主力**：Linux 盒（RK3588 / NUC，`DRM/KMS` + `Vulkan` + `RKMPP`/`VA-API` `DMA-BUF` 零拷贝）；
+> - **轻量兼容**：RK3566 Android ARM64 盒（`MediaCodec` + `AHardwareBuffer` + `Vulkan`）；
+> - **并行形态**：Windows / macOS 直插模式（WGC / ScreenCaptureKit 零拷贝），可同时汇聚并操控多台电脑（支持单窗口与虚拟多屏）及手机（Android / iPhone / Miracast）。
 
 ---
 
 ## Key Capabilities
 
-- **Dual Native Modes, One Shared Core**
-  - **Mode 1 — Dedicated AR Box (Primary)**: Pure Rust spatial engine (`DRM/KMS` + `Vulkan` + `3DoF` IMU fusion) with zero browser overhead and hardware-accelerated multi-stream video decode (`RKMPP` → `DMA-BUF`).
-  - **Mode 2 — Direct-Plug Windows / macOS**: Plug AR glasses directly into a PC or Mac; capture local screens/virtual displays via zero-copy GPU textures while pulling remote PCs and phones into the same spatial workspace.
+- **Three Platform Tiers, One Shared Core**
+  - **Flagship Primary — Linux AR Box (RK3588 / NUC)**: Pure Rust spatial engine (`DRM/KMS` + `Vulkan` + `3DoF` IMU fusion) with zero browser overhead and hardware-accelerated multi-stream video decode (`RKMPP` / `VA-API` → `DMA-BUF` zero-copy).
+  - **Lightweight Compatible — RK3566 Android ARM64 Box**: Native JNI/NDK shell (`MediaCodec` → `AHardwareBuffer` → `Vulkan`) sharing the exact same Contracts 1–6 core for pocket-sized 3-screen surround operation.
+  - **Parallel Form Factor — Direct-Plug Windows / macOS**: Plug AR glasses directly into a PC or Mac; capture local screens/virtual displays via zero-copy GPU textures (`WGC` / `ScreenCaptureKit`) while pulling remote PCs and phones into the same spatial workspace.
 - **High-Performance Desktop Remote Core**: Built on [CrossDesk](https://github.com/kunkundi/crossdesk) (`GPL-3.0-only`) and [MiniRTC](https://github.com/kunkundi/minirtc) (`LGPL-3.0-only`) for H.265/AV1 hardware codecs, high refresh rates, audio, clipboard, file transfer, LAN direct connections, and self-hosted relay traversal.
 - **Spatial Bandwidth & Thermal Optimization**: Focus-tile full-resolution streaming with peripheral downscaling and automatic out-of-FOV stream pause.
 - **True Multi-Device Sources (PC + Mobile)**:
@@ -33,10 +37,11 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
             ┌───────────────────────────────┴───────────────────────────────┐
             ▼                                                               ▼
 ┌───────────────────────────────────────┐       ┌───────────────────────────────────────┐
-│   Dedicated ARM64 Box (Primary)       │       │   Direct-Plug Windows / macOS         │
-│   · DRM/KMS direct scanout            │       │   · Native Vulkan / MoltenVK viewport │
-│   · MiniRTC + RKMPP DMA-BUF decode    │       │   · Zero-copy local capture + virtual │
-│   · Local HID + BLE/ESP hardware HID  │       │     monitors (no loopback encode)     │
+│   Flagship Linux Box (RK3588 / NUC)   │       │   Direct-Plug Windows / macOS         │
+│   · DRM/KMS + Vulkan direct scanout   │       │   · Native Vulkan / MoltenVK viewport │
+│   · RKMPP / VA-API DMA-BUF decode     │       │   · Zero-copy WGC / ScreenCaptureKit  │
+│   (Lightweight compat: RK3566 Android │       │     local + virtual displays          │
+│    MediaCodec + AHardwareBuffer + VK) │       │                                       │
 └───────────────────┬───────────────────┘       └───────────────────┬───────────────────┘
                     └───────────────────────┬───────────────────────┘
                                             ▼

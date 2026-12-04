@@ -21,6 +21,7 @@ const (
 // pairing codes, credentials or arbitrary error strings.
 type Event struct {
 	Sequence uint64           `json:"seq"`
+	StateRev uint64           `json:"state_rev,omitempty"`
 	Time     time.Time        `json:"time"`
 	Type     string           `json:"type"`
 	Tile     uint32           `json:"tile_id,omitempty"`
@@ -41,9 +42,21 @@ type eventReader struct {
 
 // Events fans out metadata without waiting for local readers.
 type Events struct {
-	mu      sync.Mutex
-	seq     uint64
-	readers map[*eventReader]struct{}
+	mu           sync.Mutex
+	seq          uint64
+	lastStateRev uint64
+	stateRevFn   func() uint64
+	readers      map[*eventReader]struct{}
+}
+
+// SetStateRevSource binds a lock-free/read-only state_rev supplier (e.g. bus.Server.StateRev).
+func (e *Events) SetStateRevSource(fn func() uint64) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.stateRevFn = fn
+	e.mu.Unlock()
 }
 
 func (e *Events) Publish(ev Event) {
@@ -51,8 +64,26 @@ func (e *Events) Publish(ev Event) {
 		return
 	}
 	e.mu.Lock()
+	revFn := e.stateRevFn
+	e.mu.Unlock()
+	var sampledRev uint64
+	if ev.StateRev == 0 && revFn != nil {
+		sampledRev = revFn()
+	}
+	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.seq++
+	if ev.StateRev == 0 {
+		if sampledRev > 0 {
+			ev.StateRev = sampledRev
+		} else {
+			ev.StateRev = e.seq
+		}
+	}
+	if ev.StateRev < e.lastStateRev {
+		ev.StateRev = e.lastStateRev
+	}
+	e.lastStateRev = ev.StateRev
 	ev.Sequence, ev.Time = e.seq, time.Now().UTC()
 	for r := range e.readers {
 		select {
@@ -81,7 +112,14 @@ func (e *Events) stream(ctx context.Context, send func(any) error) {
 		delete(e.readers, r)
 		e.mu.Unlock()
 	}()
-	if send(OwnerResponse{OK: true}) != nil {
+	var initialRev uint64
+	e.mu.Lock()
+	revFn := e.stateRevFn
+	e.mu.Unlock()
+	if revFn != nil {
+		initialRev = revFn()
+	}
+	if send(OwnerResponse{OK: true, StateRev: initialRev}) != nil {
 		return
 	}
 	ticker := time.NewTicker(eventInterval)

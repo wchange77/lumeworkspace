@@ -112,6 +112,34 @@ typedef struct LumeAudioTileStats {
     uint64_t resync_count;
 } LumeAudioTileStats;
 
+/* Contract 5 — LumeAudioFrame & Tile Latency Sync C11 ABI (v0.3 / ABI v1). */
+#define LUME_AUDIO_FRAME_ABI_VERSION 1u
+
+typedef enum LumeAudioCodec {
+    LUME_AUDIO_CODEC_PCM_F32 = 1,
+    LUME_AUDIO_CODEC_PCM_S16 = 2,
+    LUME_AUDIO_CODEC_OPUS    = 3
+} LumeAudioCodec;
+
+typedef struct LumeAudioFrame {
+    uint32_t tile_id;
+    uint32_t sample_rate_hz;
+    uint16_t channels;
+    uint16_t reserved;
+    LumeAudioCodec codec;
+    uint64_t pts_us;
+    const void *data;
+    size_t data_bytes;
+    uint32_t frames;
+} LumeAudioFrame;
+
+typedef struct LumeTileLatencyReport {
+    uint32_t tile_id;
+    uint32_t decode_ready_us;
+    uint32_t sensor_to_scanout_us;
+    uint32_t tile_latency_us;
+} LumeTileLatencyReport;
+
 /* Lightweight AudioFrame carrying CLOCK_MONOTONIC PTS (microseconds; 0 = untimed). */
 typedef struct LumeAudioFrameF32 {
     uint64_t pts_us;
@@ -255,9 +283,10 @@ int lume_audio_route_format_json(const LumeAudioRoute *route, char *buf,
                                  size_t buf_size, size_t *written_out);
 
 /*
- * Strictly parses a single Contract 3 v0.2 `audio.route` NDJSON line (optional trailing \r/\n).
+ * Strictly parses a single Contract 3 v0.2/v0.3 `audio.route` NDJSON line (optional trailing \r/\n).
  * Enforces `"v":1`, `"type":"audio.route"`, valid `"mode"`, valid uint32 `"tile_id"`,
- * no unknown/duplicate keys, no trailing tokens, and Contract 3 tile_id invariants.
+ * optional uint64 `"base_rev"` (default 0), no unknown/duplicate keys, no trailing tokens,
+ * and Contract 3 tile_id invariants.
  */
 int lume_audio_route_parse_json(const char *json, size_t json_len, LumeAudioRoute *out);
 

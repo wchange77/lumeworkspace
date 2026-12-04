@@ -5,6 +5,7 @@ package control
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"net"
 	"net/netip"
 	"sort"
@@ -30,19 +31,23 @@ type OwnerRequest struct {
 	File      string              `json:"file,omitempty"`
 	TileID    uint32              `json:"tile_id,omitempty"`
 	Port      *uint16             `json:"port,omitempty"`
-	ReqID     string              `json:"req_id,omitempty"`
-	Protocol  bus.ConsentProtocol `json:"protocol,omitempty"`
-	PeerID    string              `json:"peer_id,omitempty"`
-	Decision  bus.ConsentAction   `json:"decision,omitempty"`
-	Mode      bus.AudioRouteMode  `json:"mode,omitempty"`
-	Slots     int                 `json:"slots,omitempty"`
-	BoxAction bus.BoxAction       `json:"box_action,omitempty"`
-	Down      bool                `json:"down,omitempty"`
+	ReqID        string              `json:"req_id,omitempty"`
+	Protocol     bus.ConsentProtocol `json:"protocol,omitempty"`
+	PeerID       string              `json:"peer_id,omitempty"`
+	AuthStrength bus.AuthStrength    `json:"auth_strength,omitempty"`
+	Decision     bus.ConsentAction   `json:"decision,omitempty"`
+	Mode         bus.AudioRouteMode  `json:"mode,omitempty"`
+	Slots        int                 `json:"slots,omitempty"`
+	BoxAction    bus.BoxAction       `json:"box_action,omitempty"`
+	Down         bool                `json:"down,omitempty"`
+	BaseRev      uint64              `json:"base_rev,omitempty"`
 }
 
 type OwnerResponse struct {
 	OK          bool          `json:"ok"`
+	StateRev    uint64        `json:"state_rev,omitempty"`
 	Error       string        `json:"error,omitempty"`
+	ErrorCode   string        `json:"error_code,omitempty"`
 	Code        string        `json:"code,omitempty"`
 	HubPin      string        `json:"hub_pin,omitempty"`
 	ExpiresAt   time.Time     `json:"expires_at,omitempty"`
@@ -63,6 +68,8 @@ type PairInfo struct {
 }
 
 type OwnerStatus struct {
+	StateRev        uint64              `json:"state_rev"`
+	FocusedTileID   uint32              `json:"focused_tile_id"`
 	ListenAddress   string              `json:"listen_address,omitempty"`
 	PairingActive   bool                `json:"pairing_active"`
 	SlotLimit       int                 `json:"slot_limit"`
@@ -120,13 +127,20 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		}
 		resp.Pair = p
 	case "status":
-		tiles, hid := g.bus.OperatorStatus()
+		snap, tiles, hid, lastEv := g.bus.OperatorStatusSnapshot()
+		var pending []bus.SourceRequest
+		if len(snap.PendingRequests) > 0 {
+			pending = snap.PendingRequests
+		}
+		resp.StateRev = snap.StateRev
 		resp.Status = &OwnerStatus{
+			StateRev:        snap.StateRev,
+			FocusedTileID:   snap.FocusedTileID,
 			PairingActive:   g.pairs.IsOpen(),
-			SlotLimit:       g.bus.SlotLimit(),
-			AudioRoute:      g.bus.AudioRoute(),
-			PendingRequests: g.bus.PendingRequests(),
-			LastEviction:    g.bus.LastEviction(),
+			SlotLimit:       snap.SlotLimit,
+			AudioRoute:      snap.AudioRoute,
+			PendingRequests: pending,
+			LastEviction:    lastEv,
 			Tiles:           tiles,
 			PhysicalHID:     hid,
 		}
@@ -205,48 +219,63 @@ func (g *Gateway) Owner(line []byte, listen *net.TCPAddr) any {
 		}
 	case "source-request":
 		resp.AutoAllowed, err = g.bus.SubmitSourceRequest(bus.SourceRequest{
-			V:        bus.ProtocolVersion,
-			Type:     bus.TypeSourceRequest,
-			ReqID:    req.ReqID,
-			Protocol: req.Protocol,
-			PeerID:   req.PeerID,
-			Label:    req.Label,
+			V:            bus.ProtocolVersion,
+			Type:         bus.TypeSourceRequest,
+			ReqID:        req.ReqID,
+			Protocol:     req.Protocol,
+			PeerID:       req.PeerID,
+			Label:        req.Label,
+			AuthStrength: req.AuthStrength,
 		})
 	case "source-decision":
 		err = g.bus.ResolveSourceDecision(bus.SourceDecision{
-			V:      bus.ProtocolVersion,
-			Type:   bus.TypeSourceDecision,
-			ReqID:  req.ReqID,
-			Action: req.Decision,
+			V:       bus.ProtocolVersion,
+			Type:    bus.TypeSourceDecision,
+			ReqID:   req.ReqID,
+			Action:  req.Decision,
+			BaseRev: req.BaseRev,
 		})
 	case "source-forget":
 		if !req.Protocol.Valid() {
-			return OwnerResponse{Error: "invalid consent protocol"}
+			return OwnerResponse{Error: "invalid consent protocol", ErrorCode: bus.ErrCodeInvalidPayload, StateRev: g.bus.StateRev()}
 		}
 		if err = bus.ValidatePeerID(req.PeerID); err != nil {
+			err = &bus.RemoteError{Code: bus.ErrCodeInvalidPayload, Message: err.Error(), StateRev: g.bus.StateRev()}
 			break
 		}
-		g.bus.ForgetRememberedPeer(req.Protocol, req.PeerID)
+		err = g.bus.ForgetRememberedPeerWithBaseRev(req.Protocol, req.PeerID, req.BaseRev)
 	case "audio-route":
 		err = g.bus.SetAudioRoute(bus.AudioRoute{
-			V:      bus.ProtocolVersion,
-			Type:   bus.TypeAudioRoute,
-			Mode:   req.Mode,
-			TileID: req.TileID,
+			V:       bus.ProtocolVersion,
+			Type:    bus.TypeAudioRoute,
+			Mode:    req.Mode,
+			TileID:  req.TileID,
+			BaseRev: req.BaseRev,
 		})
 	case "set-slots":
-		err = g.bus.SetSlotLimit(req.Slots)
+		err = g.bus.SetSlotLimitWithBaseRev(req.Slots, req.BaseRev)
 	case "release-all":
-		err = g.bus.ReleaseAll(req.TileID)
+		err = g.bus.ReleaseAllWithBaseRev(req.TileID, req.BaseRev)
 	case "focus-tile":
-		err = g.bus.FocusTileOwner(req.TileID)
+		err = g.bus.FocusTileOwnerWithBaseRev(req.TileID, req.BaseRev)
 	case "box-action":
-		err = g.bus.DispatchOwnerBoxAction(req.TileID, req.BoxAction, req.Down)
+		err = g.bus.DispatchOwnerBoxActionWithBaseRev(req.TileID, req.BoxAction, req.Down, req.BaseRev)
 	default:
-		return OwnerResponse{Error: "unknown owner action"}
+		return OwnerResponse{Error: "unknown owner action", StateRev: g.bus.StateRev()}
 	}
 	if err != nil {
-		return OwnerResponse{Error: err.Error()}
+		out := OwnerResponse{Error: err.Error(), StateRev: g.bus.StateRev()}
+		var re *bus.RemoteError
+		if errors.As(err, &re) {
+			out.ErrorCode = re.Code
+			if re.StateRev > 0 {
+				out.StateRev = re.StateRev
+			}
+		}
+		return out
+	}
+	if resp.StateRev == 0 {
+		resp.StateRev = g.bus.StateRev()
 	}
 	switch req.Action {
 	case "pair", "open", "close":

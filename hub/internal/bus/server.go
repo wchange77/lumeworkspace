@@ -76,8 +76,9 @@ type Hooks struct {
 	OnSourceEvict     func(evict SourceEvict, label string)
 	OnSourceRequest   func(req SourceRequest)
 	OnSourceDecision  func(dec SourceDecision)
-	OnAudioRoute      func(route AudioRoute)
-	OnBoxAction       func(deviceID string, action BoxAction)
+	OnAudioRoute       func(route AudioRoute)
+	OnBoxAction        func(deviceID string, action BoxAction)
+	OnAdapterHeartbeat func(deviceID string, hb AdapterHeartbeat)
 }
 
 // TileState captures the server's tracked state for a single tile.
@@ -110,6 +111,7 @@ type Server struct {
 	focusMu sync.Mutex // only focus handoffs; never acquired while holding a tile lock
 
 	stateMu         sync.RWMutex
+	stateRev        uint64
 	maxActiveSlots  int
 	attachSeq       uint64
 	evictSeq        uint64
@@ -153,6 +155,7 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 	return &Server{
 		authorizer:     authorizer,
 		hooks:          hooks,
+		stateRev:       1,
 		maxActiveSlots: maxSlots,
 		audioRoute: AudioRoute{
 			V:      ProtocolVersion,
@@ -256,6 +259,59 @@ func (s *Server) Close() error {
 	s.wg.Wait()
 
 	return firstErr
+}
+
+// StateRev returns the current monotonically increasing authoritative state revision.
+func (s *Server) StateRev() uint64 {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.stateRev
+}
+
+// StateSnapshot returns an atomic Contract 3 v0.3 state.snapshot of the server's
+// authoritative state under stateMu.RLock.
+func (s *Server) StateSnapshot() StateSnapshot {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.stateSnapshotLocked()
+}
+
+func (s *Server) stateSnapshotLocked() StateSnapshot {
+	states := s.tilesLocked()
+	tiles := make([]TileUpsert, 0, len(states))
+	for _, ts := range states {
+		tiles = append(tiles, ts.Tile)
+	}
+	pending := s.pendingRequestsLocked()
+	if pending == nil {
+		pending = make([]SourceRequest, 0)
+	}
+	return StateSnapshot{
+		V:               ProtocolVersion,
+		Type:            TypeStateSnapshot,
+		StateRev:        s.stateRev,
+		SlotLimit:       s.maxActiveSlots,
+		FocusedTileID:   s.focusedTileID,
+		AudioRoute:      s.audioRoute,
+		Tiles:           tiles,
+		PendingRequests: pending,
+	}
+}
+
+func (s *Server) bumpStateRevLocked() uint64 {
+	s.stateRev++
+	return s.stateRev
+}
+
+func (s *Server) checkBaseRevLocked(baseRev uint64) error {
+	if baseRev == 0 || baseRev == s.stateRev {
+		return nil
+	}
+	return &RemoteError{
+		Code:     ErrCodeStaleStateRev,
+		Message:  fmt.Sprintf("stale base_rev %d (current state_rev %d)", baseRev, s.stateRev),
+		StateRev: s.stateRev,
+	}
 }
 
 // FocusedTileID returns the tile ID currently holding single-focus input ownership (0 if none).
@@ -398,30 +454,38 @@ func (s *Server) processFrame(sess *connSession, line []byte) Ack {
 	case TypeAuthVerify:
 		return s.handleAuthVerify(sess, line)
 	case TypeTileUpsert, TypeTileQoS, TypeInputEvent,
-		TypeInputReleaseAll, TypeSourceRequest, TypeSourceDecision, TypeAudioRoute, TypeBoxAction:
+		TypeInputReleaseAll, TypeSourceRequest, TypeSourceDecision,
+		TypeAudioRoute, TypeBoxAction, TypeAdapterHeartbeat:
 		if !s.authorized(sess.authenticatedID) {
 			s.releaseController(sess)
 			sess.authenticatedID = ""
 			return notAuthorized()
 		}
+		var ack Ack
 		switch env.Type {
 		case TypeTileUpsert:
-			return s.handleTileUpsert(sess.authenticatedID, line)
+			ack = s.handleTileUpsert(sess.authenticatedID, line)
 		case TypeTileQoS:
-			return s.handleTileQoS(sess.authenticatedID, line)
+			ack = s.handleTileQoS(sess.authenticatedID, line)
 		case TypeInputEvent:
-			return s.handleInputEvent(sess, line)
+			ack = s.handleInputEvent(sess, line)
 		case TypeInputReleaseAll:
-			return s.handleInputReleaseAll(sess.authenticatedID, line)
+			ack = s.handleInputReleaseAll(sess.authenticatedID, line)
 		case TypeSourceRequest:
-			return s.handleSourceRequest(sess.authenticatedID, line)
+			ack = s.handleSourceRequest(sess.authenticatedID, line)
 		case TypeSourceDecision:
-			return s.handleSourceDecision(sess.authenticatedID, line)
+			ack = s.handleSourceDecision(sess.authenticatedID, line)
 		case TypeAudioRoute:
-			return s.handleAudioRoute(sess.authenticatedID, line)
+			ack = s.handleAudioRoute(sess.authenticatedID, line)
 		case TypeBoxAction:
-			return s.handleBoxAction(sess.authenticatedID, line)
+			ack = s.handleBoxAction(sess.authenticatedID, line)
+		case TypeAdapterHeartbeat:
+			ack = s.handleAdapterHeartbeat(sess.authenticatedID, line)
 		}
+		if ack.StateRev == 0 && ack.ErrorCode != ErrCodeUnauthorized {
+			ack.StateRev = s.StateRev()
+		}
+		return ack
 	default:
 		return errAck(ErrCodeUnknownType, fmt.Sprintf("unknown message type %q", env.Type))
 	}
@@ -593,13 +657,14 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 			ts.AttachedSeq = s.attachSeq
 		}
 		s.queueTileLocked(msg)
+		rev := s.bumpStateRevLocked()
 		s.stateMu.Unlock()
 		unlock()
 		s.slotMu.Unlock()
 
 		s.dispatchEvictions(evictions)
 		s.notifyTile(deviceID, msg)
-		return okAck()
+		return okAckWithRev(rev)
 	}
 
 	if !msg.Online {
@@ -671,6 +736,7 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 		}
 	}
 	s.queueTileLocked(msg)
+	rev := s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 	unlock()
 	releaseLocks()
@@ -679,7 +745,7 @@ func (s *Server) handleTileUpsert(deviceID string, line []byte) Ack {
 	if focusChange != nil && s.hooks.OnFocusChange != nil {
 		s.hooks.OnFocusChange(*focusChange)
 	}
-	return okAck()
+	return okAckWithRev(rev)
 }
 
 func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
@@ -693,93 +759,225 @@ func (s *Server) handleTileQoS(deviceID string, line []byte) Ack {
 	if msg.Visibility == VisibilityHidden {
 		msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps = 0, 0, 0
 	}
+	baseRev := msg.BaseRev
+	msg.BaseRev = 0
 
 	unlock := s.lockTile(msg.TileID)
 	if (s.FocusedTileID() == msg.TileID) == (msg.Visibility == VisibilityFocus) {
 		defer unlock()
-		ts, ack := s.qosTarget(deviceID, true, msg)
+		if !s.authorized(deviceID) {
+			return notAuthorized()
+		}
+		prev, ack := s.commitQoSWithBaseRev(msg, baseRev)
 		if !ack.OK {
 			return ack
 		}
-		return qosAck(s.applyQoS(deviceID, ts, msg))
-	}
-	unlock()
-	return s.changeFocus(deviceID, msg)
-}
-
-func (s *Server) qosTarget(deviceID string, requireAuth bool, msg TileQoS) (TileState, Ack) {
-	if requireAuth && !s.authorized(deviceID) {
-		return TileState{}, notAuthorized()
-	}
-	ts, exists := s.Tile(msg.TileID)
-	if !exists {
-		return TileState{}, errAck(ErrCodeTileNotFound, "tile is not registered")
-	}
-	if msg.Visibility == VisibilityFocus && !ts.Tile.Online {
-		return TileState{}, errAck(ErrCodeTileOffline, "cannot focus an offline tile")
-	}
-	return ts, okAck()
-}
-
-func (s *Server) changeFocus(deviceID string, msg TileQoS) Ack {
-	return s.changeFocusInternal(deviceID, true, msg)
-}
-
-func (s *Server) changeFocusInternal(deviceID string, requireAuth bool, msg TileQoS) Ack {
-	s.focusMu.Lock()
-	defer s.focusMu.Unlock()
-	if _, ack := s.qosTarget(deviceID, requireAuth, msg); !ack.OK {
+		if !s.deliverAndNotifyQoS(deviceID, prev, msg) {
+			return errAckWithRev(ErrCodeSourceUnavailable, "QoS retained for reconnect; source did not apply it", s.StateRev())
+		}
 		return ack
 	}
-	start := s.FocusedTileID()
+	unlock()
+	return s.changeFocusWithBaseRev(deviceID, true, msg, baseRev)
+}
+
+func (s *Server) commitQoSWithBaseRev(msg TileQoS, baseRev uint64) (TileState, Ack) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
+		return TileState{}, errToAck(err)
+	}
+	ts, exists := s.tiles[msg.TileID]
+	if !exists {
+		return TileState{}, errAckWithRev(ErrCodeTileNotFound, "tile is not registered", s.stateRev)
+	}
+	if msg.Visibility == VisibilityFocus && !ts.Tile.Online {
+		return TileState{}, errAckWithRev(ErrCodeTileOffline, "cannot focus an offline tile", s.stateRev)
+	}
+	prev := *ts
+	ts.Visibility = msg.Visibility
+	ts.Paused = msg.Visibility == VisibilityHidden
+	ts.TargetFPS, ts.MaxWidth, ts.MaxBitrateKbps = msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps
+	if msg.Visibility == VisibilityPeripheral {
+		ts.peripheral = msg
+	}
+	rev := s.bumpStateRevLocked()
+	return prev, okAckWithRev(rev)
+}
+
+func demoteDirective(prior TileState) TileQoS {
+	demote := prior.peripheral
+	if demote.V == 0 {
+		demote = prior.directive()
+		demote.Visibility = VisibilityPeripheral
+		demote.TargetFPS = min(demote.TargetFPS, 15)
+		demote.MaxWidth = min(demote.MaxWidth, 1280)
+		demote.MaxBitrateKbps = min(demote.MaxBitrateKbps, 2000)
+		if demote.TargetFPS == 0 {
+			demote.TargetFPS = 15
+		}
+		if demote.MaxWidth == 0 {
+			demote.MaxWidth = 1280
+		}
+		if demote.MaxBitrateKbps == 0 {
+			demote.MaxBitrateKbps = 2000
+		}
+	}
+	demote.BaseRev = 0
+	return demote
+}
+
+func (s *Server) changeFocusWithBaseRev(deviceID string, requireAuth bool, msg TileQoS, baseRev uint64) Ack {
+	s.focusMu.Lock()
+	defer s.focusMu.Unlock()
+	if requireAuth && !s.authorized(deviceID) {
+		return notAuthorized()
+	}
+	msg.BaseRev = 0
+
+	s.stateMu.RLock()
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
+		s.stateMu.RUnlock()
+		return errToAck(err)
+	}
+	ts, exists := s.tiles[msg.TileID]
+	if !exists {
+		rev := s.stateRev
+		s.stateMu.RUnlock()
+		return errAckWithRev(ErrCodeTileNotFound, "tile is not registered", rev)
+	}
+	if msg.Visibility == VisibilityFocus && !ts.Tile.Online {
+		rev := s.stateRev
+		s.stateMu.RUnlock()
+		return errAckWithRev(ErrCodeTileOffline, "cannot focus an offline tile", rev)
+	}
+	start := s.focusedTileID
+	s.stateMu.RUnlock()
+
 	desired := msg.Visibility == VisibilityFocus
+	checkedBaseRev := false
+	demotedFrom := uint32(0)
 	if desired && start != 0 && start != msg.TileID {
 		unlock := s.lockTile(start)
-		if s.FocusedTileID() == start && (!requireAuth || s.authorized(deviceID)) {
-			s.resetInput(start)
-			s.setFocus(0)
-			prior, _ := s.Tile(start)
-			demote := prior.peripheral
-			if demote.V == 0 {
-				demote = prior.directive()
-				demote.Visibility = VisibilityPeripheral
-				demote.TargetFPS = min(demote.TargetFPS, 15)
-				demote.MaxWidth = min(demote.MaxWidth, 1280)
-				demote.MaxBitrateKbps = min(demote.MaxBitrateKbps, 2000)
+		if requireAuth && !s.authorized(deviceID) {
+			unlock()
+			return notAuthorized()
+		}
+		s.stateMu.Lock()
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.Unlock()
+			unlock()
+			return errToAck(err)
+		}
+		targetTS, targetExists := s.tiles[msg.TileID]
+		if !targetExists {
+			rev := s.stateRev
+			s.stateMu.Unlock()
+			unlock()
+			return errAckWithRev(ErrCodeTileNotFound, "tile is not registered", rev)
+		}
+		if !targetTS.Tile.Online {
+			rev := s.stateRev
+			s.stateMu.Unlock()
+			unlock()
+			return errAckWithRev(ErrCodeTileOffline, "cannot focus an offline tile", rev)
+		}
+		var demotePrior TileState
+		var demote TileQoS
+		var demoted, held bool
+		if s.focusedTileID == start {
+			held = s.clearTileInputLocked(start)
+			s.focusedTileID = 0
+			demotedFrom = start
+			if priorTS := s.tiles[start]; priorTS != nil {
+				demotePrior = *priorTS
+				demote = demoteDirective(demotePrior)
+				priorTS.Visibility = demote.Visibility
+				priorTS.Paused = demote.Visibility == VisibilityHidden
+				priorTS.TargetFPS, priorTS.MaxWidth, priorTS.MaxBitrateKbps = demote.TargetFPS, demote.MaxWidth, demote.MaxBitrateKbps
+				if demote.Visibility == VisibilityPeripheral {
+					priorTS.peripheral = demote
+				}
+				demoted = true
 			}
-			s.applyQoS(deviceID, prior, demote)
+			s.bumpStateRevLocked()
+			checkedBaseRev = true
 		} else {
-			start = s.FocusedTileID()
+			start = s.focusedTileID
+		}
+		s.stateMu.Unlock()
+		if demoted {
+			s.flushResetInput(start, held)
+			s.deliverAndNotifyQoS(deviceID, demotePrior, demote)
 		}
 		unlock()
 	}
+
 	unlock := s.lockTile(msg.TileID)
-	defer unlock()
-	ack := s.finishFocus(deviceID, requireAuth, msg, desired)
-	s.notifyFocus(start, s.FocusedTileID())
-	return ack
-}
-
-func (s *Server) finishFocus(deviceID string, requireAuth bool, msg TileQoS, desired bool) Ack {
-	ts, ack := s.qosTarget(deviceID, requireAuth, msg)
-	if !ack.OK {
-		return ack
+	if requireAuth && !s.authorized(deviceID) {
+		unlock()
+		if demotedFrom != 0 {
+			s.notifyFocus(demotedFrom, 0)
+		}
+		return notAuthorized()
 	}
-	if !desired && s.FocusedTileID() == msg.TileID {
-		s.resetInput(msg.TileID)
-		s.setFocus(0)
-	}
-	applied := s.applyQoS(deviceID, ts, msg)
-	if desired {
-		s.setFocus(msg.TileID) // even if currently offline, retain for reattach
-	}
-	return qosAck(applied)
-}
-
-func (s *Server) setFocus(id uint32) {
 	s.stateMu.Lock()
-	s.focusedTileID = id
+	if !checkedBaseRev {
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.Unlock()
+			unlock()
+			return errToAck(err)
+		}
+	}
+	ts, exists = s.tiles[msg.TileID]
+	if !exists {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		unlock()
+		if demotedFrom != 0 {
+			s.notifyFocus(demotedFrom, 0)
+		}
+		return errAckWithRev(ErrCodeTileNotFound, "tile is not registered", rev)
+	}
+	if desired && !ts.Tile.Online {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		unlock()
+		if demotedFrom != 0 {
+			s.notifyFocus(demotedFrom, 0)
+		}
+		return errAckWithRev(ErrCodeTileOffline, "cannot focus an offline tile", rev)
+	}
+	prev := *ts
+	var wasFocused, held bool
+	if !desired && s.focusedTileID == msg.TileID {
+		wasFocused = true
+		held = s.clearTileInputLocked(msg.TileID)
+		s.focusedTileID = 0
+	}
+	ts.Visibility = msg.Visibility
+	ts.Paused = msg.Visibility == VisibilityHidden
+	ts.TargetFPS, ts.MaxWidth, ts.MaxBitrateKbps = msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps
+	if msg.Visibility == VisibilityPeripheral {
+		ts.peripheral = msg
+	}
+	if desired {
+		s.focusedTileID = msg.TileID
+	}
+	rev := s.bumpStateRevLocked()
+	nextFocus := s.focusedTileID
 	s.stateMu.Unlock()
+
+	if wasFocused {
+		s.flushResetInput(msg.TileID, held)
+	}
+	applied := s.deliverAndNotifyQoS(deviceID, prev, msg)
+	unlock()
+	s.notifyFocus(start, nextFocus)
+	if !applied {
+		return errAckWithRev(ErrCodeSourceUnavailable, "QoS retained for reconnect; source did not apply it", s.StateRev())
+	}
+	return okAckWithRev(rev)
 }
 
 func (s *Server) notifyFocus(previous, next uint32) {
@@ -792,24 +990,8 @@ func (s *Server) notifyFocus(previous, next uint32) {
 	}
 }
 
-func qosAck(applied bool) Ack {
-	if !applied {
-		return errAck(ErrCodeSourceUnavailable, "QoS retained for reconnect; source did not apply it")
-	}
-	return okAck()
-}
-
-func (s *Server) applyQoS(deviceID string, prev TileState, msg TileQoS) bool {
-	s.stateMu.Lock()
-	ts := s.tiles[msg.TileID]
-	ts.Visibility = msg.Visibility
-	ts.Paused = msg.Visibility == VisibilityHidden
-	ts.TargetFPS, ts.MaxWidth, ts.MaxBitrateKbps = msg.TargetFPS, msg.MaxWidth, msg.MaxBitrateKbps
-	if msg.Visibility == VisibilityPeripheral {
-		ts.peripheral = msg
-	}
-	s.stateMu.Unlock()
-
+func (s *Server) deliverAndNotifyQoS(deviceID string, prev TileState, msg TileQoS) bool {
+	msg.BaseRev = 0
 	if !s.deliver(msg.TileID, msg) {
 		return false
 	}
@@ -936,7 +1118,10 @@ func (s *Server) inputRouteLocked(sess *connSession, msg InputEvent, key button)
 }
 
 func (s *Server) resetInput(id uint32) {
-	held := s.clearTileInput(id)
+	s.flushResetInput(id, s.clearTileInput(id))
+}
+
+func (s *Server) flushResetInput(id uint32, held bool) {
 	if s.releasePhysical(id) {
 		return
 	}
@@ -1013,6 +1198,7 @@ func (s *Server) DropDevice(id string) {
 			if s.focusedTileID == tileID {
 				s.focusedTileID = 0
 			}
+			s.bumpStateRevLocked()
 			s.stateMu.Unlock()
 		}
 		unlock()

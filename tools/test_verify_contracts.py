@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import tempfile
@@ -14,11 +15,32 @@ import verify_contracts
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_FILES = (
     "docs/CONTRACTS.md",
+    "docs/contracts/frame-ingress.schema.json",
+    "docs/contracts/tile-control-bus.schema.json",
+    "docs/contracts/audio-frame.schema.json",
+    "docs/contracts/adapter-lifecycle.schema.json",
     "rtc/include/lume_frame_ingress.h",
+    "box/audio/include/lume_audio_bus.h",
+    "box/crates/render/src/frame.rs",
     "box/crates/pose/src/lib.rs",
     "box/crates/scene/src/lib.rs",
     "box/crates/scene/src/tile_bus.rs",
+    "box/crates/runtime/src/hub.rs",
+    "box/tools/check-shell-abi.c",
     "hub/internal/bus/protocol.go",
+    "hub/internal/control/admin.go",
+    "hub/internal/control/events.go",
+    "box/Cargo.toml",
+    "box/linux/Cargo.toml",
+    "box/audio/CMakeLists.txt",
+    "box/crates/runtime/build.rs",
+    "box/crates/glasses/Cargo.toml",
+    "box/crates/pose/Cargo.toml",
+    "box/crates/render/Cargo.toml",
+    "box/crates/runtime/Cargo.toml",
+    "box/crates/scene/Cargo.toml",
+    "rtc/CMakeLists.txt",
+    "hub/go.mod",
 )
 
 
@@ -56,6 +78,31 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("LumeFrameDescriptor drift" in e for e in errors), errors)
 
+    def test_detects_contract1_media_pts_us_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            # Drift in C header, Rust frame.rs, and JSON schema
+            hdr = root / "rtc/include/lume_frame_ingress.h"
+            hdr.write_text(
+                hdr.read_text(encoding="utf-8").replace("uint64_t media_pts_us;", "uint32_t media_pts_us;"),
+                encoding="utf-8",
+            )
+            frame_rs = root / "box/crates/render/src/frame.rs"
+            frame_rs.write_text(
+                frame_rs.read_text(encoding="utf-8").replace("pub media_pts_us: u64,", "pub pts_ms: u64,"),
+                encoding="utf-8",
+            )
+            sch = root / "docs/contracts/frame-ingress.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["struct_layout_64bit"]["size_bytes"] = 96
+            sch.write_text(json.dumps(data), encoding="utf-8")
+
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("LumeFrameDescriptor drift" in e for e in errors), errors)
+            self.assertTrue(any("media_pts_us" in e for e in errors), errors)
+            self.assertTrue(any("frame-ingress.schema.json layout drift" in e for e in errors), errors)
+            self.assertTrue(any("LumeFrameDescriptor fields=" in e for e in errors), errors)
+
     def test_detects_contract2_rust_pose_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = _copy_contract_fixture(Path(td))
@@ -78,6 +125,36 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("tile.qos keys drift" in e for e in errors), errors)
 
+    def test_detects_contract3_v03_auth_strength_state_rev_and_base_rev_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            proto = root / "hub/internal/bus/protocol.go"
+            proto_txt = proto.read_text(encoding="utf-8")
+            proto_txt = re.sub(r'AuthStrengthToken\s+AuthStrength\s*=\s*"token"', "// removed", proto_txt)
+            proto_txt = proto_txt.replace('ErrCodeStaleStateRev      = "stale_state_rev"', 'ErrCodeStaleStateRev = "stale"')
+            proto_txt = proto_txt.replace('StateRev  uint64 `json:"state_rev,omitempty"`', "// removed", 1)
+            proto.write_text(proto_txt, encoding="utf-8")
+
+            admin = root / "hub/internal/control/admin.go"
+            admin_txt = admin.read_text(encoding="utf-8")
+            admin_txt = admin_txt.replace('BaseRev      uint64              `json:"base_rev,omitempty"`', "// removed", 1)
+            admin_txt = admin_txt.replace('StateRev        uint64              `json:"state_rev"`', "// removed", 1)
+            admin.write_text(admin_txt, encoding="utf-8")
+
+            tb = root / "box/crates/scene/src/tile_bus.rs"
+            tb.write_text(
+                tb.read_text(encoding="utf-8").replace("base_rev: u64,", "rev: u64,", 1),
+                encoding="utf-8",
+            )
+
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("AuthStrength drift" in e for e in errors), errors)
+            self.assertTrue(any("ErrCodeStaleStateRev" in e for e in errors), errors)
+            self.assertTrue(any("bus.Ack missing state_rev" in e for e in errors), errors)
+            self.assertTrue(any("control.OwnerRequest missing base_rev" in e for e in errors), errors)
+            self.assertTrue(any("control.OwnerStatus missing state_rev" in e for e in errors), errors)
+            self.assertTrue(any("tile.qos keys drift" in e for e in errors), errors)
+
     def test_detects_optional_render_repr_c_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = _copy_contract_fixture(Path(td))
@@ -92,6 +169,132 @@ class VerifyContractsTest(unittest.TestCase):
             self.assertTrue(any("missing #[repr(C)]" in e for e in errors), errors)
             self.assertTrue(any("LumeFrameDescriptor fields=" in e for e in errors), errors)
             self.assertTrue(any("enum constants=" in e for e in errors), errors)
+
+    def test_detects_contract5_audio_frame_and_latency_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            audio_h = root / "box/audio/include/lume_audio_bus.h"
+            txt = audio_h.read_text(encoding="utf-8")
+            txt = txt.replace("uint64_t pts_us;", "int64_t pts_ms;", 1)
+            txt = txt.replace("uint32_t tile_latency_us;", "uint32_t latency_ms;", 1)
+            txt = txt.replace("LUME_AUDIO_CODEC_OPUS    = 3", "LUME_AUDIO_CODEC_OPUS = 9")
+            audio_h.write_text(txt, encoding="utf-8")
+
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Contract 5: enum LumeAudioCodec drift" in e for e in errors), errors)
+            self.assertTrue(any("Contract 5: struct LumeAudioFrame drift" in e for e in errors), errors)
+            self.assertTrue(any("Contract 5: struct LumeTileLatencyReport drift" in e for e in errors), errors)
+            self.assertTrue(any("LumeTileLatencyReport missing tile_latency_us" in e for e in errors), errors)
+
+    def test_detects_contract6_schema_and_heartbeat_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/adapter-lifecycle.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["$defs"]["IsolationBoundary"]["const"] = "in_process"
+            data["$defs"]["AdapterManifest"]["properties"]["idle_timeout_ms"]["default"] = 999999
+            sch.write_text(json.dumps(data), encoding="utf-8")
+
+            scene = root / "box/crates/scene/src/lib.rs"
+            scene.write_text(
+                scene.read_text(encoding="utf-8").replace('AdapterState::Draining => "draining"', 'AdapterState::Draining => "stopping"'),
+                encoding="utf-8",
+            )
+
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Contract 6: isolation policy must be separate_process" in e for e in errors), errors)
+            self.assertTrue(any("Contract 6: idle_timeout_ms bounds drift" in e for e in errors), errors)
+            self.assertTrue(any("Contract 6: AdapterState drift" in e for e in errors), errors)
+
+    def test_detects_contract6_gpl_and_apsl_static_link_violations(self) -> None:
+        cases = (
+            ("box/crates/render/Cargo.toml", '\nuxplay = "0.1"\n', "uxplay"),
+            ("box/linux/Cargo.toml", '\nfreerdp3 = "0.1"\n', "freerdp"),
+            ("box/audio/CMakeLists.txt", "\ntarget_link_libraries(lume_audio PRIVATE libfreerdp2.so)\n", "freerdp"),
+            (
+                "box/crates/runtime/build.rs",
+                '\nfn extra() { println!("cargo:rustc-link-lib=static=moonlight_common_c"); }\n',
+                "moonlight-common-c",
+            ),
+            ("box/android/jni/CMakeLists.txt", "target_link_libraries(lume_box PRIVATE libdns_sd.dylib)\n", "dns_sd"),
+            ("rtc/android/CMakeLists.txt", "target_link_libraries(lume_rtc PRIVATE -lfreerdp3)\n", "freerdp"),
+            ("rtc/CMakeLists.txt", "\ntarget_link_libraries(lume_frame_ingress PRIVATE libdns_sd.a)\n", "dns_sd"),
+            ("rtc/CMakeLists.txt", "\nfind_library(MNL moonlight-common-c)\n", "moonlight-common-c"),
+            ("hub/go.mod", "\nrequire github.com/example/mediamtx v1.0.0\n", "mediamtx"),
+            ("box/Cargo.toml", "\n# comment ok\nmembers = [\"mDNSResponder\"]\n", "mDNSResponder"),
+        )
+        for rel, addition, lib in cases:
+            with self.subTest(rel=rel, lib=lib):
+                with tempfile.TemporaryDirectory() as td:
+                    root = _copy_contract_fixture(Path(td))
+                    target = root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    prior = target.read_text(encoding="utf-8") if target.is_file() else ""
+                    target.write_text(prior + addition, encoding="utf-8")
+                    errors = verify_contracts.verify_contracts(root)
+                    self.assertTrue(
+                        any("GPL/APSL isolation violation" in e and lib in e for e in errors),
+                        errors,
+                    )
+
+    def test_detects_runtime_hub_ack_missing_state_rev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            hub_rs = root / "box/crates/runtime/src/hub.rs"
+            hub_rs.write_text(
+                hub_rs.read_text(encoding="utf-8").replace("state_rev: Option<u64>,", ""),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("box/crates/runtime/src/hub.rs Ack missing state_rev" in e for e in errors),
+                errors,
+            )
+
+    def test_detects_check_shell_abi_frame_descriptor_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            abi_c = root / "box/tools/check-shell-abi.c"
+            abi_c.write_text(
+                abi_c.read_text(encoding="utf-8")
+                .replace("LUME_FRAME_INGRESS_ABI_VERSION == 2u", "LUME_FRAME_INGRESS_ABI_VERSION == 1u")
+                .replace("LAYOUT(LumeFrameDescriptor, 104, 8);", "LAYOUT(LumeFrameDescriptor, 96, 8);")
+                .replace("FIELD(LumeFrameDescriptor, media_pts_us, 96);", ""),
+                encoding="utf-8",
+            )
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("check-shell-abi.c missing LUME_FRAME_INGRESS_ABI_VERSION == 2u" in e for e in errors), errors)
+            self.assertTrue(any("check-shell-abi.c missing LAYOUT(LumeFrameDescriptor, 104, 8)" in e for e in errors), errors)
+            self.assertTrue(any("check-shell-abi.c missing FIELD(LumeFrameDescriptor, media_pts_us, 96)" in e for e in errors), errors)
+
+    def test_detects_contract3_error_codes_schema_vs_go_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/tile-control-bus.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["error_codes"].remove("tile_offline")
+            sch.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("Contract 3: error_codes drift" in e for e in errors), errors)
+
+    def test_detects_rust_to_ndjson_line_else_branch_key_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            scene = root / "box/crates/scene/src/lib.rs"
+            txt = scene.read_text(encoding="utf-8")
+            old_else = (
+                '        } else {\n'
+                '            format!(\n'
+                '                "{{\\"v\\":{},\\"type\\":\\"tile.qos\\",\\"tile_id\\":{},\\"visibility\\":\\"{}\\",\\"target_fps\\":{},\\"max_width\\":{},\\"max_bitrate_kbps\\":{}}}",'
+            )
+            new_else = old_else.replace('\\"max_bitrate_kbps\\"', '\\"bitrate_kbps\\"')
+            self.assertIn(old_else, txt)
+            scene.write_text(txt.replace(old_else, new_else, 1), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("TileQosDirective::to_ndjson_line branch 1 keys drift" in e for e in errors),
+                errors,
+            )
 
     def test_detects_esphid_c_vs_go_opcode_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -240,7 +443,7 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("source.evict keys drift" in e for e in errors), errors)
 
-    def test_detects_contract3_v02_kotlin_status_and_consent_drift(self) -> None:
+    def test_detects_contract3_kotlin_status_consent_and_auth_strength_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = _copy_contract_fixture(Path(td))
             for rel in (
@@ -259,13 +462,16 @@ class VerifyContractsTest(unittest.TestCase):
             )
             cg = root / "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt"
             cg.write_text(
-                cg.read_text(encoding="utf-8").replace('ALLOW_REMEMBER("allow_remember")', 'ALLOW_REMEMBER("remember")', 1),
+                cg.read_text(encoding="utf-8")
+                .replace('ALLOW_REMEMBER("allow_remember")', 'ALLOW_REMEMBER("remember")', 1)
+                .replace('TOKEN("token")', 'TOKEN("psk")', 1),
                 encoding="utf-8",
             )
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("Kotlin HUB_SOURCE_KINDS drift" in e for e in errors), errors)
             self.assertTrue(any("Kotlin AudioRouteMode drift" in e for e in errors), errors)
             self.assertTrue(any("Kotlin ConsentDecisionAction drift" in e for e in errors), errors)
+            self.assertTrue(any("Kotlin AuthStrength drift" in e for e in errors), errors)
 
     def test_contract3_checks_still_run_when_contract1_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:

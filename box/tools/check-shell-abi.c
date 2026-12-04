@@ -7,7 +7,9 @@
 #define FIELD(type, field, offset) \
     _Static_assert(offsetof(type, field) == offset, #type "." #field)
 
-LAYOUT(LumeFrameDescriptor, 96, 8);
+_Static_assert(LUME_FRAME_INGRESS_ABI_VERSION == 2u, "FrameIngress ABI version");
+LAYOUT(LumeFrameDescriptor, 104, 8);
+FIELD(LumeFrameDescriptor, media_pts_us, 96);
 _Static_assert(LUME_HANDLE_AHARDWAREBUFFER == 5, "AHardwareBuffer handle kind");
 LAYOUT(LumeBoxBytes, 16, 8);
 FIELD(LumeBoxBytes, data, 0);

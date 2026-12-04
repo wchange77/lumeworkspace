@@ -494,6 +494,7 @@ class MainActivity : Activity() {
     }
 
     private fun handleIncomingIntent(intent: Intent) {
+        if (pairingInFlight) return
         val data = intent.dataString ?: return
         if (data.startsWith("lume://pair", ignoreCase = true)) {
             pairingExpanded = true
@@ -504,6 +505,7 @@ class MainActivity : Activity() {
     }
 
     private fun pastePairingUriFromClipboard() {
+        if (pairingInFlight) return
         val pasted = runCatching {
             val clipboard = getSystemService(ClipboardManager::class.java)
             clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
@@ -547,6 +549,7 @@ class MainActivity : Activity() {
      * shown on the box is what proves this is the right box.
      */
     private fun applyPairingUri(raw: String, confirm: Boolean) {
+        if (pairingInFlight) return
         val target = try {
             val mediaPort = currentMediaPort()
             PairingTarget.parseUri(

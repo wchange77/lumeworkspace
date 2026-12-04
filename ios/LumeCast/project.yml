@@ -11,8 +11,8 @@ options:
 settings:
   base:
     LUME_BUNDLE_PREFIX: org.lumeworkspace.cast
-    MARKETING_VERSION: "0.4.7"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "0.5.0"
+    CURRENT_PROJECT_VERSION: "11"
     SWIFT_VERSION: "5.0"
     ARCHS: "arm64"
     ONLY_ACTIVE_ARCH: NO

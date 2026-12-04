@@ -24,6 +24,9 @@ It builds upon and integrates the following upstream open-source projects and pl
 | **dnsmasq** | https://thekelleys.org.uk/dnsmasq/doc.html | Simon Kelley | `GPL-2.0-only` / `GPL-3.0-only` | System-installed offline DHCP/DNS daemon configured and managed via `systemctl` by `hub/netmode` (`offline_ap` mode) |
 | **Avahi (`avahi-daemon`)** | https://avahi.org/ | Lennart Poettering, Trent Lloyd & Avahi Contributors | `LGPL-2.1-or-later` | System-installed Linux mDNS/DNS-SD service advertiser (`_lumeworkspace._tcp`, `_airplay._tcp`) configured by `hub/netmode` (replaces GPL-incompatible `mDNSResponder`) |
 | **iw** | https://wireless.wiki.kernel.org/en/users/documentation/iw | Johannes Berg & Linux Wireless Contributors | `ISC` | System-installed nl80211 CLI utility invoked by `hub/netmode` for Wi-Fi radio and 5 GHz / AP / P2P-GO capability probing |
+| **Android AAudio (`libaaudio`)** | https://developer.android.com/ndk/guides/audio/aaudio/aaudio | The Android Open Source Project | `Apache-2.0` | Android NDK API 28+ system audio library dynamically linked by `box/audio/` on RK3566 Android boxes |
+| **PipeWire (`libpipewire-0.3`)** | https://gitlab.freedesktop.org/pipewire/pipewire | Wim Taymans & PipeWire Contributors | `MIT` | Optional system runtime shared library dynamically loaded via `dlopen` by `box/audio/` on Linux (NUC / RK3588); never statically linked |
+| **ALSA (`libasound`)** | https://www.alsa-project.org/ | ALSA Project Contributors | `LGPL-2.1-or-later` | Optional system runtime shared library dynamically loaded via `dlopen` by `box/audio/` as Linux audio fallback; never statically linked |
 
 ## Non-GPL Platform Utility Notice (Upstream Bundled)
 

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from apply_branding import DEFAULT_CONFIG_PATH, apply_branding, load_config, verify_branding
@@ -77,6 +78,9 @@ def host_arch() -> tuple[str, str]:
     raise ValueError(f"Unsupported host architecture: {machine}")
 
 
+DESK_XMAKE_CONFIGURE_ATTEMPTS = 3
+
+
 def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
           mit_vdd: bool = False) -> Path:
     xmake = shutil.which("xmake")
@@ -89,8 +93,18 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
         flags += ["--target_minver=14.0"]
     if os_tag == "windows":
         flags += [f"--LUME_ENABLE_MIT_VDD={'true' if mit_vdd else 'false'}"]
-    run(xmake, "f", "-p", os_tag, "-m", "release", "-a", arch, "-vy", *root,
-        f"--CROSSDESK_VERSION={version}", *flags, cwd=source)
+    for attempt in range(1, DESK_XMAKE_CONFIGURE_ATTEMPTS + 1):
+        try:
+            run(xmake, "f", "-p", os_tag, "-m", "release", "-a", arch, "-vy", *root,
+                f"--CROSSDESK_VERSION={version}", *flags, cwd=source)
+            break
+        except subprocess.CalledProcessError:
+            if attempt >= DESK_XMAKE_CONFIGURE_ATTEMPTS:
+                raise
+            delay = 5 * attempt
+            print(f"xmake configure failed (attempt {attempt}/{DESK_XMAKE_CONFIGURE_ATTEMPTS}); "
+                  f"retrying in {delay}s...", file=sys.stderr, flush=True)
+            time.sleep(delay)
     run(xmake, "b", "-vy", "-j", str(jobs), *root, "crossdesk", cwd=source)
     return source / "build" / os_tag / arch / "release"
 

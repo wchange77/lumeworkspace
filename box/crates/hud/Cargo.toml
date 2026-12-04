@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "lume-hud"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Unified pure-Rust AR HUD state machine, focus zoom, virtual cursor, consent queue, favorites, and offline OSK"
+
+[dependencies]
+lume-scene = { path = "../scene" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

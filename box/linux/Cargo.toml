@@ -21,6 +21,7 @@ native-vulkan = ["lume-box/native-vulkan", "lume-render/native-vulkan"]
 [dependencies]
 lume-box = { path = "../crates/runtime" }
 lume-glasses = { path = "../crates/glasses" }
+lume-hud = { path = "../crates/hud" }
 lume-pose = { path = "../crates/pose" }
 lume-render = { path = "../crates/render" }
 lume-scene = { path = "../crates/scene" }

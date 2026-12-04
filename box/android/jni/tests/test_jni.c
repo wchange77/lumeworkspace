@@ -71,6 +71,38 @@ typedef struct Bytes {
     jsize size;
 } Bytes;
 
+typedef struct OwnedBytes {
+    Bytes base;
+    char* owned;
+} OwnedBytes;
+
+static jbyteArray new_byte_array(JNIEnv* env, jsize length) {
+    (void)env;
+    assert(length >= 0);
+    OwnedBytes* buf = calloc(1, sizeof *buf);
+    assert(buf != NULL);
+    if (length > 0) {
+        buf->owned = calloc((size_t)length + 1, 1);
+        assert(buf->owned != NULL);
+        buf->base.data = buf->owned;
+    }
+    buf->base.size = length;
+    return (jbyteArray)&buf->base;
+}
+
+static void free_owned_byte_array(jbyteArray arr) {
+    if (arr == NULL) return;
+    OwnedBytes* buf = (OwnedBytes*)(void*)arr;
+    free(buf->owned);
+    free(buf);
+}
+
+static const char* owned_bytes_cstr(jbyteArray arr) {
+    assert(arr != NULL);
+    OwnedBytes* buf = (OwnedBytes*)(void*)arr;
+    return buf->owned != NULL ? buf->owned : "";
+}
+
 ANativeWindow* ANativeWindow_fromSurface(JNIEnv* env, jobject surface) {
     (void)env;
     assert(surface != NULL);
@@ -242,8 +274,9 @@ static void long_array(JNIEnv* env, jlongArray source, jsize start, jsize length
 
 static const struct JNINativeInterface_ methods = {
     .FindClass = find_class, .GetStaticMethodID = method, .CallStaticIntMethod = call_method,
-    .NewLongArray = new_array, .NewGlobalRef = new_ref, .DeleteGlobalRef = delete_global,
-    .DeleteLocalRef = delete_local, .ExceptionCheck = exception_check, .ExceptionClear = exception_clear,
+    .NewByteArray = new_byte_array, .NewLongArray = new_array, .NewGlobalRef = new_ref,
+    .DeleteGlobalRef = delete_global, .DeleteLocalRef = delete_local,
+    .ExceptionCheck = exception_check, .ExceptionClear = exception_clear,
     .GetArrayLength = array_length, .GetByteArrayRegion = byte_array,
     .GetByteArrayElements = byte_elements, .ReleaseByteArrayElements = release_bytes, .SetByteArrayRegion = set_bytes,
     .GetLongArrayRegion = long_array, .SetLongArrayRegion = set_longs,
@@ -308,6 +341,155 @@ static void test_rtc(BoxHost* host, jlong handle) {
     assert(JNI_BOX(nativeBindRtcTile)(&fake_env, NULL, handle, 1, 0) == LUME_BOX_OK);
     assert(host->bindings[0].handle == 0);
     assert(JNI_BOX(nativeTile)(&fake_env, NULL, handle, 1, 0, 0) == LUME_BOX_OK);
+}
+
+static unsigned growing_reader_calls;
+
+static int32_t growing_hud_reader(LumeHudHandle handle, uint8_t* out_buf, size_t out_cap, size_t* out_len) {
+    (void)handle;
+    ++growing_reader_calls;
+    /* Simulate concurrent payload growth across 2 retries before succeeding on attempt 3. */
+    if (growing_reader_calls == 1) {
+        *out_len = 5000;
+        return LUME_HUD_BUFFER_TOO_SMALL;
+    }
+    if (growing_reader_calls == 2) {
+        *out_len = 6000;
+        return LUME_HUD_BUFFER_TOO_SMALL;
+    }
+    const char ok[] = "{\"ok\":true}";
+    size_t len = sizeof ok - 1;
+    *out_len = len;
+    if (out_cap < len) return LUME_HUD_BUFFER_TOO_SMALL;
+    memcpy(out_buf, ok, len);
+    return LUME_HUD_OK;
+}
+
+static int32_t always_growing_hud_reader(LumeHudHandle handle, uint8_t* out_buf, size_t out_cap, size_t* out_len) {
+    (void)handle;
+    (void)out_buf;
+    *out_len = out_cap + 64;
+    return LUME_HUD_BUFFER_TOO_SMALL;
+}
+
+static void test_hud_ffi_and_jni(void) {
+    /* 0. Verify bounded multi-retry growth handling in hud_read_json_bytes (zero leaks). */
+    growing_reader_calls = 0;
+    jbyteArray grown = hud_read_json_bytes(&fake_env, 1, growing_hud_reader);
+    assert(grown != NULL && growing_reader_calls == 3);
+    assert(strcmp(owned_bytes_cstr(grown), "{\"ok\":true}") == 0);
+    free_owned_byte_array(grown);
+    assert(hud_read_json_bytes(&fake_env, 1, always_growing_hud_reader) == NULL);
+
+    /* 1. Direct C ABI checks: null guards, stale snapshot, buffer-too-small retry without loss. */
+    assert(lume_hud_create(NULL) == LUME_HUD_INVALID_ARGUMENT);
+    assert(lume_hud_destroy(0) == LUME_HUD_INVALID_HANDLE);
+
+    LumeHudHandle raw_h = 0;
+    assert(lume_hud_create(&raw_h) == LUME_HUD_OK && raw_h > 0);
+    const char snap_v5[] =
+        "{\"state_rev\":5,\"focused_tile_id\":1,\"slot_limit\":3,"
+        "\"companion_url\":\"http://lumebox.local:8088/?token=cafebabe\","
+        "\"tiles\":["
+        "{\"tile_id\":1,\"slot_index\":0,\"kind\":\"desktop\",\"label\":\"Desk\",\"online\":true},"
+        "{\"tile_id\":2,\"slot_index\":1,\"kind\":\"android\",\"label\":\"Phone\",\"online\":true}"
+        "],"
+        "\"pending_requests\":["
+        "{\"req_id\":\"weak-1\",\"protocol\":\"airplay\",\"peer_id\":\"guest\",\"label\":\"Guest\",\"auth_strength\":\"token\",\"rememberable\":true}"
+        "]}";
+    assert(lume_hud_apply_snapshot_json(raw_h, (const uint8_t*)snap_v5, sizeof snap_v5 - 1) == LUME_HUD_OK);
+    const char snap_stale[] = "{\"state_rev\":4,\"tiles\":[]}";
+    assert(lume_hud_apply_snapshot_json(raw_h, (const uint8_t*)snap_stale, sizeof snap_stale - 1) == LUME_HUD_STALE_SNAPSHOT);
+
+    /* Non-cryptographic consent card disables allow_remember_enabled. */
+    size_t vm_len = 0;
+    assert(lume_hud_get_view_model_json(raw_h, NULL, 0, &vm_len) == LUME_HUD_BUFFER_TOO_SMALL && vm_len > 0);
+    uint8_t* vm_buf = calloc(vm_len + 1, 1);
+    assert(vm_buf != NULL);
+    size_t vm_written = 0;
+    assert(lume_hud_get_view_model_json(raw_h, vm_buf, vm_len, &vm_written) == LUME_HUD_OK && vm_written == vm_len);
+    assert(strstr((const char*)vm_buf, "\"mode\":\"consent_card\"") != NULL);
+    assert(strstr((const char*)vm_buf, "\"allow_remember_enabled\":false") != NULL);
+    assert(strstr((const char*)vm_buf, "\"companion_entry\"") != NULL);
+    assert(strstr((const char*)vm_buf, "\"offline_fallback\"") != NULL);
+    free(vm_buf);
+
+    /* Resolve weak consent with Confirm -> emits allow (never allow_remember), returns to box_nav. */
+    assert(lume_hud_dispatch_action(raw_h, LUME_HUD_ACTION_CONFIRM, LUME_HUD_PRESS_TAP, 0) == LUME_HUD_OK);
+    uint8_t tiny[4] = {0};
+    size_t need = 0;
+    assert(lume_hud_take_intents_json(raw_h, tiny, sizeof tiny, &need) == LUME_HUD_BUFFER_TOO_SMALL && need > sizeof tiny);
+    uint8_t* intent_buf = calloc(need + 1, 1);
+    assert(intent_buf != NULL);
+    size_t got = 0;
+    assert(lume_hud_take_intents_json(raw_h, intent_buf, need, &got) == LUME_HUD_OK && got == need);
+    assert(strstr((const char*)intent_buf, "\"type\":\"resolve_consent\"") != NULL);
+    assert(strstr((const char*)intent_buf, "\"action\":\"allow\"") != NULL);
+    assert(strstr((const char*)intent_buf, "allow_remember") == NULL);
+    assert(strstr((const char*)intent_buf, "\"base_rev\":5") != NULL);
+    free(intent_buf);
+    assert(lume_hud_destroy(raw_h) == LUME_HUD_OK);
+
+    /* 2. JNI wrapper checks: focus zoom, virtual cursor, drag, MenuToggle reclaim, write conflict. */
+    jlong jh = JNI_HUD(nativeHudCreate)(&fake_env, NULL);
+    assert(jh > 0);
+    assert(JNI_HUD(nativeHudDispatchAction)(&fake_env, NULL, jh, 999, LUME_HUD_PRESS_TAP, 0) == LUME_HUD_INVALID_ARGUMENT);
+    assert(JNI_HUD(nativeHudTick)(&fake_env, NULL, jh, -1) == LUME_HUD_INVALID_ARGUMENT);
+
+    const char snap_jni[] =
+        "{\"state_rev\":7,\"focused_tile_id\":1,\"slot_limit\":3,"
+        "\"tiles\":["
+        "{\"tile_id\":1,\"slot_index\":0,\"kind\":\"desktop\",\"label\":\"Desk\",\"online\":true},"
+        "{\"tile_id\":2,\"slot_index\":1,\"kind\":\"scrcpy\",\"label\":\"Phone\",\"online\":true}"
+        "]}";
+    Bytes snap_bytes = {snap_jni, (jsize)(sizeof snap_jni - 1)};
+    assert(JNI_HUD(nativeHudApplySnapshotJson)(&fake_env, NULL, jh, (jbyteArray)&snap_bytes) == LUME_HUD_OK);
+
+    /* One-click NavUp focus zoom + tick -> zoomed progress 1.0 */
+    assert(JNI_HUD(nativeHudDispatchAction)(&fake_env, NULL, jh, LUME_HUD_ACTION_NAV_UP, LUME_HUD_PRESS_TAP, 0) == LUME_HUD_OK);
+    assert(JNI_HUD(nativeHudTick)(&fake_env, NULL, jh, 250) == LUME_HUD_OK);
+    jbyteArray vm_arr = JNI_HUD(nativeHudGetViewModelJson)(&fake_env, NULL, jh);
+    assert(vm_arr != NULL);
+    assert(strstr(owned_bytes_cstr(vm_arr), "\"state\":\"zoomed\"") != NULL);
+    free_owned_byte_array(vm_arr);
+
+    jbyteArray zoom_intents = JNI_HUD(nativeHudTakeIntentsJson)(&fake_env, NULL, jh);
+    assert(zoom_intents != NULL);
+    assert(strstr(owned_bytes_cstr(zoom_intents), "\"type\":\"set_focus_zoom\"") != NULL);
+    assert(strstr(owned_bytes_cstr(zoom_intents), "\"base_rev\":7") != NULL);
+    free_owned_byte_array(zoom_intents);
+
+    /* Confirm on Desktop -> VirtualCursor; hold Confirm 500ms -> cursor_dragging true; MenuToggle -> ReleaseAll + BoxNav! */
+    assert(JNI_HUD(nativeHudDispatchAction)(&fake_env, NULL, jh, LUME_HUD_ACTION_CONFIRM, LUME_HUD_PRESS_TAP, 0) == LUME_HUD_OK);
+    assert(JNI_HUD(nativeHudDispatchAction)(&fake_env, NULL, jh, LUME_HUD_ACTION_CONFIRM, LUME_HUD_PRESS_DOWN, 500) == LUME_HUD_OK);
+    jbyteArray drag_vm = JNI_HUD(nativeHudGetViewModelJson)(&fake_env, NULL, jh);
+    assert(drag_vm != NULL);
+    assert(strstr(owned_bytes_cstr(drag_vm), "\"mode\":\"virtual_cursor\"") != NULL);
+    assert(strstr(owned_bytes_cstr(drag_vm), "\"cursor_dragging\":true") != NULL);
+    free_owned_byte_array(drag_vm);
+
+    jbyteArray drag_intents = JNI_HUD(nativeHudTakeIntentsJson)(&fake_env, NULL, jh);
+    free_owned_byte_array(drag_intents);
+
+    assert(JNI_HUD(nativeHudDispatchAction)(&fake_env, NULL, jh, LUME_HUD_ACTION_MENU_TOGGLE, LUME_HUD_PRESS_DOWN, 0) == LUME_HUD_OK);
+    jbyteArray reclaim_intents = JNI_HUD(nativeHudTakeIntentsJson)(&fake_env, NULL, jh);
+    assert(reclaim_intents != NULL);
+    assert(strstr(owned_bytes_cstr(reclaim_intents), "\"type\":\"release_all\"") != NULL);
+    assert(strstr(owned_bytes_cstr(reclaim_intents), "\"tile_id\":1") != NULL);
+    assert(strstr(owned_bytes_cstr(reclaim_intents), "\"base_rev\":7") != NULL);
+    free_owned_byte_array(reclaim_intents);
+
+    /* Write conflict triggers request_snapshot intent and sets needs_resync = true. */
+    assert(JNI_HUD(nativeHudOnWriteConflict)(&fake_env, NULL, jh, 12) == LUME_HUD_OK);
+    jbyteArray conflict_vm = JNI_HUD(nativeHudGetViewModelJson)(&fake_env, NULL, jh);
+    assert(conflict_vm != NULL && strstr(owned_bytes_cstr(conflict_vm), "\"needs_resync\":true") != NULL);
+    free_owned_byte_array(conflict_vm);
+    jbyteArray conflict_intents = JNI_HUD(nativeHudTakeIntentsJson)(&fake_env, NULL, jh);
+    assert(conflict_intents != NULL && strstr(owned_bytes_cstr(conflict_intents), "\"type\":\"request_snapshot\"") != NULL);
+    free_owned_byte_array(conflict_intents);
+
+    assert(JNI_HUD(nativeHudDestroy)(&fake_env, NULL, jh) == LUME_HUD_OK);
+    assert(JNI_HUD(nativeHudDestroy)(&fake_env, NULL, jh) == LUME_HUD_INVALID_HANDLE);
 }
 
 int main(void) {
@@ -385,5 +567,6 @@ int main(void) {
     assert(second > 0 && (second & 255) == (first & 255) && second != first);
     assert(JNI_BOX(nativeDestroy)(&fake_env, NULL, first) == LUME_BOX_INVALID_HANDLE);
     assert(JNI_BOX(nativeDestroy)(&fake_env, NULL, second) == LUME_BOX_OK);
-    puts("Box JNI handle and Contract 1 checks passed.");
+    test_hud_ffi_and_jni();
+    puts("Box JNI handle, Contract 1, and Rust HUD FFI/JNI checks passed.");
 }

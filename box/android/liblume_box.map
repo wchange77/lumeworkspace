@@ -23,5 +23,13 @@
         lume_box_get_presentation_stats;
         lume_box_gaze_button;
         lume_box_get_stats;
+        lume_hud_create;
+        lume_hud_destroy;
+        lume_hud_apply_snapshot_json;
+        lume_hud_dispatch_action;
+        lume_hud_tick;
+        lume_hud_on_write_conflict;
+        lume_hud_get_view_model_json;
+        lume_hud_take_intents_json;
     local: *;
 };

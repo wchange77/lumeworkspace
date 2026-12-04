@@ -6,9 +6,10 @@ use std::io::{self, BufRead, Read, Write};
 use serde::Deserialize;
 
 use crate::{
-    AudioRoute, AudioRouteMode, BoxAction, BoxActionEvent, ConsentAction, ConsentProtocol,
-    EvictReason, InputReleaseAll, Ray, SourceDecision, SourceEvict, SourceRequest, SpatialScene,
-    TileDescriptor, TileKind, TileQosDirective, TileVisibility, TILE_CONTROL_BUS_VERSION,
+    AdapterHeartbeat, AdapterState, AudioRoute, AudioRouteMode, AuthStrength, BoxAction,
+    BoxActionEvent, ConsentAction, ConsentProtocol, EvictReason, InputReleaseAll, Ray,
+    SourceDecision, SourceEvict, SourceRequest, SpatialScene, StateSnapshot, TileDescriptor,
+    TileKind, TileQosDirective, TileVisibility, MAX_TILES, TILE_CONTROL_BUS_VERSION,
 };
 
 /// Maximum NDJSON frame size, including the newline.
@@ -70,6 +71,8 @@ struct TileQosFrame {
     target_fps: u32,
     max_width: u32,
     max_bitrate_kbps: u32,
+    #[serde(default)]
+    base_rev: u64,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +81,8 @@ struct InputReleaseAllFrame {
     v: u32,
     r#type: String,
     tile_id: u32,
+    #[serde(default)]
+    base_rev: u64,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +94,8 @@ struct SourceRequestFrame {
     protocol: ConsentProtocol,
     peer_id: String,
     label: String,
+    #[serde(default)]
+    auth_strength: AuthStrength,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +105,8 @@ struct SourceDecisionFrame {
     r#type: String,
     req_id: String,
     action: ConsentAction,
+    #[serde(default)]
+    base_rev: u64,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +126,8 @@ struct AudioRouteFrame {
     r#type: String,
     mode: AudioRouteMode,
     tile_id: u32,
+    #[serde(default)]
+    base_rev: u64,
 }
 
 #[derive(Deserialize)]
@@ -125,9 +136,38 @@ struct BoxActionFrame {
     v: u32,
     r#type: String,
     action: BoxAction,
+    #[serde(default)]
+    base_rev: u64,
 }
 
-/// Decoded Contract 3 v0.1 / v0.2 bus frame.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateSnapshotFrame {
+    v: u32,
+    r#type: String,
+    state_rev: u64,
+    slot_limit: u32,
+    focused_tile_id: u32,
+    audio_route: AudioRouteFrame,
+    tiles: Vec<TileUpdate>,
+    pending_requests: Vec<SourceRequestFrame>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdapterHeartbeatFrame {
+    v: u32,
+    r#type: String,
+    adapter: String,
+    state: AdapterState,
+    auth_strength: AuthStrength,
+    idle_ms: u64,
+    rss_mb: u32,
+    open_fds: u32,
+    active_tiles: u32,
+}
+
+/// Decoded Contract 3 v0.1–v0.3 & Contract 6 bus frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BusMessage {
     TileUpsert(TileDescriptor),
@@ -138,6 +178,8 @@ pub enum BusMessage {
     SourceEvict(SourceEvict),
     AudioRoute(AudioRoute),
     BoxAction(BoxActionEvent),
+    StateSnapshot(StateSnapshot),
+    AdapterHeartbeat(AdapterHeartbeat),
 }
 
 fn is_valid_req_id(req_id: &str) -> bool {
@@ -185,6 +227,21 @@ fn validate_box_action(msg: &BoxActionEvent) -> bool {
     msg.v == TILE_CONTROL_BUS_VERSION
 }
 
+fn validate_state_snapshot(msg: &StateSnapshot) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+        && msg.state_rev > 0
+        && msg.slot_limit >= 1
+        && (msg.slot_limit as usize) <= MAX_TILES
+        && validate_audio_route(&msg.audio_route)
+        && msg.pending_requests.iter().all(validate_source_request)
+}
+
+fn validate_adapter_heartbeat(msg: &AdapterHeartbeat) -> bool {
+    msg.v == TILE_CONTROL_BUS_VERSION
+        && is_valid_req_id(&msg.adapter)
+        && (msg.active_tiles as usize) <= MAX_TILES
+}
+
 fn validate_tile_qos(msg: &TileQosDirective) -> bool {
     msg.v == TILE_CONTROL_BUS_VERSION
         && msg.tile_id != 0
@@ -228,6 +285,7 @@ pub fn parse_tile_qos(line: &[u8]) -> io::Result<TileQosDirective> {
         target_fps: frame.target_fps,
         max_width: frame.max_width,
         max_bitrate_kbps: frame.max_bitrate_kbps,
+        base_rev: frame.base_rev,
     };
     if !validate_tile_qos(&qos) {
         return Err(invalid_data("invalid tile.qos fields"));
@@ -246,6 +304,7 @@ pub fn parse_input_release_all(line: &[u8]) -> io::Result<InputReleaseAll> {
     let msg = InputReleaseAll {
         v: frame.v,
         tile_id: frame.tile_id,
+        base_rev: frame.base_rev,
     };
     if !validate_input_release_all(&msg) {
         return Err(invalid_data("invalid input.release_all fields"));
@@ -267,6 +326,7 @@ pub fn parse_source_request(line: &[u8]) -> io::Result<SourceRequest> {
         protocol: frame.protocol,
         peer_id: frame.peer_id,
         label: frame.label,
+        auth_strength: frame.auth_strength,
     };
     if !validate_source_request(&msg) {
         return Err(invalid_data("invalid source.request fields"));
@@ -286,6 +346,7 @@ pub fn parse_source_decision(line: &[u8]) -> io::Result<SourceDecision> {
         v: frame.v,
         req_id: frame.req_id,
         action: frame.action,
+        base_rev: frame.base_rev,
     };
     if !validate_source_decision(&msg) {
         return Err(invalid_data("invalid source.decision fields"));
@@ -325,6 +386,7 @@ pub fn parse_audio_route(line: &[u8]) -> io::Result<AudioRoute> {
         v: frame.v,
         mode: frame.mode,
         tile_id: frame.tile_id,
+        base_rev: frame.base_rev,
     };
     if !validate_audio_route(&msg) {
         return Err(invalid_data("invalid audio.route fields"));
@@ -343,6 +405,7 @@ pub fn parse_box_action(line: &[u8]) -> io::Result<BoxActionEvent> {
     let msg = BoxActionEvent {
         v: frame.v,
         action: frame.action,
+        base_rev: frame.base_rev,
     };
     if !validate_box_action(&msg) {
         return Err(invalid_data("invalid box.action fields"));
@@ -350,7 +413,78 @@ pub fn parse_box_action(line: &[u8]) -> io::Result<BoxActionEvent> {
     Ok(msg)
 }
 
-/// Strictly parses and validates any supported Contract 3 v0.1 / v0.2 NDJSON frame.
+/// Strictly parses and validates a single Contract 3 v0.3 `state.snapshot` NDJSON frame.
+pub fn parse_state_snapshot(line: &[u8]) -> io::Result<StateSnapshot> {
+    check_frame_len(line)?;
+    let frame: StateSnapshotFrame = serde_json::from_slice(line)
+        .map_err(|_| invalid_data("malformed state.snapshot frame"))?;
+    if frame.r#type != "state.snapshot" || frame.audio_route.r#type != "audio.route" {
+        return Err(invalid_data("invalid state.snapshot fields"));
+    }
+    let audio_route = AudioRoute {
+        v: frame.audio_route.v,
+        mode: frame.audio_route.mode,
+        tile_id: frame.audio_route.tile_id,
+        base_rev: frame.audio_route.base_rev,
+    };
+    let mut tiles = Vec::with_capacity(frame.tiles.len());
+    for tile in frame.tiles {
+        tiles.push(tile.into_tile()?);
+    }
+    let mut pending_requests = Vec::with_capacity(frame.pending_requests.len());
+    for req in frame.pending_requests {
+        if req.r#type != "source.request" {
+            return Err(invalid_data("invalid state.snapshot pending_requests entry"));
+        }
+        pending_requests.push(SourceRequest {
+            v: req.v,
+            req_id: req.req_id,
+            protocol: req.protocol,
+            peer_id: req.peer_id,
+            label: req.label,
+            auth_strength: req.auth_strength,
+        });
+    }
+    let msg = StateSnapshot {
+        v: frame.v,
+        state_rev: frame.state_rev,
+        slot_limit: frame.slot_limit,
+        focused_tile_id: frame.focused_tile_id,
+        audio_route,
+        tiles,
+        pending_requests,
+    };
+    if !validate_state_snapshot(&msg) {
+        return Err(invalid_data("invalid state.snapshot fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates a single Contract 6 `adapter.heartbeat` NDJSON frame.
+pub fn parse_adapter_heartbeat(line: &[u8]) -> io::Result<AdapterHeartbeat> {
+    check_frame_len(line)?;
+    let frame: AdapterHeartbeatFrame = serde_json::from_slice(line)
+        .map_err(|_| invalid_data("malformed adapter.heartbeat frame"))?;
+    if frame.r#type != "adapter.heartbeat" {
+        return Err(invalid_data("invalid adapter.heartbeat fields"));
+    }
+    let msg = AdapterHeartbeat {
+        v: frame.v,
+        adapter: frame.adapter,
+        state: frame.state,
+        auth_strength: frame.auth_strength,
+        idle_ms: frame.idle_ms,
+        rss_mb: frame.rss_mb,
+        open_fds: frame.open_fds,
+        active_tiles: frame.active_tiles,
+    };
+    if !validate_adapter_heartbeat(&msg) {
+        return Err(invalid_data("invalid adapter.heartbeat fields"));
+    }
+    Ok(msg)
+}
+
+/// Strictly parses and validates any supported Contract 3 v0.1–v0.3 or Contract 6 NDJSON frame.
 pub fn parse_bus_message(line: &[u8]) -> io::Result<BusMessage> {
     check_frame_len(line)?;
     let env: EnvelopeType =
@@ -364,6 +498,8 @@ pub fn parse_bus_message(line: &[u8]) -> io::Result<BusMessage> {
         "source.evict" => parse_source_evict(line).map(BusMessage::SourceEvict),
         "audio.route" => parse_audio_route(line).map(BusMessage::AudioRoute),
         "box.action" => parse_box_action(line).map(BusMessage::BoxAction),
+        "state.snapshot" => parse_state_snapshot(line).map(BusMessage::StateSnapshot),
+        "adapter.heartbeat" => parse_adapter_heartbeat(line).map(BusMessage::AdapterHeartbeat),
         _ => Err(invalid_data("unsupported bus message type")),
     }
 }
@@ -511,10 +647,29 @@ pub fn write_audio_route(writer: &mut impl Write, msg: &AudioRoute) -> io::Resul
     writeln!(writer, "{}", msg.to_ndjson_line())
 }
 
-/// Writes a validated Contract 3 v0.2 `box.action` frame.
+/// Writes a validated Contract 3 v0.2/v0.3 `box.action` frame.
 pub fn write_box_action(writer: &mut impl Write, msg: &BoxActionEvent) -> io::Result<()> {
     if !validate_box_action(msg) {
         return Err(invalid_input("invalid box.action fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 3 v0.3 `state.snapshot` frame.
+pub fn write_state_snapshot(writer: &mut impl Write, msg: &StateSnapshot) -> io::Result<()> {
+    if !validate_state_snapshot(msg) {
+        return Err(invalid_input("invalid state.snapshot fields"));
+    }
+    writeln!(writer, "{}", msg.to_ndjson_line())
+}
+
+/// Writes a validated Contract 6 `adapter.heartbeat` frame.
+pub fn write_adapter_heartbeat(
+    writer: &mut impl Write,
+    msg: &AdapterHeartbeat,
+) -> io::Result<()> {
+    if !validate_adapter_heartbeat(msg) {
+        return Err(invalid_input("invalid adapter.heartbeat fields"));
     }
     writeln!(writer, "{}", msg.to_ndjson_line())
 }
@@ -632,15 +787,17 @@ mod tests {
     use std::io::{Cursor, ErrorKind};
 
     use super::{
-        parse_audio_route, parse_box_action, parse_bus_message, parse_input_release_all,
-        parse_source_decision, parse_source_evict, parse_source_request, write_audio_route,
-        write_box_action, write_eviction_sequence, write_input_release_all, write_source_decision,
-        write_source_evict, write_source_request, BusMessage, BusMessages, Coordinate, TileUpdates,
-        MAX_LINE_BYTES,
+        parse_adapter_heartbeat, parse_audio_route, parse_box_action, parse_bus_message,
+        parse_input_release_all, parse_source_decision, parse_source_evict, parse_source_request,
+        parse_state_snapshot, write_adapter_heartbeat, write_audio_route, write_box_action,
+        write_eviction_sequence, write_input_release_all, write_source_decision,
+        write_source_evict, write_source_request, write_state_snapshot, BusMessage, BusMessages,
+        Coordinate, TileUpdates, MAX_LINE_BYTES,
     };
     use crate::{
-        AudioRoute, AudioRouteMode, BoxAction, BoxActionEvent, ConsentAction, ConsentProtocol,
-        EvictReason, InputReleaseAll, SourceDecision, SourceEvict, SourceRequest, TileKind,
+        AdapterHeartbeat, AdapterState, AudioRoute, AudioRouteMode, AuthStrength, BoxAction,
+        BoxActionEvent, ConsentAction, ConsentProtocol, EvictReason, InputReleaseAll,
+        SourceDecision, SourceEvict, SourceRequest, StateSnapshot, TileKind,
         TILE_CONTROL_BUS_VERSION,
     };
 
@@ -667,11 +824,13 @@ mod tests {
             protocol: ConsentProtocol::Scrcpy,
             peer_id: "peer-abc".to_string(),
             label: "Studio \"Tablet\"".to_string(),
+            auth_strength: AuthStrength::Token,
         };
         let decision = SourceDecision {
             v: TILE_CONTROL_BUS_VERSION,
             req_id: "req-42".to_string(),
             action: ConsentAction::Allow,
+            base_rev: 7,
         };
         let evict_release = InputReleaseAll::new(1);
         let evict = SourceEvict {
@@ -684,11 +843,13 @@ mod tests {
             v: TILE_CONTROL_BUS_VERSION,
             mode: AudioRouteMode::Focus,
             tile_id: 0,
+            base_rev: 0,
         };
         let audio_lock = AudioRoute {
             v: TILE_CONTROL_BUS_VERSION,
             mode: AudioRouteMode::Lock,
             tile_id: 4,
+            base_rev: 8,
         };
         let action = BoxActionEvent::new(BoxAction::BackLong);
 
@@ -830,6 +991,7 @@ mod tests {
                     v: TILE_CONTROL_BUS_VERSION,
                     mode: AudioRouteMode::Lock,
                     tile_id: 0,
+                    base_rev: 0,
                 },
             )
             .unwrap_err()
@@ -858,6 +1020,7 @@ mod tests {
                     v: TILE_CONTROL_BUS_VERSION,
                     req_id: long_req_id,
                     action: ConsentAction::Deny,
+                    base_rev: 0,
                 },
             )
             .unwrap_err()
@@ -913,6 +1076,62 @@ mod tests {
         let oversized = vec![b' '; MAX_LINE_BYTES + 1];
         assert_eq!(
             parse_bus_message(&oversized).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        // v0.2 omitted auth_strength defaults safely to AuthStrength::None; invalid rejected.
+        let legacy = parse_source_request(
+            br#"{"v":1,"type":"source.request","req_id":"leg-1","protocol":"airplay","peer_id":"p1","label":"Phone"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.auth_strength, AuthStrength::None);
+        assert_eq!(
+            parse_source_request(
+                br#"{"v":1,"type":"source.request","req_id":"leg-2","protocol":"airplay","peer_id":"p1","label":"Phone","auth_strength":"weak"}"#,
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidData
+        );
+
+        // state.snapshot and adapter.heartbeat roundtrip + invalid rejection.
+        let snap = StateSnapshot {
+            v: TILE_CONTROL_BUS_VERSION,
+            state_rev: 5,
+            slot_limit: 3,
+            focused_tile_id: 1,
+            audio_route: AudioRoute {
+                v: TILE_CONTROL_BUS_VERSION,
+                mode: AudioRouteMode::Focus,
+                tile_id: 0,
+                base_rev: 0,
+            },
+            tiles: vec![],
+            pending_requests: vec![legacy],
+        };
+        let mut snap_buf = Vec::new();
+        write_state_snapshot(&mut snap_buf, &snap).unwrap();
+        assert_eq!(parse_state_snapshot(&snap_buf).unwrap(), snap);
+
+        let hb = AdapterHeartbeat {
+            v: TILE_CONTROL_BUS_VERSION,
+            adapter: "scrcpy".to_string(),
+            state: AdapterState::Idle,
+            auth_strength: AuthStrength::Token,
+            idle_ms: 15000,
+            rss_mb: 32,
+            open_fds: 14,
+            active_tiles: 0,
+        };
+        let mut hb_buf = Vec::new();
+        write_adapter_heartbeat(&mut hb_buf, &hb).unwrap();
+        assert_eq!(parse_adapter_heartbeat(&hb_buf).unwrap(), hb);
+        assert_eq!(
+            parse_adapter_heartbeat(
+                br#"{"v":1,"type":"adapter.heartbeat","adapter":"scrcpy","state":"idle","idle_ms":0,"rss_mb":10,"open_fds":5,"active_tiles":0}"#,
+            )
+            .unwrap_err()
+            .kind(),
             ErrorKind::InvalidData
         );
     }

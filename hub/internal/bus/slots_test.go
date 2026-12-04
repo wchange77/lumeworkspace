@@ -742,6 +742,7 @@ func TestV02BusMessagesAuthRateLimitAndBoundaries(t *testing.T) {
 		if err := adapterCli.SendSourceRequest(ctx, SourceRequest{
 			ReqID: fmt.Sprintf("req-%02d", i), Protocol: ConsentProtocolMiracast,
 			PeerID: fmt.Sprintf("peer-%02d", i), Label: fmt.Sprintf("Peer %d", i),
+			AuthStrength: AuthStrengthCryptographic,
 		}); err != nil {
 			t.Fatalf("SendSourceRequest %d: %v", i, err)
 		}
@@ -786,6 +787,7 @@ func TestV02BusMessagesAuthRateLimitAndBoundaries(t *testing.T) {
 	}
 	auto, err := srv.SubmitSourceRequest(SourceRequest{
 		ReqID: "req-auto", Protocol: ConsentProtocolMiracast, PeerID: "peer-01", Label: "Peer 1",
+		AuthStrength: AuthStrengthCryptographic,
 	})
 	if err != nil || !auto {
 		t.Fatalf("remembered peer auto-allow = (%v, %v), want (true, nil)", auto, err)
@@ -1011,6 +1013,7 @@ func TestHighConcurrencySlotsEvictFocusInputRace(t *testing.T) {
 			peerID := fmt.Sprintf("peer-%d", step%4)
 			auto, err := srv.SubmitSourceRequest(SourceRequest{
 				ReqID: reqID, Protocol: ConsentProtocolAirPlay, PeerID: peerID, Label: "Peer",
+				AuthStrength: AuthStrengthCryptographic,
 			})
 			if err == nil && !auto {
 				action := ConsentActionAllow
@@ -1310,6 +1313,7 @@ func TestRememberedPeersBoundedFIFO64(t *testing.T) {
 		peerID := fmt.Sprintf("peer-%03d", i)
 		auto, err := srv.SubmitSourceRequest(SourceRequest{
 			ReqID: reqID, Protocol: ConsentProtocolAirPlay, PeerID: peerID, Label: "Phone",
+			AuthStrength: AuthStrengthCryptographic,
 		})
 		if err != nil || auto {
 			t.Fatalf("SubmitSourceRequest %d: auto=%v err=%v", i, auto, err)
@@ -1326,6 +1330,7 @@ func TestRememberedPeersBoundedFIFO64(t *testing.T) {
 	// Oldest 6 (peer-001..peer-006) MUST have been evicted.
 	autoOld, err := srv.SubmitSourceRequest(SourceRequest{
 		ReqID: "check-old", Protocol: ConsentProtocolAirPlay, PeerID: "peer-001", Label: "Phone",
+		AuthStrength: AuthStrengthCryptographic,
 	})
 	if err != nil || autoOld {
 		t.Fatalf("oldest peer-001 was not evicted: auto=%v err=%v", autoOld, err)
@@ -1334,6 +1339,7 @@ func TestRememberedPeersBoundedFIFO64(t *testing.T) {
 	for _, keep := range []string{"peer-007", fmt.Sprintf("peer-%03d", total)} {
 		autoKeep, err := srv.SubmitSourceRequest(SourceRequest{
 			ReqID: "check-" + keep, Protocol: ConsentProtocolAirPlay, PeerID: keep, Label: "Phone",
+			AuthStrength: AuthStrengthCryptographic,
 		})
 		if err != nil || !autoKeep {
 			t.Fatalf("surviving %s did not auto-allow: auto=%v err=%v", keep, autoKeep, err)
@@ -1661,4 +1667,399 @@ func TestFailedAttachAndUpsertNeverEvictHealthySources(t *testing.T) {
 			t.Fatalf("expected 0 evictions on failed upserts, got %d", evictions)
 		}
 	})
+}
+
+func TestContract3V03AuthStrengthGradingAndRememberHardConstraints(t *testing.T) {
+	for _, s := range []AuthStrength{AuthStrengthCryptographic, AuthStrengthToken, AuthStrengthNone} {
+		if !s.Valid() {
+			t.Fatalf("AuthStrength %q should be valid", s)
+		}
+	}
+	if AuthStrength("weak").Valid() || AuthStrength("").Valid() {
+		t.Fatal("invalid AuthStrength accepted")
+	}
+
+	store := pairing.NewMemoryTrustStore()
+	pub, priv, err := pairing.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"scene", "adapter"} {
+		if err := store.Add(pairing.Device{ID: id, Label: id, PublicKey: pub}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv, sockPath := startTestServer(t, store, Hooks{
+		CanResolveConsent: func(id string) bool { return id == "scene" },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dialAuth := func(id string) *Client {
+		t.Helper()
+		c, err := Dial(ctx, sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.Authenticate(ctx, id, priv); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	scene := dialAuth("scene")
+	adapter := dialAuth("adapter")
+
+	// 1. Explicit invalid non-empty auth_strength MUST be rejected with invalid_payload.
+	assertRemoteErrorCode(t, adapter.SendSourceRequest(ctx, SourceRequest{
+		ReqID: "req-bad", Protocol: ConsentProtocolAirPlay, PeerID: "p-bad", Label: "Bad",
+		AuthStrength: AuthStrength("weak"),
+	}), ErrCodeInvalidPayload)
+
+	// 2. Omitted auth_strength (v0.2 client) MUST default safely to "none" and forbid allow_remember
+	//    WITHOUT removing the pending request or mutating rememberedPeers.
+	if err := adapter.SendSourceRequest(ctx, SourceRequest{
+		ReqID: "req-v02", Protocol: ConsentProtocolAirPlay, PeerID: "peer-none", Label: "Legacy Phone",
+	}); err != nil {
+		t.Fatalf("v0.2 omitted auth_strength request failed: %v", err)
+	}
+	pending := srv.PendingRequests()
+	if len(pending) != 1 || pending[0].AuthStrength != AuthStrengthNone {
+		t.Fatalf("pending v0.2 request auth_strength = %+v, want none", pending)
+	}
+	revBefore := srv.StateRev()
+	err = scene.SendSourceDecision(ctx, SourceDecision{ReqID: "req-v02", Action: ConsentActionAllowRemember})
+	assertRemoteErrorCode(t, err, ErrCodeRememberForbidden)
+	if srv.StateRev() != revBefore {
+		t.Fatalf("failed allow_remember mutated state_rev from %d to %d", revBefore, srv.StateRev())
+	}
+	if len(srv.RememberedPeers()) != 0 {
+		t.Fatalf("remember_forbidden wrote rememberedPeers: %+v", srv.RememberedPeers())
+	}
+	if len(srv.PendingRequests()) != 1 || srv.PendingRequests()[0].ReqID != "req-v02" {
+		t.Fatalf("remember_forbidden removed pending request: %+v", srv.PendingRequests())
+	}
+	// Operator can still resolve the preserved pending request with single-use allow.
+	if err := scene.SendSourceDecision(ctx, SourceDecision{ReqID: "req-v02", Action: ConsentActionAllow}); err != nil {
+		t.Fatalf("single-use allow after remember_forbidden failed: %v", err)
+	}
+	if len(srv.PendingRequests()) != 0 || len(srv.RememberedPeers()) != 0 {
+		t.Fatalf("unexpected state after allow: pending=%+v remembered=%+v", srv.PendingRequests(), srv.RememberedPeers())
+	}
+
+	// 3. Token auth_strength also forbids allow_remember (never persists), allows single-use allow/deny.
+	if err := adapter.SendSourceRequest(ctx, SourceRequest{
+		ReqID: "req-tok", Protocol: ConsentProtocolStream, PeerID: "peer-tok", Label: "Token Stream",
+		AuthStrength: AuthStrengthToken,
+	}); err != nil {
+		t.Fatalf("token source.request failed: %v", err)
+	}
+	assertRemoteErrorCode(t, scene.SendSourceDecision(ctx, SourceDecision{
+		ReqID: "req-tok", Action: ConsentActionAllowRemember,
+	}), ErrCodeRememberForbidden)
+	if len(srv.PendingRequests()) != 1 || len(srv.RememberedPeers()) != 0 {
+		t.Fatal("token remember_forbidden mutated pending or remembered state")
+	}
+	if err := scene.SendSourceDecision(ctx, SourceDecision{ReqID: "req-tok", Action: ConsentActionDeny}); err != nil {
+		t.Fatalf("deny after token remember_forbidden failed: %v", err)
+	}
+
+	// 4. Cryptographic auth_strength permits allow_remember AND auto-allow ONLY for cryptographic requests.
+	if err := adapter.SendSourceRequest(ctx, SourceRequest{
+		ReqID: "req-crypto-1", Protocol: ConsentProtocolMoonlight, PeerID: "peer-crypto", Label: "Trusted Host",
+		AuthStrength: AuthStrengthCryptographic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := scene.SendSourceDecision(ctx, SourceDecision{
+		ReqID: "req-crypto-1", Action: ConsentActionAllowRemember,
+	}); err != nil {
+		t.Fatalf("cryptographic allow_remember failed: %v", err)
+	}
+	// Spoofed weak/token request claiming the SAME (protocol, peer_id) MUST NOT auto-allow!
+	for _, weak := range []AuthStrength{"", AuthStrengthNone, AuthStrengthToken} {
+		reqID := "req-spoof-" + string(weak)
+		if weak == "" {
+			reqID = "req-spoof-omitted"
+		}
+		auto, err := srv.SubmitSourceRequest(SourceRequest{
+			ReqID: reqID, Protocol: ConsentProtocolMoonlight, PeerID: "peer-crypto", Label: "Spoof",
+			AuthStrength: weak,
+		})
+		if err != nil || auto {
+			t.Fatalf("spoofed auth_strength=%q auto-allowed remembered peer: auto=%v err=%v", weak, auto, err)
+		}
+		if err := srv.ResolveSourceDecision(SourceDecision{ReqID: reqID, Action: ConsentActionDeny}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Genuine cryptographic reconnect DOES auto-allow.
+	auto, err := srv.SubmitSourceRequest(SourceRequest{
+		ReqID: "req-crypto-2", Protocol: ConsentProtocolMoonlight, PeerID: "peer-crypto", Label: "Trusted Host",
+		AuthStrength: AuthStrengthCryptographic,
+	})
+	if err != nil || !auto {
+		t.Fatalf("cryptographic remembered peer did not auto-allow: auto=%v err=%v", auto, err)
+	}
+}
+
+func TestContract3V03StateRevMonotonicityBaseRevCASAndConcurrency(t *testing.T) {
+	store := pairing.NewMemoryTrustStore()
+	pub, priv, err := pairing.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"scene", "adapter"} {
+		if err := store.Add(pairing.Device{ID: id, Label: id, PublicKey: pub}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hbGot []AdapterHeartbeat
+	var hbMu sync.Mutex
+	srv, sockPath := startTestServer(t, store, Hooks{
+		CanResolveConsent: func(id string) bool { return id == "scene" },
+		OnAdapterHeartbeat: func(_ string, hb AdapterHeartbeat) {
+			hbMu.Lock()
+			hbGot = append(hbGot, hb)
+			hbMu.Unlock()
+		},
+	})
+	if srv.StateRev() != 1 {
+		t.Fatalf("initial StateRev = %d, want 1", srv.StateRev())
+	}
+	snap0 := srv.StateSnapshot()
+	if err := snap0.Validate(); err != nil {
+		t.Fatalf("initial StateSnapshot invalid: %v", err)
+	}
+	if snap0.StateRev != 1 || snap0.SlotLimit != DefaultSurroundSlots || snap0.FocusedTileID != 0 || len(snap0.Tiles) != 0 || len(snap0.PendingRequests) != 0 {
+		t.Fatalf("unexpected initial StateSnapshot: %+v", snap0)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	scene, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scene.Close()
+	if err := scene.Authenticate(ctx, "scene", priv); err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := Dial(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	if err := adapter.Authenticate(ctx, "adapter", priv); err != nil {
+		t.Fatal(err)
+	}
+
+	lastRev := srv.StateRev()
+	assertRevAdvanced := func(label string) uint64 {
+		t.Helper()
+		cur := srv.StateRev()
+		if cur <= lastRev {
+			t.Fatalf("%s did not advance state_rev (prev=%d cur=%d)", label, lastRev, cur)
+		}
+		lastRev = cur
+		return cur
+	}
+
+	// Upsert two tiles and verify bus Ack carries state_rev.
+	ack, err := scene.SendRaw(ctx, []byte(`{"v":1,"type":"tile.upsert","tile_id":1,"kind":"desktop","label":"PC-1","width":1920,"height":1080,"online":true,"audio_active":false,"single_window":false}`))
+	if err != nil || !ack.OK || ack.StateRev != 2 {
+		t.Fatalf("tile 1 upsert ack = %+v, err=%v", ack, err)
+	}
+	assertRevAdvanced("tile 1 upsert")
+	if err := scene.UpsertTile(ctx, TileUpsert{TileID: 2, Kind: TileKindDesktop, Label: "PC-2", Width: 1920, Height: 1080, Online: true}); err != nil {
+		t.Fatal(err)
+	}
+	rev := assertRevAdvanced("tile 2 upsert")
+
+	// Stale base_rev on tile.qos, audio.route, box.action, input.release_all, source.decision MUST fail with ErrCodeStaleStateRev and attach current state_rev.
+	assertStale := func(label string, err error, wantRev uint64) {
+		t.Helper()
+		var re *RemoteError
+		if !errors.As(err, &re) || re.Code != ErrCodeStaleStateRev || re.StateRev != wantRev {
+			t.Fatalf("%s err = %v (re=%+v), want stale_state_rev with state_rev=%d", label, err, re, wantRev)
+		}
+	}
+
+	assertStale("tile.qos stale", scene.SetTileQoS(ctx, TileQoS{
+		TileID: 1, Visibility: VisibilityFocus, TargetFPS: 60, MaxWidth: 1920, MaxBitrateKbps: 12000, BaseRev: rev - 1,
+	}), rev)
+	if srv.FocusedTileID() != 0 {
+		t.Fatal("stale tile.qos mutated focus")
+	}
+
+	// Matching base_rev on tile.qos succeeds.
+	if err := scene.SetTileQoS(ctx, TileQoS{
+		TileID: 1, Visibility: VisibilityFocus, TargetFPS: 60, MaxWidth: 1920, MaxBitrateKbps: 12000, BaseRev: rev,
+	}); err != nil {
+		t.Fatalf("matching base_rev tile.qos failed: %v", err)
+	}
+	rev = assertRevAdvanced("tile.qos focus")
+
+	assertStale("audio.route stale", scene.SetAudioRoute(ctx, AudioRoute{
+		Mode: AudioRouteModeMixAll, TileID: 0, BaseRev: rev - 1,
+	}), rev)
+	if srv.AudioRoute().Mode != AudioRouteModeFocus {
+		t.Fatal("stale audio.route mutated route")
+	}
+	if err := scene.SetAudioRoute(ctx, AudioRoute{Mode: AudioRouteModeMixAll, TileID: 0, BaseRev: rev}); err != nil {
+		t.Fatalf("matching audio.route failed: %v", err)
+	}
+	rev = assertRevAdvanced("audio.route")
+
+	assertStale("box.action stale", scene.SendBoxActionWithBaseRev(ctx, BoxActionMenuToggle, rev-1), rev)
+	if err := scene.SendBoxActionWithBaseRev(ctx, BoxActionMenuToggle, rev); err != nil {
+		t.Fatalf("matching box.action failed: %v", err)
+	}
+
+	assertStale("input.release_all stale", scene.ReleaseAllWithBaseRev(ctx, 1, rev-1), rev)
+	if err := scene.ReleaseAllWithBaseRev(ctx, 1, rev); err != nil {
+		t.Fatalf("matching input.release_all failed: %v", err)
+	}
+
+	// Pending request + stale source.decision + matching source.decision.
+	if err := adapter.SendSourceRequest(ctx, SourceRequest{
+		ReqID: "cas-req", Protocol: ConsentProtocolAirPlay, PeerID: "p-cas", Label: "Phone",
+		AuthStrength: AuthStrengthCryptographic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev = assertRevAdvanced("source.request")
+	assertStale("source.decision stale", scene.SendSourceDecision(ctx, SourceDecision{
+		ReqID: "cas-req", Action: ConsentActionAllowRemember, BaseRev: rev - 1,
+	}), rev)
+	if len(srv.PendingRequests()) != 1 {
+		t.Fatal("stale source.decision deleted pending request")
+	}
+	if err := scene.SendSourceDecision(ctx, SourceDecision{
+		ReqID: "cas-req", Action: ConsentActionAllowRemember, BaseRev: rev,
+	}); err != nil {
+		t.Fatalf("matching source.decision failed: %v", err)
+	}
+	rev = assertRevAdvanced("source.decision")
+
+	// ForgetRememberedPeerWithBaseRev stale vs matching.
+	assertStale("forget stale", srv.ForgetRememberedPeerWithBaseRev(ConsentProtocolAirPlay, "p-cas", rev-1), rev)
+	if len(srv.RememberedPeers()) != 1 {
+		t.Fatal("stale forget removed peer")
+	}
+	if err := srv.ForgetRememberedPeerWithBaseRev(ConsentProtocolAirPlay, "p-cas", rev); err != nil {
+		t.Fatalf("matching forget failed: %v", err)
+	}
+	rev = assertRevAdvanced("source.forget")
+
+	// SetSlotLimitWithBaseRev stale vs matching.
+	assertStale("set-slots stale", srv.SetSlotLimitWithBaseRev(4, rev-1), rev)
+	if srv.SlotLimit() != DefaultSurroundSlots {
+		t.Fatal("stale set-slots mutated slot limit")
+	}
+	if err := srv.SetSlotLimitWithBaseRev(4, rev); err != nil {
+		t.Fatalf("matching set-slots failed: %v", err)
+	}
+	rev = assertRevAdvanced("set-slots")
+
+	// Verify StateSnapshot reflects full consistent state.
+	snap := srv.StateSnapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("StateSnapshot validate: %v", err)
+	}
+	if snap.StateRev != rev || snap.SlotLimit != 4 || snap.FocusedTileID != 1 ||
+		snap.AudioRoute.Mode != AudioRouteModeMixAll || len(snap.Tiles) != 2 || len(snap.PendingRequests) != 0 {
+		t.Fatalf("unexpected StateSnapshot: %+v", snap)
+	}
+
+	// Contract 6 adapter.heartbeat validation & delivery.
+	if err := adapter.SendAdapterHeartbeat(ctx, AdapterHeartbeat{
+		Adapter: "airplay", State: AdapterStateActive, AuthStrength: AuthStrengthNone,
+		IdleMs: 0, RSSMB: 28, OpenFDs: 16, ActiveTiles: 1,
+	}); err != nil {
+		t.Fatalf("valid adapter.heartbeat failed: %v", err)
+	}
+	assertRemoteErrorCode(t, adapter.SendAdapterHeartbeat(ctx, AdapterHeartbeat{
+		Adapter: "airplay", State: AdapterState("broken"), AuthStrength: AuthStrengthNone,
+	}), ErrCodeInvalidPayload)
+	assertRemoteErrorCode(t, adapter.SendAdapterHeartbeat(ctx, AdapterHeartbeat{
+		Adapter: "airplay", State: AdapterStateIdle, AuthStrength: "",
+	}), ErrCodeInvalidPayload)
+	assertRemoteErrorCode(t, adapter.SendAdapterHeartbeat(ctx, AdapterHeartbeat{
+		Adapter: "airplay", State: AdapterStateActive, AuthStrength: AuthStrengthToken, ActiveTiles: MaxSurroundSlots + 1,
+	}), ErrCodeInvalidPayload)
+	hbMu.Lock()
+	if len(hbGot) != 1 || hbGot[0].Adapter != "airplay" || hbGot[0].State != AdapterStateActive {
+		t.Fatalf("unexpected adapter heartbeats: %+v", hbGot)
+	}
+	hbMu.Unlock()
+
+	// High-concurrency CAS race test (-race): 12 goroutines race with the SAME base_rev on SetAudioRoute -> EXACTLY 1 wins!
+	raceRev := srv.StateRev()
+	const racers = 12
+	var wins, staleLosses atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			mode := AudioRouteModeFocus
+			var tid uint32
+			if idx%2 == 1 {
+				mode = AudioRouteModeLock
+				tid = 1
+			}
+			err := srv.SetAudioRoute(AudioRoute{Mode: mode, TileID: tid, BaseRev: raceRev})
+			if err == nil {
+				wins.Add(1)
+				return
+			}
+			var re *RemoteError
+			if errors.As(err, &re) && re.Code == ErrCodeStaleStateRev {
+				staleLosses.Add(1)
+			} else {
+				t.Errorf("unexpected race error: %v", err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if wins.Load() != 1 || staleLosses.Load() != racers-1 {
+		t.Fatalf("CAS race results: wins=%d stale=%d (want 1 and %d)", wins.Load(), staleLosses.Load(), racers-1)
+	}
+
+	// High-concurrency CAS race on FocusTileOwnerWithBaseRev with the SAME base_rev -> EXACTLY 1 wins!
+	focusRaceRev := srv.StateRev()
+	wins.Store(0)
+	staleLosses.Store(0)
+	startFocus := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startFocus
+			target := uint32(2)
+			if idx%2 == 1 {
+				target = 0
+			}
+			err := srv.FocusTileOwnerWithBaseRev(target, focusRaceRev)
+			if err == nil {
+				wins.Add(1)
+				return
+			}
+			var re *RemoteError
+			if errors.As(err, &re) && re.Code == ErrCodeStaleStateRev {
+				staleLosses.Add(1)
+			} else {
+				t.Errorf("unexpected focus race error: %v", err)
+			}
+		}(i)
+	}
+	close(startFocus)
+	wg.Wait()
+	if wins.Load() != 1 || staleLosses.Load() != racers-1 {
+		t.Fatalf("focus CAS race results: wins=%d stale=%d (want 1 and %d)", wins.Load(), staleLosses.Load(), racers-1)
+	}
 }

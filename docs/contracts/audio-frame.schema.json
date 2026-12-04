@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumeworkspace.org/contracts/audio-frame.schema.json",
+  "title": "LumeWorkspace Contract 5 — LumeAudioFrame & Tile Latency Sync (v0.3 / ABI v1)",
+  "contract": "Contract 5 — LumeAudioFrame",
+  "version": "0.3",
+  "abi_version": 1,
+  "header": "box/audio/include/lume_audio_bus.h",
+  "constants": {
+    "LUME_AUDIO_FRAME_ABI_VERSION": 1,
+    "LUME_AUDIO_SAMPLE_RATE": 48000,
+    "LUME_AUDIO_CHANNELS": 2,
+    "LUME_AUDIO_MAX_TILES": 6,
+    "LUME_AUDIO_MAX_TILE_LATENCY_US": 500000
+  },
+  "enums": {
+    "LumeAudioCodec": {
+      "LUME_AUDIO_CODEC_PCM_F32": 1,
+      "LUME_AUDIO_CODEC_PCM_S16": 2,
+      "LUME_AUDIO_CODEC_OPUS": 3
+    }
+  },
+  "structs": {
+    "LumeAudioFrame": [
+      "uint32_t tile_id",
+      "uint32_t sample_rate_hz",
+      "uint16_t channels",
+      "uint16_t reserved",
+      "LumeAudioCodec codec",
+      "uint64_t pts_us",
+      "const void* data",
+      "size_t data_bytes",
+      "uint32_t frames"
+    ],
+    "LumeTileLatencyReport": [
+      "uint32_t tile_id",
+      "uint32_t decode_ready_us",
+      "uint32_t sensor_to_scanout_us",
+      "uint32_t tile_latency_us"
+    ]
+  },
+  "invariants": {
+    "pts_clock": "CLOCK_MONOTONIC",
+    "pts_unit": "microseconds",
+    "untimed_pts_value": 0,
+    "tile_latency_formula": "decode_ready_us + sensor_to_scanout_us",
+    "tile_latency_max_us": 500000,
+    "rt_callback_alloc_free": true,
+    "rt_callback_lock_free": true
+  },
+  "$defs": {
+    "LumeAudioFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tile_id", "sample_rate_hz", "channels", "reserved", "codec", "pts_us", "data_bytes", "frames"],
+      "properties": {
+        "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "sample_rate_hz": { "const": 48000 },
+        "channels": { "const": 2 },
+        "reserved": { "const": 0 },
+        "codec": { "type": "integer", "enum": [1, 2, 3] },
+        "pts_us": { "type": "integer", "minimum": 0 },
+        "data_bytes": { "type": "integer", "minimum": 0 },
+        "frames": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "LumeTileLatencyReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tile_id", "decode_ready_us", "sensor_to_scanout_us", "tile_latency_us"],
+      "properties": {
+        "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "decode_ready_us": { "type": "integer", "minimum": 0, "maximum": 500000 },
+        "sensor_to_scanout_us": { "type": "integer", "minimum": 0, "maximum": 500000 },
+        "tile_latency_us": { "type": "integer", "minimum": 0, "maximum": 500000 }
+      }
+    }
+  }
+}

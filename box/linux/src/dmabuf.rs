@@ -318,6 +318,7 @@ impl DmabufRingPool {
             native_handle: surface.fd,
             release_cb: Some(retire_dmabuf_lease),
             release_ctx: Box::into_raw(ctx).cast::<c_void>(),
+            media_pts_us: 0,
         };
         // SAFETY: `retire_dmabuf_lease` owns the single `Box<LeaseRetireCtx>` allocation
         // and frees it exactly once when `FrameLease` is dropped, without unwinding.

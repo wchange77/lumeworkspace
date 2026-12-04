@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LumeWorkspace FrameIngress C ABI (Contract 1, v0.1) and Bounded Per-Tile
- * Frame Ring-Pool API.
+ * LumeWorkspace FrameIngress C ABI (Contract 1, v0.3 / ABI v2) and Bounded
+ * Per-Tile Frame Ring-Pool API.
  *
  * Strictly matches docs/CONTRACTS.md Contract 1. Compatible with C11 and C++17.
  */
@@ -17,11 +17,11 @@
 extern "C" {
 #endif
 
-#define LUME_FRAME_INGRESS_ABI_VERSION 1u
+#define LUME_FRAME_INGRESS_ABI_VERSION 2u
 #define LUME_FRAME_POOL_MAX_IN_FLIGHT  3u
 
 /* ============================================================================
- * Contract 1 — FrameIngress C ABI (v0.1, FROZEN)
+ * Contract 1 — FrameIngress C ABI (v0.3 / ABI v2, FROZEN)
  * ============================================================================ */
 
 typedef enum LumePixelFormat {
@@ -54,6 +54,7 @@ typedef struct LumeFrameDescriptor {
     int64_t native_handle;       /* fd / HANDLE / IOSurfaceID */
     void (*release_cb)(void* ctx, uint64_t frame_seq);
     void* release_ctx;
+    uint64_t media_pts_us;       /* CLOCK_MONOTONIC media PTS in microseconds (0 = untimed; never overloaded with frame_seq) */
 } LumeFrameDescriptor;
 
 /* ============================================================================

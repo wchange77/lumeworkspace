@@ -113,12 +113,18 @@ func (c *Client) SendInputEvent(ctx context.Context, ev InputEvent) error {
 	return c.sendExpectOK(ctx, ev)
 }
 
-// ReleaseAll sends a Contract 3 v0.2 input.release_all message.
+// ReleaseAll sends a Contract 3 v0.2/v0.3 input.release_all message.
 func (c *Client) ReleaseAll(ctx context.Context, tileID uint32) error {
+	return c.ReleaseAllWithBaseRev(ctx, tileID, 0)
+}
+
+// ReleaseAllWithBaseRev sends a Contract 3 v0.3 input.release_all message with base_rev.
+func (c *Client) ReleaseAllWithBaseRev(ctx context.Context, tileID uint32, baseRev uint64) error {
 	return c.sendExpectOK(ctx, InputReleaseAll{
-		V:      ProtocolVersion,
-		Type:   TypeInputReleaseAll,
-		TileID: tileID,
+		V:       ProtocolVersion,
+		Type:    TypeInputReleaseAll,
+		TileID:  tileID,
+		BaseRev: baseRev,
 	})
 }
 
@@ -143,13 +149,26 @@ func (c *Client) SetAudioRoute(ctx context.Context, route AudioRoute) error {
 	return c.sendExpectOK(ctx, route)
 }
 
-// SendBoxAction sends a Contract 3 v0.2 box.action message.
+// SendBoxAction sends a Contract 3 v0.2/v0.3 box.action message.
 func (c *Client) SendBoxAction(ctx context.Context, action BoxAction) error {
+	return c.SendBoxActionWithBaseRev(ctx, action, 0)
+}
+
+// SendBoxActionWithBaseRev sends a Contract 3 v0.3 box.action message with base_rev.
+func (c *Client) SendBoxActionWithBaseRev(ctx context.Context, action BoxAction, baseRev uint64) error {
 	return c.sendExpectOK(ctx, BoxActionEvent{
-		V:      ProtocolVersion,
-		Type:   TypeBoxAction,
-		Action: action,
+		V:       ProtocolVersion,
+		Type:    TypeBoxAction,
+		Action:  action,
+		BaseRev: baseRev,
 	})
+}
+
+// SendAdapterHeartbeat sends a Contract 6 adapter.heartbeat health frame.
+func (c *Client) SendAdapterHeartbeat(ctx context.Context, hb AdapterHeartbeat) error {
+	hb.V = ProtocolVersion
+	hb.Type = TypeAdapterHeartbeat
+	return c.sendExpectOK(ctx, hb)
 }
 
 // SendRaw writes a single raw NDJSON line (trailing newline appended if omitted)
@@ -205,7 +224,7 @@ func (c *Client) sendExpectOK(ctx context.Context, msg any) error {
 		return err
 	}
 	if !ack.OK {
-		return &RemoteError{Code: ack.ErrorCode, Message: ack.Error}
+		return &RemoteError{Code: ack.ErrorCode, Message: ack.Error, StateRev: ack.StateRev}
 	}
 	return nil
 }

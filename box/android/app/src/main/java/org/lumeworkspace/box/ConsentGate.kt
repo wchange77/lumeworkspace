@@ -3,6 +3,20 @@ package org.lumeworkspace.box
 
 import java.util.Locale
 
+internal enum class AuthStrength(val wireName: String) {
+    CRYPTOGRAPHIC("cryptographic"),
+    TOKEN("token"),
+    NONE("none");
+
+    companion object {
+        fun fromWire(raw: String?): AuthStrength = when (raw?.trim()?.lowercase(Locale.US)) {
+            "cryptographic" -> CRYPTOGRAPHIC
+            "token" -> TOKEN
+            else -> NONE
+        }
+    }
+}
+
 internal enum class ConsentDecisionAction(val wireName: String) {
     ALLOW("allow"),
     ALLOW_REMEMBER("allow_remember"),
@@ -15,6 +29,7 @@ internal data class ConsentRequest(
     val peerId: String,
     val label: String,
     val rememberable: Boolean = true,
+    val authStrength: AuthStrength = if (rememberable) AuthStrength.CRYPTOGRAPHIC else AuthStrength.NONE,
 )
 
 internal data class RememberedPeer(
@@ -92,7 +107,10 @@ internal class ConsentGateController(
         if (pending.any { it.reqId == request.reqId }) {
             return ConsentEnqueueResult.Ignored
         }
-        if (request.rememberable && remembered.containsKey(peerKey(request.protocol, request.peerId))) {
+        if (request.rememberable &&
+            request.authStrength == AuthStrength.CRYPTOGRAPHIC &&
+            remembered.containsKey(peerKey(request.protocol, request.peerId))
+        ) {
             recordResolvedId(request.reqId)
             return ConsentEnqueueResult.AutoAllowed(request)
         }
@@ -175,7 +193,9 @@ internal class ConsentGateController(
         selectedIndex = 0
         recordResolvedId(current.reqId)
         val effectiveAction = if (action == ConsentDecisionAction.ALLOW_REMEMBER &&
-            (!current.rememberable || !isRememberablePeerId(current.peerId))
+            (!current.rememberable ||
+                current.authStrength != AuthStrength.CRYPTOGRAPHIC ||
+                !isRememberablePeerId(current.peerId))
         ) {
             ConsentDecisionAction.ALLOW
         } else {
@@ -288,13 +308,16 @@ internal class ConsentGateController(
             val protocol = normalizeProtocol(raw.protocol) ?: return null
             val peerId = sanitizeField(raw.peerId, MAX_PEER_FIELD_CHARS) ?: return null
             val label = sanitizeField(raw.label, MAX_PEER_FIELD_CHARS) ?: peerId
-            val canRemember = raw.rememberable && isRememberablePeerId(peerId)
+            val canRemember = raw.rememberable &&
+                raw.authStrength == AuthStrength.CRYPTOGRAPHIC &&
+                isRememberablePeerId(peerId)
             return ConsentRequest(
                 reqId = raw.reqId,
                 protocol = protocol,
                 peerId = peerId,
                 label = label,
                 rememberable = canRemember,
+                authStrength = raw.authStrength,
             )
         }
 

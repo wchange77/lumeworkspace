@@ -270,6 +270,7 @@ func TestLumehubDefaultThreeSlotFIFOWithPhysicalHIDRelease(t *testing.T) {
 	s.admin(t, control.OwnerRequest{
 		Action: "source-request", ReqID: "e2e-req-1",
 		Protocol: bus.ConsentProtocolAirPlay, PeerID: "guest-phone", Label: "Guest Phone",
+		AuthStrength: bus.AuthStrengthCryptographic,
 	})
 	st := status()
 	if st.AudioRoute.Mode != bus.AudioRouteModeLock || st.AudioRoute.TileID != 4 {
@@ -304,6 +305,7 @@ func TestLumehubDefaultThreeSlotFIFOWithPhysicalHIDRelease(t *testing.T) {
 	if r := s.admin(t, control.OwnerRequest{
 		Action: "source-request", ReqID: "e2e-req-2",
 		Protocol: bus.ConsentProtocolAirPlay, PeerID: "guest-phone", Label: "Guest Phone",
+		AuthStrength: bus.AuthStrengthCryptographic,
 	}); r.AutoAllowed {
 		t.Fatal("forgotten peer was still auto-allowed")
 	}

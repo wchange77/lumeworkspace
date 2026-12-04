@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumeworkspace.org/contracts/tile-control-bus.schema.json",
+  "title": "LumeWorkspace Contract 3 — TileControlBus NDJSON v1 (v0.3) Schema",
+  "contract": "Contract 3 — TileControlBus",
+  "version": "0.3",
+  "protocol_version": 1,
+  "max_line_bytes": 65536,
+  "default_surround_slots": 3,
+  "max_surround_slots": 6,
+  "error_codes": [
+    "invalid_json",
+    "unsupported_version",
+    "unknown_type",
+    "unauthorized",
+    "invalid_payload",
+    "tile_not_found",
+    "tile_offline",
+    "tile_not_focused",
+    "source_unavailable",
+    "request_not_found",
+    "too_many_requests",
+    "remember_forbidden",
+    "stale_state_rev"
+  ],
+  "security_invariants": {
+    "missing_auth_strength_default": "none",
+    "remember_allowed_auth_strengths": ["cryptographic"],
+    "remember_forbidden_error_code": "remember_forbidden",
+    "remember_forbidden_preserves_pending": true,
+    "auto_allow_requires_auth_strength": "cryptographic",
+    "optimistic_concurrency_stale_error_code": "stale_state_rev",
+    "base_rev_zero_skips_check": true,
+    "initial_state_rev": 1
+  },
+  "$defs": {
+    "TileKind": {
+      "type": "string",
+      "enum": ["android", "capture", "desktop", "dlna", "ios", "local", "miracast", "moonlight", "rdp", "scrcpy", "stream", "vnc"]
+    },
+    "Visibility": {
+      "type": "string",
+      "enum": ["focus", "hidden", "peripheral"]
+    },
+    "InputKind": {
+      "type": "string",
+      "enum": ["key", "mouse_btn", "pointer_abs", "pointer_rel", "text", "wheel"]
+    },
+    "ConsentProtocol": {
+      "type": "string",
+      "enum": ["airplay", "dlna", "miracast", "moonlight", "scrcpy", "stream"]
+    },
+    "ConsentAction": {
+      "type": "string",
+      "enum": ["allow", "allow_remember", "deny"]
+    },
+    "AuthStrength": {
+      "type": "string",
+      "enum": ["cryptographic", "none", "token"]
+    },
+    "EvictReason": {
+      "type": "string",
+      "enum": ["fifo_capacity", "operator_close", "revoked"]
+    },
+    "AudioRouteMode": {
+      "type": "string",
+      "enum": ["focus", "lock", "mix_all"]
+    },
+    "BoxAction": {
+      "type": "string",
+      "enum": [
+        "back",
+        "back_long",
+        "confirm",
+        "home_workspace",
+        "menu_toggle",
+        "nav_down",
+        "nav_left",
+        "nav_right",
+        "nav_up",
+        "recenter_3dof",
+        "volume_down",
+        "volume_up"
+      ]
+    },
+    "tile.upsert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "tile_id", "kind", "label", "width", "height", "online", "audio_active", "single_window"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "tile.upsert" },
+        "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "kind": { "$ref": "#/$defs/TileKind" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "width": { "type": "integer", "minimum": 0 },
+        "height": { "type": "integer", "minimum": 0 },
+        "online": { "type": "boolean" },
+        "audio_active": { "type": "boolean" },
+        "single_window": { "type": "boolean" }
+      }
+    },
+    "tile.qos": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "tile_id", "visibility", "target_fps", "max_width", "max_bitrate_kbps"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "tile.qos" },
+        "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "visibility": { "$ref": "#/$defs/Visibility" },
+        "target_fps": { "type": "integer", "minimum": 0 },
+        "max_width": { "type": "integer", "minimum": 0 },
+        "max_bitrate_kbps": { "type": "integer", "minimum": 0 },
+        "base_rev": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "input.event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "tile_id", "kind", "nx", "ny", "code", "down"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "input.event" },
+        "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "kind": { "$ref": "#/$defs/InputKind" },
+        "nx": { "type": "number" },
+        "ny": { "type": "number" },
+        "code": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "down": { "type": "boolean" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1024 }
+      }
+    },
+    "input.release_all": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "tile_id"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "input.release_all" },
+        "tile_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "base_rev": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "source.request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "req_id", "protocol", "peer_id", "label"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "source.request" },
+        "req_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[!-~]+$" },
+        "protocol": { "$ref": "#/$defs/ConsentProtocol" },
+        "peer_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "auth_strength": { "$ref": "#/$defs/AuthStrength", "default": "none" }
+      }
+    },
+    "source.decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "req_id", "action"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "source.decision" },
+        "req_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[!-~]+$" },
+        "action": { "$ref": "#/$defs/ConsentAction" },
+        "base_rev": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "source.evict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "tile_id", "reason", "replaced_by_tile_id"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "source.evict" },
+        "tile_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "reason": { "$ref": "#/$defs/EvictReason" },
+        "replaced_by_tile_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "audio.route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "mode", "tile_id"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "audio.route" },
+        "mode": { "$ref": "#/$defs/AudioRouteMode" },
+        "tile_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "base_rev": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "box.action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "action"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "box.action" },
+        "action": { "$ref": "#/$defs/BoxAction" },
+        "base_rev": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "state.snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "state_rev", "slot_limit", "focused_tile_id", "audio_route", "tiles", "pending_requests"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "state.snapshot" },
+        "state_rev": { "type": "integer", "minimum": 1 },
+        "slot_limit": { "type": "integer", "minimum": 1, "maximum": 6 },
+        "focused_tile_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "audio_route": { "$ref": "#/$defs/audio.route" },
+        "tiles": { "type": "array", "items": { "$ref": "#/$defs/tile.upsert" } },
+        "pending_requests": { "type": "array", "items": { "$ref": "#/$defs/source.request" } }
+      }
+    },
+    "ack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "ok"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "ack" },
+        "ok": { "type": "boolean" },
+        "state_rev": { "type": "integer", "minimum": 1 },
+        "error_code": { "type": "string" },
+        "error": { "type": "string" },
+        "nonce": { "type": "string" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/tile.upsert" },
+    { "$ref": "#/$defs/tile.qos" },
+    { "$ref": "#/$defs/input.event" },
+    { "$ref": "#/$defs/input.release_all" },
+    { "$ref": "#/$defs/source.request" },
+    { "$ref": "#/$defs/source.decision" },
+    { "$ref": "#/$defs/source.evict" },
+    { "$ref": "#/$defs/audio.route" },
+    { "$ref": "#/$defs/box.action" },
+    { "$ref": "#/$defs/state.snapshot" },
+    { "$ref": "#/$defs/ack" }
+  ]
+}

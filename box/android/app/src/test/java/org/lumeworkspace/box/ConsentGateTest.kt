@@ -181,4 +181,50 @@ class ConsentGateTest {
         )
         assertFalse(gate.hasPending)
     }
+
+    @Test fun nonCryptographicAuthStrengthCannotBeRememberedOrAutoAllowed() {
+        assertEquals("cryptographic", AuthStrength.CRYPTOGRAPHIC.wireName)
+        assertEquals("token", AuthStrength.TOKEN.wireName)
+        assertEquals("none", AuthStrength.NONE.wireName)
+        assertEquals(AuthStrength.CRYPTOGRAPHIC, AuthStrength.fromWire("cryptographic"))
+        assertEquals(AuthStrength.TOKEN, AuthStrength.fromWire("token"))
+        assertEquals(AuthStrength.NONE, AuthStrength.fromWire("none"))
+        assertEquals(AuthStrength.NONE, AuthStrength.fromWire(""))
+        assertEquals(AuthStrength.NONE, AuthStrength.fromWire("weak"))
+
+        val gate = ConsentGateController(
+            initialRemembered = listOf(RememberedPeer("peer-1", "airplay", "Trusted Phone")),
+        )
+
+        // Even though ("airplay", "peer-1") is remembered, NONE and TOKEN auth strengths
+        // MUST NOT auto-allow, MUST skip ALLOW_REMEMBER on D-pad, and MUST NOT persist.
+        for ((idx, strength) in listOf(AuthStrength.NONE, AuthStrength.TOKEN).withIndex()) {
+            val req = ConsentRequest(
+                reqId = "weak-$idx",
+                protocol = "airplay",
+                peerId = "peer-1",
+                label = "Spoofed Phone",
+                rememberable = true,
+                authStrength = strength,
+            )
+            val enqueued = gate.enqueue(req) as ConsentEnqueueResult.Queued
+            assertFalse("authStrength=$strength must force rememberable=false", enqueued.request.rememberable)
+            assertEquals(ConsentDecisionAction.DENY, gate.moveSelection(1))
+            assertEquals(ConsentDecisionAction.ALLOW, gate.moveSelection(-1))
+            val resolved = gate.decide(ConsentDecisionAction.ALLOW_REMEMBER)!!
+            assertEquals(ConsentDecisionAction.ALLOW, resolved.action)
+            assertFalse(resolved.rememberedChanged)
+        }
+
+        // Genuine CRYPTOGRAPHIC request from the remembered peer auto-allows cleanly.
+        val cryptoReq = ConsentRequest(
+            reqId = "crypto-1",
+            protocol = "airplay",
+            peerId = "peer-1",
+            label = "Trusted Phone",
+            rememberable = true,
+            authStrength = AuthStrength.CRYPTOGRAPHIC,
+        )
+        assertTrue(gate.enqueue(cryptoReq) is ConsentEnqueueResult.AutoAllowed)
+    }
 }

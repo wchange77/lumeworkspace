@@ -54,6 +54,7 @@ fn frame(tile_id: u32, seq: u64, released: &RefCell<Vec<u64>>) -> LumeFrameDescr
         native_handle: 1,
         release_cb: Some(release),
         release_ctx: (released as *const RefCell<Vec<u64>>).cast_mut().cast(),
+        media_pts_us: 0,
     }
 }
 

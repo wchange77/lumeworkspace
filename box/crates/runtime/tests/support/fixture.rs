@@ -31,9 +31,14 @@ impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let base =
+        let name = format!("box-{}-{serial}", std::process::id());
+        let mut base =
             option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let dir = base.join(format!("box-{}-{serial}", std::process::id()));
+        // Keep Unix domain socket paths within macOS's 104-byte sun_path limit (e.g. deep worktrees).
+        if base.join(&name).join("hub.sock").as_os_str().len() >= 100 {
+            base = std::env::temp_dir();
+        }
+        let dir = base.join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("profile.json"), PROFILE).unwrap();
         Self(dir)

@@ -67,12 +67,28 @@ func (s *Server) SlotLimit() int {
 // Shrinking the cap FIFO-evicts the earliest-attached excess online remote
 // sources, preserving the release_all -> source.evict anti-stuck-key invariant.
 func (s *Server) SetSlotLimit(limit int) error {
+	return s.SetSlotLimitWithBaseRev(limit, 0)
+}
+
+// SetSlotLimitWithBaseRev updates the active surround slot cap with optional
+// optimistic concurrency validation (baseRev == 0 skips the check).
+func (s *Server) SetSlotLimitWithBaseRev(limit int, baseRev uint64) error {
 	if limit < 1 || limit > MaxSurroundSlots {
-		return fmt.Errorf("bus: slot limit must be between 1 and %d", MaxSurroundSlots)
+		return &RemoteError{
+			Code:     ErrCodeInvalidPayload,
+			Message:  fmt.Sprintf("bus: slot limit must be between 1 and %d", MaxSurroundSlots),
+			StateRev: s.StateRev(),
+		}
 	}
 	s.slotMu.Lock()
 	s.stateMu.Lock()
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
+		s.stateMu.Unlock()
+		s.slotMu.Unlock()
+		return err
+	}
 	s.maxActiveSlots = limit
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 
 	var evictions []evictionNotice
@@ -125,18 +141,28 @@ func (s *Server) SetAudioRoute(route AudioRoute) error {
 		route.Type = TypeAudioRoute
 	}
 	if err := route.Validate(); err != nil {
-		return &RemoteError{Code: ErrCodeInvalidPayload, Message: err.Error()}
+		return &RemoteError{Code: ErrCodeInvalidPayload, Message: err.Error(), StateRev: s.StateRev()}
 	}
+	baseRev := route.BaseRev
+	stored := route
+	stored.BaseRev = 0
+
 	s.stateMu.Lock()
-	if route.Mode == AudioRouteModeLock && s.tiles[route.TileID] == nil {
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
 		s.stateMu.Unlock()
-		return &RemoteError{Code: ErrCodeTileNotFound, Message: "tile is not registered"}
+		return err
 	}
-	s.audioRoute = route
+	if stored.Mode == AudioRouteModeLock && s.tiles[stored.TileID] == nil {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		return &RemoteError{Code: ErrCodeTileNotFound, Message: "tile is not registered", StateRev: rev}
+	}
+	s.audioRoute = stored
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 
 	if s.hooks.OnAudioRoute != nil {
-		s.hooks.OnAudioRoute(route)
+		s.hooks.OnAudioRoute(stored)
 	}
 	return nil
 }
@@ -145,6 +171,10 @@ func (s *Server) SetAudioRoute(route AudioRoute) error {
 func (s *Server) PendingRequests() []SourceRequest {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
+	return s.pendingRequestsLocked()
+}
+
+func (s *Server) pendingRequestsLocked() []SourceRequest {
 	if len(s.pendingRequests) == 0 {
 		return nil
 	}
@@ -163,7 +193,7 @@ func (s *Server) PendingRequests() []SourceRequest {
 }
 
 // SubmitSourceRequest validates and records a zero-install source consent request.
-// Already-remembered peers are auto-allowed immediately without consuming a pending slot.
+// Already-remembered peers are auto-allowed immediately only when auth_strength == "cryptographic".
 func (s *Server) SubmitSourceRequest(req SourceRequest) (bool, error) {
 	return s.submitSourceRequest("", req)
 }
@@ -176,35 +206,42 @@ func (s *Server) submitSourceRequest(submitter string, req SourceRequest) (bool,
 		req.Type = TypeSourceRequest
 	}
 	if err := req.Validate(); err != nil {
-		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: err.Error()}
+		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: err.Error(), StateRev: s.StateRev()}
 	}
+	// v0.2 backward-compatible fail-closed default: omitted auth_strength is strictly "none".
+	req.AuthStrength = req.EffectiveAuthStrength()
 
 	s.stateMu.Lock()
-	if _, remembered := s.rememberedPeers[RememberedPeer{Protocol: req.Protocol, PeerID: req.PeerID}]; remembered {
-		s.stateMu.Unlock()
-		if s.hooks.OnSourceRequest != nil {
-			s.hooks.OnSourceRequest(req)
+	if req.AuthStrength == AuthStrengthCryptographic {
+		if _, remembered := s.rememberedPeers[RememberedPeer{Protocol: req.Protocol, PeerID: req.PeerID}]; remembered {
+			s.stateMu.Unlock()
+			if s.hooks.OnSourceRequest != nil {
+				s.hooks.OnSourceRequest(req)
+			}
+			if s.hooks.OnSourceDecision != nil {
+				s.hooks.OnSourceDecision(SourceDecision{
+					V:      ProtocolVersion,
+					Type:   TypeSourceDecision,
+					ReqID:  req.ReqID,
+					Action: ConsentActionAllow,
+				})
+			}
+			return true, nil
 		}
-		if s.hooks.OnSourceDecision != nil {
-			s.hooks.OnSourceDecision(SourceDecision{
-				V:      ProtocolVersion,
-				Type:   TypeSourceDecision,
-				ReqID:  req.ReqID,
-				Action: ConsentActionAllow,
-			})
-		}
-		return true, nil
 	}
 	if _, dup := s.pendingRequests[req.ReqID]; dup {
+		rev := s.stateRev
 		s.stateMu.Unlock()
-		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: "duplicate pending req_id"}
+		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: "duplicate pending req_id", StateRev: rev}
 	}
 	if len(s.pendingRequests) >= maxPendingRequests {
+		rev := s.stateRev
 		s.stateMu.Unlock()
-		return false, &RemoteError{Code: ErrCodeTooManyRequests, Message: "too many pending source consent requests"}
+		return false, &RemoteError{Code: ErrCodeTooManyRequests, Message: "too many pending source consent requests", StateRev: rev}
 	}
 	s.reqSeq++
 	s.pendingRequests[req.ReqID] = pendingRequest{req: req, seq: s.reqSeq, submitter: submitter}
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 
 	// Immediately release any active TileControl held input while the consent card is pending.
@@ -225,7 +262,8 @@ func (s *Server) ResolveSourceDecision(dec SourceDecision) error {
 // ResolveSourceDecisionFor atomically resolves a pending consent request on behalf
 // of deviceID (empty string indicates the OS-authorized local owner).
 // Non-owner callers are subject to Hooks.CanResolveConsent and cannot self-approve
-// a request they submitted.
+// a request they submitted. allow_remember is strictly forbidden unless the pending
+// request carries auth_strength == "cryptographic".
 func (s *Server) ResolveSourceDecisionFor(deviceID string, dec SourceDecision) error {
 	if dec.V == 0 {
 		dec.V = ProtocolVersion
@@ -234,29 +272,45 @@ func (s *Server) ResolveSourceDecisionFor(deviceID string, dec SourceDecision) e
 		dec.Type = TypeSourceDecision
 	}
 	if err := dec.Validate(); err != nil {
-		return &RemoteError{Code: ErrCodeInvalidPayload, Message: err.Error()}
+		return &RemoteError{Code: ErrCodeInvalidPayload, Message: err.Error(), StateRev: s.StateRev()}
 	}
 	if deviceID != "" && s.hooks.CanResolveConsent != nil && !s.hooks.CanResolveConsent(deviceID) {
 		return &RemoteError{Code: ErrCodeUnauthorized, Message: "peer is not authorized to resolve consent requests"}
 	}
 
 	s.stateMu.Lock()
+	if err := s.checkBaseRevLocked(dec.BaseRev); err != nil {
+		s.stateMu.Unlock()
+		return err
+	}
 	pending, ok := s.pendingRequests[dec.ReqID]
 	if !ok {
+		rev := s.stateRev
 		s.stateMu.Unlock()
-		return &RemoteError{Code: ErrCodeRequestNotFound, Message: "pending source request not found"}
+		return &RemoteError{Code: ErrCodeRequestNotFound, Message: "pending source request not found", StateRev: rev}
 	}
 	if deviceID != "" && pending.submitter != "" && pending.submitter == deviceID {
 		s.stateMu.Unlock()
 		return &RemoteError{Code: ErrCodeUnauthorized, Message: "source adapter cannot approve its own consent request"}
 	}
+	if dec.Action == ConsentActionAllowRemember && pending.req.AuthStrength != AuthStrengthCryptographic {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		return &RemoteError{
+			Code:     ErrCodeRememberForbidden,
+			Message:  fmt.Sprintf("allow_remember requires auth_strength=%q (got %q)", AuthStrengthCryptographic, pending.req.AuthStrength),
+			StateRev: rev,
+		}
+	}
 	delete(s.pendingRequests, dec.ReqID)
 	if dec.Action == ConsentActionAllowRemember {
 		s.rememberPeerLocked(RememberedPeer{Protocol: pending.req.Protocol, PeerID: pending.req.PeerID})
 	}
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 
 	if s.hooks.OnSourceDecision != nil {
+		dec.BaseRev = 0
 		s.hooks.OnSourceDecision(dec)
 	}
 	return nil
@@ -304,23 +358,59 @@ func (s *Server) RememberedPeers() []RememberedPeer {
 
 // ForgetRememberedPeer removes a peer from the auto-allow consent list.
 func (s *Server) ForgetRememberedPeer(protocol ConsentProtocol, peerID string) {
+	_ = s.ForgetRememberedPeerWithBaseRev(protocol, peerID, 0)
+}
+
+// ForgetRememberedPeerWithBaseRev removes a peer from the auto-allow consent list
+// with optional optimistic concurrency validation (baseRev == 0 skips the check).
+func (s *Server) ForgetRememberedPeerWithBaseRev(protocol ConsentProtocol, peerID string, baseRev uint64) error {
 	s.stateMu.Lock()
-	delete(s.rememberedPeers, RememberedPeer{Protocol: protocol, PeerID: peerID})
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
+		s.stateMu.Unlock()
+		return err
+	}
+	key := RememberedPeer{Protocol: protocol, PeerID: peerID}
+	if _, existed := s.rememberedPeers[key]; existed {
+		delete(s.rememberedPeers, key)
+		s.bumpStateRevLocked()
+	}
 	s.stateMu.Unlock()
+	return nil
 }
 
 // ReleaseAll unconditionally releases every held key, mouse button, physical HID
 // state, and touch stroke on tileID (0 targets the currently focused tile).
 func (s *Server) ReleaseAll(tileID uint32) error {
+	return s.ReleaseAllWithBaseRev(tileID, 0)
+}
+
+// ReleaseAllWithBaseRev releases all held inputs on tileID with optional
+// optimistic concurrency validation (baseRev == 0 skips the check).
+func (s *Server) ReleaseAllWithBaseRev(tileID uint32, baseRev uint64) error {
 	target := tileID
 	if target == 0 {
 		s.focusMu.Lock()
-		target = s.FocusedTileID()
+		s.stateMu.RLock()
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.RUnlock()
+			s.focusMu.Unlock()
+			return err
+		}
+		target = s.focusedTileID
+		s.stateMu.RUnlock()
 		if target == 0 {
 			s.focusMu.Unlock()
 			return nil
 		}
 		unlock := s.lockTile(target)
+		s.stateMu.RLock()
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.RUnlock()
+			unlock()
+			s.focusMu.Unlock()
+			return err
+		}
+		s.stateMu.RUnlock()
 		s.releaseTileInputLocked(target)
 		unlock()
 		s.focusMu.Unlock()
@@ -332,11 +422,17 @@ func (s *Server) ReleaseAll(tileID uint32) error {
 
 	unlock := s.lockTile(target)
 	s.stateMu.RLock()
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
+		s.stateMu.RUnlock()
+		unlock()
+		return err
+	}
 	exists := s.tiles[target] != nil || s.physical[target].sink != nil
+	rev := s.stateRev
 	s.stateMu.RUnlock()
 	if !exists {
 		unlock()
-		return &RemoteError{Code: ErrCodeTileNotFound, Message: "tile is not registered"}
+		return &RemoteError{Code: ErrCodeTileNotFound, Message: "tile is not registered", StateRev: rev}
 	}
 	s.releaseTileInputLocked(target)
 	unlock()
@@ -550,6 +646,7 @@ func (s *Server) evictTileLocked(victimID uint32, reason EvictReason, replacedBy
 		ReplacedByTileID: replacedBy,
 		Reason:           reason,
 	}
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 
 	unlock()
@@ -590,10 +687,10 @@ func (s *Server) handleInputReleaseAll(deviceID string, line []byte) Ack {
 	if !s.authorized(deviceID) {
 		return notAuthorized()
 	}
-	if err := s.ReleaseAll(msg.TileID); err != nil {
+	if err := s.ReleaseAllWithBaseRev(msg.TileID, msg.BaseRev); err != nil {
 		return errToAck(err)
 	}
-	return okAck()
+	return okAckWithRev(s.StateRev())
 }
 
 func (s *Server) handleSourceRequest(deviceID string, line []byte) Ack {
@@ -610,7 +707,7 @@ func (s *Server) handleSourceRequest(deviceID string, line []byte) Ack {
 	if _, err := s.submitSourceRequest(deviceID, msg); err != nil {
 		return errToAck(err)
 	}
-	return okAck()
+	return okAckWithRev(s.StateRev())
 }
 
 func (s *Server) handleSourceDecision(deviceID string, line []byte) Ack {
@@ -630,7 +727,7 @@ func (s *Server) handleSourceDecision(deviceID string, line []byte) Ack {
 	if err := s.ResolveSourceDecisionFor(deviceID, msg); err != nil {
 		return errToAck(err)
 	}
-	return okAck()
+	return okAckWithRev(s.StateRev())
 }
 
 func (s *Server) handleAudioRoute(deviceID string, line []byte) Ack {
@@ -647,7 +744,7 @@ func (s *Server) handleAudioRoute(deviceID string, line []byte) Ack {
 	if err := s.SetAudioRoute(msg); err != nil {
 		return errToAck(err)
 	}
-	return okAck()
+	return okAckWithRev(s.StateRev())
 }
 
 func (s *Server) handleBoxAction(deviceID string, line []byte) Ack {
@@ -661,10 +758,34 @@ func (s *Server) handleBoxAction(deviceID string, line []byte) Ack {
 	if !s.authorized(deviceID) {
 		return notAuthorized()
 	}
+	s.stateMu.RLock()
+	if err := s.checkBaseRevLocked(msg.BaseRev); err != nil {
+		s.stateMu.RUnlock()
+		return errToAck(err)
+	}
+	rev := s.stateRev
+	s.stateMu.RUnlock()
 	if s.hooks.OnBoxAction != nil {
 		s.hooks.OnBoxAction(deviceID, msg.Action)
 	}
-	return okAck()
+	return okAckWithRev(rev)
+}
+
+func (s *Server) handleAdapterHeartbeat(deviceID string, line []byte) Ack {
+	var msg AdapterHeartbeat
+	if err := decodeStrict(line, &msg); err != nil {
+		return errAck(ErrCodeInvalidPayload, "invalid adapter.heartbeat payload")
+	}
+	if err := msg.Validate(); err != nil {
+		return errAck(ErrCodeInvalidPayload, err.Error())
+	}
+	if !s.authorized(deviceID) {
+		return notAuthorized()
+	}
+	if s.hooks.OnAdapterHeartbeat != nil {
+		s.hooks.OnAdapterHeartbeat(deviceID, msg)
+	}
+	return okAckWithRev(s.StateRev())
 }
 
 // boxActionHIDCode maps forwardable TileControl BoxActions to USB HID Keyboard Usage IDs.
@@ -691,40 +812,62 @@ func boxActionHIDCode(action BoxAction) (uint32, bool) {
 // on behalf of the OS-authorized local owner, releasing held input and demoting
 // the prior focused tile to peripheral QoS.
 func (s *Server) FocusTileOwner(tileID uint32) error {
+	return s.FocusTileOwnerWithBaseRev(tileID, 0)
+}
+
+// FocusTileOwnerWithBaseRev focuses or clears focus on tileID with optional
+// optimistic concurrency validation (baseRev == 0 skips the check).
+func (s *Server) FocusTileOwnerWithBaseRev(tileID uint32, baseRev uint64) error {
 	if tileID == 0 {
 		s.focusMu.Lock()
-		cur := s.FocusedTileID()
+		s.stateMu.RLock()
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.RUnlock()
+			s.focusMu.Unlock()
+			return err
+		}
+		cur := s.focusedTileID
+		s.stateMu.RUnlock()
 		if cur == 0 {
 			s.focusMu.Unlock()
 			return nil
 		}
 		unlock := s.lockTile(cur)
-		if s.FocusedTileID() != cur {
+		s.stateMu.Lock()
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.Unlock()
+			unlock()
+			s.focusMu.Unlock()
+			return err
+		}
+		if s.focusedTileID != cur {
+			s.stateMu.Unlock()
 			unlock()
 			s.focusMu.Unlock()
 			return nil
 		}
-		s.resetInput(cur)
-		s.setFocus(0)
-		if prior, ok := s.Tile(cur); ok {
-			demote := prior.peripheral
-			if demote.V == 0 {
-				demote = prior.directive()
-				demote.Visibility = VisibilityPeripheral
-				demote.TargetFPS = min(demote.TargetFPS, 15)
-				demote.MaxWidth = min(demote.MaxWidth, 1280)
-				demote.MaxBitrateKbps = min(demote.MaxBitrateKbps, 2000)
-				if demote.TargetFPS == 0 {
-					demote.TargetFPS = 15
-				}
-				if demote.MaxWidth == 0 {
-					demote.MaxWidth = 1280
-				}
-				if demote.MaxBitrateKbps == 0 {
-					demote.MaxBitrateKbps = 2000
-				}
+		held := s.clearTileInputLocked(cur)
+		s.focusedTileID = 0
+		var prior TileState
+		var demote TileQoS
+		var hasPrior bool
+		if priorTS := s.tiles[cur]; priorTS != nil {
+			prior = *priorTS
+			demote = demoteDirective(prior)
+			priorTS.Visibility = demote.Visibility
+			priorTS.Paused = demote.Visibility == VisibilityHidden
+			priorTS.TargetFPS, priorTS.MaxWidth, priorTS.MaxBitrateKbps = demote.TargetFPS, demote.MaxWidth, demote.MaxBitrateKbps
+			if demote.Visibility == VisibilityPeripheral {
+				priorTS.peripheral = demote
 			}
-			s.applyQoS("owner", prior, demote)
+			hasPrior = true
+		}
+		s.bumpStateRevLocked()
+		s.stateMu.Unlock()
+
+		s.flushResetInput(cur, held)
+		if hasPrior {
+			s.deliverAndNotifyQoS("owner", prior, demote)
 		}
 		unlock()
 		s.focusMu.Unlock()
@@ -732,12 +875,9 @@ func (s *Server) FocusTileOwner(tileID uint32) error {
 		return nil
 	}
 
-	ts, ok := s.Tile(tileID)
-	if !ok {
-		return &RemoteError{Code: ErrCodeTileNotFound, Message: "tile is not registered"}
-	}
-	if !ts.Tile.Online {
-		return &RemoteError{Code: ErrCodeTileOffline, Message: "cannot focus an offline tile"}
+	maxWidth := 1920
+	if ts, ok := s.Tile(tileID); ok && ts.Tile.Width > maxWidth {
+		maxWidth = ts.Tile.Width
 	}
 	msg := TileQoS{
 		V:              ProtocolVersion,
@@ -745,12 +885,12 @@ func (s *Server) FocusTileOwner(tileID uint32) error {
 		TileID:         tileID,
 		Visibility:     VisibilityFocus,
 		TargetFPS:      60,
-		MaxWidth:       max(ts.Tile.Width, 1920),
+		MaxWidth:       maxWidth,
 		MaxBitrateKbps: 12000,
 	}
-	ack := s.changeFocusInternal("owner", false, msg)
+	ack := s.changeFocusWithBaseRev("owner", false, msg, baseRev)
 	if !ack.OK {
-		return &RemoteError{Code: ack.ErrorCode, Message: ack.Error}
+		return &RemoteError{Code: ack.ErrorCode, Message: ack.Error, StateRev: ack.StateRev}
 	}
 	return nil
 }
@@ -759,10 +899,22 @@ func (s *Server) FocusTileOwner(tileID uint32) error {
 // When tileID > 0, it forwards D-pad/Confirm/Back actions strictly to the currently
 // focused online tile with full single-controller inputOwner/held/blocked tracking.
 func (s *Server) DispatchOwnerBoxAction(tileID uint32, action BoxAction, down bool) error {
+	return s.DispatchOwnerBoxActionWithBaseRev(tileID, action, down, 0)
+}
+
+// DispatchOwnerBoxActionWithBaseRev handles an owner box-action request with optional
+// optimistic concurrency validation (baseRev == 0 skips the check).
+func (s *Server) DispatchOwnerBoxActionWithBaseRev(tileID uint32, action BoxAction, down bool, baseRev uint64) error {
 	if !action.Valid() {
-		return &RemoteError{Code: ErrCodeInvalidPayload, Message: fmt.Sprintf("invalid box action %q", action)}
+		return &RemoteError{Code: ErrCodeInvalidPayload, Message: fmt.Sprintf("invalid box action %q", action), StateRev: s.StateRev()}
 	}
 	if tileID == 0 {
+		s.stateMu.RLock()
+		if err := s.checkBaseRevLocked(baseRev); err != nil {
+			s.stateMu.RUnlock()
+			return err
+		}
+		s.stateMu.RUnlock()
 		if s.hooks.OnBoxAction != nil {
 			s.hooks.OnBoxAction("owner", action)
 		}
@@ -770,7 +922,7 @@ func (s *Server) DispatchOwnerBoxAction(tileID uint32, action BoxAction, down bo
 	}
 	hidCode, forwardable := boxActionHIDCode(action)
 	if !forwardable {
-		return &RemoteError{Code: ErrCodeInvalidPayload, Message: fmt.Sprintf("box action %q is not forwardable to a tile", action)}
+		return &RemoteError{Code: ErrCodeInvalidPayload, Message: fmt.Sprintf("box action %q is not forwardable to a tile", action), StateRev: s.StateRev()}
 	}
 
 	ev := InputEvent{
@@ -785,12 +937,17 @@ func (s *Server) DispatchOwnerBoxAction(tileID uint32, action BoxAction, down bo
 
 	unlock := s.lockTile(tileID)
 	s.stateMu.Lock()
+	if err := s.checkBaseRevLocked(baseRev); err != nil {
+		s.stateMu.Unlock()
+		unlock()
+		return err
+	}
 	route, ack, dispatch := s.inputRouteLocked(s.ownerSession, ev, key)
 	s.stateMu.Unlock()
 	if !dispatch {
 		unlock()
 		if !ack.OK {
-			return &RemoteError{Code: ack.ErrorCode, Message: ack.Error}
+			return &RemoteError{Code: ack.ErrorCode, Message: ack.Error, StateRev: s.StateRev()}
 		}
 		return nil
 	}
@@ -864,7 +1021,7 @@ func (s *Server) DispatchOwnerBoxAction(tileID uint32, action BoxAction, down bo
 func errToAck(err error) Ack {
 	var re *RemoteError
 	if errors.As(err, &re) {
-		return errAck(re.Code, re.Message)
+		return errAckWithRev(re.Code, re.Message, re.StateRev)
 	}
 	return errAck(ErrCodeInvalidPayload, err.Error())
 }

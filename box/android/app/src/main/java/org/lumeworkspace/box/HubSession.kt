@@ -258,6 +258,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
                     val protocol = reqObj.optString("protocol").trim()
                     val peerId = reqObj.optString("peer_id").trim()
                     val label = truncateLabel(reqObj.optString("label").trim(), MAX_LABEL_CHARS)
+                    val authStrength = AuthStrength.fromWire(reqObj.optString("auth_strength", ""))
                     if (reqId.isNotEmpty() && protocol.isNotEmpty() && peerId.isNotEmpty()) {
                         parsedPending.add(
                             ConsentRequest(
@@ -265,6 +266,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
                                 protocol = protocol,
                                 peerId = peerId,
                                 label = label.ifEmpty { peerId },
+                                rememberable = authStrength == AuthStrength.CRYPTOGRAPHIC,
+                                authStrength = authStrength,
                             ),
                         )
                     }

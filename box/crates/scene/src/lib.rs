@@ -224,15 +224,59 @@ impl BoxAction {
     }
 }
 
+/// Identity verification strength matching Contract 3 v0.3 `source.request` `auth_strength`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthStrength {
+    Cryptographic,
+    Token,
+    #[default]
+    None,
+}
+
+impl AuthStrength {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AuthStrength::Cryptographic => "cryptographic",
+            AuthStrength::Token => "token",
+            AuthStrength::None => "none",
+        }
+    }
+}
+
+/// Adapter lifecycle health state matching Contract 6 `adapter.heartbeat` `state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdapterState {
+    Starting,
+    Active,
+    Idle,
+    Draining,
+    Stopped,
+}
+
+impl AdapterState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AdapterState::Starting => "starting",
+            AdapterState::Active => "active",
+            AdapterState::Idle => "idle",
+            AdapterState::Draining => "draining",
+            AdapterState::Stopped => "stopped",
+        }
+    }
+}
+
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("JSON string serialization is infallible")
 }
 
-/// Contract 3 v0.2 (`input.release_all`) explicit input release command.
+/// Contract 3 v0.2/v0.3 (`input.release_all`) explicit input release command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputReleaseAll {
     pub v: u32,
     pub tile_id: u32,
+    pub base_rev: u64,
 }
 
 impl InputReleaseAll {
@@ -240,19 +284,27 @@ impl InputReleaseAll {
         Self {
             v: TILE_CONTROL_BUS_VERSION,
             tile_id,
+            base_rev: 0,
         }
     }
 
     /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
     pub fn to_ndjson_line(&self) -> String {
-        format!(
-            "{{\"v\":{},\"type\":\"input.release_all\",\"tile_id\":{}}}",
-            self.v, self.tile_id
-        )
+        if self.base_rev > 0 {
+            format!(
+                "{{\"v\":{},\"type\":\"input.release_all\",\"tile_id\":{},\"base_rev\":{}}}",
+                self.v, self.tile_id, self.base_rev
+            )
+        } else {
+            format!(
+                "{{\"v\":{},\"type\":\"input.release_all\",\"tile_id\":{}}}",
+                self.v, self.tile_id
+            )
+        }
     }
 }
 
-/// Contract 3 v0.2 (`source.request`) zero-install source consent request.
+/// Contract 3 v0.2/v0.3 (`source.request`) zero-install source consent request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceRequest {
     pub v: u32,
@@ -260,39 +312,52 @@ pub struct SourceRequest {
     pub protocol: ConsentProtocol,
     pub peer_id: String,
     pub label: String,
+    pub auth_strength: AuthStrength,
 }
 
 impl SourceRequest {
     /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
     pub fn to_ndjson_line(&self) -> String {
         format!(
-            "{{\"v\":{},\"type\":\"source.request\",\"req_id\":{},\"protocol\":\"{}\",\"peer_id\":{},\"label\":{}}}",
+            "{{\"v\":{},\"type\":\"source.request\",\"req_id\":{},\"protocol\":\"{}\",\"peer_id\":{},\"label\":{},\"auth_strength\":\"{}\"}}",
             self.v,
             json_string(&self.req_id),
             self.protocol.as_str(),
             json_string(&self.peer_id),
-            json_string(&self.label)
+            json_string(&self.label),
+            self.auth_strength.as_str()
         )
     }
 }
 
-/// Contract 3 v0.2 (`source.decision`) zero-install source consent decision.
+/// Contract 3 v0.2/v0.3 (`source.decision`) zero-install source consent decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceDecision {
     pub v: u32,
     pub req_id: String,
     pub action: ConsentAction,
+    pub base_rev: u64,
 }
 
 impl SourceDecision {
     /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
     pub fn to_ndjson_line(&self) -> String {
-        format!(
-            "{{\"v\":{},\"type\":\"source.decision\",\"req_id\":{},\"action\":\"{}\"}}",
-            self.v,
-            json_string(&self.req_id),
-            self.action.as_str()
-        )
+        if self.base_rev > 0 {
+            format!(
+                "{{\"v\":{},\"type\":\"source.decision\",\"req_id\":{},\"action\":\"{}\",\"base_rev\":{}}}",
+                self.v,
+                json_string(&self.req_id),
+                self.action.as_str(),
+                self.base_rev
+            )
+        } else {
+            format!(
+                "{{\"v\":{},\"type\":\"source.decision\",\"req_id\":{},\"action\":\"{}\"}}",
+                self.v,
+                json_string(&self.req_id),
+                self.action.as_str()
+            )
+        }
     }
 }
 
@@ -318,31 +383,43 @@ impl SourceEvict {
     }
 }
 
-/// Contract 3 v0.2 (`audio.route`) multi-screen audio routing directive.
+/// Contract 3 v0.2/v0.3 (`audio.route`) multi-screen audio routing directive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioRoute {
     pub v: u32,
     pub mode: AudioRouteMode,
     pub tile_id: u32,
+    pub base_rev: u64,
 }
 
 impl AudioRoute {
     /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
     pub fn to_ndjson_line(&self) -> String {
-        format!(
-            "{{\"v\":{},\"type\":\"audio.route\",\"mode\":\"{}\",\"tile_id\":{}}}",
-            self.v,
-            self.mode.as_str(),
-            self.tile_id
-        )
+        if self.base_rev > 0 {
+            format!(
+                "{{\"v\":{},\"type\":\"audio.route\",\"mode\":\"{}\",\"tile_id\":{},\"base_rev\":{}}}",
+                self.v,
+                self.mode.as_str(),
+                self.tile_id,
+                self.base_rev
+            )
+        } else {
+            format!(
+                "{{\"v\":{},\"type\":\"audio.route\",\"mode\":\"{}\",\"tile_id\":{}}}",
+                self.v,
+                self.mode.as_str(),
+                self.tile_id
+            )
+        }
     }
 }
 
-/// Contract 3 v0.2 (`box.action`) logical box navigation button envelope.
+/// Contract 3 v0.2/v0.3 (`box.action`) logical box navigation button envelope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoxActionEvent {
     pub v: u32,
     pub action: BoxAction,
+    pub base_rev: u64,
 }
 
 impl BoxActionEvent {
@@ -350,15 +427,95 @@ impl BoxActionEvent {
         Self {
             v: TILE_CONTROL_BUS_VERSION,
             action,
+            base_rev: 0,
         }
     }
 
     /// Serializes this message as a single Contract 3 NDJSON line (without trailing newline).
     pub fn to_ndjson_line(&self) -> String {
+        if self.base_rev > 0 {
+            format!(
+                "{{\"v\":{},\"type\":\"box.action\",\"action\":\"{}\",\"base_rev\":{}}}",
+                self.v,
+                self.action.as_str(),
+                self.base_rev
+            )
+        } else {
+            format!(
+                "{{\"v\":{},\"type\":\"box.action\",\"action\":\"{}\"}}",
+                self.v,
+                self.action.as_str()
+            )
+        }
+    }
+}
+
+/// Contract 3 v0.3 (`state.snapshot`) authoritative hub state snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateSnapshot {
+    pub v: u32,
+    pub state_rev: u64,
+    pub slot_limit: u32,
+    pub focused_tile_id: u32,
+    pub audio_route: AudioRoute,
+    pub tiles: Vec<TileDescriptor>,
+    pub pending_requests: Vec<SourceRequest>,
+}
+
+impl StateSnapshot {
+    /// Serializes this snapshot as a single Contract 3 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        let tiles_json = self
+            .tiles
+            .iter()
+            .map(TileDescriptor::to_upsert_ndjson_line)
+            .collect::<Vec<_>>()
+            .join(",");
+        let pending_json = self
+            .pending_requests
+            .iter()
+            .map(SourceRequest::to_ndjson_line)
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "{{\"v\":{},\"type\":\"box.action\",\"action\":\"{}\"}}",
+            "{{\"v\":{},\"type\":\"state.snapshot\",\"state_rev\":{},\"slot_limit\":{},\"focused_tile_id\":{},\"audio_route\":{},\"tiles\":[{}],\"pending_requests\":[{}]}}",
             self.v,
-            self.action.as_str()
+            self.state_rev,
+            self.slot_limit,
+            self.focused_tile_id,
+            self.audio_route.to_ndjson_line(),
+            tiles_json,
+            pending_json
+        )
+    }
+}
+
+/// Contract 6 (`adapter.heartbeat`) isolated adapter health & resource heartbeat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterHeartbeat {
+    pub v: u32,
+    pub adapter: String,
+    pub state: AdapterState,
+    pub auth_strength: AuthStrength,
+    pub idle_ms: u64,
+    pub rss_mb: u32,
+    pub open_fds: u32,
+    pub active_tiles: u32,
+}
+
+impl AdapterHeartbeat {
+    /// Serializes this heartbeat as a single Contract 6 NDJSON line (without trailing newline).
+    pub fn to_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"adapter.heartbeat\",\"adapter\":{},\"state\":\"{}\",\"auth_strength\":\"{}\",\"idle_ms\":{},\"rss_mb\":{},\"open_fds\":{},\"active_tiles\":{}}}",
+            self.v,
+            json_string(&self.adapter),
+            self.state.as_str(),
+            self.auth_strength.as_str(),
+            self.idle_ms,
+            self.rss_mb,
+            self.open_fds,
+            self.active_tiles
         )
     }
 }
@@ -441,6 +598,22 @@ impl TileDescriptor {
             audio_active: false,
             single_window: false,
         }
+    }
+
+    /// Serializes this tile as a Contract 3 `tile.upsert` NDJSON object.
+    pub fn to_upsert_ndjson_line(&self) -> String {
+        format!(
+            "{{\"v\":{},\"type\":\"tile.upsert\",\"tile_id\":{},\"kind\":\"{}\",\"label\":{},\"width\":{},\"height\":{},\"online\":{},\"audio_active\":{},\"single_window\":{}}}",
+            TILE_CONTROL_BUS_VERSION,
+            self.tile_id,
+            self.kind.as_str(),
+            json_string(&self.label),
+            self.width,
+            self.height,
+            self.online,
+            self.audio_active,
+            self.single_window
+        )
     }
 }
 
@@ -537,6 +710,7 @@ impl QosPolicy {
                 target_fps: 0,
                 max_width: 0,
                 max_bitrate_kbps: 0,
+                base_rev: 0,
             },
             TileVisibility::Peripheral => {
                 let max_width = if tile.width > 0 && self.peripheral.max_width > 0 {
@@ -553,6 +727,7 @@ impl QosPolicy {
                     target_fps: self.peripheral.target_fps,
                     max_width,
                     max_bitrate_kbps: self.peripheral.max_bitrate_kbps,
+                    base_rev: 0,
                 }
             }
             TileVisibility::Focus => {
@@ -569,6 +744,7 @@ impl QosPolicy {
                     target_fps: self.focus.target_fps,
                     max_width,
                     max_bitrate_kbps: self.focus.max_bitrate_kbps,
+                    base_rev: 0,
                 }
             }
         }
@@ -584,20 +760,34 @@ pub struct TileQosDirective {
     pub target_fps: u32,
     pub max_width: u32,
     pub max_bitrate_kbps: u32,
+    pub base_rev: u64,
 }
 
 impl TileQosDirective {
     /// Serializes this directive as a single Contract 3 NDJSON line (without trailing newline).
     pub fn to_ndjson_line(&self) -> String {
-        format!(
-            "{{\"v\":{},\"type\":\"tile.qos\",\"tile_id\":{},\"visibility\":\"{}\",\"target_fps\":{},\"max_width\":{},\"max_bitrate_kbps\":{}}}",
-            self.v,
-            self.tile_id,
-            self.visibility.as_str(),
-            self.target_fps,
-            self.max_width,
-            self.max_bitrate_kbps
-        )
+        if self.base_rev > 0 {
+            format!(
+                "{{\"v\":{},\"type\":\"tile.qos\",\"tile_id\":{},\"visibility\":\"{}\",\"target_fps\":{},\"max_width\":{},\"max_bitrate_kbps\":{},\"base_rev\":{}}}",
+                self.v,
+                self.tile_id,
+                self.visibility.as_str(),
+                self.target_fps,
+                self.max_width,
+                self.max_bitrate_kbps,
+                self.base_rev
+            )
+        } else {
+            format!(
+                "{{\"v\":{},\"type\":\"tile.qos\",\"tile_id\":{},\"visibility\":\"{}\",\"target_fps\":{},\"max_width\":{},\"max_bitrate_kbps\":{}}}",
+                self.v,
+                self.tile_id,
+                self.visibility.as_str(),
+                self.target_fps,
+                self.max_width,
+                self.max_bitrate_kbps
+            )
+        }
     }
 }
 
@@ -2139,18 +2329,30 @@ mod tests {
                 protocol: ConsentProtocol::Airplay,
                 peer_id: "peer-1".to_string(),
                 label: "Living Room \"Phone\"".to_string(),
+                auth_strength: AuthStrength::None,
             }
             .to_ndjson_line(),
-            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"airplay","peer_id":"peer-1","label":"Living Room \"Phone\""}"#
+            r#"{"v":1,"type":"source.request","req_id":"req-1","protocol":"airplay","peer_id":"peer-1","label":"Living Room \"Phone\"","auth_strength":"none"}"#
         );
         assert_eq!(
             SourceDecision {
                 v: TILE_CONTROL_BUS_VERSION,
                 req_id: "req-1".to_string(),
                 action: ConsentAction::AllowRemember,
+                base_rev: 0,
             }
             .to_ndjson_line(),
             r#"{"v":1,"type":"source.decision","req_id":"req-1","action":"allow_remember"}"#
+        );
+        assert_eq!(
+            SourceDecision {
+                v: TILE_CONTROL_BUS_VERSION,
+                req_id: "req-1".to_string(),
+                action: ConsentAction::Allow,
+                base_rev: 9,
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"source.decision","req_id":"req-1","action":"allow","base_rev":9}"#
         );
         assert_eq!(
             SourceEvict {
@@ -2167,6 +2369,7 @@ mod tests {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::Lock,
                 tile_id: 2,
+                base_rev: 0,
             }
             .to_ndjson_line(),
             r#"{"v":1,"type":"audio.route","mode":"lock","tile_id":2}"#
@@ -2174,6 +2377,38 @@ mod tests {
         assert_eq!(
             BoxActionEvent::new(BoxAction::Recenter3Dof).to_ndjson_line(),
             r#"{"v":1,"type":"box.action","action":"recenter_3dof"}"#
+        );
+        assert_eq!(
+            StateSnapshot {
+                v: TILE_CONTROL_BUS_VERSION,
+                state_rev: 3,
+                slot_limit: 3,
+                focused_tile_id: 1,
+                audio_route: AudioRoute {
+                    v: TILE_CONTROL_BUS_VERSION,
+                    mode: AudioRouteMode::Focus,
+                    tile_id: 0,
+                    base_rev: 0,
+                },
+                tiles: vec![],
+                pending_requests: vec![],
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"state.snapshot","state_rev":3,"slot_limit":3,"focused_tile_id":1,"audio_route":{"v":1,"type":"audio.route","mode":"focus","tile_id":0},"tiles":[],"pending_requests":[]}"#
+        );
+        assert_eq!(
+            AdapterHeartbeat {
+                v: TILE_CONTROL_BUS_VERSION,
+                adapter: "airplay".to_string(),
+                state: AdapterState::Active,
+                auth_strength: AuthStrength::None,
+                idle_ms: 0,
+                rss_mb: 24,
+                open_fds: 18,
+                active_tiles: 1,
+            }
+            .to_ndjson_line(),
+            r#"{"v":1,"type":"adapter.heartbeat","adapter":"airplay","state":"active","auth_strength":"none","idle_ms":0,"rss_mb":24,"open_fds":18,"active_tiles":1}"#
         );
     }
 

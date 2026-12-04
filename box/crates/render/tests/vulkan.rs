@@ -207,6 +207,7 @@ fn lease(device: &Rc<RefCell<Device>>, seq: u64, raw_handle: i64) -> FrameLease 
         native_handle: raw_handle,
         release_cb: Some(release),
         release_ctx: Rc::as_ptr(device).cast_mut().cast(),
+        media_pts_us: 0,
     };
     unsafe { FrameLease::from_descriptor(descriptor) }
 }

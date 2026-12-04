@@ -153,6 +153,7 @@ func (s *Server) updateGeometry(id uint32, link *sourceLink, viewport *mobile.Vi
 	ts.Tile.Width, ts.Tile.Height = size.Width, size.Height
 	tile, owner := ts.Tile, ts.owner
 	s.queueTileLocked(tile)
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 	s.notifyTile(owner, tile)
 }
@@ -337,6 +338,7 @@ func (s *Server) attach(link *sourceLink, id string, tile TileUpsert) bool {
 		delete(s.attaching, tile.TileID)
 	}
 	s.queueTileLocked(tile)
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 	commitUnlock()
 	s.slotMu.Unlock()
@@ -382,6 +384,7 @@ func (s *Server) detach(id uint32, link *sourceLink) {
 	// Keep desired visibility/focus for reattachment. Offline tiles never get input.
 	s.clearTileInputLocked(id)
 	s.queueTileLocked(tile)
+	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 	s.notifyTile(owner, tile)
 }

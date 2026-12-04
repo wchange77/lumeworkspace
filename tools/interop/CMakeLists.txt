@@ -36,6 +36,7 @@ target_include_directories(lume_interop_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${REPO_ROOT}/rtc/include
     ${REPO_ROOT}/box/include
+    ${REPO_ROOT}/box/audio/include
     ${REPO_ROOT}/direct/include
     ${REPO_ROOT}/mobile/bridge/include
     ${REPO_ROOT}/hw/esp-hid/include

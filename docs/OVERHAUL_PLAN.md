@@ -2,7 +2,7 @@
 
 > **License**: `GPL-3.0-only` · **Baseline**: Built on top of merged PR #87 (USB HID 3DoF, live AirPlay GOP, auto H.264/H.265 decode), PR #88 (Android client identity rotation on forget + atomic enrollment), and PR #89 (pure OLED black void, 2D 1080p default, permanent 3-screen 80% surround cockpit).
 >
-> **Core Goal**: Without rewriting the existing 3DoF spatial engine (`box/`), zero-copy decode pool (`rtc/`), or zero-trust control plane (`hub/`), unify **RK3566 (Android ARM64)**, **NUC (x86_64 Linux)**, and **RK3588 (ARM64 Linux)** around a pluggable open-source ingress-adapter architecture delivering:
+> **Core Goal**: Without rewriting the existing 3DoF spatial engine (`box/`), zero-copy decode pool (`rtc/`), or zero-trust control plane (`hub/`), align our three platform tiers — **Flagship Primary: Linux Box (`RK3588` ARM64 / `NUC` x86_64, `DRM/KMS` + `Vulkan` + `RKMPP`/`VA-API` `DMA-BUF`)**, **Lightweight Compatible: `RK3566` Android ARM64 Box (`MediaCodec` + `AHardwareBuffer` + `Vulkan`)**, and **Parallel Form Factor: Windows / macOS Direct-Plug (`WGC` / `ScreenCaptureKit` zero-copy)** — around a pluggable open-source ingress-adapter architecture delivering:
 > 1. **100% Box-Button Operability** (keyboard/mouse optional accessories only);
 > 2. **4-Path Offline / Zero-Router Casting** (100% offline, zero cloud dependency);
 > 3. **Zero-Install OS-Native Casting** (AirPlay, Miracast WFD/MS-MICE, DLNA) with in-glasses Accept/Reject consent;
@@ -15,7 +15,7 @@
 
 | Dimension | Locked Decision | Engineering Consequence |
 | :--- | :--- | :--- |
-| **Target Box Hardware** | **RK3566 (Android ARM64) + NUC (x86_64 Linux) + RK3588 (ARM64 Linux)** | Share one `Contract 1/2/3` core, adapter spec, and button state machine; keep OS differences in thin Display/Decode/Wi-Fi/Input HALs |
+| **Target Box Hardware** | **Flagship Primary**: Linux Box (**RK3588** ARM64 / **NUC** x86_64, `DRM/KMS` + `Vulkan` + `RKMPP`/`VA-API` `DMA-BUF`); **Lightweight Compatible**: **RK3566** Android ARM64 (`MediaCodec` + `AHardwareBuffer` + `Vulkan`); **Parallel Form Factor**: Windows / macOS Direct-Plug (`WGC` / `ScreenCaptureKit` zero-copy) | Share one `Contract 1–6` core, adapter lifecycle spec, and button state machine; keep OS differences in thin Display/Decode/Wi-Fi/Input HALs |
 | **Button-Only Full Control** | **All core box operations doable without keyboard/mouse** | Unified `BoxAction` abstraction: RK3566 maps onboard D-pad + function keys (`adc-key2s` + `adc-keys`); NUC/RK3588 map BT remote / air-mouse / GPIO keys + LAN web-remote fallback; stream URLs and Android app selection stay **100% on-box** (auto-discovery + favorites + on-screen D-pad keyboard) |
 | **Two-Layer Button State Machine** | Default **`BoxNav`** ↔ press Confirm to enter **`TileControl`** | `BoxNav` controls tile focus, zoom, HUD menu, 3DoF recenter, and volume; `TileControl` forwards inputs to the focused device; short-press **Menu** or 1 s long-press **Back** always reclaims box control and emits `release_all` |
 | **3-Screen Surround & FIFO Eviction** | Default permanent **Left / Center / Right** surround tiles (expandable to 6); **when all 3 slots are full, a new accepted source automatically evicts the earliest (FIFO #1) source** | Monotonic `attached_at` slot tracking; eviction emits `input.release_all` + `source.evict` cleanly before attaching the newcomer; HUD supports 3-screen / single-screen focus-zoom / swap / manual close |
@@ -29,10 +29,12 @@
 
 ## 2. Unified Pluggable Architecture
 
-Every external open-source component runs behind an isolated **Ingress Adapter** that speaks **only** the frozen interfaces in [CONTRACTS.md](./CONTRACTS.md):
-- **Video**: `Contract 1` (`LAU1` / `FrameIngress` zero-copy `AHardwareBuffer` / `DMA-BUF` / `DXGI` / `IOSurface`);
+Every external open-source component runs behind an isolated **Ingress Adapter** (`isolation: "separate_process"`) that speaks **only** the frozen interfaces in [CONTRACTS.md](./CONTRACTS.md):
+- **Video**: `Contract 1` (`LAU1` / `FrameIngress` v0.3 / ABI v2 zero-copy `DMA-BUF` / `AHardwareBuffer` / `DXGI` / `IOSurface` with explicit `media_pts_us`);
 - **3DoF Pose**: `Contract 2` (`PoseProvider` >= 200 Hz);
-- **Control, Consent, Eviction & Audio**: `Contract 3` (`TileControlBus` NDJSON v0.2).
+- **Control, Consent, Eviction & Concurrency**: `Contract 3` (`TileControlBus` NDJSON v1 / v0.3 with `auth_strength` grading and `state_rev` / `base_rev` optimistic concurrency);
+- **Audio & Latency Sync**: `Contract 5` (`LumeAudioFrame` 48 kHz stereo PCM/Opus + `LumeTileLatencyReport`);
+- **Adapter Isolation & On-Demand Lifecycle**: `Contract 6` (`AdapterLifecycle` & `adapter.heartbeat`).
 
 ```mermaid
 flowchart TB
@@ -82,16 +84,18 @@ flowchart TB
 
 ## 3. Three-Box Hardware Capability Matrix
 
-| Subsystem | RK3566 (Android ARM64) | NUC (x86_64 Linux) | RK3588 (ARM64 Linux) |
+| Subsystem | RK3588 (ARM64 Linux · Flagship Primary) | NUC (x86_64 Linux · Flagship Primary) | RK3566 (Android ARM64 · Lightweight Compatible) |
 | :--- | :--- | :--- | :--- |
-| **Display & 3DoF** | Vulkan + `SurfaceView` (2D 1080p default / SBS toggle) + Android USB Host HID IMU | Vulkan direct `DRM/KMS` + `hidapi`/`hidraw` IMU | Vulkan direct `DRM/KMS` + `hidapi`/`hidraw` IMU |
-| **Zero-Copy Decode** | `MediaCodec` -> `AHardwareBuffer` -> Vulkan | `FFmpeg VA-API` -> `DMA-BUF` -> Vulkan | `RKMPP` -> `DMA-BUF` -> Vulkan |
-| **Button-Only Input** | Onboard D-pad (`adc-key2s`) + function keys (`adc-keys`: Menu/Back/Home/Vol/Record) | BT remote / 2.4 GHz air-mouse / GPIO keys + LAN web-remote fallback | BT remote / 2.4 GHz air-mouse / GPIO keys + LAN web-remote fallback |
-| **Zero-Install Cast** | AirPlay (`UxPlay`) + DLNA + MS-MICE (LAN `Win+K`) | AirPlay + DLNA + **MiracleCast (Wi-Fi Direct)** + MS-MICE | AirPlay + DLNA + **MiracleCast (Wi-Fi Direct)** + MS-MICE |
-| **`scrcpy` App Casting** | Wireless ADB (primary) + free USB Host port | USB ADB + Wireless ADB | USB ADB + Wireless ADB |
-| **Offline Paths** | Android 5 GHz hotspot + free USB Host + LAN | `hostapd` 5 GHz SoftAP + Ethernet `169.254.0.0/16` + USB phone (`scrcpy`/`ipheth`) + UVC capture | `hostapd` 5 GHz SoftAP + Ethernet `169.254.0.0/16` + USB phone + **native HDMI-RX** / UVC capture |
+| **Display & 3DoF** | Vulkan direct `DRM/KMS` + `hidapi`/`hidraw` IMU | Vulkan direct `DRM/KMS` + `hidapi`/`hidraw` IMU | Vulkan + `SurfaceView` (2D 1080p default / SBS toggle) + Android USB Host HID IMU |
+| **Zero-Copy Decode** | `RKMPP` -> `DMA-BUF` -> Vulkan | `FFmpeg VA-API` -> `DMA-BUF` -> Vulkan | `MediaCodec` -> `AHardwareBuffer` -> Vulkan |
+| **Button-Only Input** | BT remote / 2.4 GHz air-mouse / GPIO keys + LAN web-remote fallback | BT remote / 2.4 GHz air-mouse / GPIO keys + LAN web-remote fallback | Onboard D-pad (`adc-key2s`) + function keys (`adc-keys`: Menu/Back/Home/Vol/Record) |
+| **Zero-Install Cast** | AirPlay + DLNA + **MiracleCast (Wi-Fi Direct)** + MS-MICE | AirPlay + DLNA + **MiracleCast (Wi-Fi Direct)** + MS-MICE | AirPlay (`UxPlay`) + DLNA + MS-MICE (LAN `Win+K`) |
+| **`scrcpy` App Casting** | USB ADB + Wireless ADB | USB ADB + Wireless ADB | Wireless ADB (primary) + free USB Host port |
+| **Offline Paths** | `hostapd` 5 GHz SoftAP + Ethernet `169.254.0.0/16` + USB phone + **native HDMI-RX** / UVC capture | `hostapd` 5 GHz SoftAP + Ethernet `169.254.0.0/16` + USB phone (`scrcpy`/`ipheth`) + UVC capture | Android 5 GHz hotspot + free USB Host + LAN |
 | **Physical HID** | ESP32-S3 TinyUSB CDC+HID | ESP32-S3 TinyUSB CDC+HID | ESP32-S3 TinyUSB CDC+HID |
-| **Concurrent Budget** | 3x 1080p (focus 60 fps, peripheral 15-30 fps, off-FOV paused) | 3-6x 1080p/4K60 | 3-6x 1080p60 / 4K60 |
+| **Concurrent Budget** | 3-6x 1080p60 / 4K60 | 3-6x 1080p/4K60 | 3x 1080p (focus 60 fps, peripheral 15-30 fps, off-FOV paused) |
+
+> **Parallel Form Factor (Windows / macOS Direct-Plug)**: Plug AR glasses directly into a Windows PC or Mac using native `WGC` (`DXGI`) / `ScreenCaptureKit` (`IOSurface`) zero-copy local capture alongside the exact same `hub/` and `box/crates/` spatial core.
 
 > **Single-Radio Wi-Fi Constraint**: Single-chip Linux Wi-Fi adapters often cannot run 5 GHz SoftAP and Wi-Fi Direct Miracast simultaneously. `hub/netmode` enforces an explicit mutually exclusive mode switch (`External Wi-Fi` / `Offline 5 GHz AP` / `Miracast P2P` / `Wired Only`), and automatically unlocks concurrency when a second driverless USB Wi-Fi NIC is attached.
 

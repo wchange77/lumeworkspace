@@ -520,6 +520,7 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                     v: TILE_CONTROL_BUS_VERSION,
                     req_id: req.req_id.clone(),
                     action: ConsentAction::Allow,
+                    base_rev: 0,
                 };
                 self.emit_consent_decision(&decision);
                 Vec::new()
@@ -990,6 +991,7 @@ pub fn run_self_test(target: LinuxBoxTarget) -> Result<SelfTestReport, String> {
             protocol: ConsentProtocol::Airplay,
             peer_id: "test-peer".to_string(),
             label: "Test Device".to_string(),
+            auth_strength: lume_scene::AuthStrength::Cryptographic,
         },
         true,
     );
@@ -1127,6 +1129,7 @@ mod tests {
                 protocol: ConsentProtocol::Airplay,
                 peer_id: "trusted-phone".into(),
                 label: "Phone".into(),
+                auth_strength: lume_scene::AuthStrength::Cryptographic,
             },
             true,
         );
@@ -1151,6 +1154,7 @@ mod tests {
                 protocol: ConsentProtocol::Airplay,
                 peer_id: "trusted-phone".into(),
                 label: "Phone".into(),
+                auth_strength: lume_scene::AuthStrength::Cryptographic,
             },
             true,
         );
@@ -1281,6 +1285,7 @@ mod tests {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::MixAll,
                 tile_id: 0,
+                base_rev: 0,
             },
             net_mode: "offline_ap".into(),
         };

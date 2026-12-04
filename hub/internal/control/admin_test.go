@@ -149,6 +149,7 @@ func TestOwnerV02ActionsAndEvictTelemetryHygiene(t *testing.T) {
 	r1 := callOwner(OwnerRequest{
 		Action: "source-request", ReqID: "req-1",
 		Protocol: bus.ConsentProtocolAirPlay, PeerID: "peer-abc", Label: secretLabel,
+		AuthStrength: bus.AuthStrengthCryptographic,
 	})
 	if !r1.OK || r1.AutoAllowed {
 		t.Fatalf("source-request failed: %+v", r1)
@@ -168,6 +169,7 @@ func TestOwnerV02ActionsAndEvictTelemetryHygiene(t *testing.T) {
 	r2 := callOwner(OwnerRequest{
 		Action: "source-request", ReqID: "req-2",
 		Protocol: bus.ConsentProtocolAirPlay, PeerID: "peer-abc", Label: secretLabel,
+		AuthStrength: bus.AuthStrengthCryptographic,
 	})
 	if !r2.OK || !r2.AutoAllowed {
 		t.Fatalf("remembered peer was not auto-allowed: %+v", r2)
@@ -186,6 +188,7 @@ func TestOwnerV02ActionsAndEvictTelemetryHygiene(t *testing.T) {
 	r3 := callOwner(OwnerRequest{
 		Action: "source-request", ReqID: "req-3",
 		Protocol: bus.ConsentProtocolAirPlay, PeerID: "peer-abc", Label: secretLabel,
+		AuthStrength: bus.AuthStrengthCryptographic,
 	})
 	if !r3.OK || r3.AutoAllowed {
 		t.Fatalf("forgotten peer was still auto-allowed: %+v", r3)
@@ -279,4 +282,190 @@ func TestOwnerV02ActionsAndEvictTelemetryHygiene(t *testing.T) {
 	cancel()
 	<-streamDone
 	_ = released
+}
+
+func TestOwnerV03StateRevBaseRevAndAuthStrengthConstraints(t *testing.T) {
+	store := pairing.NewMemoryTrustStore()
+	pub, _, err := pairing.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(pairing.Device{ID: "scene", Label: "Scene", PublicKey: pub}); err != nil {
+		t.Fatal(err)
+	}
+	pairs, err := pairing.NewManager(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pairing.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := &Events{}
+	b, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{
+		OnSourceEvict: events.Evict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := NewGateway(store, pairs, id, b, nil, events)
+	t.Cleanup(g.Close)
+
+	callOwner := func(req OwnerRequest) OwnerResponse {
+		t.Helper()
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, ok := g.Owner(raw, nil).(OwnerResponse)
+		if !ok {
+			t.Fatalf("unexpected non-response reply for %s", req.Action)
+		}
+		return reply
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh := make(chan Event, 32)
+	streamDone := make(chan struct{})
+	ready := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		events.stream(ctx, func(v any) error {
+			if _, ok := v.(OwnerResponse); ok {
+				close(ready)
+				return nil
+			}
+			if ev, ok := v.(Event); ok {
+				evCh <- ev
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("events stream did not initialize")
+	}
+
+	// Initial state_rev == 1 in both OwnerResponse and OwnerStatus.
+	st := callOwner(OwnerRequest{Action: "status"})
+	if !st.OK || st.StateRev != 1 || st.Status == nil || st.Status.StateRev != 1 {
+		t.Fatalf("unexpected initial status state_rev: %+v", st)
+	}
+
+	// Weak/omitted auth_strength source-request forbids allow_remember and preserves pending request.
+	rWeak := callOwner(OwnerRequest{
+		Action: "source-request", ReqID: "weak-1",
+		Protocol: bus.ConsentProtocolDLNA, PeerID: "dlna-tv", Label: "TV",
+	})
+	if !rWeak.OK || rWeak.AutoAllowed || rWeak.StateRev <= st.StateRev {
+		t.Fatalf("weak source-request failed: %+v", rWeak)
+	}
+	rev := rWeak.StateRev
+	forbid := callOwner(OwnerRequest{
+		Action: "source-decision", ReqID: "weak-1", Decision: bus.ConsentActionAllowRemember, BaseRev: rev,
+	})
+	if forbid.OK || forbid.ErrorCode != bus.ErrCodeRememberForbidden || forbid.StateRev != rev {
+		t.Fatalf("expected remember_forbidden with rev=%d, got %+v", rev, forbid)
+	}
+	// Stale base_rev on source-decision returns stale_state_rev without removing pending.
+	staleDec := callOwner(OwnerRequest{
+		Action: "source-decision", ReqID: "weak-1", Decision: bus.ConsentActionAllow, BaseRev: rev - 1,
+	})
+	if staleDec.OK || staleDec.ErrorCode != bus.ErrCodeStaleStateRev || staleDec.StateRev != rev {
+		t.Fatalf("expected stale_state_rev on source-decision, got %+v", staleDec)
+	}
+	// Matching base_rev resolves single-use allow.
+	okDec := callOwner(OwnerRequest{
+		Action: "source-decision", ReqID: "weak-1", Decision: bus.ConsentActionAllow, BaseRev: rev,
+	})
+	if !okDec.OK || okDec.StateRev <= rev {
+		t.Fatalf("matching base_rev source-decision failed: %+v", okDec)
+	}
+	rev = okDec.StateRev
+
+	// Exercise stale vs matching base_rev on set-slots, audio-route, focus-tile, release-all, box-action, source-forget.
+	for _, tc := range []struct {
+		name string
+		req  OwnerRequest
+	}{
+		{"set-slots", OwnerRequest{Action: "set-slots", Slots: 4, BaseRev: rev - 1}},
+		{"audio-route", OwnerRequest{Action: "audio-route", Mode: bus.AudioRouteModeMixAll, BaseRev: rev - 1}},
+		{"focus-tile", OwnerRequest{Action: "focus-tile", TileID: 0, BaseRev: rev - 1}},
+		{"release-all", OwnerRequest{Action: "release-all", TileID: 0, BaseRev: rev - 1}},
+		{"box-action", OwnerRequest{Action: "box-action", TileID: 0, BoxAction: bus.BoxActionRecenter3Dof, Down: true, BaseRev: rev - 1}},
+		{"source-forget", OwnerRequest{Action: "source-forget", Protocol: bus.ConsentProtocolAirPlay, PeerID: "peer-1", BaseRev: rev - 1}},
+	} {
+		resp := callOwner(tc.req)
+		if resp.OK || resp.ErrorCode != bus.ErrCodeStaleStateRev || resp.StateRev != rev {
+			t.Fatalf("%s stale base_rev got %+v, want stale_state_rev rev=%d", tc.name, resp, rev)
+		}
+	}
+
+	// Matching base_rev advances state_rev across owner writes.
+	rSlots := callOwner(OwnerRequest{Action: "set-slots", Slots: 4, BaseRev: rev})
+	if !rSlots.OK || rSlots.StateRev <= rev {
+		t.Fatalf("set-slots matching base_rev failed: %+v", rSlots)
+	}
+	rev = rSlots.StateRev
+
+	rAudio := callOwner(OwnerRequest{Action: "audio-route", Mode: bus.AudioRouteModeMixAll, BaseRev: rev})
+	if !rAudio.OK || rAudio.StateRev <= rev {
+		t.Fatalf("audio-route matching base_rev failed: %+v", rAudio)
+	}
+	rev = rAudio.StateRev
+
+	if okRel := callOwner(OwnerRequest{Action: "release-all", TileID: 0, BaseRev: rev}); !okRel.OK || okRel.StateRev != rev {
+		t.Fatalf("release-all matching base_rev failed: %+v", okRel)
+	}
+	if okBox := callOwner(OwnerRequest{Action: "box-action", TileID: 0, BoxAction: bus.BoxActionRecenter3Dof, Down: true, BaseRev: rev}); !okBox.OK {
+		t.Fatalf("box-action matching base_rev failed: %+v", okBox)
+	}
+	if okFocus := callOwner(OwnerRequest{Action: "focus-tile", TileID: 0, BaseRev: rev}); !okFocus.OK {
+		t.Fatalf("focus-tile(0) matching base_rev failed: %+v", okFocus)
+	}
+
+	// Cryptographic peer remember + matching base_rev source-forget advances state_rev.
+	rCry := callOwner(OwnerRequest{
+		Action: "source-request", ReqID: "cry-1", Protocol: bus.ConsentProtocolAirPlay,
+		PeerID: "peer-cry", Label: "CryPhone", AuthStrength: bus.AuthStrengthCryptographic,
+	})
+	if !rCry.OK || rCry.StateRev <= rev {
+		t.Fatalf("crypto source-request failed: %+v", rCry)
+	}
+	rev = rCry.StateRev
+	rRem := callOwner(OwnerRequest{
+		Action: "source-decision", ReqID: "cry-1", Decision: bus.ConsentActionAllowRemember, BaseRev: rev,
+	})
+	if !rRem.OK || rRem.StateRev <= rev {
+		t.Fatalf("crypto allow_remember failed: %+v", rRem)
+	}
+	rev = rRem.StateRev
+	rForget := callOwner(OwnerRequest{
+		Action: "source-forget", Protocol: bus.ConsentProtocolAirPlay, PeerID: "peer-cry", BaseRev: rev,
+	})
+	if !rForget.OK || rForget.StateRev <= rev {
+		t.Fatalf("matching source-forget failed: %+v", rForget)
+	}
+
+	// Verify emitted control.Events carry strictly non-decreasing non-zero state_rev.
+	var prevEvRev uint64
+	gotEvents := 0
+	deadline := time.After(2 * time.Second)
+	for gotEvents < 4 {
+		select {
+		case ev := <-evCh:
+			if ev.StateRev == 0 || ev.StateRev < prevEvRev {
+				t.Fatalf("non-monotonic or zero event state_rev: prev=%d ev=%+v", prevEvRev, ev)
+			}
+			prevEvRev = ev.StateRev
+			gotEvents++
+		case <-deadline:
+			t.Fatalf("expected >=4 owner events with state_rev, got %d", gotEvents)
+		}
+	}
+
+	cancel()
+	<-streamDone
 }

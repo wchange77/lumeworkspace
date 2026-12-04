@@ -175,28 +175,68 @@ func runSource(ctx context.Context, c config, p *backend, stats *bridgeStats) er
 }
 
 func main() {
-	path := flag.String("config", "", "bridge JSON configuration (disabled by default)")
-	exportStats := flag.Bool("stats", false, "export local tile QoS statistics as JSON lines to stdout")
-	flag.Parse()
-	if flag.NArg() != 0 {
-		flag.Usage()
-		os.Exit(2)
-	}
-	if *path == "" {
-		return
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if code := runCLI(ctx, os.Args[1:], os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		var err error
+		switch args[0] {
+		case "scan-pair", "discover":
+			err = scanPairCommand(ctx, args[0], args[1:], stdout, stderr)
+		case "enroll-code":
+			err = enrollCodeCommand(ctx, args[1:], stdout, stderr)
+		case "enroll":
+			err = enrollLegacyCommand(ctx, args[1:], stdout, stderr)
+		default:
+			goto runBridge
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "lume-desktop-bridge:", err)
+			return 1
+		}
+		return 0
+	}
+
+runBridge:
+	fs := flag.NewFlagSet("lume-desktop-bridge", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("config", "", "bridge JSON configuration (disabled by default)")
+	exportStats := fs.Bool("stats", false, "export local tile QoS statistics as JSON lines to stdout")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Run local bridge: lume-hubbridge --config bridge.json [--stats]")
+		fmt.Fprintln(stderr, "Discover & pair over LAN (6-digit zero-QR): lume-hubbridge scan-pair|discover|enroll-code [--help]")
+		fmt.Fprintln(stderr, "Legacy pinned pairing: lume-hubbridge enroll [--help]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fs.Usage()
+		return 2
+	}
+	if *path == "" {
+		return 0
+	}
 	c, err := readConfig(*path)
 	if err == nil {
 		var stats io.Writer
 		if *exportStats {
-			stats = os.Stdout
+			stats = stdout
 		}
-		err = run(ctx, c, os.Stderr, stats)
+		err = run(ctx, c, stderr, stats)
 	}
 	if err != nil && ctx.Err() == nil {
-		fmt.Fprintln(os.Stderr, "lume-desktop-bridge:", err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, "lume-desktop-bridge:", err)
+		return 1
 	}
+	return 0
 }

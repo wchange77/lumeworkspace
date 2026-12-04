@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"strings"
+	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/bus"
 	"github.com/wchange77/lumeworkspace/hub/internal/control"
@@ -23,8 +24,19 @@ type (
 	Adapter      = control.SourceAdapter
 	LocalAdapter = bus.Adapter
 	Path         = failover.Endpoint
-	Transport    = failover.Transport
+	Transport     = failover.Transport
+	PairingBeacon = discovery.PairingBeacon
 )
+
+// DiscoverPairingHubs probes active LAN multicast interfaces for Hubs with an open pairing window.
+func DiscoverPairingHubs(ctx context.Context, timeout time.Duration) ([]PairingBeacon, error) {
+	return discovery.DiscoverPairingHubs(ctx, timeout)
+}
+
+// ValidateHubAddress validates that raw is a strict host:port suitable for Hub TLS dialing.
+func ValidateHubAddress(raw string) (string, error) {
+	return control.ValidateHubAddress(raw)
+}
 
 const (
 	Wired = failover.TransportWired
@@ -51,6 +63,24 @@ func Open(keyPath, hubPin string) (*Peer, error) {
 		return nil, err
 	}
 	return &Peer{id, c, strings.ToLower(hubPin)}, nil
+}
+
+// EnrollWithCode performs zero-QR SPAKE2-P256 enrollment using only the Hub's 6-digit
+// pairing code, returning the enrolled Peer and the cryptographically authenticated hubPin.
+func EnrollWithCode(ctx context.Context, keyPath, address, code, label, kind string) (*Peer, string, error) {
+	id, err := pairing.LoadIdentity(keyPath)
+	if err != nil {
+		return nil, "", err
+	}
+	hubPin, err := control.EnrollWithCode(ctx, id, address, code, label, kind)
+	if err != nil {
+		return nil, "", err
+	}
+	c, err := control.NewClient(id, hubPin)
+	if err != nil {
+		return nil, "", err
+	}
+	return &Peer{id, c, hubPin}, hubPin, nil
 }
 
 func (p *Peer) ID() string { return p.identity.Pin() }

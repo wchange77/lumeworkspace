@@ -58,3 +58,17 @@ After disconnection the bridge reaps the previous backend and launches a fresh p
 ## Local QoS statistics
 
 Run with `--config bridge.json --stats` to stream JSON snapshots on stdout. Each includes the tile ID, online state, latest applied visibility and caps, cumulative attempts, sessions, disconnects, reaped backends, accepted and rejected QoS commands, IDR requests and the scheduled retry delay in milliseconds. Counters start when the bridge process starts. Local backend readiness is excluded from the QoS counts. Offline snapshots report hidden and zero caps. A slow reader receives the latest pending snapshot and cumulative counters. Backend and retry diagnostics go to stderr.
+
+## Zero-QR LAN pairing (6-digit code)
+
+The same `lume-hubbridge` binary supports cross-platform LAN discovery and zero-QR SPAKE2-P256 enrollment (Windows, macOS, and Linux) without scanning a QR code or typing a Hub pin or IP address:
+
+```sh
+# Discover Hubs on the LAN whose pairing window is currently open
+lume-hubbridge scan-pair --json   # alias: lume-hubbridge discover --json
+
+# Pair using only the 6-digit code displayed on the Hub (auto-discovers when one Hub is open)
+lume-hubbridge enroll-code --code 123456 --label "Workstation" --json
+```
+
+When multiple Hubs have pairing open simultaneously, `enroll-code` refuses to guess and asks for `--addr host:port`. Legacy QR/pin enrollment remains available via `lume-hubbridge enroll --addr host:port --pin <64-hex> --code 123456`.

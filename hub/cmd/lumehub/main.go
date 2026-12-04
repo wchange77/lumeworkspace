@@ -66,6 +66,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return watchCommand(ctx, args[1:], stdout, stderr)
 		case "pair", "status", "devices", "revoke", "device-config", "rotate", "backup", "restore":
 			return operatorCommand(ctx, args[0], args[1:], stdout, stderr)
+		case "scan-pair":
+			return scanPairCommand(ctx, args[1:], stdout, stderr)
+		case "enroll-code":
+			return enrollCodeCommand(ctx, args[1:], stdout, stderr)
 		case "admin":
 			return ownerCommand(ctx, args[1:], stdout, stderr)
 		case "identity":
@@ -79,6 +83,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Run the Hub: lumehub [flags]")
 		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke|device-config|rotate|backup|restore|watch [--help]")
+		fmt.Fprintln(stderr, "Pair from a client with 6-digit code: lumehub scan-pair|enroll-code [--help]")
 		fmt.Fprintln(stderr, "Check local deployment without starting Hub: lumehub doctor [--help]")
 		fmt.Fprintln(stderr, "Other commands: admin, identity, relay")
 		fs.PrintDefaults()
@@ -185,11 +190,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		jobs = append(jobs, func() error { return web.Serve(tls.NewListener(network, web.TLSConfig)) })
 	}
 	if *discoveryIfaces != "" {
-		job, err := discoveryJob(runCtx, network, id, store, *discoveryIfaces)
+		job, err := discoveryJob(runCtx, network, id, store, pairs, *discoveryIfaces)
 		if err != nil {
 			return err
 		}
 		jobs = append(jobs, job)
+	} else if listenAddr != nil && listenAddr.IP.IsUnspecified() {
+		jobs = append(jobs, pairingBeaconJob(runCtx, network, id, pairs))
 	}
 	results := make(chan error, len(jobs))
 	for _, job := range jobs {

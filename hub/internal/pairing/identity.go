@@ -279,7 +279,7 @@ func (id *Identity) ServerTLS() *tls.Config {
 }
 
 // ClientTLS trusts only the public key obtained via the owner-controlled
-// pairing channel (e.g. a QR code). Never take this pin from discovery.
+// pairing channel (e.g. a QR code or authenticated SPAKE2 pairing). Never take this pin from discovery.
 func (id *Identity) ClientTLS(pin string) (*tls.Config, error) {
 	pin, err := normalizeHubPin(pin)
 	if err != nil {
@@ -290,13 +290,52 @@ func (id *Identity) ClientTLS(pin string) (*tls.Config, error) {
 		// Hostnames may change across NICs. VerifyConnection authenticates the hub by its pinned key.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
-			pub, err := PeerKey(&state)
+			pub, err := VerifyHubTLSConnection(&state)
 			if err != nil || subtle.ConstantTimeCompare([]byte(KeyID(pub)), []byte(pin)) != 1 {
 				return errors.New("pairing: hub key does not match pin")
 			}
 			return nil
 		},
 	}, nil
+}
+
+// PAKEClientTLS builds a TLS 1.3 mTLS configuration for zero-QR SPAKE2 pairing.
+// It extracts the candidate Hub root Ed25519 key via VerifyHubCertificateBinding
+// (supporting both direct Ed25519 and bound P-256 Hub certs) and invokes verifyPeer
+// with the 64-hex candidate pin before any application data is sent.
+func (id *Identity) PAKEClientTLS(verifyPeer func(candidateHubPin string) error) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{id.cert},
+		InsecureSkipVerify: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			pub, err := VerifyHubTLSConnection(&state)
+			if err != nil {
+				return err
+			}
+			if verifyPeer != nil {
+				return verifyPeer(KeyID(pub))
+			}
+			return nil
+		},
+	}
+}
+
+// VerifyHubTLSConnection verifies that the TLS 1.3 peer certificate carries either a direct
+// Ed25519 Hub key or a validly signed ECDSA P-256 Hub binding extension, returning the Hub's
+// root Ed25519 public key.
+func VerifyHubTLSConnection(state *tls.ConnectionState) (ed25519.PublicKey, error) {
+	if state == nil || len(state.PeerCertificates) == 0 || state.Version < tls.VersionTLS13 {
+		return nil, ErrUnauthorized
+	}
+	cert := state.PeerCertificates[0]
+	edPub, err := VerifyHubCertificateBinding(cert)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifySelfSignedCertValidity(cert); err != nil {
+		return nil, err
+	}
+	return edPub, nil
 }
 
 func normalizeHubPin(pin string) (string, error) {
@@ -339,13 +378,20 @@ func PeerKey(state *tls.ConnectionState) (ed25519.PublicKey, error) {
 	default:
 		return nil, ErrUnauthorized
 	}
+	if err := verifySelfSignedCertValidity(cert); err != nil {
+		return nil, err
+	}
+	return ed25519.PublicKey(raw), nil
+}
+
+func verifySelfSignedCertValidity(cert *x509.Certificate) error {
 	// A self-signed Lume certificate carries a pinned/trusted key, not
 	// time-limited PKI authority. An offline clock must not invalidate it.
 	now := time.Now()
 	if (now.Before(cert.NotBefore) || now.After(cert.NotAfter)) &&
 		(!bytes.Equal(cert.RawIssuer, cert.RawSubject) ||
 			cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) != nil) {
-		return nil, ErrUnauthorized
+		return ErrUnauthorized
 	}
-	return ed25519.PublicKey(raw), nil
+	return nil
 }

@@ -7,6 +7,9 @@ import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.system.Os
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -59,11 +62,20 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     @Volatile private var bindingUnsupported = false
     private var unconfirmedMediaOwner: Process? = null // Only used on the render thread.
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val nsd = context.getSystemService(NsdManager::class.java)
+    private val wifi = context.applicationContext?.getSystemService(WifiManager::class.java)
+    private val nsdLock = Any()
     private val executor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var closed = false
     @Volatile private var daemon: Process? = null
     private var poll: ScheduledFuture<*>? = null
     private var pairing: Pairing? = null
+    private var pairingPinPrefix: String? = null
     private var pairingBusy = false
+    private var advertisedNsdPort = 0
+    private var advertisedNsdPinPrefix: String? = null
+    private var activeNsdListener: NsdManager.RegistrationListener? = null
+    private var pairingMulticastLock: WifiManager.MulticastLock? = null
     private var tiles = emptyList<HubTile>()
     private var sources = emptyList<SourceStatus>()
     private var ready = false
@@ -79,10 +91,12 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             if (poll != null || executor.isShutdown) return@post
             canRestart = true
             pairing = null
+            pairingPinPrefix = null
             pairingBusy = false
             tiles = emptyList()
             sources = emptyList()
             ready = false
+            syncPairingNsdLocked()
             statusChanged(HubStatus(HubPhase.STARTING))
             if (daemon?.isAlive == true || launch()) {
                 poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
@@ -143,6 +157,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             val expires = parsePairingExpiry(info.getString("expires_at"))
                 ?: throw IOException("Invalid pairing expiry")
             pairing = Pairing(code, uri, expires)
+            pairingPinPrefix = pin.trim().lowercase().takeIf { it.length >= 8 }?.substring(0, 8)
+            syncPairingNsdLocked()
             refresh()
         } catch (_: Exception) {
             statusChanged(HubStatus(HubPhase.PAIRING_UNAVAILABLE, tiles, sources, pairing, ready))
@@ -158,6 +174,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             pairingBusy = true
             request("close")
             pairing = null
+            pairingPinPrefix = null
+            syncPairingNsdLocked()
             refresh()
         } catch (_: Exception) {
             statusChanged(HubStatus(HubPhase.PAIRING_CLOSE_FAILED, tiles, sources, pairing, ready))
@@ -169,10 +187,15 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
 
     private fun refresh() {
         pairing = pairing?.takeIf { it.expires.isAfter(Instant.now()) }
+        if (pairing == null) {
+            pairingPinPrefix = null
+        }
         if (daemon?.isAlive != true) {
             daemon = null
             ready = false
             pairing = null
+            pairingPinPrefix = null
+            syncPairingNsdLocked()
             tiles = emptyList()
             sources = emptyList()
             if (canRestart) {
@@ -190,6 +213,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         try {
             val status = request("status").getJSONObject("status")
             port = status.optString("listen_address").substringAfterLast(':').toIntOrNull() ?: 0
+            if (pairing != null && status.has("pairing_active") && !status.optBoolean("pairing_active", false)) {
+                pairing = null
+                pairingPinPrefix = null
+            }
             val entries = status.optJSONArray("tiles")
             val parsedTiles = ArrayList<HubTile>()
             val parsedSources = ArrayList<SourceStatus>()
@@ -210,13 +237,103 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             tiles = parsedTiles
             sources = parsedSources
             ready = true
+            syncPairingNsdLocked()
             statusChanged(HubStatus(HubPhase.RUNNING, tiles, sources, pairing, true))
             if (!sceneEnrolled) enrollScene()
         } catch (_: Exception) {
             ready = false
+            syncPairingNsdLocked()
             tiles = emptyList()
             sources = emptyList()
             statusChanged(HubStatus(HubPhase.WAITING, tiles, sources, pairing))
+        }
+    }
+
+    /**
+     * Advertises `_lumehub._tcp.` via Android's NsdManager and holds a Wi-Fi multicast lock
+     * strictly while the Hub's pairing window is open. Immediately unregisters on close,
+     * expiry, enrollment, lockout, or Hub stop so closed Hubs remain silent on the LAN.
+     */
+    private fun syncPairingNsdLocked() {
+        val activePrefix = pairingPinPrefix
+        val activePort = port
+        val shouldAdvertise = !closed && pairing != null && ready && activePort in 1..65535 && activePrefix != null
+        if (!shouldAdvertise) {
+            unregisterPairingNsd()
+            return
+        }
+        synchronized(nsdLock) {
+            if (closed) {
+                unregisterPairingNsdHeldLocked()
+                return
+            }
+            if (pairingMulticastLock == null) {
+                runCatching {
+                    pairingMulticastLock = wifi?.createMulticastLock(PAIRING_MULTICAST_LOCK_TAG)?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            }
+            if (activeNsdListener != null && advertisedNsdPort == activePort && advertisedNsdPinPrefix == activePrefix) {
+                return
+            }
+            unregisterPairingNsdServiceOnlyLocked()
+            val manager = nsd ?: return
+            val info = NsdServiceInfo().apply {
+                serviceName = PAIRING_NSD_NAME
+                serviceType = PAIRING_NSD_TYPE
+                port = activePort
+                setAttribute("v", "1")
+                setAttribute("pair", "1")
+                setAttribute("pin_prefix", activePrefix!!)
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    synchronized(nsdLock) {
+                        if (activeNsdListener === this) {
+                            activeNsdListener = null
+                            advertisedNsdPort = 0
+                            advertisedNsdPinPrefix = null
+                        }
+                    }
+                }
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
+            }
+            val registered = runCatching {
+                manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+            }.isSuccess
+            if (registered) {
+                activeNsdListener = listener
+                advertisedNsdPort = activePort
+                advertisedNsdPinPrefix = activePrefix
+            }
+        }
+    }
+
+    private fun unregisterPairingNsdServiceOnlyLocked() {
+        val manager = nsd
+        activeNsdListener?.let { listener ->
+            activeNsdListener = null
+            if (manager != null) runCatching { manager.unregisterService(listener) }
+        }
+        advertisedNsdPort = 0
+        advertisedNsdPinPrefix = null
+    }
+
+    private fun unregisterPairingNsdHeldLocked() {
+        unregisterPairingNsdServiceOnlyLocked()
+        pairingMulticastLock?.let { lock ->
+            pairingMulticastLock = null
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+    }
+
+    private fun unregisterPairingNsd() {
+        synchronized(nsdLock) {
+            unregisterPairingNsdHeldLocked()
         }
     }
 
@@ -349,6 +466,11 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     }
 
     fun stop() = post {
+        pairing = null
+        pairingPinPrefix = null
+        pairingBusy = false
+        ready = false
+        unregisterPairingNsd()
         poll?.cancel(false)
         poll = null
         daemon?.let {
@@ -359,22 +481,24 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             }
             if (!it.isAlive) daemon = null
         }
-        pairing = null
-        pairingBusy = false
         tiles = emptyList()
         sources = emptyList()
-        ready = false
     }
 
     fun close() {
-        stop()
-        executor.shutdown()
+        closed = true
         try {
-            executor.awaitTermination(3, TimeUnit.SECONDS)
-            daemon?.takeIf { it.isAlive }?.destroyForcibly()?.waitFor(200, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            daemon?.destroyForcibly()
-            Thread.currentThread().interrupt()
+            stop()
+            executor.shutdown()
+            try {
+                executor.awaitTermination(3, TimeUnit.SECONDS)
+                daemon?.takeIf { it.isAlive }?.destroyForcibly()?.waitFor(200, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                daemon?.destroyForcibly()
+                Thread.currentThread().interrupt()
+            }
+        } finally {
+            unregisterPairingNsd()
         }
     }
 
@@ -382,5 +506,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         val SCENE_KEY_LOCK = Any()
         val SOURCE_KINDS = setOf("desktop", "android", "ios", "miracast")
         const val MAX_LABEL_CHARS = 64
+        const val PAIRING_NSD_NAME = "LumeBox"
+        const val PAIRING_NSD_TYPE = "_lumehub._tcp."
+        const val PAIRING_MULTICAST_LOCK_TAG = "LumeHubPairing"
     }
 }

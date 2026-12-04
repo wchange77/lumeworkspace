@@ -233,6 +233,23 @@ jobs:
           bash box/stream/fetch_mediamtx.sh --dry-run --arch amd64
           bash box/stream/fetch_mediamtx.sh --dry-run --arch arm64
 
+  box-capture:
+    name: Box Capture & Offline Net Adapter (C11 ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test box/capture with ASan/UBSan
+        working-directory: box/capture
+        run: |
+          cmake -S . -B build -DLUME_CAPTURE_ENABLE_SANITIZERS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure -V
+          ./build/lume-capture --self-test >/dev/null
+          ./build/lume-offline-net --guide rk3588 --json >/dev/null
+          ./build/lume-offline-net --guide rk3566_android_nonroot --json >/dev/null
+
   cross-abi-interop:
     name: Cross-Subsystem C11/C++17 ABI Interop
     runs-on: ubuntu-latest

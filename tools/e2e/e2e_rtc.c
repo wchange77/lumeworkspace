@@ -123,7 +123,11 @@ static void cleanup_all(void) {
             }
             sl->held_count = 0;
             lume_rtc_tile_mark_bus_evicted(sl->tile);
-            (void)lume_rtc_tile_destroy_fenced(sl->tile);
+            int drc = lume_rtc_tile_destroy_fenced(sl->tile);
+            if (drc != 0) {
+                fprintf(stderr, "lume-e2e-rtc: cleanup destroy tile %" PRIu32 " returned rc=%d\n",
+                        sl->tile_id, drc);
+            }
             sl->tile = NULL;
         }
         if (sl->rx != NULL) {
@@ -137,7 +141,10 @@ static void cleanup_all(void) {
         sl->in_use = false;
     }
     if (g_sched != NULL) {
-        (void)lume_tile_scheduler_destroy(g_sched);
+        int src = lume_tile_scheduler_destroy(g_sched);
+        if (src != 0) {
+            fprintf(stderr, "lume-e2e-rtc: cleanup scheduler destroy returned rc=%d\n", src);
+        }
         g_sched = NULL;
     }
 }
@@ -173,7 +180,7 @@ static void cmd_create(char* args) {
     rcfg.socket_path = sl->sock_path;
     rcfg.tile_id = tile_id;
     rcfg.codec = codec;
-    rcfg.ring_slots = 8u;
+    rcfg.ring_slots = LUME_LOCAL_MEDIA_MAX_SLOTS;
     rcfg.max_au_bytes = 256u * 1024u;
     rcfg.forward_while_hidden = (fwd_hidden != 0);
 

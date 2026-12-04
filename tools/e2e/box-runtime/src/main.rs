@@ -211,6 +211,16 @@ fn emit(val: serde_json::Value) {
     let _ = io::stdout().flush();
 }
 
+fn parse_u32(field: &str, raw: &str) -> Result<u32, String> {
+    raw.parse::<u32>()
+        .map_err(|_| format!("invalid u32 for {field}: {raw}"))
+}
+
+fn parse_u64(field: &str, raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid u64 for {field}: {raw}"))
+}
+
 fn main() {
     let key = match generate_signing_key() {
         Ok(k) => k,
@@ -284,7 +294,17 @@ fn main() {
             }
 
             "TICK" => {
-                let count: u32 = rest.parse().unwrap_or(1).clamp(1, 64);
+                let count = match parse_u32("count", rest) {
+                    Ok(v) if (1..=64).contains(&v) => v,
+                    Ok(v) => {
+                        emit(json!({"ok": false, "error": format!("TICK count out of range 1..=64: {v}")}));
+                        continue;
+                    }
+                    Err(e) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 const FRAME_NS: u64 = 16_666_667;
                 let mut drew = 0u32;
                 let mut err_msg: Option<String> = None;
@@ -366,7 +386,13 @@ fn main() {
                         continue;
                     }
                 };
-                let base_rev: u64 = parts[2].parse().unwrap_or(0);
+                let base_rev = match parse_u64("base_rev", parts[2]) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let msg = SourceDecision {
                     v: TILE_CONTROL_BUS_VERSION,
                     req_id: parts[0].to_string(),
@@ -402,7 +428,23 @@ fn main() {
                     emit(json!({"ok": false, "error": "usage: TILE_QOS <tile_id> <vis> <fps> <w> <kbps> <base_rev>"}));
                     continue;
                 }
-                let tile_id: u32 = parts[0].parse().unwrap_or(0);
+                let (tile_id, target_fps, max_width, max_bitrate_kbps, base_rev) = match (
+                    parse_u32("tile_id", parts[0]),
+                    parse_u32("target_fps", parts[2]),
+                    parse_u32("max_width", parts[3]),
+                    parse_u32("max_bitrate_kbps", parts[4]),
+                    parse_u64("base_rev", parts[5]),
+                ) {
+                    (Ok(tid), Ok(fps), Ok(w), Ok(kbps), Ok(rev)) => (tid, fps, w, kbps, rev),
+                    (Err(e), _, _, _, _)
+                    | (_, Err(e), _, _, _)
+                    | (_, _, Err(e), _, _)
+                    | (_, _, _, Err(e), _)
+                    | (_, _, _, _, Err(e)) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let vis = match parts[1] {
                     "focus" => TileVisibility::Focus,
                     "peripheral" => TileVisibility::Peripheral,
@@ -416,10 +458,10 @@ fn main() {
                     v: TILE_CONTROL_BUS_VERSION,
                     tile_id,
                     visibility: vis,
-                    target_fps: parts[2].parse().unwrap_or(0),
-                    max_width: parts[3].parse().unwrap_or(0),
-                    max_bitrate_kbps: parts[4].parse().unwrap_or(0),
-                    base_rev: parts[5].parse().unwrap_or(0),
+                    target_fps,
+                    max_width,
+                    max_bitrate_kbps,
+                    base_rev,
                 };
                 let wire = msg.to_ndjson_line();
                 if let Some(c) = &mut ctrl {
@@ -444,9 +486,21 @@ fn main() {
                     emit(json!({"ok": false, "error": "usage: INPUT_KEY <tile_id> <code> <0|1>"}));
                     continue;
                 }
-                let tile_id: u32 = parts[0].parse().unwrap_or(0);
-                let code: u32 = parts[1].parse().unwrap_or(0);
-                let down = parts[2] == "1";
+                let (tile_id, code) = match (parse_u32("tile_id", parts[0]), parse_u32("code", parts[1])) {
+                    (Ok(tid), Ok(c)) => (tid, c),
+                    (Err(e), _) | (_, Err(e)) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
+                let down = match parts[2] {
+                    "0" => false,
+                    "1" => true,
+                    other => {
+                        emit(json!({"ok": false, "error": format!("invalid down flag: {other}")}));
+                        continue;
+                    }
+                };
                 let wire = format!(
                     "{{\"v\":1,\"type\":\"input.event\",\"tile_id\":{tile_id},\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":{code},\"down\":{down}}}"
                 );
@@ -481,8 +535,13 @@ fn main() {
                         continue;
                     }
                 };
-                let tile_id: u32 = parts[1].parse().unwrap_or(0);
-                let base_rev: u64 = parts[2].parse().unwrap_or(0);
+                let (tile_id, base_rev) = match (parse_u32("tile_id", parts[1]), parse_u64("base_rev", parts[2])) {
+                    (Ok(tid), Ok(rev)) => (tid, rev),
+                    (Err(e), _) | (_, Err(e)) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let route = AudioRoute {
                     v: TILE_CONTROL_BUS_VERSION,
                     mode,
@@ -508,25 +567,49 @@ fn main() {
             }
 
             "FENCE_REGISTER" => {
-                let tile_id: u32 = rest.parse().unwrap_or(0);
+                let tile_id = match parse_u32("tile_id", rest) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let added = fences.register(tile_id);
                 emit(json!({"ok": added, "tile_id": tile_id, "pending_count": fences.pending_count()}));
             }
 
             "FENCE_MARK_EVICTED" => {
-                let tile_id: u32 = rest.parse().unwrap_or(0);
+                let tile_id = match parse_u32("tile_id", rest) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let mask = fences.mark_bus_evicted(tile_id).unwrap_or(0);
                 emit(json!({"ok": true, "tile_id": tile_id, "mask": mask, "all_mask": LUME_TILE_FENCE_ALL}));
             }
 
             "FENCE_MARK_RELEASED" => {
-                let tile_id: u32 = rest.parse().unwrap_or(0);
+                let tile_id = match parse_u32("tile_id", rest) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let mask = fences.mark_render_frames_released(tile_id).unwrap_or(0);
                 emit(json!({"ok": true, "tile_id": tile_id, "mask": mask, "all_mask": LUME_TILE_FENCE_ALL}));
             }
 
             "FENCE_TRY_RECLAIM" => {
-                let tile_id: u32 = rest.parse().unwrap_or(0);
+                let tile_id = match parse_u32("tile_id", rest) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 match fences.try_reclaim(tile_id, |id| {
                     *fence_releases.entry(id).or_insert(0) += 1;
                 }) {
@@ -560,8 +643,16 @@ fn main() {
                     emit(json!({"ok": false, "error": "usage: SYNTH_LATENCY <tile_id> <decode_ready_us>"}));
                     continue;
                 }
-                let tile_id: u32 = parts[0].parse().unwrap_or(0);
-                let decode_ready_us: u32 = parts[1].parse().unwrap_or(0);
+                let (tile_id, decode_ready_us) = match (
+                    parse_u32("tile_id", parts[0]),
+                    parse_u32("decode_ready_us", parts[1]),
+                ) {
+                    (Ok(tid), Ok(lat)) => (tid, lat),
+                    (Err(e), _) | (_, Err(e)) => {
+                        emit(json!({"ok": false, "error": e}));
+                        continue;
+                    }
+                };
                 let sensor_ns = runtime.stats().sensor_to_scanout_ns;
                 match latency_fb.report_tile(tile_id, decode_ready_us, sensor_ns) {
                     Ok(Some(rep)) => emit(json!({

@@ -71,7 +71,7 @@ done
 
 # 1. Parameter & public key validation
 [[ -n "$SERIAL" ]] || die "--serial is required"
-[[ "$SERIAL" =~ ^[A-Za-z0-9._:@-]+$ ]] || die "invalid --serial format: $SERIAL"
+[[ "$SERIAL" =~ ^[A-Za-z0-9][A-Za-z0-9._:@-]*$ ]] || die "invalid --serial format: $SERIAL"
 [[ -n "$PUBKEY" ]] || die "--pubkey is required"
 [[ -f "$PUBKEY" && -r "$PUBKEY" ]] || die "pubkey file not readable: $PUBKEY"
 
@@ -85,19 +85,18 @@ if (( MIN_FREE_MB < 1 )); then
   die "--min-free-mb must be >= 1 (got: $MIN_FREE_MB)"
 fi
 
-LINE_COUNT="$(wc -l < "$PUBKEY" | tr -d '[:space:]')"
+LINE_COUNT="$(tr -d '\r' < "$PUBKEY" | wc -l | tr -d '[:space:]')"
 KEY_CONTENT="$(tr -d '\r' < "$PUBKEY" | awk 'NF {print; exit}')"
 [[ -n "$KEY_CONTENT" ]] || die "pubkey file is empty: $PUBKEY"
-NON_EMPTY_LINES="$(awk 'NF {c++} END {print c+0}' "$PUBKEY")"
+NON_EMPTY_LINES="$(tr -d '\r' < "$PUBKEY" | awk 'NF {c++} END {print c+0}')"
 if (( NON_EMPTY_LINES != 1 )); then
   die "pubkey file must contain exactly one non-empty ADB key line (found $NON_EMPTY_LINES non-empty / $LINE_COUNT lines)"
 fi
-# Basic sanity check: ADB pubkeys start with base64 RSA modulus or ssh-ed25519 / ssh-rsa prefix and contain no control chars.
 if [[ "$KEY_CONTENT" =~ [[:cntrl:]] ]]; then
   die "pubkey contains control characters"
 fi
-if (( ${#KEY_CONTENT} < 32 )); then
-  die "pubkey looks too short (${#KEY_CONTENT} bytes) to be a valid ADB public key"
+if [[ ! "$KEY_CONTENT" =~ ^[A-Za-z0-9+/=]{32,}([[:space:]]+[^[:cntrl:]]+)?$ ]]; then
+  die "pubkey does not match valid base64 ADB RSA public key format"
 fi
 
 RC_TEMPLATE_CONTENT="$(cat <<EOF
@@ -150,13 +149,16 @@ command -v adb >/dev/null 2>&1 || die "adb binary not found in PATH"
 
 printf '[rk3566_persist_adb] Elevating ADB root on %s...\n' "$SERIAL"
 run_adb root
+sleep 1
 run_adb wait-for-device
+ROOT_UID="$(adb -s "$SERIAL" shell id -u | tr -d '\r[:space:]')"
+[[ "$ROOT_UID" == "0" ]] || die "adb root did not elevate to uid 0 (got: '$ROOT_UID')"
 
-# 3. Check /data free space before writing
+# 3. Check /data free space before writing (handles both Toybox 6-col and BusyBox wrapped 5-col df)
 printf '[rk3566_persist_adb] Checking /data free space (min %s MiB)...\n' "$MIN_FREE_MB"
 DF_HUMAN="$(adb -s "$SERIAL" shell df -h /data | tr -d '\r')"
 printf '%s\n' "$DF_HUMAN"
-AVAIL_KB="$(adb -s "$SERIAL" shell df -k /data | tr -d '\r' | awk 'NR==2 {print $4}')"
+AVAIL_KB="$(adb -s "$SERIAL" shell "df -P -k /data 2>/dev/null || df -k /data" | tr -d '\r' | awk 'NR > 1 && NF >= 5 && $(NF-1) ~ /^[0-9]+%$/ { avail = $(NF-2) } END { print avail }')"
 is_uint "$AVAIL_KB" || die "failed to parse available KB on /data (got: '$AVAIL_KB')"
 AVAIL_MB="$(( AVAIL_KB / 1024 ))"
 if (( AVAIL_MB < MIN_FREE_MB )); then
@@ -182,7 +184,7 @@ printf '%s\n' "$KEY_CONTENT" > "$TMP_KEY"
 run_adb push "$TMP_RC" /data/local/tmp/lume_adb_persist.rc >/dev/null
 run_adb shell "chmod 0644 /data/local/tmp/lume_adb_persist.rc"
 
-if adb -s "$SERIAL" shell "cp /data/local/tmp/lume_adb_persist.rc /vendor/etc/init/lume_adb_persist.rc && chmod 0644 /vendor/etc/init/lume_adb_persist.rc" >/dev/null 2>&1; then
+if adb -s "$SERIAL" shell "cp /data/local/tmp/lume_adb_persist.rc /vendor/etc/init/lume_adb_persist.rc && chmod 0644 /vendor/etc/init/lume_adb_persist.rc && chown root:root /vendor/etc/init/lume_adb_persist.rc && (command -v restorecon >/dev/null 2>&1 && restorecon /vendor/etc/init/lume_adb_persist.rc || true)" >/dev/null 2>&1; then
   printf '[rk3566_persist_adb] Installed boot-fallback rc at /vendor/etc/init/lume_adb_persist.rc\n'
 else
   printf '[rk3566_persist_adb] NOTE: /vendor/etc/init is read-only; rc template staged at /data/local/tmp/lume_adb_persist.rc.\n'
@@ -195,13 +197,16 @@ printf '[rk3566_persist_adb] Installing deduplicated ADB public key into /data/m
 run_adb push "$TMP_KEY" /data/local/tmp/lume_new_adbkey.pub >/dev/null
 adb -s "$SERIAL" shell sh -s <<'REMOTE_EOF'
 set -e
+trap 'rm -f /data/local/tmp/lume_new_adbkey.pub' EXIT
 mkdir -p /data/misc/adb
 touch /data/misc/adb/adb_keys
 KEY_LINE="$(cat /data/local/tmp/lume_new_adbkey.pub)"
 if ! grep -qxF -- "$KEY_LINE" /data/misc/adb/adb_keys; then
+  if [ -s /data/misc/adb/adb_keys ] && [ -n "$(tail -c 1 /data/misc/adb/adb_keys)" ]; then
+    printf '\n' >> /data/misc/adb/adb_keys
+  fi
   printf '%s\n' "$KEY_LINE" >> /data/misc/adb/adb_keys
 fi
-rm -f /data/local/tmp/lume_new_adbkey.pub
 chmod 0640 /data/misc/adb/adb_keys
 chown system:shell /data/misc/adb/adb_keys
 if command -v restorecon >/dev/null 2>&1; then
@@ -225,8 +230,8 @@ GOT_PERM="$(adb -s "$SERIAL" shell "stat -c '%a %U:%G' /data/misc/adb/adb_keys 2
 if ! adb -s "$SERIAL" shell cat /data/misc/adb/adb_keys | tr -d '\r' | grep -qxF -- "$KEY_CONTENT"; then
   die "verification failed: pubkey not present in /data/misc/adb/adb_keys"
 fi
-if [[ "$GOT_PERM" != *"640"* && "$GOT_PERM" != "-rw-r-----"* ]]; then
-  die "verification failed: unexpected /data/misc/adb/adb_keys permissions: '$GOT_PERM'"
+if [[ ! "$GOT_PERM" =~ ^0?640[[:space:]]+system:shell$ && ! "$GOT_PERM" =~ ^-rw-r-----[.+[:space:]].*[[:space:]]system[[:space:]]+shell[[:space:]] ]]; then
+  die "verification failed: unexpected /data/misc/adb/adb_keys permissions/owner: '$GOT_PERM'"
 fi
 
 printf '[rk3566_persist_adb] PASS — usb=%s tcp_port=%s adb_enabled=%s timeout=%s keys_perm="%s"\n' \

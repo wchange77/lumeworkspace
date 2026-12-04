@@ -104,20 +104,31 @@ def _assert(cond: bool, msg: str) -> None:
 @dataclass
 class ManagedProc:
     name: str
-    proc: subprocess.Popen[str]
+    proc: subprocess.Popen[bytes]
     stderr_path: Path
     pid: int = field(init=False)
     exited_code: Optional[int] = None
     stderr_text: str = ""
+    _read_buf: bytearray = field(default_factory=bytearray)
 
     def __post_init__(self) -> None:
         self.pid = self.proc.pid
+
+    def write_line(self, line: str) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write((line + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
 
     def read_json_line(self, timeout_s: float = 10.0) -> Dict[str, Any]:
         assert self.proc.stdout is not None
         fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + timeout_s
         while True:
+            nl = self._read_buf.find(b"\n")
+            if nl != -1:
+                raw_line = bytes(self._read_buf[:nl]).decode("utf-8")
+                del self._read_buf[: nl + 1]
+                return json.loads(raw_line)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 err_preview = self.read_stderr()
@@ -126,28 +137,46 @@ class ManagedProc:
                 )
             ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
             if ready:
-                line = self.proc.stdout.readline()
-                if not line:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if self._read_buf:
+                        raw_line = bytes(self._read_buf).decode("utf-8")
+                        self._read_buf.clear()
+                        return json.loads(raw_line)
                     rc = self.proc.poll()
                     err_preview = self.read_stderr()
                     raise RuntimeError(
                         f"{self.name} (pid={self.pid}) closed stdout unexpectedly (rc={rc}): {err_preview}"
                     )
-                return json.loads(line)
+                self._read_buf.extend(chunk)
+                continue
             if self.proc.poll() is not None:
-                line = self.proc.stdout.readline()
-                if line:
-                    return json.loads(line)
+                # Drain any final bytes already buffered in the pipe before reporting EOF.
+                while True:
+                    r2, _, _ = select.select([fd], [], [], 0.0)
+                    if not r2:
+                        break
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    self._read_buf.extend(chunk)
+                nl = self._read_buf.find(b"\n")
+                if nl != -1:
+                    raw_line = bytes(self._read_buf[:nl]).decode("utf-8")
+                    del self._read_buf[: nl + 1]
+                    return json.loads(raw_line)
+                if self._read_buf:
+                    raw_line = bytes(self._read_buf).decode("utf-8")
+                    self._read_buf.clear()
+                    return json.loads(raw_line)
                 err_preview = self.read_stderr()
                 raise RuntimeError(
                     f"{self.name} (pid={self.pid}) exited prematurely (rc={self.proc.returncode}): {err_preview}"
                 )
 
-    def call(self, cmd_line: str) -> Dict[str, Any]:
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(cmd_line + "\n")
-        self.proc.stdin.flush()
-        return self.read_json_line()
+    def call(self, cmd_line: str, timeout_s: float = 10.0) -> Dict[str, Any]:
+        self.write_line(cmd_line)
+        return self.read_json_line(timeout_s=timeout_s)
 
     def read_stderr(self) -> str:
         if self.stderr_path.is_file():
@@ -158,10 +187,8 @@ class ManagedProc:
         if self.proc.poll() is None:
             if quit_cmd and self.proc.stdin is not None and not self.proc.stdin.closed:
                 try:
-                    self.proc.stdin.write(quit_cmd + "\n")
+                    self.proc.stdin.write((quit_cmd + "\n").encode("utf-8"))
                     self.proc.stdin.flush()
-                    if self.proc.stdout is not None:
-                        _ = self.proc.stdout.readline()
                 except Exception:
                     pass
                 try:
@@ -202,8 +229,8 @@ class ProcessSupervisor:
             stdout=subprocess.PIPE if interactive else subprocess.DEVNULL,
             stderr=err_fh,
             env=self.child_env,
-            text=True,
-            bufsize=1,
+            text=False,
+            bufsize=0,
         )
         mp = ManagedProc(name=name, proc=proc, stderr_path=stderr_path)
         self.procs.append(mp)
@@ -287,6 +314,7 @@ def _build_all_binaries(build_dir: Path) -> Dict[str, Path]:
         [
             cargo_bin,
             "build",
+            "--locked",
             "--manifest-path",
             str(REPO_ROOT / "tools" / "e2e" / "box-runtime" / "Cargo.toml"),
             "--target-dir",
@@ -294,7 +322,7 @@ def _build_all_binaries(build_dir: Path) -> Dict[str, Path]:
         ],
         cwd=REPO_ROOT,
         env=env,
-        label="lume-e2e-box-runtime (Rust)",
+        label="lume-e2e-box-runtime (Rust --locked)",
     )
 
     bins = {
@@ -323,6 +351,22 @@ def _wait_for_hub(admin_sock: Path, timeout_s: float = 10.0) -> Dict[str, Any]:
                 last_err = str(exc)
         time.sleep(0.05)
     raise RuntimeError(f"lumehub admin socket did not become ready at {admin_sock}: {last_err}")
+
+
+def _wait_tile_state(
+    admin_sock: Path, tile_id: int, online: bool, timeout_s: float = 3.0
+) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_status: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last_status = _owner_rpc(admin_sock, {"action": "status"})["status"]
+        for row in last_status.get("tiles") or []:
+            if row.get("tile_id") == tile_id and row.get("online") is online:
+                return last_status
+        time.sleep(0.01)
+    raise AssertionError(
+        f"tile {tile_id} did not reach online={online} within {timeout_s}s: {last_status.get('tiles')}"
+    )
 
 
 def _trust_local(admin_sock: Path, device_id: str, label: str, pub_b64: str) -> None:
@@ -392,8 +436,11 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
     )
     child_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1:exitcode=78"
 
-    # Keep socket directory short (<= 40 chars) for macOS 104-byte sun_path and owner-only 0700.
+    # Keep socket directory strictly under macOS 104-byte sun_path limit (owner-only 0700).
     sock_dir = Path(tempfile.mkdtemp(prefix="le2e_"))
+    if len(str(sock_dir / "bus.sock.admin").encode("utf-8")) >= 96:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+        sock_dir = Path(tempfile.mkdtemp(prefix="le2e_", dir="/tmp"))
     os.chmod(sock_dir, 0o700)
     sup = ProcessSupervisor(sock_dir, child_env)
     metrics: Dict[str, Any] = {}
@@ -502,15 +549,27 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
 
         st_now = _owner_rpc(admin_sock, {"action": "status"})["status"]
         hud_res = box_proc.call("HUD_APPLY_SNAPSHOT " + json.dumps(_owner_status_to_hud_snapshot(st_now)))
-        _assert(hud_res.get("ok") and hud_res["pending_count"] == 1, f"HUD snapshot apply failed: {hud_res}")
+        _assert(
+            hud_res.get("ok")
+            and hud_res["pending_count"] == 1
+            and hud_res.get("allow_remember_enabled") is True,
+            f"HUD snapshot apply failed (expected allow_remember_enabled=True for cryptographic): {hud_res}",
+        )
 
         dec_sc = box_proc.call(f"SOURCE_DECISION req-scrcpy-1 allow_remember {cur_rev}")
         _assert(dec_sc.get("ack_ok") is True and dec_sc["state_rev"] > cur_rev, f"scrcpy allow_remember failed: {dec_sc}")
         cur_rev = dec_sc["state_rev"]
 
-        # Disconnect & reconnect scrcpy adapter process, then verify auto_allowed == true
+        # Disconnect & reconnect scrcpy adapter process: verify bus-socket auto-allow (0 pending) + admin auto_allowed==true
         _assert(adapters["scrcpy"].call("DISCONNECT_CTRL").get("ok"), "scrcpy disconnect failed")
         _assert(adapters["scrcpy"].call("AUTH").get("ok"), "scrcpy reconnect AUTH failed")
+        bus_reconn_sc = adapters["scrcpy"].call("REQUEST req-scrcpy-bus-reconn")
+        _assert(bus_reconn_sc.get("ok") and bus_reconn_sc.get("ack_ok"), f"scrcpy bus reconnect REQUEST failed: {bus_reconn_sc}")
+        st_after_sc_reconn = _owner_rpc(admin_sock, {"action": "status"})["status"]
+        _assert(
+            not (st_after_sc_reconn.get("pending_requests") or []),
+            f"remembered cryptographic scrcpy bus reconnect queued pending_requests: {st_after_sc_reconn.get('pending_requests')}",
+        )
         reconn_sc = _owner_rpc(
             admin_sock,
             {
@@ -527,12 +586,21 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
             f"cryptographic scrcpy reconnect was NOT auto_allowed: {reconn_sc}",
         )
 
-        # 1b. airplay (cryptographic) -> allow_remember -> reconnect auto_allowed==true
+        # 1b. airplay (cryptographic) -> allow_remember -> disconnect -> bus reconnect auto-allow + admin auto_allowed==true
         r_ap = adapters["airplay"].call("REQUEST req-airplay-1")
         _assert(r_ap.get("ack_ok"), f"airplay request failed: {r_ap}")
         cur_rev = r_ap["state_rev"]
         dec_ap = box_proc.call(f"SOURCE_DECISION req-airplay-1 allow_remember {cur_rev}")
         _assert(dec_ap.get("ack_ok") is True, f"airplay allow_remember failed: {dec_ap}")
+        _assert(adapters["airplay"].call("DISCONNECT_CTRL").get("ok"), "airplay disconnect failed")
+        _assert(adapters["airplay"].call("AUTH").get("ok"), "airplay reconnect AUTH failed")
+        bus_reconn_ap = adapters["airplay"].call("REQUEST req-airplay-bus-reconn")
+        _assert(bus_reconn_ap.get("ok") and bus_reconn_ap.get("ack_ok"), f"airplay bus reconnect REQUEST failed: {bus_reconn_ap}")
+        st_after_ap_reconn = _owner_rpc(admin_sock, {"action": "status"})["status"]
+        _assert(
+            not (st_after_ap_reconn.get("pending_requests") or []),
+            f"remembered cryptographic airplay bus reconnect queued pending_requests: {st_after_ap_reconn.get('pending_requests')}",
+        )
         reconn_ap = _owner_rpc(
             admin_sock,
             {
@@ -585,9 +653,14 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
             f"stale base_rev must return stale_state_rev and flag HUD resync: {stale_dec}",
         )
 
-        # Resync HUD snapshot and resolve dlna with single-use allow
+        # Resync HUD snapshot and verify HUD disables allow_remember for auth_strength=none (dlna)
         resync_hud = box_proc.call("HUD_APPLY_SNAPSHOT " + json.dumps(_owner_status_to_hud_snapshot(st_pending)))
-        _assert(resync_hud.get("ok") and resync_hud["needs_resync"] is False, f"HUD resync failed: {resync_hud}")
+        _assert(
+            resync_hud.get("ok")
+            and resync_hud["needs_resync"] is False
+            and resync_hud.get("allow_remember_enabled") is False,
+            f"HUD resync failed (expected allow_remember_enabled=False for dlna/none): {resync_hud}",
+        )
 
         allow_dl = box_proc.call(f"SOURCE_DECISION req-dlna-1 allow {cur_rev}")
         _assert(allow_dl.get("ack_ok") is True and allow_dl["state_rev"] > cur_rev, f"dlna allow failed: {allow_dl}")
@@ -656,21 +729,37 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
         t1_token = t1_frame["token"]
         _assert(box_proc.call("FENCE_REGISTER 1").get("ok"), "box-runtime fence register tile 1 failed")
 
-        # Attach Tiles 1, 2, 3 in strict FIFO order to fill the 3 default surround slots
-        for aname in ("scrcpy", "airplay", "stream"):
+        # Attach Tiles 1, 2, 3 in strict FIFO order and wait for each two-phase hub commit before proceeding
+        for aname, tid in (("scrcpy", 1), ("airplay", 2), ("stream", 3)):
             res = adapters[aname].call("ATTACH 1920 1080")
             _assert(res.get("ok") and res.get("attached"), f"{aname} ATTACH failed: {res}")
+            _wait_tile_state(admin_sock, tid, online=True)
 
-        # Tick real headless BoxRuntime so HubClient receives tile.upsert & measures sensor_to_scanout_ns
-        tick_res = box_proc.call("TICK 4")
+        # Tick real headless BoxRuntime until HubClient receives tiles 1..3 and measures sensor_to_scanout_ns
+        tick_deadline = time.monotonic() + 3.0
+        tick_res: Dict[str, Any] = {}
+        while time.monotonic() < tick_deadline:
+            tick_res = box_proc.call("TICK 1")
+            _assert(tick_res.get("ok") is True, f"box-runtime TICK failed: {tick_res}")
+            if (
+                tick_res["frames_submitted"] >= 1
+                and tick_res["sensor_to_scanout_ns"] > 0
+                and {1, 2, 3}.issubset(set(tick_res["scene_tiles"]))
+            ):
+                break
+            time.sleep(0.01)
         _assert(
-            tick_res.get("ok") and tick_res["frames_submitted"] >= 1 and tick_res["sensor_to_scanout_ns"] > 0,
-            f"box-runtime TICK failed: {tick_res}",
+            tick_res.get("ok")
+            and tick_res["frames_submitted"] >= 1
+            and tick_res["sensor_to_scanout_ns"] > 0
+            and {1, 2, 3}.issubset(set(tick_res["scene_tiles"])),
+            f"box-runtime HubClient did not observe tiles 1..3 within 3s: {tick_res}",
         )
-        _assert(
-            set([1, 2, 3]).issubset(set(tick_res["scene_tiles"])),
-            f"box-runtime HubClient did not observe tiles 1..3: {tick_res}",
-        )
+        # Run 3 settle ticks so HubClient flushes any queued tile.qos commands before we capture state_rev
+        for _ in range(3):
+            time.sleep(0.01)
+            settle = box_proc.call("TICK 1")
+            _assert(settle.get("ok") is True, f"box-runtime settle TICK failed: {settle}")
 
         # Explicitly focus Tile 1 with current state_rev and hold down a key (code=30)
         cur_rev = _owner_rpc(admin_sock, {"action": "status"})["status"]["state_rev"]
@@ -685,6 +774,8 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
         # Attach 4th source (dlna, tile 4) -> triggers FIFO eviction of earliest-attached Tile 1!
         dlna_attach = adapters["dlna"].call("ATTACH 1280 720")
         _assert(dlna_attach.get("ok") and dlna_attach.get("attached"), f"dlna ATTACH failed: {dlna_attach}")
+        _wait_tile_state(admin_sock, 1, online=False)
+        st_post_evict = _wait_tile_state(admin_sock, 4, online=True)
 
         # Wait briefly for adapter-scrcpy to record source.reset + source.evict
         deadline = time.monotonic() + 3.0
@@ -709,7 +800,6 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
             f"unexpected evict payload on tile 1: {sc_after}",
         )
 
-        st_post_evict = _owner_rpc(admin_sock, {"action": "status"})["status"]
         tiles_by_id = {t["tile_id"]: t for t in st_post_evict["tiles"]}
         _assert(tiles_by_id[1]["online"] is False and tiles_by_id[4]["online"] is True, f"post-evict tiles: {tiles_by_id}")
         _assert(
@@ -737,6 +827,20 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
         # =====================================================================
         # LOOP 3: Dual-fence reclamation (BUS_EVICTED && RENDER_FRAMES_RELEASED)
         # =====================================================================
+        # Confirm headless BoxRuntime HubClient actually observed Tile 1 offline & Tile 4 online
+        evict_obs_deadline = time.monotonic() + 3.0
+        evict_tick: Dict[str, Any] = {}
+        while time.monotonic() < evict_obs_deadline:
+            evict_tick = box_proc.call("TICK 1")
+            _assert(evict_tick.get("ok") is True, f"box-runtime post-evict TICK failed: {evict_tick}")
+            online_set = set(evict_tick["online_tiles"])
+            if 1 not in online_set and 4 in online_set:
+                break
+            time.sleep(0.01)
+        _assert(
+            1 not in set(evict_tick.get("online_tiles", [])) and 4 in set(evict_tick.get("online_tiles", [])),
+            f"box-runtime HubClient did not observe tile 1 evicted & tile 4 online: {evict_tick}",
+        )
         # Mark BUS_EVICTED on both Rust BoxRuntime & C11 RTC while render lease is STILL held!
         _assert(box_proc.call("FENCE_MARK_EVICTED 1").get("ok"), "box fence mark evicted failed")
         _assert(rtc_proc.call("MARK_BUS_EVICTED 1").get("ok"), "rtc mark bus evicted failed")
@@ -1016,15 +1120,25 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
                 and blk["nan_inf"] == 0
                 and blk["clipped"] == 0
                 and blk["max_abs"] <= 0.996
+                and blk["max_delta"] < 0.15
                 and blk["callbacks_total"] > 0,
-                f"audio route {mode} produced invalid samples: {blk}",
+                f"audio route {mode} produced invalid or clicky samples: {blk}",
             )
             if mode == "focus":
-                _assert(blk["gain_t1"] > 0.95 and blk["gain_t2"] < 0.05, f"focus gains wrong: {blk}")
+                _assert(
+                    blk["gain_t1"] > 0.95 and blk["gain_t2"] < 0.05 and blk["gain_t3"] < 0.05,
+                    f"focus gains wrong: {blk}",
+                )
             elif mode == "mix_all":
-                _assert(blk["gain_t1"] > 0.5 and blk["gain_t2"] > 0.5 and blk["gain_t3"] > 0.5, f"mix_all gains wrong: {blk}")
+                _assert(
+                    blk["gain_t1"] > 0.95 and blk["gain_t2"] > 0.95 and blk["gain_t3"] > 0.95,
+                    f"mix_all gains wrong: {blk}",
+                )
             elif mode == "lock":
-                _assert(blk["gain_t2"] > 0.95 and blk["gain_t1"] < 0.05, f"lock(3) gains wrong: {blk}")
+                _assert(
+                    blk["gain_t2"] > 0.95 and blk["gain_t1"] < 0.05 and blk["gain_t3"] < 0.05,
+                    f"lock(3) gains wrong: {blk}",
+                )
             route_metrics[label_key] = {
                 "max_abs": blk["max_abs"],
                 "max_delta": blk["max_delta"],
@@ -1057,7 +1171,8 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
             and avsync["resync_count"] == 0
             and abs(avsync["last_skew_us"]) <= 2000
             and avsync["nan_inf"] == 0
-            and avsync["clipped"] == 0,
+            and avsync["clipped"] == 0
+            and avsync["max_delta"] < 0.15,
             f"box-audio A/V sync micro-resampler check failed: {avsync}",
         )
         audio_stats = audio_proc.call("STATS")
@@ -1123,9 +1238,7 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
         _trust_local(admin_sock, ondemand_id, "OnDemandDLNA", od_ready["public_key"])
 
         t_od_start = time.monotonic()
-        assert ondemand_proc.proc.stdin is not None
-        ondemand_proc.proc.stdin.write("START\n")
-        ondemand_proc.proc.stdin.flush()
+        ondemand_proc.write_line("START")
 
         od_summary = ondemand_proc.read_json_line(timeout_s=6.0)
         od_rc = ondemand_proc.proc.wait(timeout=5.0)
@@ -1172,11 +1285,13 @@ def run_suite(build_dir: Path, is_ci: bool) -> int:
     finally:
         audit_errors = sup.shutdown_and_audit()
         shutil.rmtree(sock_dir, ignore_errors=True)
+        if audit_errors:
+            sys.stderr.write("\n[e2e] PROCESS TEARDOWN / SANITIZER AUDIT FAILED:\n")
+            for err in audit_errors:
+                sys.stderr.write(f"  - {err}\n")
+            sys.stderr.flush()
 
     if audit_errors:
-        sys.stderr.write("\n[e2e] PROCESS TEARDOWN / SANITIZER AUDIT FAILED:\n")
-        for err in audit_errors:
-            sys.stderr.write(f"  - {err}\n")
         return 1
 
     total_s = time.monotonic() - t_suite_start

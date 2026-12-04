@@ -139,6 +139,8 @@ def decode_png_rgb(data: bytes):
     while pos + 8 <= len(data):
         length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
         pos += 8
+        if pos + length + 4 > len(data):
+            raise ValueError(f"truncated PNG chunk {ctype!r}: length={length}")
         chunk = data[pos : pos + length]
         pos += length + 4  # skip CRC
         if ctype == b"IHDR":
@@ -199,18 +201,49 @@ def decode_png_rgb(data: bytes):
     return width, height, pixels
 
 
-def encode_png_rgb(width: int, height: int, row_fn) -> bytes:
+def encode_png(width: int, height: int, row_fn, color_type: int = 2, filter_type: int = 0) -> bytes:
     def chunk(ctype: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
         return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     raw = bytearray()
+    prev = bytearray(stride)
     for y in range(height):
-        raw.append(0)  # filter type 0
+        curr = bytearray(stride)
         for x in range(width):
             r, g, b = row_fn(x, y)
-            raw.extend((r & 0xFF, g & 0xFF, b & 0xFF))
+            off = x * bpp
+            curr[off] = r & 0xFF
+            curr[off + 1] = g & 0xFF
+            curr[off + 2] = b & 0xFF
+            if bpp == 4:
+                curr[off + 3] = 255
+        raw.append(filter_type)
+        if filter_type == 0:
+            raw.extend(curr)
+        elif filter_type == 1:
+            for i in range(stride):
+                left = curr[i - bpp] if i >= bpp else 0
+                raw.append((curr[i] - left) & 0xFF)
+        elif filter_type == 2:
+            for i in range(stride):
+                raw.append((curr[i] - prev[i]) & 0xFF)
+        elif filter_type == 3:
+            for i in range(stride):
+                left = curr[i - bpp] if i >= bpp else 0
+                raw.append((curr[i] - ((left + prev[i]) >> 1)) & 0xFF)
+        elif filter_type == 4:
+            for i in range(stride):
+                left = curr[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                raw.append((curr[i] - _paeth(left, up, up_left)) & 0xFF)
+        else:
+            raise ValueError(f"unsupported filter_type {filter_type}")
+        prev = curr
     idat = zlib.compress(bytes(raw), level=6)
     return PNG_SIG + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
@@ -263,35 +296,49 @@ def classify_frame_bytes(data: bytes) -> dict:
 
 mode = sys.argv[1]
 if mode == "self-test":
-    # 1. Pure-green synthetic frame (classic YUV zero-buffer / DRM modifier failure)
-    green_yuv_zero = encode_png_rgb(32, 24, lambda x, y: (0, 135, 0))
-    green_bright = encode_png_rgb(32, 24, lambda x, y: (4, 240, 8))
-    # 2. All-black synthetic frame (render pass not submitted / blank swapchain)
-    all_black = encode_png_rgb(32, 24, lambda x, y: (0, 0, 0))
-    # 3. Normal rendered spatial UI frame (dark backdrop + bright slate/cyan/amber tile surfaces)
+    # 1. Pure-green synthetic frames (RGB filter=0 & RGBA filter=1 Sub, matching Android screencap RGBA)
+    green_yuv_zero = encode_png(32, 24, lambda x, y: (0, 135, 0), color_type=2, filter_type=0)
+    green_bright = encode_png(32, 24, lambda x, y: (4, 240, 8), color_type=6, filter_type=1)
+    # 2. All-black synthetic frame (RGBA filter=2 Up)
+    all_black = encode_png(32, 24, lambda x, y: (0, 0, 0), color_type=6, filter_type=2)
+    # 3. Normal rendered spatial UI frames (RGBA filter=3 Average and filter=4 Paeth)
     def ui_frame(x: int, y: int):
         if 4 <= x <= 27 and 4 <= y <= 19:
             return (60 + x * 4, 110 + y * 3, 200)
         return (24, 28, 36)
-    normal_ui = encode_png_rgb(32, 24, ui_frame)
+    normal_ui_avg = encode_png(32, 24, ui_frame, color_type=6, filter_type=3)
+    normal_ui_paeth = encode_png(32, 24, ui_frame, color_type=6, filter_type=4)
 
     r_g1 = classify_frame_bytes(green_yuv_zero)
     r_g2 = classify_frame_bytes(green_bright)
     r_blk = classify_frame_bytes(all_black)
-    r_ok = classify_frame_bytes(normal_ui)
+    r_ok_avg = classify_frame_bytes(normal_ui_avg)
+    r_ok_paeth = classify_frame_bytes(normal_ui_paeth)
 
     assert not r_g1["ok"] and r_g1["verdict"] == "pure_green", f"expected pure_green: {r_g1}"
     assert not r_g2["ok"] and r_g2["verdict"] == "pure_green", f"expected pure_green: {r_g2}"
     assert not r_blk["ok"] and r_blk["verdict"] == "all_black", f"expected all_black: {r_blk}"
-    assert r_ok["ok"] and r_ok["verdict"] == "valid_frame", f"expected valid_frame: {r_ok}"
+    assert r_ok_avg["ok"] and r_ok_avg["verdict"] == "valid_frame", f"expected valid_frame (avg): {r_ok_avg}"
+    assert r_ok_paeth["ok"] and r_ok_paeth["verdict"] == "valid_frame", f"expected valid_frame (paeth): {r_ok_paeth}"
+    assert r_ok_avg["mean_rgb"] == r_ok_paeth["mean_rgb"], "filter 3 and filter 4 decoded differently"
+
+    # 4. Negative control: truncated PNG chunk length must raise ValueError cleanly
+    truncated_rejected = False
+    try:
+        decode_png_rgb(PNG_SIG + struct.pack(">I4s", 999999, b"IHDR") + b"\x00\x00")
+    except ValueError:
+        truncated_rejected = True
+    assert truncated_rejected, "truncated PNG chunk length was not rejected"
 
     print(json.dumps({
         "self_test": "PASS",
+        "truncated_chunk_rejected": truncated_rejected,
         "cases": {
             "pure_green_yuv_zero": r_g1,
             "pure_green_bright": r_g2,
             "all_black": r_blk,
-            "normal_ui": r_ok,
+            "normal_ui": r_ok_paeth,
+            "normal_ui_avg": r_ok_avg,
         },
     }, sort_keys=True))
     sys.exit(0)
@@ -315,7 +362,7 @@ fi
 
 # Parameter validation for dry-run and live runs
 [[ -n "$SERIAL" ]] || die "--serial is required (or pass --self-test)"
-[[ "$SERIAL" =~ ^[A-Za-z0-9._:@-]+$ ]] || die "invalid --serial format: $SERIAL"
+[[ "$SERIAL" =~ ^[A-Za-z0-9][A-Za-z0-9._:@-]*$ ]] || die "invalid --serial format: $SERIAL"
 [[ "$PACKAGE" =~ ^[A-Za-z0-9._]+$ ]] || die "invalid --package format: $PACKAGE"
 [[ "$ACTIVITY" =~ ^[A-Za-z0-9._]+$ ]] || die "invalid --activity format: $ACTIVITY"
 if [[ -n "$EVDEV" && ! "$EVDEV" =~ ^/dev/input/event[0-9]+$ ]]; then
@@ -334,7 +381,7 @@ send_key_tap() {
   local code="$2"
   local label="$3"
   if [[ "$DRY_RUN" == "1" ]]; then
-    printf '[dry-run] adb -s %q shell "sendevent %s %d %d 1 && sendevent %s %d %d 0 && sendevent %s %d %d 0 && sendevent %s %d %d 0"  # %s\n' \
+    printf '[dry-run] adb -s %s shell "sendevent %s %d %d 1 && sendevent %s %d %d 0 && sleep 0.08 && sendevent %s %d %d 0 && sendevent %s %d %d 0"  # %s\n' \
       "$SERIAL" "$dev" "$EV_KEY" "$code" "$dev" "$EV_SYN" "$SYN_REPORT" \
       "$dev" "$EV_KEY" "$code" "$dev" "$EV_SYN" "$SYN_REPORT" "$label"
     return 0
@@ -349,7 +396,7 @@ send_key_long_press() {
   local hold_sec="$3"
   local label="$4"
   if [[ "$DRY_RUN" == "1" ]]; then
-    printf '[dry-run] adb -s %q shell "sendevent %s %d %d 1 && sendevent %s %d %d 0 && sleep %s && sendevent %s %d %d 0 && sendevent %s %d %d 0"  # %s\n' \
+    printf '[dry-run] adb -s %s shell "sendevent %s %d %d 1 && sendevent %s %d %d 0 && sleep %s && sendevent %s %d %d 0 && sendevent %s %d %d 0"  # %s\n' \
       "$SERIAL" "$dev" "$EV_KEY" "$code" "$dev" "$EV_SYN" "$SYN_REPORT" "$hold_sec" \
       "$dev" "$EV_KEY" "$code" "$dev" "$EV_SYN" "$SYN_REPORT" "$label"
     return 0
@@ -362,21 +409,22 @@ if [[ "$DRY_RUN" == "1" ]]; then
   DEV_PLAN="${EVDEV:-/dev/input/event_auto_adc_keys}"
   printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s min_free_mb=%s\n' \
     "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$MIN_FREE_MB"
-  printf '[dry-run] adb -s %q wait-for-device\n' "$SERIAL"
-  printf '[dry-run] adb -s %q shell "df -h /data && df -k /data"  # assert >= %s MiB\n' "$SERIAL" "$MIN_FREE_MB"
+  printf '[dry-run] adb -s %s wait-for-device\n' "$SERIAL"
+  printf '[dry-run] adb -s %s shell "df -h /data && (df -P -k /data 2>/dev/null || df -k /data)"  # assert >= %s MiB\n' "$SERIAL" "$MIN_FREE_MB"
   if [[ -n "$APK_PATH" ]]; then
-    printf '[dry-run] adb -s %q install -r %q\n' "$SERIAL" "$APK_PATH"
+    printf '[dry-run] adb -s %s install -r %q\n' "$SERIAL" "$APK_PATH"
   fi
-  printf '[dry-run] adb -s %q shell "am start -W -n %s/%s"\n' "$SERIAL" "$PACKAGE" "$ACTIVITY"
-  printf '[dry-run] adb -s %q exec-out screencap -p > frame.png && frame_analyzer(non-green, non-black)\n' "$SERIAL"
-  printf '[dry-run] adb -s %q shell "dumpsys media.audio_flinger" && check AAudio stream + non-zero timestamp/latency\n' "$SERIAL"
+  printf '[dry-run] adb -s %s shell "am start -W -n %s/%s" && check no Error + pidof %s\n' "$SERIAL" "$PACKAGE" "$ACTIVITY" "$PACKAGE"
+  printf '[dry-run] adb -s %s exec-out screencap -p > frame.png && frame_analyzer(non-green, non-black)\n' "$SERIAL"
+  printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or app stream + same-line non-zero timestamp/latency\n' "$SERIAL"
   send_key_tap "$DEV_PLAN" "$KEY_RIGHT" "KEY_RIGHT (106): switch tile focus"
   send_key_tap "$DEV_PLAN" "$KEY_UP" "KEY_UP (103): focus zoom in"
   send_key_tap "$DEV_PLAN" "$KEY_DOWN" "KEY_DOWN (108): focus zoom out"
   send_key_tap "$DEV_PLAN" "$KEY_SELECT" "KEY_SELECT (353): enter TileControl"
-  send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): HUD menu toggle"
-  send_key_long_press "$DEV_PLAN" "$KEY_BACK" "1.2" "KEY_BACK (158) >=1s long-press: reclaim BoxNav + release_all"
-  printf '[board_smoke] DRY-RUN summary: {"dry_run":true,"serial":"%s","package":"%s","activity":"%s","steps":6}\n' \
+  send_key_long_press "$DEV_PLAN" "$KEY_BACK" "1.2" "KEY_BACK (158) >=1s long-press: reclaim TileControl -> BoxNav + release_all"
+  send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): open HUD menu"
+  send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): close HUD menu"
+  printf '[board_smoke] DRY-RUN summary: {"dry_run":true,"serial":"%s","package":"%s","activity":"%s","steps":7}\n' \
     "$SERIAL" "$PACKAGE" "$ACTIVITY"
   exit 0
 fi
@@ -387,10 +435,10 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required for frame analysi
 
 adb -s "$SERIAL" wait-for-device
 
-# Step 1: Check /data free space
+# Step 1: Check /data free space (handles both Toybox 6-col and BusyBox wrapped 5-col df)
 DF_HUMAN="$(adb -s "$SERIAL" shell df -h /data | tr -d '\r')"
 printf '[board_smoke] /data disk usage:\n%s\n' "$DF_HUMAN"
-AVAIL_KB="$(adb -s "$SERIAL" shell df -k /data | tr -d '\r' | awk 'NR==2 {print $4}')"
+AVAIL_KB="$(adb -s "$SERIAL" shell "df -P -k /data 2>/dev/null || df -k /data" | tr -d '\r' | awk 'NR > 1 && NF >= 5 && $(NF-1) ~ /^[0-9]+%$/ { avail = $(NF-2) } END { print avail }')"
 is_uint "$AVAIL_KB" || die "failed to parse /data free KB: '$AVAIL_KB'"
 AVAIL_MB="$(( AVAIL_KB / 1024 ))"
 if (( AVAIL_MB < MIN_FREE_MB )); then
@@ -403,10 +451,16 @@ if [[ -n "$APK_PATH" ]]; then
   adb -s "$SERIAL" install -r "$APK_PATH"
 fi
 
-# Step 3: Launch Activity and wait for render readiness
+# Step 3: Launch Activity and assert launch succeeded + app process alive
 printf '[board_smoke] Launching %s/%s...\n' "$PACKAGE" "$ACTIVITY"
-adb -s "$SERIAL" shell "am start -W -n ${PACKAGE}/${ACTIVITY}"
+AM_OUT="$(adb -s "$SERIAL" shell "am start -W -n ${PACKAGE}/${ACTIVITY}" | tr -d '\r')"
+printf '%s\n' "$AM_OUT"
+if printf '%s\n' "$AM_OUT" | grep -Eq '(^Error:|Exception)'; then
+  die "am start reported launch failure"
+fi
 sleep 1.5
+APP_PID="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
+[[ -n "$APP_PID" ]] || die "application process ${PACKAGE} is not running after am start"
 
 # Step 4: Capture first frame and assert non-green & non-black
 TMP_DIR="$(mktemp -d)"
@@ -417,28 +471,38 @@ adb -s "$SERIAL" exec-out screencap -p > "$TMP_FRAME"
 FRAME_JSON="$(run_frame_analyzer analyze "$TMP_FRAME")" || die "first-frame check FAILED: ${FRAME_JSON:-invalid png}"
 printf '[board_smoke] First-frame check PASS: %s\n' "$FRAME_JSON"
 
-# Step 5: Inspect AAudio output stream & latency/timestamp baseline
-AF_DUMP="$(adb -s "$SERIAL" shell dumpsys media.audio_flinger | tr -d '\r' || true)"
-LOG_DUMP="$(adb -s "$SERIAL" logcat -d -t 200 2>/dev/null | tr -d '\r' || true)"
-AUDIO_JSON="$(python3 - "$AF_DUMP" "$LOG_DUMP" <<'PY'
+# Step 5: Inspect AAudio output stream & latency/timestamp baseline via temp files (avoids E2BIG)
+AF_FILE="${TMP_DIR}/audio_flinger.txt"
+LOG_FILE="${TMP_DIR}/logcat.txt"
+adb -s "$SERIAL" shell dumpsys media.audio_flinger | tr -d '\r' > "$AF_FILE" || true
+adb -s "$SERIAL" logcat -d -t 200 2>/dev/null | tr -d '\r' > "$LOG_FILE" || true
+AUDIO_JSON="$(python3 - "$AF_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" <<'PY'
 import json
 import re
 import sys
+from pathlib import Path
 
-af = sys.argv[1]
-log = sys.argv[2]
+af = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+app_pid = sys.argv[3].strip()
+package = sys.argv[4].strip()
 
-has_aaudio = bool(re.search(r"(AAudio|MMAP|FAST|MIXER)", af, re.IGNORECASE)) or bool(
-    re.search(r"AAudio|lume_audio", log, re.IGNORECASE)
+has_aaudio_mmap = bool(re.search(r"\b(AAudio|MMAP)\b", af, re.IGNORECASE)) or bool(
+    re.search(r"\b(AAudio|lume_audio)\b", log, re.IGNORECASE)
 )
-lat_matches = re.findall(r"(?:HAL latency|latency|Output latency)[^0-9]*([0-9]+(?:\.[0-9]+)?)\s*ms", af, re.IGNORECASE)
-ts_matches = re.findall(r"(?:timestamp|framePosition|framesWritten|Presentation)[^0-9]*([1-9][0-9]*)", af, re.IGNORECASE)
+has_app_audio_client = (
+    bool(app_pid and re.search(rf"(?:\bpid[=:\s]+{re.escape(app_pid)}\b|\b{re.escape(app_pid)}\b.*(?:track|client|stream|audio))", af, re.IGNORECASE))
+    or bool(package and package in af)
+)
+lat_matches = re.findall(r"(?:HAL latency|Output latency|latency)[^\n0-9]*([1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)\s*ms", af, re.IGNORECASE)
+ts_matches = re.findall(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", af, re.IGNORECASE)
 latency_ms = float(lat_matches[0]) if lat_matches else 0.0
 has_nonzero_ts = bool(ts_matches) or latency_ms > 0.0
-ok = has_aaudio and has_nonzero_ts
+ok = (has_aaudio_mmap or has_app_audio_client) and has_nonzero_ts
 print(json.dumps({
     "ok": ok,
-    "aaudio_or_mixer_detected": has_aaudio,
+    "aaudio_or_mmap_detected": has_aaudio_mmap,
+    "app_audio_client_detected": has_app_audio_client,
     "latency_ms": latency_ms,
     "nonzero_timebase_detected": has_nonzero_ts,
 }, sort_keys=True))
@@ -452,6 +516,7 @@ if [[ -z "$EVDEV" ]]; then
   EVDEV="$(adb -s "$SERIAL" shell cat /proc/bus/input/devices | tr -d '\r' | awk '
     /^N: Name=/ { match_dev = (tolower($0) ~ /adc-key|rk.*key|keypad|gpio-key/) }
     /^H: Handlers=/ && match_dev {
+      sub(/^H: Handlers=/, "")
       for (i = 1; i <= NF; i++) {
         if ($i ~ /^event[0-9]+$/) { print "/dev/input/" $i; exit }
       }
@@ -466,11 +531,13 @@ send_key_tap "$EVDEV" "$KEY_UP" "KEY_UP (focus zoom)"
 sleep 0.35
 send_key_tap "$EVDEV" "$KEY_DOWN" "KEY_DOWN (zoom out)"
 sleep 0.35
-send_key_tap "$EVDEV" "$KEY_SELECT" "KEY_SELECT"
+send_key_tap "$EVDEV" "$KEY_SELECT" "KEY_SELECT (enter TileControl)"
 sleep 0.25
-send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU"
+send_key_long_press "$EVDEV" "$KEY_BACK" "1.2" "KEY_BACK long-press (>=1s: reclaim BoxNav + release_all)"
 sleep 0.25
-send_key_long_press "$EVDEV" "$KEY_BACK" "1.2" "KEY_BACK long-press (>=1s)"
+send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (open HUD)"
+sleep 0.25
+send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (close HUD)"
 sleep 0.25
 
 # Verify target process survived entire evdev smoke loop without crash
@@ -491,7 +558,15 @@ print(json.dumps({
     "app_pid": sys.argv[6],
     "first_frame": json.loads(sys.argv[7]),
     "audio": json.loads(sys.argv[8]),
-    "evdev_sequence": ["KEY_RIGHT(106)", "KEY_UP(103)", "KEY_DOWN(108)", "KEY_SELECT(353)", "KEY_MENU(139)", "KEY_BACK_LONG(158,>=1s)"],
+    "evdev_sequence": [
+        "KEY_RIGHT(106)",
+        "KEY_UP(103)",
+        "KEY_DOWN(108)",
+        "KEY_SELECT(353)",
+        "KEY_BACK_LONG(158,>=1s)",
+        "KEY_MENU(139,open)",
+        "KEY_MENU(139,close)",
+    ],
 }, sort_keys=True))
 PY
 )"

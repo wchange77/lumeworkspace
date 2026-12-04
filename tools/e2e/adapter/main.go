@@ -315,7 +315,7 @@ func main() {
 					"idle_ms":     elapsedMs,
 					"states":      states,
 				})
-				os.Exit(0)
+				return
 			}
 			if err := sendHB("idle", elapsedMs); err != nil {
 				fmt.Fprintf(os.Stderr, "lume-e2e-adapter: %v\n", err)
@@ -470,29 +470,39 @@ func main() {
 			st.evicted = false
 			st.releaseTSNs = 0
 			st.evictTSNs = 0
+			st.maxHeldKeys = 0
+			st.keyEvents = 0
 			st.heldKeys = make(map[uint32]bool)
 			st.mu.Unlock()
 
 			initialQoSDone := make(chan error, 1)
 			attachWG.Add(1)
 			go func(conn *busConn) {
-				defer attachWG.Done()
-				defer conn.close()
 				sentInit := false
+				var initErr error
+				defer func() {
+					if !sentInit {
+						if initErr == nil {
+							initErr = errors.New("attach reader exited before initial tile.qos")
+						}
+						initialQoSDone <- initErr
+					}
+					st.mu.Lock()
+					st.attached = false
+					st.mu.Unlock()
+					conn.close()
+					attachWG.Done()
+				}()
 				for {
 					_ = conn.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 					raw, err := conn.readLine()
 					if err != nil {
-						if !sentInit {
-							initialQoSDone <- err
-						}
-						st.mu.Lock()
-						st.attached = false
-						st.mu.Unlock()
+						initErr = err
 						return
 					}
 					var env envMsg
 					if err := json.Unmarshal(raw, &env); err != nil {
+						initErr = err
 						return
 					}
 					switch env.Type {

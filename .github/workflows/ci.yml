@@ -246,7 +246,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo registry and E2E Rust artifacts
+      - name: Cache Cargo registry for E2E Rust build
         uses: actions/cache@v4
         with:
           path: |

@@ -67,10 +67,25 @@ class HilScriptsTest(unittest.TestCase):
             ):
                 self.assertIn(expected, ok.stdout)
 
-            # Reject missing required options and malformed inputs
+            # CRLF pubkey with trailing CRLF blank line must be accepted cleanly
+            crlf_key = Path(td) / "adbkey_crlf.pub"
+            crlf_key.write_bytes(
+                b"QAAAALumeTestKeyMaterial0123456789abcdefghijklmnopqrstuvwxyz= test@host\r\n\r\n"
+            )
+            ok_crlf = _run([
+                str(PERSIST_ADB),
+                "--dry-run",
+                "--serial", "TEST-SERIAL-01",
+                "--pubkey", str(crlf_key),
+            ])
+            self.assertEqual(ok_crlf.returncode, 0, ok_crlf.stderr)
+
+            # Reject missing required options, shell metacharacters, leading '-', and malformed keys
             bad_cases = [
                 [str(PERSIST_ADB), "--dry-run"],
                 [str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01"],
+                [str(PERSIST_ADB), "--dry-run", "--serial", "-leading-dash", "--pubkey", str(pubkey)],
+                [str(PERSIST_ADB), "--dry-run", "--serial", "a;id", "--pubkey", str(pubkey)],
                 [str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01", "--pubkey", str(Path(td) / "missing.pub")],
                 [str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01", "--pubkey", str(pubkey), "--port", "80"],
                 [str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01", "--pubkey", str(pubkey), "--port", "notanumber"],
@@ -78,8 +93,18 @@ class HilScriptsTest(unittest.TestCase):
                 [str(PERSIST_ADB), "--unknown-flag"],
             ]
             empty_key = Path(td) / "empty.pub"
-            empty_key.write_text("\n", encoding="utf-8")
+            empty_key.write_text("\r\n", encoding="utf-8")
             bad_cases.append([str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01", "--pubkey", str(empty_key)])
+            bad_format_key = Path(td) / "bad_fmt.pub"
+            bad_format_key.write_text("not-valid-base64!@#$%^&*()_0123456789abcdef\n", encoding="utf-8")
+            bad_cases.append([str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01", "--pubkey", str(bad_format_key)])
+            multiline_key = Path(td) / "multi.pub"
+            multiline_key.write_text(
+                "QAAAALumeTestKeyMaterial0123456789abcdefghijklmnopqrstuvwxyz= a@b\n"
+                "QAAAALumeTestKeyMaterial0123456789abcdefghijklmnopqrstuvwxyz= c@d\n",
+                encoding="utf-8",
+            )
+            bad_cases.append([str(PERSIST_ADB), "--dry-run", "--serial", "TEST-SERIAL-01", "--pubkey", str(multiline_key)])
 
             for argv in bad_cases:
                 res = _run(argv)
@@ -107,20 +132,34 @@ class HilScriptsTest(unittest.TestCase):
                 "org.lumeworkspace.box/.MainActivity",
                 "screencap -p",
                 "dumpsys media.audio_flinger",
+                "sleep 0.08",
                 "sendevent /dev/input/event2 1 106 1",
                 "sendevent /dev/input/event2 1 103 1",
                 "sendevent /dev/input/event2 1 108 1",
                 "sendevent /dev/input/event2 1 353 1",
-                "sendevent /dev/input/event2 1 139 1",
                 "sendevent /dev/input/event2 1 158 1",
                 "sleep 1.2",
+                "sendevent /dev/input/event2 1 139 1",
             ):
                 self.assertIn(expected, ok.stdout)
 
+            # Verify KEY_SELECT -> KEY_BACK long-press -> KEY_MENU open -> KEY_MENU close order
+            idx_select = ok.stdout.index("sendevent /dev/input/event2 1 353 1")
+            idx_back = ok.stdout.index("sendevent /dev/input/event2 1 158 1")
+            idx_menu_open = ok.stdout.index("sendevent /dev/input/event2 1 139 1")
+            idx_menu_close = ok.stdout.index("sendevent /dev/input/event2 1 139 1", idx_menu_open + 1)
+            self.assertLess(idx_select, idx_back)
+            self.assertLess(idx_back, idx_menu_open)
+            self.assertLess(idx_menu_open, idx_menu_close)
+
             bad_cases = [
                 [str(BOARD_SMOKE), "--dry-run"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "-bad"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "a;id"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--package", "a$(id)"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--apk", str(Path(td) / "nope.apk")],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--evdev", "/tmp/not-evdev"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--evdev", "/dev/input/event0;id"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--min-free-mb", "0"],
                 [str(BOARD_SMOKE), "--unknown-flag"],
             ]
@@ -135,6 +174,7 @@ class HilScriptsTest(unittest.TestCase):
         self.assertEqual(len(json_lines), 1, f"expected JSON self-test summary: {res.stdout}")
         parsed = json.loads(json_lines[0])
         self.assertEqual(parsed["self_test"], "PASS")
+        self.assertTrue(parsed.get("truncated_chunk_rejected"))
         cases = parsed["cases"]
         self.assertEqual(cases["pure_green_yuv_zero"]["verdict"], "pure_green")
         self.assertFalse(cases["pure_green_yuv_zero"]["ok"])
@@ -144,6 +184,63 @@ class HilScriptsTest(unittest.TestCase):
         self.assertFalse(cases["all_black"]["ok"])
         self.assertEqual(cases["normal_ui"]["verdict"], "valid_frame")
         self.assertTrue(cases["normal_ui"]["ok"])
+        self.assertEqual(cases["normal_ui_avg"]["verdict"], "valid_frame")
+        self.assertTrue(cases["normal_ui_avg"]["ok"])
+
+    def test_df_and_evdev_parsers_handle_toybox_busybox_and_handlers_token(self) -> None:
+        df_awk = r'NR > 1 && NF >= 5 && $(NF-1) ~ /^[0-9]+%$/ { avail = $(NF-2) } END { print avail }'
+        for script in (PERSIST_ADB, BOARD_SMOKE):
+            self.assertIn(df_awk, script.read_text(encoding="utf-8"), f"{script.name} missing portable df awk")
+
+        toybox_df = (
+            "Filesystem     1K-blocks    Used Available Use% Mounted on\r\n"
+            "/dev/block/dm-3 24576000 5242880  19333120  22% /data\r\n"
+        )
+        busybox_wrapped_df = (
+            "Filesystem           1K-blocks      Used Available Use% Mounted on\r\n"
+            "/dev/block/by-name/userdata\r\n"
+            "                      12345678   2345678  10000000  19% /data\r\n"
+        )
+        for sample, want in ((toybox_df, "19333120"), (busybox_wrapped_df, "10000000")):
+            res = subprocess.run(
+                ["awk", df_awk],
+                input=sample.replace("\r", ""),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(res.stdout.strip(), want)
+
+        smoke_txt = BOARD_SMOKE.read_text(encoding="utf-8")
+        self.assertIn('sub(/^H: Handlers=/, "")', smoke_txt)
+        evdev_awk = (
+            '/^N: Name=/ { match_dev = (tolower($0) ~ /adc-key|rk.*key|keypad|gpio-key/) }\n'
+            '/^H: Handlers=/ && match_dev {\n'
+            '  sub(/^H: Handlers=/, "")\n'
+            '  for (i = 1; i <= NF; i++) {\n'
+            '    if ($i ~ /^event[0-9]+$/) { print "/dev/input/" $i; exit }\n'
+            '  }\n'
+            '}\n'
+        )
+        proc_devices_first = (
+            'I: Bus=0019 Vendor=0001 Product=0001 Version=0100\n'
+            'N: Name="adc-key2s"\n'
+            'H: Handlers=event3 kbd\n'
+        )
+        proc_devices_second = (
+            'I: Bus=0019 Vendor=0001 Product=0001 Version=0100\n'
+            'N: Name="rk805 pwrkey"\n'
+            'H: Handlers=kbd event1\n'
+        )
+        for sample, want in ((proc_devices_first, "/dev/input/event3"), (proc_devices_second, "/dev/input/event1")):
+            res = subprocess.run(
+                ["awk", evdev_awk],
+                input=sample,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(res.stdout.strip(), want)
 
     def test_hil_scripts_have_zero_private_ips_or_personal_paths(self) -> None:
         # Build regexes dynamically so this test file itself never embeds forbidden literals.

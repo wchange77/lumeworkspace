@@ -65,17 +65,25 @@ int main(void) {
                 printf("{\"ok\":false,\"error\":\"bad CONNECT args\"}\n");
                 continue;
             }
+            uint32_t codec = 0;
+            if (strcmp(codec_s, "h264") == 0) {
+                codec = LUME_CODEC_H264;
+            } else if (strcmp(codec_s, "h265") == 0) {
+                codec = LUME_CODEC_H265;
+            } else {
+                printf("{\"ok\":false,\"error\":\"unknown codec\"}\n");
+                continue;
+            }
             if (tx != NULL) {
                 lume_local_media_sender_close(tx);
                 tx = NULL;
             }
-            uint32_t codec = (strcmp(codec_s, "h265") == 0) ? LUME_CODEC_H265 : LUME_CODEC_H264;
             LumeLocalMediaSenderConfig cfg;
             memset(&cfg, 0, sizeof cfg);
             cfg.socket_path = sock_path;
             cfg.tile_id = tile_id;
             cfg.codec = codec;
-            cfg.ring_slots = 8u;
+            cfg.ring_slots = LUME_LOCAL_MEDIA_MAX_SLOTS;
             cfg.slot_bytes = 64u * 1024u;
             int rc = lume_local_media_sender_connect(&cfg, &tx);
             printf("{\"ok\":%s,\"rc\":%d}\n", rc == 0 ? "true" : "false", rc);

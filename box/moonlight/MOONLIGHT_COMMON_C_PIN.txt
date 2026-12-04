@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pinned upstream moonlight-stream/moonlight-common-c source snapshot
+# (no upstream source archive or compiled binary is committed to git).
+
+UPSTREAM_PROJECT=moonlight-stream/moonlight-common-c
+UPSTREAM_REPO=https://github.com/moonlight-stream/moonlight-common-c
+UPSTREAM_LICENSE=GPL-3.0-or-later
+UPSTREAM_COPYRIGHT="Copyright (c) 2015-2026 Cameron Gutman & Moonlight Contributors"
+
+MOONLIGHT_COMMON_C_COMMIT=f007641bd148a0d2f3b611178f4f606facb9156b
+MOONLIGHT_COMMON_C_COMMIT_DATE=2026-12-04
+MOONLIGHT_COMMON_C_ASSET=moonlight-common-c-f007641bd148a0d2f3b611178f4f606facb9156b.tar.gz
+MOONLIGHT_COMMON_C_URL=https://github.com/moonlight-stream/moonlight-common-c/archive/f007641bd148a0d2f3b611178f4f606facb9156b.tar.gz
+MOONLIGHT_COMMON_C_SHA256=aab82565657ef5efbb7da8108c01af3a38ca4bdb8c9de2d32dae0a88d268397f
+
+# Reproducible fetch and SHA-256 verification:
+#   bash box/moonlight/fetch_moonlight_common_c.sh --dry-run
+#   bash box/moonlight/fetch_moonlight_common_c.sh --out /var/tmp/moonlight-common-c
+# Note: GitHub commit archives omit nested git submodules (enet, nanors). When
+# building upstream moonlight-common-c from source with -DLUME_MOONLIGHT_COMMON_C_DIR,
+# populate submodules from the same pinned commit or point CMake to a pre-built tree.

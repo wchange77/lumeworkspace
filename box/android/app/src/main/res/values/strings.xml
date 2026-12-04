@@ -63,6 +63,9 @@
     <string name="display_mode_mono">Display mode: 2D mirror</string>
     <string name="display_mode_sbs_help">Each eye gets its own image, so screens have depth. Use this when the glasses are in 3D mode.</string>
     <string name="display_mode_mono_help">Both eyes see the same image. Use this when the glasses are in 2D mode.</string>
+    <string name="canvas_fill_compact">Screen size: compact</string>
+    <string name="canvas_fill_full">Screen size: fill</string>
+    <string name="canvas_fill_cinema">Screen size: cinema</string>
     <string name="layout_arc">Layout: theater arc</string>
     <string name="layout_rows">Layout: two rows</string>
     <string name="recenter">Recenter</string>

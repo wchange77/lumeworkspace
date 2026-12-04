@@ -37,30 +37,43 @@ internal class RenderHost(
     private var drawing = false
     private var framePeriod = 16_666_667L
     private var vsync = 0L
-    private var lastImu = 0L
+    private val imuArbiter = ImuStreamArbiter()
     private var layout = LumeBox.THEATER_ARC
+    private var workspaceDistanceM = WorkspaceFillPreset.FILL.distanceM
+    private var workspaceScale = WorkspaceFillPreset.FILL.scale
     private var connected = emptyList<HubTile>()
     private var diagnostics = false
     private var hubAttached = false
     private var preview = false
     private var receivers: PairedReceivers? = null
     private val stats = LongArray(LumeBox.PRESENTATION_FIELDS)
+    private val externalQueueLock = Any()
+    private val extGx = FloatArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extGy = FloatArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extGz = FloatArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extAx = FloatArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extAy = FloatArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extAz = FloatArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extSampleNs = LongArray(EXTERNAL_QUEUE_CAPACITY)
+    private val extRecvNs = LongArray(EXTERNAL_QUEUE_CAPACITY)
+    private var extReadIndex = 0
+    private var extWriteIndex = 0
+    private var extCount = 0
+    private var extDrainScheduled = false
+    private val drainExternalImu = Runnable { drainExternalSamples() }
+    private val externalPose = ExternalPoseBridge(onSample = ::enqueueExternalSample)
     private val imu = ImuFeed(
         manager = sensors,
         handler = handler,
-        onMountingReset = { safely { box?.recenter() } },
-    ) { gx, gy, gz, ax, ay, az, time ->
-        val runtime = box
-        if (runtime != null && time > lastImu && time <= System.nanoTime() &&
-            gx.isFinite() && gy.isFinite() && gz.isFinite() &&
-            ax.isFinite() && ay.isFinite() && az.isFinite()) {
-            try {
-                runtime.pushImu(gx, gy, gz, ax, ay, az, time)
-                lastImu = time
-            } catch (_: IllegalStateException) {
-                fail(RenderState.IMU_STOPPED)
+        onMountingReset = {
+            if (!imuArbiter.isExternalActive(System.nanoTime())) {
+                safely { box?.recenter() }
             }
-        }
+        },
+    ) { gx, gy, gz, ax, ay, az, time ->
+        val runtime = box ?: return@ImuFeed
+        val ts = imuArbiter.acceptInternal(gx, gy, gz, ax, ay, az, time, System.nanoTime()) ?: return@ImuFeed
+        pushImuSample(runtime, gx, gy, gz, ax, ay, az, ts)
     }
     private val renderFrame = Runnable { draw() }
     private val frameClock = Choreographer.FrameCallback { time ->
@@ -74,6 +87,7 @@ internal class RenderHost(
             hub.start()
             active = true
             imu.start()
+            externalPose.start()
             startSurface()
         }
     }
@@ -89,7 +103,11 @@ internal class RenderHost(
     private fun pauseOnRenderThread() {
         if (active) {
             active = false
+            externalPose.stop()
+            clearExternalQueue()
+            handler.removeCallbacks(drainExternalImu)
             imu.stop()
+            imuArbiter.reset()
             stopBox()
         }
     }
@@ -142,11 +160,25 @@ internal class RenderHost(
 
     fun setLayout(value: Int) = handler.post {
         layout = value
-        safely { box?.setLayout(layout) }
+        safely { box?.setWorkspace(layout, workspaceDistanceM, workspaceScale) }
+    }
+
+    fun setWorkspace(layoutValue: Int, distanceM: Float, scale: Float) = handler.post {
+        if (!distanceM.isFinite() || distanceM !in 0.25f..16.0f ||
+            !scale.isFinite() || scale !in 0.25f..3.0f
+        ) {
+            return@post
+        }
+        layout = layoutValue
+        workspaceDistanceM = distanceM
+        workspaceScale = scale
+        safely { box?.setWorkspace(layout, workspaceDistanceM, workspaceScale) }
     }
 
     fun recenter() = handler.post {
-        imu.recenterTilt()
+        if (!imuArbiter.isExternalActive(System.nanoTime())) {
+            imu.recenterTilt()
+        }
         safely { box?.recenter() }
     }
 
@@ -171,15 +203,16 @@ internal class RenderHost(
             val runtime = prepared ?: LumeBox.create(activeProfile!!)
             box = runtime
             runtime.setSurface(window)
-            runtime.setLayout(layout)
+            runtime.setWorkspace(layout, workspaceDistanceM, workspaceScale)
             runtime.setStageTiming(diagnostics)
             receivers = PairedReceivers(
                 open = { tile -> runtime.openLoopbackReceiver(tile.id, tile.width, tile.height) },
                 bind = hub::bindMedia,
                 close = { id -> runtime.bindRtcTile(id, 0) },
             )
-            lastImu = System.nanoTime()
-            runtime.pushImu(0f, 0f, 0f, 0f, SensorManager.GRAVITY_EARTH, 0f, lastImu)
+            val initialImuNs = System.nanoTime()
+            imuArbiter.onRuntimeReset(initialImuNs)
+            runtime.pushImu(0f, 0f, 0f, 0f, SensorManager.GRAVITY_EARTH, 0f, initialImuNs)
             syncTiles(runtime)
             drawing = true
             frames.postFrameCallback(frameClock)
@@ -230,7 +263,9 @@ internal class RenderHost(
             hubAttached = hub.attachScene(runtime)
             if (hubAttached) {
                 preview = false
-                imu.recenterTilt()
+                if (!imuArbiter.isExternalActive(System.nanoTime())) {
+                    imu.recenterTilt()
+                }
                 runtime.recenter()
             }
         }
@@ -256,6 +291,114 @@ internal class RenderHost(
             null
         }
         report(RenderReport(state, ports, counts))
+    }
+
+    private fun enqueueExternalSample(
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        sampleNs: Long, recvNs: Long, flags: Int,
+    ) {
+        @Suppress("UNUSED_VARIABLE")
+        val reservedFlags = flags
+        val schedule: Boolean
+        synchronized(externalQueueLock) {
+            if (extCount == EXTERNAL_QUEUE_CAPACITY) {
+                extReadIndex = (extReadIndex + 1) % EXTERNAL_QUEUE_CAPACITY
+                extCount--
+            }
+            val slot = extWriteIndex
+            extGx[slot] = gx
+            extGy[slot] = gy
+            extGz[slot] = gz
+            extAx[slot] = ax
+            extAy[slot] = ay
+            extAz[slot] = az
+            extSampleNs[slot] = sampleNs
+            extRecvNs[slot] = recvNs
+            extWriteIndex = (slot + 1) % EXTERNAL_QUEUE_CAPACITY
+            extCount++
+            schedule = !extDrainScheduled
+            extDrainScheduled = true
+        }
+        if (schedule && !handler.post(drainExternalImu)) {
+            synchronized(externalQueueLock) {
+                extDrainScheduled = false
+            }
+        }
+    }
+
+    private fun drainExternalSamples() {
+        var processed = 0
+        while (processed < EXTERNAL_QUEUE_CAPACITY) {
+            val gx: Float
+            val gy: Float
+            val gz: Float
+            val ax: Float
+            val ay: Float
+            val az: Float
+            val sampleNs: Long
+            val recvNs: Long
+            synchronized(externalQueueLock) {
+                if (extCount == 0) {
+                    extDrainScheduled = false
+                    return
+                }
+                val slot = extReadIndex
+                gx = extGx[slot]
+                gy = extGy[slot]
+                gz = extGz[slot]
+                ax = extAx[slot]
+                ay = extAy[slot]
+                az = extAz[slot]
+                sampleNs = extSampleNs[slot]
+                recvNs = extRecvNs[slot]
+                extReadIndex = (slot + 1) % EXTERNAL_QUEUE_CAPACITY
+                extCount--
+            }
+            processed++
+            if (!active) continue
+            val runtime = box ?: continue
+            // External glasses IMU arrives directly in head-frame coordinates (external = true),
+            // bypassing display-rotation remapping and internal box MountingAlignment.
+            val ts = imuArbiter.acceptExternal(gx, gy, gz, ax, ay, az, sampleNs, recvNs, System.nanoTime())
+                ?: continue
+            pushImuSample(runtime, gx, gy, gz, ax, ay, az, ts)
+        }
+        val repost = synchronized(externalQueueLock) {
+            if (active && extCount > 0) {
+                true
+            } else {
+                extDrainScheduled = false
+                false
+            }
+        }
+        if (repost && !handler.post(drainExternalImu)) {
+            synchronized(externalQueueLock) {
+                extDrainScheduled = false
+            }
+        }
+    }
+
+    private fun clearExternalQueue() {
+        synchronized(externalQueueLock) {
+            extReadIndex = 0
+            extWriteIndex = 0
+            extCount = 0
+            extDrainScheduled = false
+        }
+    }
+
+    private fun pushImuSample(
+        runtime: LumeBox,
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        timestampNs: Long,
+    ) {
+        try {
+            runtime.pushImu(gx, gy, gz, ax, ay, az, timestampNs)
+        } catch (_: IllegalStateException) {
+            fail(RenderState.IMU_STOPPED)
+        }
     }
 
     private fun safely(operation: () -> Unit) {
@@ -321,6 +464,7 @@ internal class RenderHost(
     }
 
     companion object {
+        private const val EXTERNAL_QUEUE_CAPACITY = 32
         private val PREVIEW = listOf(
             HubTile(Int.MAX_VALUE, 1280, 720, true),
             HubTile(Int.MAX_VALUE - 1, 1280, 720, true),

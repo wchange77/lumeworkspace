@@ -53,6 +53,16 @@ public final class LumeBox implements AutoCloseable {
         check(nativeLayout(handle, layout));
     }
 
+    /** Configures layout, distance (0.25..16.0 m) and scale (0.25..3.0); eases over 250 ms. */
+    public void setWorkspace(int layout, float distanceM, float scale) {
+        checkThread();
+        if (!Float.isFinite(distanceM) || distanceM < 0.25f || distanceM > 16.0f
+                || !Float.isFinite(scale) || scale < 0.25f || scale > 3.0f) {
+            throw new IllegalArgumentException("Workspace distance or scale out of range");
+        }
+        check(nativeWorkspace(handle, layout, distanceM, scale));
+    }
+
     public void recenter() {
         checkThread();
         check(nativeRecenter(handle));
@@ -173,6 +183,7 @@ public final class LumeBox implements AutoCloseable {
     private static native int nativeImu(long handle, float gx, float gy, float gz,
             float ax, float ay, float az, long timestamp);
     private static native int nativeLayout(long handle, int layout);
+    private static native int nativeWorkspace(long handle, int layout, float distanceM, float scale);
     private static native int nativeRecenter(long handle);
     private static native int nativeTile(long handle, int tile, int width, int height);
     private static native int nativeBindRtcTile(long handle, int tile, long rtc);

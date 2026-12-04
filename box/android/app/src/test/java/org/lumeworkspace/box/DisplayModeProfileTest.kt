@@ -74,4 +74,25 @@ class DisplayModeProfileTest {
         assertEquals(BoxDisplayMode.MONO_2D, BoxDisplayMode.STEREO_SBS.toggled())
         assertEquals(BoxDisplayMode.STEREO_SBS, BoxDisplayMode.MONO_2D.toggled())
     }
+
+    @Test fun workspaceFillPresetDefaultsToFillCyclesAndStaysWithinRuntimeBounds() {
+        assertEquals(WorkspaceFillPreset.FILL, WorkspaceFillPreset.fromPref(null))
+        assertEquals(WorkspaceFillPreset.FILL, WorkspaceFillPreset.fromPref("unknown"))
+        assertEquals(WorkspaceFillPreset.COMPACT, WorkspaceFillPreset.fromPref("compact"))
+        assertEquals(WorkspaceFillPreset.FILL, WorkspaceFillPreset.fromPref("fill"))
+        assertEquals(WorkspaceFillPreset.CINEMA, WorkspaceFillPreset.fromPref("cinema"))
+
+        assertEquals(1.0f, WorkspaceFillPreset.COMPACT.scale, 1e-6f)
+        assertEquals(1.38f, WorkspaceFillPreset.FILL.scale, 1e-6f)
+        assertEquals(1.65f, WorkspaceFillPreset.CINEMA.scale, 1e-6f)
+        for (preset in WorkspaceFillPreset.entries) {
+            assertEquals(2.0f, preset.distanceM, 1e-6f)
+            assertTrue(preset.distanceM in 0.25f..16.0f)
+            assertTrue(preset.scale in 0.25f..3.0f)
+        }
+
+        assertEquals(WorkspaceFillPreset.CINEMA, WorkspaceFillPreset.FILL.next())
+        assertEquals(WorkspaceFillPreset.COMPACT, WorkspaceFillPreset.CINEMA.next())
+        assertEquals(WorkspaceFillPreset.FILL, WorkspaceFillPreset.COMPACT.next())
+    }
 }

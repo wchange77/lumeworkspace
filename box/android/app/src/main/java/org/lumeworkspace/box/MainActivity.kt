@@ -67,6 +67,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var renderText: TextView
     private lateinit var displayModeButton: Button
     private lateinit var displayModeHelp: TextView
+    private lateinit var canvasFillButton: Button
     private lateinit var advancedButton: Button
     private lateinit var advancedContent: LinearLayout
     private lateinit var diagnosticsText: TextView
@@ -95,6 +96,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var updatingAirPlaySwitches = false
     private var airplayPinActive = false
     private var displayMode = BoxDisplayMode.STEREO_SBS
+    private var canvasFill = WorkspaceFillPreset.FILL
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var surfaceRefreshHz = 60f
@@ -154,6 +156,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         displayMode = BoxDisplayMode.fromPref(prefs.getString(PREF_DISPLAY_MODE, null))
+        canvasFill = WorkspaceFillPreset.fromPref(prefs.getString(PREF_CANVAS_SCALE, null))
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
         surfaceView = SurfaceView(this)
@@ -197,6 +200,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         @Suppress("DEPRECATION")
         val initialRotation = windowManager.defaultDisplay.rotation
         renderer.setInitialProfile(initialProfile.json, initialRotation)
+        renderer.setWorkspace(currentLayout(), canvasFill.distanceM, canvasFill.scale)
         surfaceView.holder.addCallback(this)
         setContentView(root)
         root.requestApplyInsets()
@@ -477,10 +481,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         content.addView(displayModeButton, fullWidth(top = 4, bottom = 2))
         displayModeHelp = label(displayModeHelpText(displayMode), size = 13, color = Palette.TEXT_SECONDARY)
         content.addView(displayModeHelp)
+        canvasFillButton = button(canvasFillLabel(canvasFill)) { cycleCanvasFill() }
+        content.addView(canvasFillButton, fullWidth(top = 4, bottom = 2))
         val layoutButton = button(getString(R.string.layout_arc)) {}
         layoutButton.setOnClickListener {
             dualRow = !dualRow
-            renderer.setLayout(if (dualRow) LumeBox.DUAL_ROW else LumeBox.THEATER_ARC)
+            renderer.setWorkspace(currentLayout(), canvasFill.distanceM, canvasFill.scale)
             layoutButton.text = getString(if (dualRow) R.string.layout_rows else R.string.layout_arc)
         }
         content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { renderer.recenter() }))
@@ -1250,6 +1256,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (mode == BoxDisplayMode.STEREO_SBS) R.string.display_mode_sbs_help else R.string.display_mode_mono_help,
     )
 
+    private fun currentLayout(): Int = if (dualRow) LumeBox.DUAL_ROW else LumeBox.THEATER_ARC
+
+    private fun cycleCanvasFill() {
+        canvasFill = canvasFill.next()
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(PREF_CANVAS_SCALE, canvasFill.prefValue)
+            .apply()
+        canvasFillButton.text = canvasFillLabel(canvasFill)
+        renderer.setWorkspace(currentLayout(), canvasFill.distanceM, canvasFill.scale)
+    }
+
+    private fun canvasFillLabel(preset: WorkspaceFillPreset): String = getString(
+        when (preset) {
+            WorkspaceFillPreset.COMPACT -> R.string.canvas_fill_compact
+            WorkspaceFillPreset.FILL -> R.string.canvas_fill_full
+            WorkspaceFillPreset.CINEMA -> R.string.canvas_fill_cinema
+        },
+    )
+
     private fun sectionHeader(title: String): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         addView(
@@ -1504,6 +1529,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_stereo_mode"
+        private const val PREF_CANVAS_SCALE = "canvas_scale"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
     }

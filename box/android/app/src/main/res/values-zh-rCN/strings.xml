@@ -60,6 +60,9 @@
     <string name="display_mode_mono">显示模式：2D 左右同显</string>
     <string name="display_mode_sbs_help">左右眼各看一幅画面，屏幕有景深。眼镜处于 3D 模式时选这个。</string>
     <string name="display_mode_mono_help">左右眼看到同一幅画面。眼镜处于 2D 模式时选这个。</string>
+    <string name="canvas_fill_compact">画幅：标准</string>
+    <string name="canvas_fill_full">画幅：满屏</string>
+    <string name="canvas_fill_cinema">画幅：巨幕</string>
     <string name="layout_arc">布局：弧形影院</string>
     <string name="layout_rows">布局：上下两排</string>
     <string name="recenter">回正视角</string>

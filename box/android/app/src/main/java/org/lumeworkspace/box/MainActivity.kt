@@ -1857,7 +1857,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_mode_v2"
-        private const val PREF_CANVAS_SCALE = "workspace_zoom_v2"
+        private const val PREF_CANVAS_SCALE = "workspace_zoom_v3"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
     }

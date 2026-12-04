@@ -55,15 +55,19 @@ internal enum class WorkspaceFillPreset(
 }
 
 internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
-internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.75f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+// Default 80% (~27.5 deg x 15.5 deg per 16:9 tile at 2.0 m) matches the 3-screen surround
+// framing where the center screen stays crisp inside the optical sweet spot while the left
+// and right permanent screens remain visible in peripheral vision.
+internal const val DEFAULT_WORKSPACE_SCALE = 0.80f
+internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.65f, 0.80f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
 /**
  * Multi-stop workspace zoom controller matching the continuous-scroll / hotkey ladder
- * (`75% .. 300%`, default `115%` edge-to-edge full-screen fill under 46-deg diag glasses FOV)
+ * (`65% .. 300%`, default `80%` 3-screen surround framing under 46-deg diag glasses FOV)
  * within native runtime `[0.25, 3.0]` bounds.
  */
 internal class WorkspaceZoomController(
-    initialScale: Float = WorkspaceFillPreset.FILL.scale,
+    initialScale: Float = DEFAULT_WORKSPACE_SCALE,
 ) {
     var scale: Float = snapScale(initialScale)
         private set
@@ -115,7 +119,7 @@ internal class WorkspaceZoomController(
 
     fun resetToDefault(): Boolean {
         wheelAccum = 0f
-        val target = WorkspaceFillPreset.FILL.scale
+        val target = DEFAULT_WORKSPACE_SCALE
         if (kotlin.math.abs(target - scale) <= EPSILON) return false
         scale = target
         return true
@@ -128,11 +132,11 @@ internal class WorkspaceZoomController(
         private const val WHEEL_STEP_THRESHOLD = 1.0f
 
         fun fromPref(value: String?): Float {
-            if (value == null) return WorkspaceFillPreset.FILL.scale
+            if (value == null) return DEFAULT_WORKSPACE_SCALE
             val preset = WorkspaceFillPreset.entries.firstOrNull { it.prefValue == value }
             if (preset != null) return preset.scale
             val parsed = value.toFloatOrNull()
-            return if (parsed != null && parsed.isFinite()) snapScale(parsed) else WorkspaceFillPreset.FILL.scale
+            return if (parsed != null && parsed.isFinite()) snapScale(parsed) else DEFAULT_WORKSPACE_SCALE
         }
 
         fun snapScale(value: Float): Float {

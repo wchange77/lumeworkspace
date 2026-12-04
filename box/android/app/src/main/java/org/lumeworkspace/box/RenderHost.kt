@@ -47,8 +47,8 @@ internal class RenderHost(
     private var pendingExternalStreamStart = false
     private var pendingSceneRecenter = false
     private var layout = LumeBox.THEATER_ARC
-    private var workspaceDistanceM = WorkspaceFillPreset.FILL.distanceM
-    private var workspaceScale = WorkspaceFillPreset.FILL.scale
+    private var workspaceDistanceM = DEFAULT_WORKSPACE_DISTANCE_M
+    private var workspaceScale = DEFAULT_WORKSPACE_SCALE
     private var displayHFovDeg = DEFAULT_HORIZONTAL_FOV_DEG
     private var displayVFovDeg = 23.51
     private var connected = emptyList<HubTile>()
@@ -597,8 +597,16 @@ internal class RenderHost(
     }
 
     private fun desiredStandbys(): List<HubTile> {
-        if (!hubAttached || connected.isEmpty()) return PREVIEW
-        return emptyList()
+        if (!hubAttached) return PREVIEW
+        val base = when (connected.size) {
+            0 -> PREVIEW
+            1 -> listOf(PREVIEW[0], PREVIEW[2])
+            2 -> listOf(PREVIEW[0])
+            else -> emptyList()
+        }
+        if (base.isEmpty()) return emptyList()
+        val liveIds = connected.mapTo(HashSet(connected.size)) { it.id }
+        return base.filterNot { it.id in liveIds }
     }
 
     private fun reconcileStandbyTiles(runtime: LumeBox) {
@@ -635,9 +643,22 @@ internal class RenderHost(
 
     private fun syncAlignmentGeometry() {
         val orderedWidths = if (hubAttached && connected.isNotEmpty()) {
-            FloatArray(connected.size) { i ->
-                val t = connected[i]
-                ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+            val standbys = desiredStandbys().filter { it.id in activeStandbyIds }
+            val leftStandbys = (standbys.size + 1) / 2
+            val total = standbys.size + connected.size
+            FloatArray(total).also { out ->
+                var idx = 0
+                for (i in 0 until leftStandbys) {
+                    val t = standbys[i]
+                    out[idx++] = ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+                }
+                for (t in connected) {
+                    out[idx++] = ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+                }
+                for (i in leftStandbys until standbys.size) {
+                    val t = standbys[i]
+                    out[idx++] = ExternalHeadAlignment.tileSlotWidthM(t.width, t.height)
+                }
             }
         } else {
             FloatArray(PREVIEW.size) { i ->

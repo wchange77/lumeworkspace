@@ -10,9 +10,9 @@ import java.net.SocketException
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan
 import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -348,20 +348,23 @@ internal class ImuStreamArbiter(
 }
 
 /**
- * Full-featured external AR-glasses head-pose conditioner:
+ * External AR-glasses 3DoF head-pose conditioner modeled on proven birdbath-glasses ergonomics:
  * 1. Online stationary 3-axis gyroscope zero-bias estimation (cancels MEMS factory offset up to
- *    +/-3 deg/s so yaw stays rock-solid without absorbing real head turns).
- * 2. Pure SO(3) pantoscopic pitch alignment (`Rx(-theta)`) applied equally to gyro and accel so
- *    fixed lens tilt stays vertically centered with zero yaw-into-roll cross-talk.
- * 3. Desk-rest / inverted pickup WearDetector with a 10 s re-settle grace window: detects resting
- *    in any orientation (upright or upside down), then auto-recenters once picked up and worn.
- * 4. Empty-view watchdog: if the wearer turns completely away from the workspace and holds steady
- *    facing empty space for 2 s, smoothly brings the entire workspace back straight ahead.
+ *    +/-3 deg/s with fast cold-start convergence so yaw stays rock-solid).
+ * 2. Mounting-invariant gravity-projected yaw (`yawRate = +dot(gyro, up)`): tracks world vertical
+ *    by rotating `up` with body gyro and pulling toward gravity at 0.6 s tau, eliminating pitch/roll
+ *    cross-talk at ANY sensor mounting or seating angle (0 deg, 10 deg, 45 deg, reclined).
+ * 3. Relative clamped pitch: screens stay dead-level vertically at default fill (so resting tilt or
+ *    slight nodding never pushes screens off-view) and unlock 1:1 vertical panning strictly within
+ *    `+/-pitchHalf` whenever zoomed taller than the display FOV; looking past an edge slides the
+ *    reference so returning responds immediately.
+ * 4. Horizontal arc edge-clamping: yaw stops cleanly at the outermost screen (plus slack when
+ *    zoomed) and slides the reference if the wearer turns further, so turning back responds on the
+ *    first sample and the screens can never drift behind the wearer into empty space.
+ * 5. Posture-agnostic WearDetector with one-shot 10 s grace re-settle: detects desk rest in ANY
+ *    orientation (flat, tilted 45 deg, upside-down), then auto-recenters swiftly on pickup & wear.
  */
 internal class ExternalHeadAlignment {
-    private var pitchOffsetRad = 0f
-    private var pitchCos = 1f
-    private var pitchSin = 0f
     private var biasX = 0f
     private var biasY = 0f
     private var biasZ = 0f
@@ -373,7 +376,32 @@ internal class ExternalHeadAlignment {
     private var stillForS = 0f
     private var stillSumS = 0f
 
-    // WearDetector state (desk rest in any posture -> pickup -> face-on settle + 10 s grace).
+    // Gravity-tracked unit "up" vector and recenter reference in head RUB coordinates.
+    private var upStarted = false
+    private var upX = 0f
+    private var upY = 1f
+    private var upZ = 0f
+    private var refUpX = 0f
+    private var refUpY = 1f
+    private var refUpZ = 0f
+
+    // Clamped horizontal yaw & vertical pitch emitted to the native 3DoF tracker.
+    private var clampedYawRad = 0f
+    private var emittedPitchRad = 0f
+    // Hysteresis matching native HeadTracker::StationaryDriftEstimator (0.025 enter / 0.035 exit).
+    private var yawCalmForS = 0f
+    private var yawStationary = false
+
+    // Workspace geometry driving exact arc edge clamping and vertical pan range.
+    private var tileCount = 3
+    private var dualRow = false
+    private var tileSlotWidthsM = FloatArray(3) { DEFAULT_TILE_WIDTH_M }
+    private var workspaceScale = WorkspaceFillPreset.FILL.scale
+    private var workspaceDistanceM = DEFAULT_WORKSPACE_DISTANCE_M
+    private var displayHFovRad = (DEFAULT_HORIZONTAL_FOV_DEG * PI / 180.0).toFloat()
+    private var displayVFovRad = (23.51 * PI / 180.0).toFloat()
+
+    // WearDetector state (desk rest in ANY posture -> pickup -> face-on settle + one-shot 10 s grace).
     private var restForS = 0f
     private var resting = false
     private var restUpX = 0f
@@ -385,19 +413,13 @@ internal class ExternalHeadAlignment {
     private var calmForS = 0f
     private var calmMaxGyroRadS = 0f
     private var graceLeftS = 0f
-    private var invertedForS = 0f
-    private var wasInverted = false
 
-    // Stream start / manual recenter / empty-view watchdog state.
+    // Stream start / manual recenter state.
     private var manualRecenterPending = false
     private var streamStartPending = false
-    private var relYawRad = 0f
-    private var emptyForS = 0f
-    private var emptyFired = false
-    private var tileCount = 1
 
     val pitchOffsetDeg: Float
-        get() = (pitchOffsetRad * RAD_TO_DEG_F)
+        get() = (atan2(refUpZ.toDouble(), sqrt((refUpX * refUpX + refUpY * refUpY).toDouble())) * RAD_TO_DEG_F).toFloat()
 
     val biasSettled: Boolean
         get() = stillSumS >= BIAS_SETTLE_S
@@ -405,15 +427,64 @@ internal class ExternalHeadAlignment {
     val isResting: Boolean
         get() = resting
 
+    val clampedYawDeg: Float
+        get() = clampedYawRad * RAD_TO_DEG_F
+
+    val clampedPitchDeg: Float
+        get() = emittedPitchRad * RAD_TO_DEG_F
+
+    val maxYawDeg: Float
+        get() = maxYawLimitRad() * RAD_TO_DEG_F
+
+    val pitchHalfDeg: Float
+        get() = pitchHalfLimitRad() * RAD_TO_DEG_F
+
     fun setTileCount(count: Int) {
-        tileCount = count.coerceAtLeast(1)
+        val clamped = count.coerceAtLeast(1)
+        tileCount = clamped
+        tileSlotWidthsM = FloatArray(clamped) { DEFAULT_TILE_WIDTH_M }
+        clampYawToCurrentLimit()
+    }
+
+    fun setWorkspaceGeometry(
+        tiles: Int = tileCount,
+        scale: Float = workspaceScale,
+        distanceM: Float = workspaceDistanceM,
+        horizontalFovDeg: Double = displayHFovRad * 180.0 / PI,
+        verticalFovDeg: Double = displayVFovRad * 180.0 / PI,
+        dualRowLayout: Boolean = dualRow,
+        slotWidthsM: FloatArray? = null,
+    ) {
+        if (slotWidthsM != null && slotWidthsM.isNotEmpty()) {
+            tileCount = slotWidthsM.size
+            tileSlotWidthsM = FloatArray(slotWidthsM.size) { idx ->
+                val w = slotWidthsM[idx]
+                if (w.isFinite() && w > 0f) w.coerceIn(MIN_TILE_WIDTH_M, MAX_TILE_WIDTH_M) else DEFAULT_TILE_WIDTH_M
+            }
+        } else {
+            val clamped = tiles.coerceAtLeast(1)
+            tileCount = clamped
+            if (tileSlotWidthsM.size != clamped) {
+                tileSlotWidthsM = FloatArray(clamped) { DEFAULT_TILE_WIDTH_M }
+            }
+        }
+        dualRow = dualRowLayout && tileCount > 1
+        if (scale.isFinite() && scale in 0.25f..3.0f) {
+            workspaceScale = scale
+        }
+        if (distanceM.isFinite() && distanceM in 0.25f..16.0f) {
+            workspaceDistanceM = distanceM
+        }
+        if (horizontalFovDeg.isFinite() && horizontalFovDeg in 10.0..170.0) {
+            displayHFovRad = (horizontalFovDeg * PI / 180.0).toFloat()
+        }
+        if (verticalFovDeg.isFinite() && verticalFovDeg in 5.0..150.0) {
+            displayVFovRad = (verticalFovDeg * PI / 180.0).toFloat()
+        }
+        clampYawToCurrentLimit()
     }
 
     fun reset() {
-        pitchOffsetRad = 0f
-        pitchCos = 1f
-        pitchSin = 0f
-        // Keep learned gyro zero-bias across brief pause/resume? Clear on full reset.
         biasX = 0f
         biasY = 0f
         biasZ = 0f
@@ -424,6 +495,17 @@ internal class ExternalHeadAlignment {
         prevTsNs = 0L
         stillForS = 0f
         stillSumS = 0f
+        upStarted = false
+        upX = 0f
+        upY = 1f
+        upZ = 0f
+        refUpX = 0f
+        refUpY = 1f
+        refUpZ = 0f
+        clampedYawRad = 0f
+        emittedPitchRad = 0f
+        yawCalmForS = 0f
+        yawStationary = false
         restForS = 0f
         resting = false
         restUpX = 0f
@@ -435,16 +517,11 @@ internal class ExternalHeadAlignment {
         calmForS = 0f
         calmMaxGyroRadS = 0f
         graceLeftS = 0f
-        invertedForS = 0f
-        wasInverted = false
         manualRecenterPending = false
         streamStartPending = false
-        relYawRad = 0f
-        emptyForS = 0f
-        emptyFired = false
     }
 
-    /** Arms auto-recenter for a newly created runtime or a freshly started/resumed IMU stream. */
+    /** Arms auto-recenter for a freshly started/resumed IMU stream on an existing runtime. */
     fun armAutoRecenter() {
         streamStartPending = true
         moving = false
@@ -453,17 +530,29 @@ internal class ExternalHeadAlignment {
         calmForS = 0f
         calmMaxGyroRadS = 0f
         graceLeftS = 0f
-        relYawRad = 0f
-        emptyForS = 0f
-        emptyFired = false
+        clampedYawRad = 0f
     }
 
-    /** Captures the wearer's current upright pitch offset and resets workspace yaw tracking. */
+    /** Resets tracker-coupled emitted pose state when a fresh native LumeBox runtime is created. */
+    fun onRuntimeReset() {
+        armAutoRecenter()
+        emittedPitchRad = 0f
+        yawCalmForS = 0f
+        yawStationary = false
+    }
+
+    /** Re-zeros the wearer's current posture as straight-ahead level center. */
     fun requestRecenter() {
         manualRecenterPending = true
-        relYawRad = 0f
-        emptyForS = 0f
-        emptyFired = false
+        clampedYawRad = 0f
+    }
+
+    /**
+     * Called by RenderHost immediately after `runtime.recenter()` executes against the freshest
+     * rendered pose so clamped horizontal yaw stays 100% in lockstep with the scene arc.
+     */
+    fun syncYawCenter() {
+        clampedYawRad = 0f
     }
 
     internal inline fun align(
@@ -495,6 +584,35 @@ internal class ExternalHeadAlignment {
             dtS = if (rawDt > 0L) (rawDt.toDouble() * 1e-9).toFloat().coerceAtMost(MAX_DT_S) else 0f
         }
 
+        val accMag = sqrt(ax * ax + ay * ay + az * az)
+        val hasValidGravity = accMag >= MIN_VALID_GRAVITY_MPS2
+        val accUnitX: Float
+        val accUnitY: Float
+        val accUnitZ: Float
+        if (hasValidGravity) {
+            val invAcc = 1f / accMag
+            accUnitX = ax * invAcc
+            accUnitY = ay * invAcc
+            accUnitZ = az * invAcc
+        } else {
+            accUnitX = upX
+            accUnitY = upY
+            accUnitZ = upZ
+        }
+
+        if (!upStarted && hasValidGravity) {
+            upStarted = true
+            upX = accUnitX
+            upY = accUnitY
+            upZ = accUnitZ
+            refUpX = upX
+            refUpY = upY
+            refUpZ = upZ
+            restUpX = upX
+            restUpY = upY
+            restUpZ = upZ
+        }
+
         // Low-pass accelerometer variation for stationary & desk-rest detection.
         val daX = ax - accLpX
         val daY = ay - accLpY
@@ -507,7 +625,7 @@ internal class ExternalHeadAlignment {
             accLpZ += alphaLp * daZ
         }
 
-        // 1. Online stationary 3-axis gyro bias calibration (cancels MEMS factory offset cleanly).
+        // 1. Online stationary 3-axis gyro zero-bias calibration (head RUB frame).
         var cgx = gx - biasX
         var cgy = gy - biasY
         var cgz = gz - biasZ
@@ -531,33 +649,50 @@ internal class ExternalHeadAlignment {
         }
 
         val gyroMag = sqrt(cgx * cgx + cgy * cgy + cgz * cgz)
-        val accMag = sqrt(ax * ax + ay * ay + az * az)
-        val inGravityBand = accMag in GRAVITY_MIN_MPS2..GRAVITY_MAX_MPS2
-        val upright = inGravityBand && ay >= UPRIGHT_AY_MIN_MPS2
-        val unitUpX: Float
-        val unitUpY: Float
-        val unitUpZ: Float
-        if (accMag > 1e-3f) {
-            val invAcc = 1f / accMag
-            unitUpX = ax * invAcc
-            unitUpY = ay * invAcc
-            unitUpZ = az * invAcc
-        } else {
-            unitUpX = 0f
-            unitUpY = 1f
-            unitUpZ = 0f
-        }
 
-        // 2. WearDetector: desk rest in ANY orientation + inverted check + 10 s grace re-settle.
-        if (dtS > 0f && accMag in UNWORN_ACC_MIN_MPS2..UNWORN_ACC_MAX_MPS2 && ay < UNWORN_AY_MAX_MPS2) {
-            invertedForS += dtS
-            if (invertedForS >= INVERTED_HOLD_S) {
-                wasInverted = true
+        // 2. Mounting-invariant gravity-projected yaw rate (`+dot(w, midUp)` in head RUB: + = left).
+        var rawYawRateRadS = 0f
+        if (upStarted && dtS > 0f) {
+            val prevUpX = upX
+            val prevUpY = upY
+            val prevUpZ = upZ
+            rotateUpByBodyGyro(cgx, cgy, cgz, dtS)
+            val mx = prevUpX + upX
+            val my = prevUpY + upY
+            val mz = prevUpZ + upZ
+            val mNorm = sqrt(mx * mx + my * my + mz * mz)
+            val midX: Float
+            val midY: Float
+            val midZ: Float
+            if (mNorm > 1e-5f) {
+                val invM = 1f / mNorm
+                midX = mx * invM
+                midY = my * invM
+                midZ = mz * invM
+            } else {
+                midX = upX
+                midY = upY
+                midZ = upZ
             }
-        } else if (dtS > 0f) {
-            invertedForS = 0f
+            rawYawRateRadS = cgx * midX + cgy * midY + cgz * midZ
+
+            // Pull `up` gently toward gravity when linear acceleration is small.
+            if (hasValidGravity && abs(accMag - STANDARD_GRAVITY_MPS2) < UP_ACCEL_GATE_MPS2) {
+                val kUp = min(1f, dtS / UP_PULL_TAU_S)
+                val nx = upX + kUp * (accUnitX - upX)
+                val ny = upY + kUp * (accUnitY - upY)
+                val nz = upZ + kUp * (accUnitZ - upZ)
+                val nNorm = sqrt(nx * nx + ny * ny + nz * nz)
+                if (nNorm > 1e-5f) {
+                    val invN = 1f / nNorm
+                    upX = nx * invN
+                    upY = ny * invN
+                    upZ = nz * invN
+                }
+            }
         }
 
+        // 3. Posture-agnostic WearDetector (desk rest in ANY orientation -> pickup -> wear settle).
         if (dtS > 0f && gyroMag < REST_GYRO_RAD_S && daMag < REST_ACCEL_DELTA_MPS2) {
             restForS += dtS
         } else if (dtS > 0f) {
@@ -566,9 +701,9 @@ internal class ExternalHeadAlignment {
 
         if (restForS >= REST_HOLD_S) {
             resting = true
-            restUpX = unitUpX
-            restUpY = unitUpY
-            restUpZ = unitUpZ
+            restUpX = upX
+            restUpY = upY
+            restUpZ = upZ
             moving = false
             pickRotRad = 0f
             pickTiltRad = 0f
@@ -587,18 +722,16 @@ internal class ExternalHeadAlignment {
 
         var shouldRecenter = false
 
-        // Stream start while upright: center immediately on the first upright frame without
-        // arming a post-pickup grace loop that could misinterpret normal screen scanning.
-        if (streamStartPending && upright) {
-            capturePitchOffset(ax, ay, az)
+        // Startup / stream resume: center immediately on the first valid gravity sample at ANY angle.
+        if (streamStartPending && upStarted) {
             streamStartPending = false
-            wasInverted = false
-            relYawRad = 0f
-            emptyForS = 0f
-            emptyFired = false
-            restUpX = unitUpX
-            restUpY = unitUpY
-            restUpZ = unitUpZ
+            refUpX = upX
+            refUpY = upY
+            refUpZ = upZ
+            restUpX = upX
+            restUpY = upY
+            restUpZ = upZ
+            clampedYawRad = 0f
             moving = false
             pickRotRad = 0f
             pickTiltRad = 0f
@@ -610,21 +743,19 @@ internal class ExternalHeadAlignment {
 
         if (manualRecenterPending) {
             manualRecenterPending = false
-            if (upright) {
-                capturePitchOffset(ax, ay, az)
+            if (upStarted) {
+                refUpX = upX
+                refUpY = upY
+                refUpZ = upZ
             }
             streamStartPending = false
-            wasInverted = false
             moving = false
             graceLeftS = 0f
-            relYawRad = 0f
-            emptyForS = 0f
-            emptyFired = false
+            clampedYawRad = 0f
         }
 
-        // Handle pickup/inverted -> upright settle -> auto-recenter.
-        if (!shouldRecenter && dtS > 0f) {
-            if (moving && graceLeftS > 0f) {
+        if (!shouldRecenter && upStarted && dtS > 0f && moving) {
+            if (graceLeftS > 0f) {
                 graceLeftS -= dtS
                 if (graceLeftS <= 0f) {
                     graceLeftS = 0f
@@ -635,13 +766,13 @@ internal class ExternalHeadAlignment {
                     calmMaxGyroRadS = 0f
                 }
             }
-            if (moving || wasInverted) {
+            if (moving) {
                 pickRotRad += gyroMag * dtS
-                val tilt = angleBetweenUnits(restUpX, restUpY, restUpZ, unitUpX, unitUpY, unitUpZ)
+                val tilt = angleBetweenUnits(restUpX, restUpY, restUpZ, upX, upY, upZ)
                 if (tilt > pickTiltRad) pickTiltRad = tilt
 
                 val calmGravity = abs(accMag - STANDARD_GRAVITY_MPS2) < SETTLE_ACCEL_TOL_MPS2
-                if (upright && gyroMag < SETTLE_GYRO_RAD_S && calmGravity) {
+                if (gyroMag < SETTLE_GYRO_RAD_S && calmGravity) {
                     calmForS += dtS
                     calmMaxGyroRadS = max(calmMaxGyroRadS, gyroMag)
                 } else {
@@ -650,35 +781,33 @@ internal class ExternalHeadAlignment {
                 }
 
                 if (calmForS >= SETTLE_HOLD_S) {
-                    if (!wasInverted && calmMaxGyroRadS < REST_GYRO_RAD_S) {
-                        // Dead-still like a desk: likely set back down upright, do not fire wear.
+                    if (calmMaxGyroRadS < REST_GYRO_RAD_S) {
+                        // Dead-still like a desk: set back down, do not trigger wear recenter.
                         calmForS = 0f
                         calmMaxGyroRadS = 0f
                     } else {
-                        val picked = wasInverted || pickRotRad >= PICK_ROT_RAD || pickTiltRad >= PICK_TILT_RAD
+                        val picked = pickTiltRad >= PICK_TILT_RAD || pickRotRad >= PICK_LARGE_ROT_RAD
                         pickRotRad = 0f
                         pickTiltRad = 0f
                         calmForS = 0f
                         calmMaxGyroRadS = 0f
                         if (picked) {
-                            val fromGrace = graceLeftS > 0f && !wasInverted
-                            capturePitchOffset(ax, ay, az)
-                            wasInverted = false
-                            restUpX = unitUpX
-                            restUpY = unitUpY
-                            restUpZ = unitUpZ
+                            val fromGrace = graceLeftS > 0f
+                            refUpX = upX
+                            refUpY = upY
+                            refUpZ = upZ
+                            restUpX = upX
+                            restUpY = upY
+                            restUpZ = upZ
                             if (fromGrace) {
-                                // One-shot grace re-settle completed: close grace so routine head turns
-                                // cannot renew it indefinitely.
+                                // Strictly one-shot grace re-settle so normal scans cannot renew it.
                                 moving = false
                                 graceLeftS = 0f
                             } else {
                                 moving = true
                                 graceLeftS = GRACE_WINDOW_S
                             }
-                            relYawRad = 0f
-                            emptyForS = 0f
-                            emptyFired = false
+                            clampedYawRad = 0f
                             shouldRecenter = true
                         } else if (graceLeftS <= 0f) {
                             moving = false
@@ -688,67 +817,208 @@ internal class ExternalHeadAlignment {
             }
         }
 
-        // Apply SO(3) pantoscopic pitch alignment identically to debiased gyro and accel.
+        // 4. Horizontal edge-clamped yaw output (never drifts into empty black void past arc edges).
+        //    Stationary hysteresis mirrors HeadTracker::StationaryDriftEstimator (0.025 enter / 0.035 exit)
+        //    so clampedYawRad never advances while native HeadTracker suppresses slow drift.
         val outGy: Float
-        val outGz: Float
-        val outAy: Float
-        val outAz: Float
-        if (pitchOffsetRad == 0f) {
-            outGy = cgy
-            outGz = cgz
-            outAy = ay
-            outAz = az
-        } else {
-            val c = pitchCos
-            val s = pitchSin
-            outGy = cgy * c + cgz * s
-            outGz = -cgy * s + cgz * c
-            outAy = ay * c + az * s
-            outAz = -ay * s + az * c
-        }
-
-        // 3. Empty-view watchdog: if wearer faces completely away from workspace steadily for 2 s,
-        // bring the workspace smoothly right in front of them so they are never stuck in blackness.
-        if (!shouldRecenter && dtS > 0f) {
-            relYawRad = wrapAngleRad(relYawRad + outGy * dtS)
-            val emptyYawLimit = emptyYawThresholdRad()
-            if (upright && abs(relYawRad) > emptyYawLimit) {
-                if (gyroMag < EMPTY_STEADY_GYRO_RAD_S) {
-                    emptyForS += dtS
-                    if (!emptyFired && emptyForS >= EMPTY_WATCH_HOLD_S) {
-                        emptyFired = true
-                        capturePitchOffset(ax, ay, az)
-                        relYawRad = 0f
-                        emptyForS = 0f
-                        shouldRecenter = true
-                    }
-                } else {
-                    emptyForS = 0f
+        if (dtS > 0f && upStarted && !shouldRecenter) {
+            val absYawRate = abs(rawYawRateRadS)
+            if (yawStationary) {
+                if (absYawRate >= YAW_STATIONARY_EXIT_RAD_S) {
+                    yawStationary = false
+                    yawCalmForS = 0f
+                }
+            } else if (absYawRate < YAW_STATIONARY_ENTER_RAD_S && daMag < STILL_ACCEL_DELTA_MPS2) {
+                yawCalmForS += dtS
+                if (yawCalmForS >= STILL_HOLD_S) {
+                    yawStationary = true
                 }
             } else {
-                emptyForS = 0f
-                emptyFired = false
+                yawCalmForS = 0f
             }
+            val deadbandedRate = if (yawStationary) 0f else rawYawRateRadS
+            val limit = maxYawLimitRad()
+            val nextYaw = (clampedYawRad + deadbandedRate * dtS).coerceIn(-limit, limit)
+            outGy = (nextYaw - clampedYawRad) / dtS
+            clampedYawRad = nextYaw
+        } else {
+            outGy = 0f
         }
 
-        out(cgx, outGy, outGz, ax, outAy, outAz, shouldRecenter)
+        // 5. Relative clamped pitch: dead-level when tile fits display vertically; smooth 1:1
+        //    clamped pan within +/-pitchHalf when zoomed taller than the glasses vertical FOV.
+        val pitchHalf = pitchHalfLimitRad()
+        val targetPitch: Float
+        if (!upStarted || pitchHalf <= 0f) {
+            if (upStarted) {
+                refUpX = upX
+                refUpY = upY
+                refUpZ = upZ
+            }
+            targetPitch = 0f
+        } else {
+            targetPitch = computeClampedRelativePitch(pitchHalf)
+        }
+
+        val outGx: Float
+        if (dtS > 0f) {
+            val diff = targetPitch - emittedPitchRad
+            if (abs(diff) < 1e-4f) {
+                emittedPitchRad = targetPitch
+                outGx = 0f
+            } else {
+                val tau = if (pitchHalf <= 0f || shouldRecenter) PITCH_RETURN_TAU_S else PITCH_FOLLOW_TAU_S
+                val step = diff * min(1f, dtS / tau)
+                emittedPitchRad += step
+                outGx = step / dtS
+            }
+        } else {
+            outGx = 0f
+        }
+
+        // Project world-Y yaw rate `outGy` into the pitched body frame R_x(-p) * (0, outGy, 0)
+        // = (0, outGy * cosP, -outGy * sinP) so native HeadTracker's body-frame gyro integration
+        // produces pure world-vertical yaw with zero pitch-into-roll cross-talk.
+        val cosP = cos(emittedPitchRad.toDouble()).toFloat()
+        val sinP = sin(emittedPitchRad.toDouble()).toFloat()
+        val outAx = 0f
+        val outAy = STANDARD_GRAVITY_MPS2 * cosP
+        val outAz = -STANDARD_GRAVITY_MPS2 * sinP
+        out(outGx, outGy * cosP, -outGy * sinP, outAx, outAy, outAz, shouldRecenter)
     }
 
-    private fun emptyYawThresholdRad(): Float {
-        val extraTiles = (tileCount - 1).coerceAtLeast(0)
-        val deg = (EMPTY_SINGLE_TILE_YAW_DEG + extraTiles * EMPTY_EXTRA_TILE_YAW_DEG)
-            .coerceAtMost(EMPTY_MAX_YAW_DEG)
-        return deg * DEG_TO_RAD_F
+    private fun maxYawLimitRad(): Float {
+        val widths = tileSlotWidthsM
+        val count = widths.size.coerceAtLeast(1)
+        val isDual = dualRow && count > 1
+        val rowLen = if (isDual) (count + 1) / 2 else count
+        val maxCircle = (2.0 * PI).toFloat() - 0.05f
+        var maxLimit = MIN_COMFORT_YAW_RAD
+        var rowStart = 0
+        while (rowStart < count) {
+            val rowEnd = min(count, rowStart + rowLen)
+            val n = rowEnd - rowStart
+            var widthSumM = 0f
+            for (i in rowStart until rowEnd) {
+                widthSumM += widths[i]
+            }
+            val rawSpan = widthSumM * workspaceScale / workspaceDistanceM + (n - 1) * ARC_GAP_RAD
+            val fit = if (rawSpan > maxCircle) maxCircle / rawSpan else 1f
+            val effScale = workspaceScale * fit
+            val fittedSpan = rawSpan * fit
+            val leftSlotArc = widths[rowStart] * effScale / workspaceDistanceM
+            val rightSlotArc = widths[rowEnd - 1] * effScale / workspaceDistanceM
+            val leftOuterCenter = max(0f, (fittedSpan - leftSlotArc) * 0.5f)
+            val rightOuterCenter = max(0f, (fittedSpan - rightSlotArc) * 0.5f)
+            val leftSlack = max(0f, (leftSlotArc - displayHFovRad) * 0.5f)
+            val rightSlack = max(0f, (rightSlotArc - displayHFovRad) * 0.5f)
+            maxLimit = max(maxLimit, max(leftOuterCenter + leftSlack, rightOuterCenter + rightSlack))
+            rowStart = rowEnd
+        }
+        return maxLimit
     }
 
-    private fun capturePitchOffset(ax: Float, ay: Float, az: Float) {
-        val horiz = hypot(ax.toDouble(), ay.toDouble())
-        if (horiz <= 1e-4) return
-        // Head RUB pitch: nose down -> az > 0 -> pitch < 0 -> rotate around +X by -pitch = +atan2(az, horiz).
-        val theta = atan2(az.toDouble(), horiz).toFloat().coerceIn(-MAX_PITCH_ALIGN_RAD, MAX_PITCH_ALIGN_RAD)
-        pitchOffsetRad = theta
-        pitchCos = cos(theta.toDouble()).toFloat()
-        pitchSin = sin(theta.toDouble()).toFloat()
+    private fun pitchHalfLimitRad(): Float {
+        val halfContentM = if (dualRow && tileCount > 1) {
+            val rowOffset = workspaceScale * (DEFAULT_TILE_HEIGHT_M + workspaceDistanceM * ARC_GAP_RAD) * 0.5f
+            rowOffset + DEFAULT_TILE_HEIGHT_M * workspaceScale * 0.5f
+        } else {
+            DEFAULT_TILE_HEIGHT_M * workspaceScale * 0.5f
+        }
+        val tileHalfV = atan((halfContentM / workspaceDistanceM).toDouble()).toFloat()
+        val displayHalfV = displayVFovRad * 0.5f
+        val excess = tileHalfV - displayHalfV
+        return if (excess > PITCH_UNLOCK_EPS_RAD) {
+            min(excess + PITCH_MARGIN_RAD, MAX_CLAMPED_PITCH_RAD)
+        } else {
+            0f
+        }
+    }
+
+    private fun clampYawToCurrentLimit() {
+        val limit = maxYawLimitRad()
+        clampedYawRad = clampedYawRad.coerceIn(-limit, limit)
+    }
+
+    /** Rotates `up` in the body frame by `-w * dtS` (Rodrigues exact step). */
+    private fun rotateUpByBodyGyro(wx: Float, wy: Float, wz: Float, dtS: Float) {
+        val wNorm = sqrt(wx * wx + wy * wy + wz * wz)
+        val angle = wNorm * dtS
+        if (angle <= 1e-8f) return
+        val invW = -1f / wNorm
+        val kx = wx * invW
+        val ky = wy * invW
+        val kz = wz * invW
+        val c = cos(angle.toDouble()).toFloat()
+        val s = sin(angle.toDouble()).toFloat()
+        val oneMinusC = 1f - c
+        val kDotU = kx * upX + ky * upY + kz * upZ
+        val cx = ky * upZ - kz * upY
+        val cy = kz * upX - kx * upZ
+        val cz = kx * upY - ky * upX
+        val nx = upX * c + cx * s + kx * kDotU * oneMinusC
+        val ny = upY * c + cy * s + ky * kDotU * oneMinusC
+        val nz = upZ * c + cz * s + kz * kDotU * oneMinusC
+        val norm = sqrt(nx * nx + ny * ny + nz * nz)
+        if (norm > 1e-5f) {
+            val inv = 1f / norm
+            upX = nx * inv
+            upY = ny * inv
+            upZ = nz * inv
+        }
+    }
+
+    /**
+     * Computes relative pitch of `up` vs `refUp` around the projected head-right axis (`+X` in RUB),
+     * clamping to `+/-pitchHalf` and sliding `refUp` if exceeded so pitching back responds at once.
+     */
+    private fun computeClampedRelativePitch(pitchHalf: Float): Float {
+        // Project head-right (1, 0, 0) orthogonal to refUp.
+        val rpxRaw = 1f - refUpX * refUpX
+        val rpyRaw = -refUpX * refUpY
+        val rpzRaw = -refUpX * refUpZ
+        val rpNorm = sqrt(rpxRaw * rpxRaw + rpyRaw * rpyRaw + rpzRaw * rpzRaw)
+        if (rpNorm < 0.3f) return 0f
+        val invRp = 1f / rpNorm
+        val rpx = rpxRaw * invRp
+        val rpy = rpyRaw * invRp
+        val rpz = rpzRaw * invRp
+
+        val cx = upY * refUpZ - upZ * refUpY
+        val cy = upZ * refUpX - upX * refUpZ
+        val cz = upX * refUpY - upY * refUpX
+        val sinP = cx * rpx + cy * rpy + cz * rpz
+        val cosP = upX * refUpX + upY * refUpY + upZ * refUpZ
+        var relPitch = atan2(sinP.toDouble(), cosP.toDouble()).toFloat()
+
+        val excess = when {
+            relPitch > pitchHalf -> relPitch - pitchHalf
+            relPitch < -pitchHalf -> relPitch + pitchHalf
+            else -> 0f
+        }
+        if (excess != 0f) {
+            // Slide refUp around rp by -excess so relPitch lands right on +/-pitchHalf.
+            val angle = -excess
+            val c = cos(angle.toDouble()).toFloat()
+            val s = sin(angle.toDouble()).toFloat()
+            val oneMinusC = 1f - c
+            val kDotR = rpx * refUpX + rpy * refUpY + rpz * refUpZ
+            val rcx = rpy * refUpZ - rpz * refUpY
+            val rcy = rpz * refUpX - rpx * refUpZ
+            val rcz = rpx * refUpY - rpy * refUpX
+            val nx = refUpX * c + rcx * s + rpx * kDotR * oneMinusC
+            val ny = refUpY * c + rcy * s + rpy * kDotR * oneMinusC
+            val nz = refUpZ * c + rcz * s + rpz * kDotR * oneMinusC
+            val norm = sqrt(nx * nx + ny * ny + nz * nz)
+            if (norm > 1e-5f) {
+                val inv = 1f / norm
+                refUpX = nx * inv
+                refUpY = ny * inv
+                refUpZ = nz * inv
+            }
+            relPitch = relPitch.coerceIn(-pitchHalf, pitchHalf)
+        }
+        return relPitch
     }
 
     private fun angleBetweenUnits(ax: Float, ay: Float, az: Float, bx: Float, by: Float, bz: Float): Float {
@@ -756,18 +1026,17 @@ internal class ExternalHeadAlignment {
         return acos(d.toDouble()).toFloat()
     }
 
-    private fun wrapAngleRad(angle: Float): Float {
-        val twoPi = (2.0 * PI).toFloat()
-        var a = (angle + PI.toFloat()) % twoPi
-        if (a < 0f) a += twoPi
-        return a - PI.toFloat()
-    }
-
     companion object {
         private const val DEG_TO_RAD_F = (PI / 180.0).toFloat()
         private const val RAD_TO_DEG_F = (180.0 / PI).toFloat()
-        private const val MAX_DT_S = 0.05f
+        // Matches native HeadTracker DEFAULT_MAX_PREDICTION_HORIZON_NS (25 ms).
+        private const val MAX_DT_S = 0.025f
         private const val ACC_LP_TAU_S = 0.05f
+
+        // Gravity "up" tracking (matching 0.6 s tau / 0.15 g accel gate).
+        private const val MIN_VALID_GRAVITY_MPS2 = 3.0f
+        private const val UP_PULL_TAU_S = 0.6f
+        private const val UP_ACCEL_GATE_MPS2 = 1.5f
 
         // Stationary gyro bias calibration (aligned with 500 Hz MEMS noise characteristics).
         private const val STILL_GYRO_RAD_S = 1.5f * DEG_TO_RAD_F
@@ -778,34 +1047,41 @@ internal class ExternalHeadAlignment {
         private const val BIAS_TAU_S = 3.0f
         private const val BIAS_SETTLE_S = 2.0f
         private const val BIAS_MAX_RAD_S = 3.0f * DEG_TO_RAD_F
+        private const val YAW_STATIONARY_ENTER_RAD_S = 0.025f
+        private const val YAW_STATIONARY_EXIT_RAD_S = 0.035f
 
-        // WearDetector thresholds (desk rest in any orientation -> pickup -> wear settle).
-        private const val REST_GYRO_RAD_S = 0.8f * DEG_TO_RAD_F
+        // Posture-agnostic WearDetector thresholds (tight desk-noise floor + multi-screen scan immunity).
+        private const val REST_GYRO_RAD_S = 0.35f * DEG_TO_RAD_F
         private const val REST_ACCEL_DELTA_MPS2 = 0.10f
         private const val REST_HOLD_S = 3.0f
-        private const val PICK_ROT_RAD = 60.0f * DEG_TO_RAD_F
-        private const val PICK_TILT_RAD = 25.0f * DEG_TO_RAD_F
+        private const val PICK_LARGE_ROT_RAD = 110.0f * DEG_TO_RAD_F
+        private const val PICK_TILT_RAD = 20.0f * DEG_TO_RAD_F
         private const val SETTLE_GYRO_RAD_S = 12.0f * DEG_TO_RAD_F
         private const val SETTLE_ACCEL_TOL_MPS2 = 1.2f
-        private const val SETTLE_HOLD_S = 0.6f
+        private const val SETTLE_HOLD_S = 0.5f
         private const val GRACE_WINDOW_S = 10.0f
 
-        // Inverted/unworn posture & pitch alignment bounds.
-        private const val GRAVITY_MIN_MPS2 = 7.8f
-        private const val GRAVITY_MAX_MPS2 = 11.8f
-        private const val UPRIGHT_AY_MIN_MPS2 = 7.5f
-        private const val UNWORN_ACC_MIN_MPS2 = 6.0f
-        private const val UNWORN_ACC_MAX_MPS2 = 14.0f
-        private const val UNWORN_AY_MAX_MPS2 = 3.0f
-        private const val INVERTED_HOLD_S = 1.0f
-        private const val MAX_PITCH_ALIGN_RAD = 35.0f * DEG_TO_RAD_F
+        // Scene cylinder constants (mirrored from box/crates/scene/src/lib.rs).
+        private const val DEFAULT_TILE_WIDTH_M = 1.20f
+        private const val DEFAULT_TILE_HEIGHT_M = 0.675f
+        private const val MIN_TILE_WIDTH_M = 0.38f
+        private const val MAX_TILE_WIDTH_M = 1.45f
+        private const val ARC_GAP_RAD = 0.07f
+        private const val MIN_COMFORT_YAW_RAD = 12.0f * DEG_TO_RAD_F
+        private const val PITCH_UNLOCK_EPS_RAD = 0.005f
+        private const val PITCH_MARGIN_RAD = 1.5f * DEG_TO_RAD_F
+        private const val MAX_CLAMPED_PITCH_RAD = 25.0f * DEG_TO_RAD_F
+        private const val PITCH_FOLLOW_TAU_S = 0.03f
+        private const val PITCH_RETURN_TAU_S = 0.12f
 
-        // Empty-view watchdog thresholds.
-        private const val EMPTY_SINGLE_TILE_YAW_DEG = 58.0f
-        private const val EMPTY_EXTRA_TILE_YAW_DEG = 26.0f
-        private const val EMPTY_MAX_YAW_DEG = 110.0f
-        private const val EMPTY_STEADY_GYRO_RAD_S = 15.0f * DEG_TO_RAD_F
-        private const val EMPTY_WATCH_HOLD_S = 2.0f
+        /** Mirrors `SpatialScene::tile_dimensions` slot width in meters for a tile of `(widthPx, heightPx)`. */
+        internal fun tileSlotWidthM(widthPx: Int, heightPx: Int): Float {
+            if (widthPx <= 0 || heightPx <= 0) return DEFAULT_TILE_WIDTH_M
+            val aspect = widthPx.toFloat() / heightPx.toFloat()
+            val height = min(DEFAULT_TILE_HEIGHT_M, MAX_TILE_WIDTH_M / aspect)
+            val width = height * aspect
+            return max(width, MIN_TILE_WIDTH_M)
+        }
     }
 }
 

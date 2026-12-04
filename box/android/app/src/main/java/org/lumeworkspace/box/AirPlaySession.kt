@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.util.Log
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -206,8 +207,11 @@ internal class AirPlaySession(
         Thread({
             try {
                 BufferedReader(InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)).use { br ->
-                    while (br.readLine() != null) {
-                        // Drain stderr so the 64 KiB pipe buffer can never stall the receiver.
+                    while (true) {
+                        val errLine = br.readLine() ?: break
+                        if (errLine.isNotBlank()) {
+                            Log.w(LOG_TAG, errLine)
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -454,6 +458,7 @@ internal class AirPlaySession(
     }
 
     companion object {
+        private const val LOG_TAG = "LumeAirPlay"
         private const val DISPLAY_NAME = "LumeBox"
         private const val PREF_MAC = "mac"
     }

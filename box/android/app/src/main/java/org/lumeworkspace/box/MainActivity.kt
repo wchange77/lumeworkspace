@@ -223,6 +223,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     airplay.setMediaPort(report.ports[AIRPLAY_TILE_ID] ?: 0)
                     showRenderStatus()
                     showSources()
+                    scheduleAutoCollapse()
                 }
             }
         }
@@ -239,7 +240,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setProfileStatus(profileSummary(initialProfile), isError = false)
         @Suppress("DEPRECATION")
         val initialRotation = windowManager.defaultDisplay.rotation
-        renderer.setInitialProfile(initialProfile.json, initialRotation)
+        renderer.setInitialProfile(
+            initialProfile.json,
+            initialRotation,
+            initialProfile.horizontalFovDeg,
+            initialProfile.verticalFovDeg,
+        )
         renderer.setWorkspace(currentLayout(), DEFAULT_WORKSPACE_DISTANCE_M, workspaceZoom.scale)
         surfaceView.holder.addCallback(this)
         setContentView(root)
@@ -372,11 +378,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val builtIn = resolveBuiltInProfile(displayMode, width, height, display.refreshRate)
             stereoOverlay.stereoMode = builtIn.overlayMode
             setProfileStatus(profileSummary(builtIn), isError = false)
-            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, builtIn.json)
+            renderer.setSurface(
+                holder.surface,
+                display.refreshRate,
+                display.rotation,
+                builtIn.json,
+                builtIn.horizontalFovDeg,
+                builtIn.verticalFovDeg,
+            )
         } else {
             val external = externalProfileJson
+            val extFov = external?.let(::extractProfileFovDeg)
             stereoOverlay.stereoMode = detectOverlayStereoMode(external.orEmpty(), width, height)
-            renderer.setSurface(holder.surface, display.refreshRate, display.rotation, external)
+            if (extFov != null) {
+                renderer.setSurface(
+                    holder.surface,
+                    display.refreshRate,
+                    display.rotation,
+                    external,
+                    extFov.first,
+                    extFov.second,
+                )
+            } else {
+                renderer.setSurface(holder.surface, display.refreshRate, display.rotation, external)
+            }
         }
     }
 
@@ -1041,6 +1066,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 usbImuText.setTextColor(Palette.TEXT_SUCCESS)
                 usbImuText.visibility = View.VISIBLE
                 usbImuButton.visibility = View.GONE
+                scheduleAutoCollapse()
             }
             UsbImuState.PERMISSION_NEEDED -> {
                 usbImuText.text = getString(R.string.usb_imu_permission_needed)
@@ -1065,9 +1091,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         scheduleAutoCollapse()
     }
 
+    private fun workspaceOverlayActive(): Boolean =
+        !hubStatus.failed && !render.state.isError &&
+            (streamingCount() > 0 || (::renderer.isInitialized && renderer.usbImuState == UsbImuState.ACTIVE))
+
     private fun scheduleAutoCollapse() {
         mainHandler.removeCallbacks(autoCollapse)
-        if (!visible || !panelOpen || streamingCount() == 0 || hubStatus.pairing != null || airplayPinActive) return
+        if (!visible || !panelOpen || !workspaceOverlayActive() || hubStatus.pairing != null || airplayPinActive) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
         mainHandler.postDelayed(autoCollapse, (HUD_AUTO_COLLAPSE_MS - idle).coerceAtLeast(MIN_COLLAPSE_CHECK_MS))
     }
@@ -1075,7 +1105,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun maybeAutoCollapse() {
         if (!visible || isDestroyed) return
         val idle = SystemClock.uptimeMillis() - lastInteractionMs
-        if (shouldAutoCollapse(panelOpen, streamingCount() > 0, hubStatus.pairing != null || airplayPinActive, idle) &&
+        if (shouldAutoCollapse(panelOpen, workspaceOverlayActive(), hubStatus.pairing != null || airplayPinActive, idle) &&
             licenseDialog?.isShowing != true
         ) {
             setPanelOpen(false)
@@ -1159,7 +1189,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         displayModeButton.isEnabled = false
         resetProfileButton.isEnabled = false
         setProfileStatus(getString(R.string.profile_applying, profileSummary(builtIn)), isError = false, muted = true)
-        renderer.useProfile(builtIn.json) { ok ->
+        renderer.useProfile(
+            builtIn.json,
+            builtIn.horizontalFovDeg,
+            builtIn.verticalFovDeg,
+        ) { ok ->
             runOnUiThread {
                 if (isDestroyed || isFinishing || seq != profileRequestSeq) return@runOnUiThread
                 displayModeButton.isEnabled = true
@@ -1236,7 +1270,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         externalProfileLoading = false
                         setProfileStatus(getString(R.string.profile_too_large), isError = true)
                     } else {
-                        renderer.useProfile(json) { ok ->
+                        val extFov = extractProfileFovDeg(json)
+                        val onProfileResult: (Boolean) -> Unit = { ok ->
                             runOnUiThread {
                                 if (!isDestroyed && !isFinishing && seq == profileRequestSeq) {
                                     externalProfileLoading = false
@@ -1252,6 +1287,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                     }
                                 }
                             }
+                        }
+                        if (extFov != null) {
+                            renderer.useProfile(json, extFov.first, extFov.second, onProfileResult)
+                        } else {
+                            renderer.useProfile(json, onResult = onProfileResult)
                         }
                     }
                 }
@@ -1794,7 +1834,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_stereo_mode"
-        private const val PREF_CANVAS_SCALE = "canvas_scale"
+        private const val PREF_CANVAS_SCALE = "workspace_zoom_v2"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
     }

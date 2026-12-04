@@ -28,7 +28,7 @@ use lume_render::FramePacer;
 #[cfg(unix)]
 use lume_scene::Ray;
 use lume_scene::{
-    ArcLayoutConfig, QosPolicy, SceneError, SpatialScene, TileAnchor, TileDescriptor,
+    ArcLayoutConfig, QosPolicy, SceneError, SpatialScene, TileAnchor, TileDescriptor, TileKind,
     WorkspaceSettings, MAX_TILES,
 };
 
@@ -249,6 +249,18 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
         let counts = &self.token_counts;
         let failure_count = counts.failed.get();
         #[cfg(unix)]
+        let (local_ids, local_count) = {
+            let mut ids = [0u32; MAX_TILES];
+            let mut count = 0usize;
+            for tile in self.scene().tiles() {
+                if tile.kind == TileKind::Local && count < MAX_TILES {
+                    ids[count] = tile.tile_id;
+                    count += 1;
+                }
+            }
+            (ids, count)
+        };
+        #[cfg(unix)]
         let (hub, mut hub_error) = (&mut self.hub, None);
         let result = self.renderer.render_with_video(
             display_vsync_ns,
@@ -257,7 +269,18 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
             |_qos| {
                 #[cfg(unix)]
                 if let Some(hub) = hub {
-                    hub_error = hub.queue_qos(_qos).and_then(|()| hub.flush(now_ns)).err();
+                    let remote_qos: Vec<_> = _qos
+                        .iter()
+                        .copied()
+                        .filter(|q| !local_ids[..local_count].contains(&q.tile_id))
+                        .collect();
+                    hub_error = if remote_qos.is_empty() {
+                        hub.flush(now_ns).err()
+                    } else {
+                        hub.queue_qos(&remote_qos)
+                            .and_then(|()| hub.flush(now_ns))
+                            .err()
+                    };
                     return hub_error.is_none();
                 }
                 true
@@ -320,6 +343,25 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
                         source.saw_disconnect = true;
                     }
                 }
+                // Live Hub tiles always take precedence over local standby slots.
+                let exists = self
+                    .renderer
+                    .scene()
+                    .tiles()
+                    .iter()
+                    .any(|existing| existing.tile_id == tile.tile_id);
+                if !exists && self.renderer.scene().tiles().len() >= MAX_TILES {
+                    if let Some(standby_id) = self
+                        .renderer
+                        .scene()
+                        .tiles()
+                        .iter()
+                        .find(|existing| existing.kind == TileKind::Local)
+                        .map(|existing| existing.tile_id)
+                    {
+                        self.renderer.remove_tile(standby_id);
+                    }
+                }
                 self.renderer
                     .upsert_tile(tile)
                     .map_err(|_| std::io::Error::other("scene tile capacity reached"))?;
@@ -362,6 +404,17 @@ impl<B: VulkanBackend, P: PoseProvider> BoxRuntime<B, P> {
         let Some(hub) = &mut self.hub else {
             return Ok(false);
         };
+        if let Some(focused_id) = self.renderer.scene().focused_tile_id() {
+            if self
+                .renderer
+                .scene()
+                .tiles()
+                .iter()
+                .any(|tile| tile.tile_id == focused_id && tile.kind == TileKind::Local)
+            {
+                return Ok(false);
+            }
+        }
         let result = hub.queue_pointer(self.renderer.scene(), ray, action);
         result.map_err(|error| {
             self.disconnect_hub();

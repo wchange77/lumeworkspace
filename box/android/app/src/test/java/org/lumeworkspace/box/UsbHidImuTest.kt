@@ -389,87 +389,94 @@ class UsbHidImuTest {
         assertEquals(11_204_000_000L, tResume2)
     }
 
-    @Test fun externalHeadAlignmentRemovesPantoscopicTiltCrossTalkAndAutoRecentersOnWear() {
+    @Test fun externalHeadAlignmentProjectsGravityYawAtAnyTiltAndClampsPitch() {
         val alignment = ExternalHeadAlignment()
-        // Glasses pitched nose-down 15 deg (pantoscopic tilt): RUB accel = (0, g cos 15, +g sin 15).
-        val cos15 = 0.9659258f
-        val sin15 = 0.25881904f
+        alignment.setWorkspaceGeometry(tiles = 3, scale = 1.15f, distanceM = 2.0f, horizontalFovDeg = 40.6, verticalFovDeg = 23.46)
         val g = STANDARD_GRAVITY_MPS2
-        val ax = 0f
-        val ay = g * cos15
-        val az = g * sin15
+        val degToRad = (PI / 180.0).toFloat()
+        val cos45 = 0.70710677f
+        val sin45 = 0.70710677f
 
-        // Stream starts while glasses are sitting upside-down on a desk (ay = -g): must NOT calibrate or recenter.
+        // 1. Stream starts while glasses rest tilted 45 deg (ay ~ 6.94 m/s^2 < 7.5):
+        // must STILL center immediately with dead-level synthesized gravity (0, g, 0).
         var recenterCount = 0
-        for (i in 0..600) {
-            val ts = 1_000_000_000L + i * 2_000_000L
-            alignment.align(0f, 0f, 0f, 0f, -g, 0f, ts, streamStart = (i == 0)) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
-            }
+        var lastAx = -1f
+        var lastAy = 0f
+        var lastAz = -1f
+        var ts = 1_000_000_000L
+        alignment.align(0f, 0f, 0f, 0f, g * cos45, -g * sin45, ts, streamStart = true) { _, _, _, ax, ay, az, r ->
+            lastAx = ax
+            lastAy = ay
+            lastAz = az
+            if (r) recenterCount++
         }
-        assertEquals(0, recenterCount)
-        assertEquals(0f, alignment.pitchOffsetDeg, 1e-3f)
+        assertEquals("startup at 45 deg tilt must still recenter immediately", 1, recenterCount)
+        assertEquals(0f, lastAx, 1e-4f)
+        assertEquals(g, lastAy, 1e-3f)
+        assertEquals(0f, lastAz, 1e-4f)
+        assertEquals("default 115% fill fits vertically -> pitch lock 0 deg", 0f, alignment.pitchHalfDeg, 1e-3f)
 
-        // User picks up glasses and wears them upright steadily for 400 ms: auto-recenters ONCE and levels pitch.
-        var alignedAy = 0f
-        var alignedAz = 0f
-        for (i in 0..200) {
-            val ts = 3_000_000_000L + i * 2_000_000L
-            alignment.align(0f, 0f, 0f, ax, ay, az, ts, streamStart = false) { _, _, _, _, ray, raz, r ->
-                alignedAy = ray
-                alignedAz = raz
-                if (r) recenterCount++
-            }
-        }
-        assertEquals(1, recenterCount)
-        assertEquals(15.0f, alignment.pitchOffsetDeg, 0.1f)
-        assertEquals(g, alignedAy, 1e-2f)
-        assertEquals(0f, alignedAz, 1e-2f)
-
-        // Pure world-vertical left yaw (1.0 rad/s around world +Y) appears in tilted glasses as
-        // (0, cos 15, sin 15): after SO(3) pitch alignment, yaw is pure +1.0 rad/s with ZERO roll cross-talk.
-        var alignedGx = 0f
+        // 2. Pure world-vertical left yaw (1.0 rad/s around world +Y) while tilted 45 deg appears in
+        // head RUB as (0, cos45, -sin45): gravity-projected yaw must recover pure +1.0 rad/s with ZERO roll/pitch cross-talk.
+        var alignedGx = -1f
         var alignedGy = 0f
-        var alignedGz = 0f
-        alignment.align(0f, cos15, sin15, ax, ay, az, 4_000_000_000L, streamStart = false) { rgx, rgy, rgz, _, _, _, r ->
-            alignedGx = rgx
-            alignedGy = rgy
-            alignedGz = rgz
+        var alignedGz = -1f
+        ts += 2_000_000L
+        alignment.align(0f, cos45, -sin45, 0f, g * cos45, -g * sin45, ts, streamStart = false) { gx, gy, gz, _, ay, az, r ->
+            alignedGx = gx
+            alignedGy = gy
+            alignedGz = gz
+            lastAy = ay
+            lastAz = az
             if (r) recenterCount++
         }
         assertEquals(0f, alignedGx, 1e-4f)
-        assertEquals(1.0f, alignedGy, 1e-4f)
+        assertEquals(1.0f, alignedGy, 1e-3f)
         assertEquals(0f, alignedGz, 1e-4f)
+        assertEquals(g, lastAy, 1e-3f)
+        assertEquals(0f, lastAz, 1e-4f)
         assertEquals(1, recenterCount)
 
-        // Normal head look-up/down (40 deg) during wear must NEVER trigger unworn auto-recenter.
-        val ay40 = g * 0.7660444f
-        val az40 = g * 0.6427876f
-        for (i in 0..700) {
-            val ts = 5_000_000_000L + i * 2_000_000L
-            alignment.align(0f, 0f, 0f, 0f, ay40, az40, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
+        // 3. Zoom to 200%: vertical pitch unlocks cleanly within +/-pitchHalf (~8.4 deg) and slides refUp past edge.
+        val zoomAlign = ExternalHeadAlignment()
+        zoomAlign.setWorkspaceGeometry(tiles = 3, scale = 2.0f, distanceM = 2.0f, horizontalFovDeg = 40.6, verticalFovDeg = 23.51)
+        assertTrue("expected vertical pitch range > 7 deg at 200%, got ${zoomAlign.pitchHalfDeg}", zoomAlign.pitchHalfDeg > 7f)
+        ts = 2_000_000_000L
+        zoomAlign.align(0f, 0f, 0f, 0f, g, 0f, ts, streamStart = true) { _, _, _, _, _, _, _ -> }
+        // Pitch head UP by +20 deg over 0.2 s (100 deg/s around +X), then hold at +20 deg.
+        val pitchRate = 100f * degToRad
+        for (i in 0 until 100) {
+            ts += 2_000_000L
+            val pRad = ((i + 1) * 0.2f) * degToRad
+            zoomAlign.align(pitchRate, 0f, 0f, 0f, g * kotlin.math.cos(pRad), -g * kotlin.math.sin(pRad), ts, streamStart = false) { _, _, _, _, ay, az, _ ->
+                lastAy = ay
+                lastAz = az
             }
         }
-        for (i in 0..250) {
-            val ts = 7_000_000_000L + i * 2_000_000L
-            alignment.align(0f, 0f, 0f, ax, ay, az, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
+        for (i in 0 until 150) {
+            ts += 2_000_000L
+            val pRad = 20f * degToRad
+            zoomAlign.align(0f, 0f, 0f, 0f, g * kotlin.math.cos(pRad), -g * kotlin.math.sin(pRad), ts, streamStart = false) { _, _, _, _, ay, az, _ ->
+                lastAy = ay
+                lastAz = az
             }
         }
-        assertEquals(1, recenterCount)
+        val expectedLimit = zoomAlign.pitchHalfDeg
+        assertEquals("clamped pitch must stop right at +pitchHalf", expectedLimit, zoomAlign.clampedPitchDeg, 0.5f)
+        assertTrue("synthesized gravity must match clamped upward pitch (az < 0)", lastAz < -0.5f)
 
-        // Explicit manual recenter updates pitch offset immediately to reclined posture (20 deg nose up -> -20 deg offset).
-        val cos20 = 0.9396926f
-        val sin20 = 0.34202014f
-        alignment.requestRecenter()
-        alignment.align(0f, 0f, 0f, 0f, g * cos20, -g * sin20, 8_000_000_000L, streamStart = false) { _, _, _, _, ray, raz, _ ->
-            alignedAy = ray
-            alignedAz = raz
+        // Pitching back DOWN by 4 deg from +20 deg -> +16 deg must respond IMMEDIATELY (refUp slid with head).
+        for (i in 0 until 20) {
+            ts += 2_000_000L
+            val pRad = (20f - (i + 1) * 0.2f) * degToRad
+            zoomAlign.align(-pitchRate, 0f, 0f, 0f, g * kotlin.math.cos(pRad), -g * kotlin.math.sin(pRad), ts, streamStart = false) { _, _, _, _, _, _, _ -> }
         }
-        assertEquals(-20.0f, alignment.pitchOffsetDeg, 0.1f)
-        assertEquals(g, alignedAy, 1e-2f)
-        assertEquals(0f, alignedAz, 1e-2f)
+        for (i in 0 until 150) {
+            ts += 2_000_000L
+            val pRad = 16f * degToRad
+            zoomAlign.align(0f, 0f, 0f, 0f, g * kotlin.math.cos(pRad), -g * kotlin.math.sin(pRad), ts, streamStart = false) { _, _, _, _, _, _, _ -> }
+        }
+        assertEquals("pitching back from edge must respond immediately", expectedLimit - 4f, zoomAlign.clampedPitchDeg, 0.6f)
     }
 
     @Test fun decoderCalibratesNon1MhzHardwareTimerAgainstHostClock() {
@@ -540,36 +547,45 @@ class UsbHidImuTest {
         }
     }
 
-    @Test fun externalHeadAlignmentLearnsBiasDetectsUprightDeskPickupAndRunsEmptyWatch() {
+    @Test fun externalHeadAlignmentLearnsBiasClampsArcEdgesAndDetectsWearWithOneShotGrace() {
         val alignment = ExternalHeadAlignment()
+        alignment.setWorkspaceGeometry(tiles = 3, scale = 1.15f, distanceM = 2.0f, horizontalFovDeg = 40.6, verticalFovDeg = 23.46)
         val g = STANDARD_GRAVITY_MPS2
         val degToRad = (PI / 180.0).toFloat()
         var ts = 1_000_000_000L
         val stepNs = 2_000_000L // 500 Hz
 
-        // 1. Glasses sit upright on desk with 1.8 deg/s raw gyro bias for 4 seconds.
+        // 1. Glasses sit on desk with 1.8 deg/s raw gyro bias for 5 seconds so bias settles and desk-rest latches.
         val rawBiasY = 1.8f * degToRad
         var recenterCount = 0
         var lastGy = 0f
-        for (i in 0 until 2000) {
+        for (i in 0 until 2500) {
             ts += stepNs
             alignment.align(0f, rawBiasY, 0f, 0f, g, 0f, ts, streamStart = (i == 0)) { _, gy, _, _, _, _, r ->
                 lastGy = gy
                 if (r) recenterCount++
             }
         }
-        assertEquals(1, recenterCount) // Immediate startup centering on first upright sample.
+        assertEquals(1, recenterCount) // Immediate startup centering on first sample.
         assertTrue("expected gyro bias to settle during desk rest", alignment.biasSettled)
         assertTrue("expected glasses detected as resting on desk", alignment.isResting)
-        assertTrue("expected residual yaw bias < 0.6 deg/s, got ${lastGy / degToRad} dps", kotlin.math.abs(lastGy) < 0.6f * degToRad)
+        assertEquals("stationary deadband must keep output yaw zero for native drift estimator", 0f, lastGy, 1e-5f)
 
-        // 2. Small desk bump (< 60 deg rotation, < 25 deg tilt) followed by stillness must NOT recenter.
-        for (i in 0 until 100) {
+        // 2. Normal seated Left-to-Right flat glance (~87 deg, 0 deg tilt) must NOT trigger wear recenter.
+        for (i in 0 until 290) {
             ts += stepNs
-            alignment.align(0f, rawBiasY + 25f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
                 if (r) recenterCount++
             }
         }
+        for (i in 0 until 300) {
+            ts += stepNs
+            val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
+            alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
+                if (r) recenterCount++
+            }
+        }
+        assertEquals("normal 87-deg flat scan must not trigger wear recenter", 1, recenterCount)
         for (i in 0 until 1600) {
             ts += stepNs
             alignment.align(0f, rawBiasY, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
@@ -579,31 +595,30 @@ class UsbHidImuTest {
         assertEquals(1, recenterCount)
         assertTrue(alignment.isResting)
 
-        // 3. Pick up from upright desk (rotate ~90 deg over 0.6 s) and settle on head (~2 deg/s micro-sway for 0.8 s).
-        for (i in 0 until 300) {
+        // 3. Real pickup from desk (>= 110 deg rotation or >= 20 deg tilt) + wear settle triggers auto-recenter.
+        for (i in 0 until 450) {
             ts += stepNs
             alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
                 if (r) recenterCount++
             }
         }
-        for (i in 0 until 400) {
+        for (i in 0 until 300) {
             ts += stepNs
             val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
             alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
                 if (r) recenterCount++
             }
         }
-        assertEquals("pickup from upright desk and wear settle must auto-recenter", 2, recenterCount)
+        assertEquals("pickup from desk and wear settle must auto-recenter swiftly", 2, recenterCount)
 
-        // Grace window allows at most ONE follow-up re-settle (e.g. paused in hand, then placed on nose),
-        // then closes permanently so subsequent cross-screen scans never falsely recenter or self-renew grace.
-        for (i in 0 until 250) { // ~75 deg movement onto face inside 10 s grace
+        // Grace window allows at most ONE follow-up re-settle (e.g. seating glasses at new posture), then closes permanently.
+        for (i in 0 until 400) {
             ts += stepNs
             alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
                 if (r) recenterCount++
             }
         }
-        for (i in 0 until 400) { // settle on face -> one-shot grace recenter fires (#3) and closes grace
+        for (i in 0 until 300) {
             ts += stepNs
             val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
             alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
@@ -612,16 +627,15 @@ class UsbHidImuTest {
         }
         assertEquals("one-shot grace re-settle must fire once", 3, recenterCount)
 
-        // Immediately scanning +/-38 deg across screens (76 deg total) right after grace closes must NOT recenter!
-        alignment.setTileCount(3)
-        for (i in 0 until 255) { // +38 deg then -38 deg scan (~76 deg cumulative)
+        // Normal cross-screen scan immediately after grace closes must NOT self-renew or false-recenter.
+        for (i in 0 until 255) {
             ts += stepNs
             val rate = (if (i < 127) 150f else -150f) * degToRad
             alignment.align(0f, rawBiasY + rate, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
                 if (r) recenterCount++
             }
         }
-        for (i in 0 until 450) { // settle 0.9 s
+        for (i in 0 until 350) {
             ts += stepNs
             val sway = (if ((i / 25) % 2 == 0) 2.0f else -2.0f) * degToRad
             alignment.align(0f, rawBiasY + sway, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
@@ -630,46 +644,111 @@ class UsbHidImuTest {
         }
         assertEquals("grace window must not self-renew or false-recenter on cross-screen scans", 3, recenterCount)
 
-        // 4. EmptyWatch: turn 75 deg left past single-tile edge; brief 1 s glance must NOT recenter.
-        alignment.setTileCount(1)
-        for (i in 0 until 250) { // 0.5 s * 150 deg/s = 75 deg
+        // 4. Horizontal arc edge clamping: turning 90 deg left parks cleanly on Left screen (+43.5 deg),
+        // and turning back right by 10 deg immediately moves off the edge with zero deadzone.
+        alignment.syncYawCenter()
+        val maxYaw = alignment.maxYawDeg
+        assertEquals("3-screen arc at 115% outer center ~43.5 deg", 43.5f, maxYaw, 1.0f)
+        for (i in 0 until 300) { // 0.6 s * 150 deg/s = 90 deg left
             ts += stepNs
-            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
+            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, gy, _, _, _, _, _ ->
+                lastGy = gy
             }
         }
-        for (i in 0 until 500) { // 1.0 s steady (< 2.0 s threshold)
-            ts += stepNs
-            alignment.align(0f, rawBiasY + 1.5f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
-            }
-        }
-        assertEquals("brief 1 s glance away must not trigger EmptyWatch", 3, recenterCount)
+        assertEquals("turning past left screen must clamp cleanly at +maxYaw", maxYaw, alignment.clampedYawDeg, 0.2f)
+        assertEquals("emitted yaw rate past edge must be 0", 0f, lastGy, 1e-4f)
 
-        // Hold steady facing empty space another 1.5 s (total 2.5 s >= 2.0 s) -> EmptyWatch recenters ONCE.
-        for (i in 0 until 750) {
+        // Turn back right by 10 deg (0.1 s * -100 deg/s): must respond IMMEDIATELY.
+        for (i in 0 until 50) {
             ts += stepNs
-            alignment.align(0f, rawBiasY + 1.5f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
-            }
+            alignment.align(0f, rawBiasY - 100f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, _ -> }
         }
-        assertEquals("staring steadily at empty space for >= 2 s must auto-recenter", 4, recenterCount)
+        assertEquals("turning back from clamped edge must respond immediately", maxYaw - 10f, alignment.clampedYawDeg, 0.8f)
+    }
 
-        // With 3 tiles in an arc, holding 70 deg to the side looks at a side tile and must NOT trigger EmptyWatch.
-        alignment.setTileCount(3)
-        for (i in 0 until 233) { // ~70 deg
-            ts += stepNs
-            alignment.align(0f, rawBiasY + 150f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
-            }
+    @Test fun externalHeadAlignmentHandlesDualRowPitchedYawProjectionAndAsymmetricSlots() {
+        val g = STANDARD_GRAVITY_MPS2
+        val degToRad = (PI / 180.0).toFloat()
+
+        // 1. DualRow unlocks vertical pitch and computes row-based yaw limit (rowLen = 2 for 3 tiles).
+        val dual = ExternalHeadAlignment()
+        dual.setWorkspaceGeometry(
+            tiles = 3,
+            scale = 1.15f,
+            distanceM = 2.0f,
+            horizontalFovDeg = 40.6,
+            verticalFovDeg = 23.51,
+            dualRowLayout = true,
+        )
+        assertTrue("DualRow at 115% must unlock vertical pitch > 10 deg, got ${dual.pitchHalfDeg}", dual.pitchHalfDeg > 10f)
+        assertTrue("DualRow 3-tile rowLen=2 maxYaw should be ~21.8 deg, got ${dual.maxYawDeg}", dual.maxYawDeg in 20f..23f)
+
+        // 2. When pitched up, a pure world-Y yaw must project into body frame as (0, gy*cosP, -gy*sinP).
+        val pitched = ExternalHeadAlignment()
+        pitched.setWorkspaceGeometry(tiles = 3, scale = 2.5f, distanceM = 2.0f, horizontalFovDeg = 40.6, verticalFovDeg = 23.51)
+        var ts = 1_000_000_000L
+        pitched.align(0f, 0f, 0f, 0f, g, 0f, ts, streamStart = true) { _, _, _, _, _, _, _ -> }
+        val pTarget = 12f * degToRad
+        val pitchRate = 100f * degToRad
+        for (i in 0 until 60) {
+            ts += 2_000_000L
+            val pRad = ((i + 1) * 0.2f) * degToRad
+            pitched.align(pitchRate, 0f, 0f, 0f, g * kotlin.math.cos(pRad), -g * kotlin.math.sin(pRad), ts, streamStart = false) { _, _, _, _, _, _, _ -> }
         }
-        for (i in 0 until 1500) { // 3.0 s steady
-            ts += stepNs
-            alignment.align(0f, rawBiasY + 1.0f * degToRad, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, r ->
-                if (r) recenterCount++
-            }
+        for (i in 0 until 150) {
+            ts += 2_000_000L
+            pitched.align(0f, 0f, 0f, 0f, g * kotlin.math.cos(pTarget), -g * kotlin.math.sin(pTarget), ts, streamStart = false) { _, _, _, _, _, _, _ -> }
         }
-        assertEquals("looking at side screen in 3-tile arc must not trigger EmptyWatch", 4, recenterCount)
+        val actualPitch = pitched.clampedPitchDeg * degToRad
+        assertTrue("expected nonzero emitted pitch, got ${pitched.clampedPitchDeg}", actualPitch > 0.1f)
+        var outGy = 0f
+        var outGz = 0f
+        ts += 2_000_000L
+        // Pure world-Y turn at 1.0 rad/s while head is pitched up by pTarget: body gyro = (0, cos(pTarget), -sin(pTarget)).
+        pitched.align(
+            0f, kotlin.math.cos(pTarget), -kotlin.math.sin(pTarget),
+            0f, g * kotlin.math.cos(pTarget), -g * kotlin.math.sin(pTarget),
+            ts, streamStart = false,
+        ) { _, gy, gz, _, _, _, _ ->
+            outGy = gy
+            outGz = gz
+        }
+        assertEquals(kotlin.math.cos(actualPitch), outGy, 0.05f)
+        assertEquals(-kotlin.math.sin(actualPitch), outGz, 0.05f)
+
+        // 3. onRuntimeReset() clears emittedPitchRad so a fresh native HeadTracker starts level.
+        pitched.onRuntimeReset()
+        assertEquals(0f, pitched.clampedPitchDeg, 1e-5f)
+
+        // 4. Stationary hysteresis keeps clampedYawRad locked while rate is inside native HeadTracker's 0.035 rad/s band.
+        val hyst = ExternalHeadAlignment()
+        var hystTs = 1_000_000_000L
+        for (i in 0 until 300) {
+            hystTs += 2_000_000L
+            hyst.align(0f, 0f, 0f, 0f, g, 0f, hystTs, streamStart = (i == 0)) { _, _, _, _, _, _, _ -> }
+        }
+        for (i in 0 until 500) {
+            hystTs += 2_000_000L
+            hyst.align(0f, 0.030f, 0f, 0f, g, 0f, hystTs, streamStart = false) { _, _, _, _, _, _, _ -> }
+        }
+        assertEquals("0.030 rad/s inside HeadTracker stationary exit band must not advance clampedYaw", 0f, hyst.clampedYawDeg, 1e-4f)
+
+        // 5. Asymmetric 3-screen slot widths: [1920x1080 standby, 498x1080 portrait phone, 1920x1080 standby] -> ~30.0 deg.
+        val surround = ExternalHeadAlignment()
+        surround.setWorkspaceGeometry(
+            tiles = 3,
+            scale = 1.15f,
+            distanceM = 2.0f,
+            horizontalFovDeg = 40.6,
+            verticalFovDeg = 23.51,
+            dualRowLayout = false,
+            slotWidthsM = floatArrayOf(
+                ExternalHeadAlignment.tileSlotWidthM(1920, 1080),
+                ExternalHeadAlignment.tileSlotWidthM(498, 1080),
+                ExternalHeadAlignment.tileSlotWidthM(1920, 1080),
+            ),
+        )
+        assertEquals(30.0f, surround.maxYawDeg, 0.5f)
     }
 
     private fun buildAgmPacket(

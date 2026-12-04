@@ -24,8 +24,8 @@ internal enum class WorkspaceFillPreset(
     val distanceM: Float = DEFAULT_WORKSPACE_DISTANCE_M,
 ) {
     COMPACT("compact", scale = 1.0f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
-    FILL("fill", scale = 1.50f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
-    CINEMA("cinema", scale = 1.75f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    FILL("fill", scale = 1.15f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
+    CINEMA("cinema", scale = 1.50f, distanceM = DEFAULT_WORKSPACE_DISTANCE_M),
     ;
 
     fun next(): WorkspaceFillPreset = entries[(ordinal + 1) % entries.size]
@@ -37,11 +37,12 @@ internal enum class WorkspaceFillPreset(
 }
 
 internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
-internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.75f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
 /**
  * Multi-stop workspace zoom controller matching the continuous-scroll / hotkey ladder
- * (`75% .. 300%`, default `150%` edge-to-edge fill) within native runtime `[0.25, 3.0]` bounds.
+ * (`75% .. 300%`, default `115%` edge-to-edge full-screen fill under 46-deg diag glasses FOV)
+ * within native runtime `[0.25, 3.0]` bounds.
  */
 internal class WorkspaceZoomController(
     initialScale: Float = WorkspaceFillPreset.FILL.scale,
@@ -160,12 +161,17 @@ internal data class BuiltInDisplayProfile(
     val overlayMode: OverlayStereoMode,
     val panelWidth: Int,
     val panelHeight: Int,
+    val horizontalFovDeg: Double,
+    val verticalFovDeg: Double,
 )
 
-internal const val DEFAULT_HORIZONTAL_FOV_DEG = 48.0
+// Standard 16:9 birdbath AR glasses (~46 deg diagonal FOV -> 40.6 deg horizontal, 23.5 deg vertical).
+internal const val DEFAULT_HORIZONTAL_FOV_DEG = 40.6
 internal const val DEFAULT_HALF_IPD_M = 0.031
 private const val FULL_SBS_ASPECT_THRESHOLD = 2.5
 private val STEREO_LAYOUT_REGEX = Regex(""""stereo_layout"\s*:\s*"(mono|sbs_half|sbs_full)"""")
+private val HORIZONTAL_FOV_REGEX = Regex(""""horizontal_fov_deg"\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""")
+private val VERTICAL_FOV_REGEX = Regex(""""vertical_fov_deg"\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""")
 
 /**
  * Builds a valid GlassesProfile JSON matched to the live display surface geometry and
@@ -249,6 +255,8 @@ internal fun resolveBuiltInProfile(
         overlayMode = overlayMode,
         panelWidth = panelWidth,
         panelHeight = height,
+        horizontalFovDeg = DEFAULT_HORIZONTAL_FOV_DEG,
+        verticalFovDeg = vFovDeg,
     )
 }
 
@@ -272,6 +280,16 @@ internal fun detectOverlayStereoMode(
         }
         else -> OverlayStereoMode.MONO
     }
+}
+
+internal fun extractProfileFovDeg(profileJson: String): Pair<Double, Double>? {
+    val normalized = decodeJsonUnicodeEscapes(profileJson)
+    val hFov = HORIZONTAL_FOV_REGEX.find(normalized)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
+    val vFov = VERTICAL_FOV_REGEX.find(normalized)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
+    if (!hFov.isFinite() || hFov !in 10.0..170.0 || !vFov.isFinite() || vFov !in 5.0..150.0) {
+        return null
+    }
+    return Pair(hFov, vFov)
 }
 
 private fun decodeJsonUnicodeEscapes(text: String): String {

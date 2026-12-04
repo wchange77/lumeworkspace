@@ -12,8 +12,10 @@ class DisplayModeProfileTest {
         assertEquals(OverlayStereoMode.SBS_HALF, profile.overlayMode)
         assertTrue(profile.json.contains(""""panel_width": 1920"""))
         assertTrue(profile.json.contains(""""panel_height": 1080"""))
-        assertTrue(profile.json.contains(""""horizontal_fov_deg": 48.00"""))
-        assertTrue(profile.json.contains(""""vertical_fov_deg": 28.12"""))
+        assertTrue(profile.json.contains(""""horizontal_fov_deg": 40.60"""))
+        assertTrue(profile.json.contains(""""vertical_fov_deg": 23.51"""))
+        assertEquals(40.6, profile.horizontalFovDeg, 1e-3)
+        assertEquals(23.51, profile.verticalFovDeg, 0.02)
         assertTrue(profile.json.contains(""""stereo_layout": "sbs_half""""))
         assertTrue(profile.json.contains("[[-0.031, 0, 0], [0.031, 0, 0]]"))
     }
@@ -23,7 +25,7 @@ class DisplayModeProfileTest {
         assertEquals("sbs_full", profile.stereoLayout)
         assertEquals(OverlayStereoMode.SBS_FULL, profile.overlayMode)
         assertTrue(profile.json.contains(""""panel_width": 3840"""))
-        assertTrue(profile.json.contains(""""vertical_fov_deg": 28.12"""))
+        assertTrue(profile.json.contains(""""vertical_fov_deg": 23.51"""))
         assertTrue(profile.json.contains(""""stereo_layout": "sbs_full""""))
     }
 
@@ -32,7 +34,7 @@ class DisplayModeProfileTest {
         assertEquals("mono", profile.stereoLayout)
         assertEquals(OverlayStereoMode.MONO, profile.overlayMode)
         assertTrue(profile.json.contains(""""stereo_layout": "mono""""))
-        assertTrue(profile.json.contains(""""vertical_fov_deg": 28.12"""))
+        assertTrue(profile.json.contains(""""vertical_fov_deg": 23.51"""))
         assertTrue(profile.json.contains("[[0, 0, 0], [0, 0, 0]]"))
     }
 
@@ -83,8 +85,8 @@ class DisplayModeProfileTest {
         assertEquals(WorkspaceFillPreset.CINEMA, WorkspaceFillPreset.fromPref("cinema"))
 
         assertEquals(1.0f, WorkspaceFillPreset.COMPACT.scale, 1e-6f)
-        assertEquals(1.50f, WorkspaceFillPreset.FILL.scale, 1e-6f)
-        assertEquals(1.75f, WorkspaceFillPreset.CINEMA.scale, 1e-6f)
+        assertEquals(1.15f, WorkspaceFillPreset.FILL.scale, 1e-6f)
+        assertEquals(1.50f, WorkspaceFillPreset.CINEMA.scale, 1e-6f)
         for (preset in WorkspaceFillPreset.entries) {
             assertEquals(2.0f, preset.distanceM, 1e-6f)
             assertTrue(preset.distanceM in 0.25f..16.0f)
@@ -97,29 +99,41 @@ class DisplayModeProfileTest {
     }
 
     @Test fun workspaceZoomControllerStepsScrollsPersistsAndSupportsLegacyPrefs() {
-        assertEquals(1.50f, WorkspaceZoomController.fromPref(null), 1e-4f)
+        assertEquals(1.15f, WorkspaceZoomController.fromPref(null), 1e-4f)
         assertEquals(1.00f, WorkspaceZoomController.fromPref("compact"), 1e-4f)
-        assertEquals(1.50f, WorkspaceZoomController.fromPref("fill"), 1e-4f)
-        assertEquals(1.75f, WorkspaceZoomController.fromPref("cinema"), 1e-4f)
+        assertEquals(1.15f, WorkspaceZoomController.fromPref("fill"), 1e-4f)
+        assertEquals(1.50f, WorkspaceZoomController.fromPref("cinema"), 1e-4f)
         assertEquals(2.50f, WorkspaceZoomController.fromPref("2.50"), 1e-4f)
         assertEquals(3.00f, WorkspaceZoomController.fromPref("9.0"), 1e-4f)
 
         val zoom = WorkspaceZoomController()
+        assertEquals(115, zoom.percent)
+        assertTrue(zoom.step(1))
+        assertEquals(125, zoom.percent)
+        assertTrue(zoom.step(1))
         assertEquals(150, zoom.percent)
-        assertTrue(zoom.step(1))
-        assertEquals(175, zoom.percent)
-        assertTrue(zoom.step(1))
-        assertEquals(200, zoom.percent)
         assertTrue(!zoom.applyScroll(0.5f)) // fractional trackpad accumulates
         assertTrue(zoom.applyScroll(0.5f)) // reaches 1.0 >= 1.0 -> +1 stop
-        assertEquals(250, zoom.percent)
+        assertEquals(175, zoom.percent)
         assertTrue(zoom.applyScroll(-1.0f)) // opposite scroll resets accum and zooms out 1 stop
-        assertEquals(200, zoom.percent)
-        assertTrue(zoom.resetToDefault())
         assertEquals(150, zoom.percent)
-        assertEquals("1.50", zoom.prefValue())
+        assertTrue(zoom.resetToDefault())
+        assertEquals(115, zoom.percent)
+        assertEquals("1.15", zoom.prefValue())
         for (stop in WORKSPACE_ZOOM_STOPS) {
             assertTrue(stop in 0.25f..3.0f)
         }
+    }
+
+    @Test fun extractProfileFovDegParsesExternalGlassesProfilesSafely() {
+        val valid = """{"display":{"horizontal_fov_deg":46.5,"vertical_fov_deg":27.2}}"""
+        val fov = extractProfileFovDeg(valid)
+        assertTrue(fov != null)
+        assertEquals(46.5, fov!!.first, 1e-6)
+        assertEquals(27.2, fov.second, 1e-6)
+
+        val invalid = """{"display":{"horizontal_fov_deg":5.0,"vertical_fov_deg":27.2}}"""
+        assertEquals(null, extractProfileFovDeg(invalid))
+        assertEquals(null, extractProfileFovDeg("{}"))
     }
 }

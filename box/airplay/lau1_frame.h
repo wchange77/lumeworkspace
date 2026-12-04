@@ -107,6 +107,18 @@ static inline bool lume_lau1_is_irap_nal(uint8_t codec, uint8_t hdr) {
     return false;
 }
 
+static inline bool lume_lau1_is_vcl_nal(uint8_t codec, uint8_t hdr) {
+    if (codec == LUME_LAU1_CODEC_H264) {
+        uint8_t t = hdr & 0x1fu;
+        return t >= 1u && t <= 5u;
+    }
+    if (codec == LUME_LAU1_CODEC_H265) {
+        uint8_t t = (hdr >> 1) & 0x3fu;
+        return t <= 31u;
+    }
+    return false;
+}
+
 static inline size_t lume_lau1_find_start_code(const uint8_t *data, size_t len, size_t from, size_t *out_sc_len) {
     for (size_t i = from; i + 2 < len; i++) {
         if (data[i] == 0x00u && data[i + 1] == 0x00u) {
@@ -159,6 +171,27 @@ static inline bool lume_lau1_has_param_sets(uint8_t codec, const uint8_t *data, 
         size_t start = lume_lau1_find_start_code(data, len, pos, &sc);
         if (sc == 0u || start + sc >= len) break;
         if (lume_lau1_is_param_nal(codec, data[start + sc])) {
+            return true;
+        }
+        pos = start + sc + 1u;
+    }
+    return false;
+}
+
+/**
+ * Returns true if the Annex-B buffer contains at least one VCL coded slice NAL unit
+ * (H.264 types 1..5 or H.265 types 0..31). Parameter-set-only packets return false.
+ */
+static inline bool lume_lau1_has_vcl(uint8_t codec, const uint8_t *data, size_t len) {
+    if (!data || len < 4) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < len) {
+        size_t sc = 0;
+        size_t start = lume_lau1_find_start_code(data, len, pos, &sc);
+        if (sc == 0u || start + sc >= len) break;
+        if (lume_lau1_is_vcl_nal(codec, data[start + sc])) {
             return true;
         }
         pos = start + sc + 1u;
@@ -295,6 +328,137 @@ static inline bool lume_airplay_parse_port_cmd(const char *line, uint16_t *out_p
         return false;
     }
     *out_port = (uint16_t)val;
+    return true;
+}
+
+/* Bounded GOP catch-up buffer holding the latest IRAP (index 0) plus any subsequent
+ * P-frames received before the loopback media receiver connects. Because AirPlay
+ * Mirroring uses an open-ended GOP without PLI/IDR feedback, replaying [IRAP, P1..Pk]
+ * preserves an unbroken H.264/H.265 reference chain across the startup handshake. */
+#define LUME_AIRPLAY_MAX_GOP_FRAMES 300u
+#define LUME_AIRPLAY_MAX_GOP_BYTES (16u * 1024u * 1024u)
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint8_t codec;
+    bool irap;
+    uint64_t ts_us;
+} lume_gop_frame_t;
+
+typedef struct {
+    lume_gop_frame_t *frames;
+    size_t count;
+    size_t cap;
+    size_t total_bytes;
+    bool tail_dropped;
+} lume_gop_cache_t;
+
+static inline void lume_gop_cache_clear(lume_gop_cache_t *c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->count; i++) {
+        free(c->frames[i].data);
+        c->frames[i].data = NULL;
+    }
+    c->count = 0;
+    c->total_bytes = 0;
+    c->tail_dropped = false;
+}
+
+static inline void lume_gop_cache_destroy(lume_gop_cache_t *c) {
+    if (!c) return;
+    lume_gop_cache_clear(c);
+    free(c->frames);
+    c->frames = NULL;
+    c->cap = 0;
+}
+
+static inline void lume_gop_cache_clear_tail(lume_gop_cache_t *c) {
+    if (!c || c->count <= 1u) return;
+    for (size_t i = 1u; i < c->count; i++) {
+        free(c->frames[i].data);
+        c->frames[i].data = NULL;
+    }
+    c->count = 1u;
+    c->total_bytes = c->frames[0].len;
+}
+
+static inline bool lume_gop_cache_push_copy(
+    lume_gop_cache_t *c,
+    uint8_t codec,
+    bool irap,
+    uint64_t ts_us,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t len
+) {
+    if (!c || !data || len == 0 || (prefix_len > 0u && !prefix) ||
+        prefix_len > LUME_LAU1_MAX_PAYLOAD || len > LUME_LAU1_MAX_PAYLOAD - prefix_len) {
+        return false;
+    }
+    size_t total_len = prefix_len + len;
+    if (c->count >= c->cap) {
+        size_t next_cap = c->cap == 0 ? 16u : c->cap * 2u;
+        if (next_cap > LUME_AIRPLAY_MAX_GOP_FRAMES) next_cap = LUME_AIRPLAY_MAX_GOP_FRAMES;
+        if (next_cap <= c->count) return false;
+        lume_gop_frame_t *grown = (lume_gop_frame_t *)realloc(c->frames, next_cap * sizeof(*grown));
+        if (!grown) return false;
+        c->frames = grown;
+        c->cap = next_cap;
+    }
+    uint8_t *copy = (uint8_t *)malloc(total_len);
+    if (!copy) return false;
+    if (prefix_len > 0 && prefix) {
+        memcpy(copy, prefix, prefix_len);
+    }
+    memcpy(copy + prefix_len, data, len);
+    c->frames[c->count].data = copy;
+    c->frames[c->count].len = total_len;
+    c->frames[c->count].codec = codec;
+    c->frames[c->count].irap = irap;
+    c->frames[c->count].ts_us = ts_us;
+    c->count++;
+    c->total_bytes += total_len;
+    return true;
+}
+
+static inline bool lume_gop_cache_set_irap(
+    lume_gop_cache_t *c,
+    uint8_t codec,
+    uint64_t ts_us,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t len
+) {
+    if (!c) return false;
+    lume_gop_cache_clear(c);
+    return lume_gop_cache_push_copy(c, codec, true, ts_us, prefix, prefix_len, data, len);
+}
+
+static inline bool lume_gop_cache_append_pframe(
+    lume_gop_cache_t *c,
+    uint8_t codec,
+    uint64_t ts_us,
+    const uint8_t *data,
+    size_t len
+) {
+    if (!c || c->count == 0 || !data || len == 0) return false;
+    if (c->tail_dropped || c->frames[0].codec != codec ||
+        c->count >= LUME_AIRPLAY_MAX_GOP_FRAMES ||
+        len > LUME_LAU1_MAX_PAYLOAD ||
+        len > LUME_AIRPLAY_MAX_GOP_BYTES ||
+        c->total_bytes > LUME_AIRPLAY_MAX_GOP_BYTES - len) {
+        c->tail_dropped = true;
+        lume_gop_cache_clear_tail(c);
+        return false;
+    }
+    if (!lume_gop_cache_push_copy(c, codec, false, ts_us, NULL, 0u, data, len)) {
+        c->tail_dropped = true;
+        lume_gop_cache_clear_tail(c);
+        return false;
+    }
     return true;
 }
 

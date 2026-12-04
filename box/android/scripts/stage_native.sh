@@ -115,8 +115,10 @@ exports() {
         awk '$1 ~ /^[0-9]+:$/ && ($5 == "GLOBAL" || $5 == "WEAK") && ($6 == "DEFAULT" || $6 == "PROTECTED") && $7 != "UND" {sub(/@.*/, "", $8); print $8}' |
         sort -u
 }
-sed -nE 's/^[[:space:]]*int32_t (lume_box_[a-z_]+)\(.*/\1/p' "$repo/box/include/lume_box_android.h" |
-    sort -u > "$work/box-header.exports"
+{
+    sed -nE 's/^[[:space:]]*int32_t (lume_box_[a-z_]+)\(.*/\1/p' "$repo/box/include/lume_box_android.h"
+    sed -nE 's/^[[:space:]]*int32_t (lume_hud_[a-z_]+)\(.*/\1/p' "$repo/box/include/lume_hud_android.h"
+} | sort -u > "$work/box-header.exports"
 exports "$box_so" > "$work/box.exports"
 diff -u "$work/box-header.exports" "$work/box.exports" || die "Box ABI exports differ from the public header"
 
@@ -163,10 +165,13 @@ fi
     -L"$work" -llume_box -L"$out" -llume_rtc -landroid -lvulkan -Wl,--no-undefined -Wl,-soname,liblume_box_jni.so \
     -Wl,--version-script="$android/jni/liblume_box_jni.map" -o "$work/liblume_box_jni.so"
 java="$android/java/org/lumeworkspace/box/LumeBox.java"
-sed -nE 's/.*private static native [a-z]+ (native[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_LumeBox_\1/p' "$java" |
-    sort -u > "$work/jni-java.exports"
+hud_kt="$android/app/src/main/java/org/lumeworkspace/box/RustHudBridge.kt"
+{
+    sed -nE 's/.*private static native [a-z]+ (native[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_LumeBox_\1/p' "$java"
+    sed -nE 's/.*external fun (nativeHud[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_RustHudBridge_\1/p' "$hud_kt"
+} | sort -u > "$work/jni-java.exports"
 exports "$work/liblume_box_jni.so" > "$work/jni.exports"
-diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ from LumeBox.java"
+diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ from LumeBox.java / RustHudBridge.kt"
 
 install -m 0644 -- "$work/liblume_box.so" "$work/liblume_box_jni.so" "$out/"
 if [[ ! $hub_bin -ef "$out/liblumehub.so" ]]; then

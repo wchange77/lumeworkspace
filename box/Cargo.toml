@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/glasses",
+    "crates/hud",
     "crates/pose",
     "crates/render",
     "crates/runtime",

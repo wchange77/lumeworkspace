@@ -5,6 +5,7 @@
 mod backend;
 pub mod fence;
 pub mod ffi;
+pub mod hud_ffi;
 #[cfg(unix)]
 mod hub;
 pub mod latency;

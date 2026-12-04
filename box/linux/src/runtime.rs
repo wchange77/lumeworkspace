@@ -10,6 +10,11 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use lume_box::{BoxRuntime, RuntimeError};
+use lume_hud::{
+    AuthStrength, ConsentEnqueueResult, ConsentQueue, ConsentRequestItem, EvictionToastItem,
+    FocusZoomState, HubStateSnapshot, HubTileSnapshot, HudAction, HudEngine, HudIntent,
+    HudMenuState, HudMode, HudViewModel, OskState, SnapshotApplyResult,
+};
 use lume_pose::{PoseProvider, Vec3};
 use lume_render::vulkan::{
     RenderError, StereoProjection, SubmittedFrame, VulkanCompositor,
@@ -17,7 +22,7 @@ use lume_render::vulkan::{
 use lume_render::{FramePacer, SubmitError};
 use lume_scene::tile_bus::{write_eviction_sequence, write_source_decision};
 use lume_scene::{
-    ArcLayoutConfig, BoxAction, ConsentAction, ConsentProtocol, EvictReason, EvictedTile,
+    ArcLayoutConfig, AudioRoute, BoxAction, ConsentAction, ConsentProtocol, EvictedTile,
     FifoUpsertOutcome, InputReleaseAll, QosPolicy, SceneError, SourceDecision, SourceEvict,
     SpatialScene, TileDescriptor, TileKind, TileVisibility, WorkspaceSettings,
     DEFAULT_SURROUND_SLOTS, MAX_TILES, TILE_CONTROL_BUS_VERSION,
@@ -37,12 +42,7 @@ use crate::evdev_gpio::{
     RawInputEvent, EV_KEY, KEY_ENTER, KEY_MENU,
 };
 use crate::hid_imu::{HidImuPoseProvider, HidImuTransport, MockHidImuTransport};
-use crate::hud::{
-    ConsentCardController, ConsentEnqueueResult, FifoEvictionToast, HubIntent,
-    HubProjectionSnapshot, HudCommand, HudMenuState,
-};
-use crate::input_sm::{BoxEffect, BoxInputLayer, BoxInputStateMachine, KeyDispatchResult};
-use crate::osk::{DpadKeyboardModel, DpadKeyboardOutcome};
+use crate::hud::{HubIntent, HubProjectionSnapshot};
 use crate::web_remote::{WebRemoteBridge, WebRemoteServer};
 
 /// Standby local tile IDs anchoring the permanent 3-screen Left/Center/Right cockpit.
@@ -94,7 +94,7 @@ fn build_compositor_from_backend(
 }
 
 /// Complete Linux box session state integrating compositor, decoders, dual-condition
-/// reclamation fences, pose, FIFO surround, §4.4 Hub projection/intents, HUD, and input.
+/// reclamation fences, pose, FIFO surround, unified `lume-hud` engine, and evdev/GPIO.
 pub struct LinuxBoxRuntime<T: HidImuTransport> {
     target: LinuxBoxTarget,
     compositor: VulkanCompositor<VulkanDrmKmsBackend>,
@@ -102,17 +102,12 @@ pub struct LinuxBoxRuntime<T: HidImuTransport> {
     pose: HidImuPoseProvider<T>,
     decoders: BTreeMap<u32, Box<dyn DmabufDecoderBackend>>,
     reclaim_fences: BTreeMap<u32, TileReclaimFence>,
-    input_sm: BoxInputStateMachine,
-    hud: HudMenuState,
-    consent: ConsentCardController,
-    osk: DpadKeyboardModel,
-    eviction_toast: FifoEvictionToast,
+    hud_engine: HudEngine,
     gpio: GpioKeyDebouncer,
+    manual_zoom_scale: f32,
     workspace_scale: f32,
-    single_screen_zoom: bool,
     outbox_bus_lines: Vec<String>,
     pending_hub_intents: Vec<HubIntent>,
-    last_submitted_osk_text: Option<String>,
     last_input_ms: u64,
 }
 
@@ -133,17 +128,12 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
             pose,
             decoders: BTreeMap::new(),
             reclaim_fences: BTreeMap::new(),
-            input_sm: BoxInputStateMachine::default(),
-            hud: HudMenuState::default(),
-            consent: ConsentCardController::default(),
-            osk: DpadKeyboardModel::default(),
-            eviction_toast: FifoEvictionToast::default(),
+            hud_engine: HudEngine::new(),
             gpio: GpioKeyDebouncer::default_rk3588_panel(),
+            manual_zoom_scale: 1.0,
             workspace_scale: 1.0,
-            single_screen_zoom: false,
             outbox_bus_lines: Vec::new(),
             pending_hub_intents: Vec::new(),
-            last_submitted_osk_text: None,
             last_input_ms: 0,
         };
         runtime
@@ -256,20 +246,44 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
         &self.compositor
     }
 
-    pub fn input_sm(&self) -> &BoxInputStateMachine {
-        &self.input_sm
+    pub fn hud_engine(&self) -> &HudEngine {
+        &self.hud_engine
+    }
+
+    pub fn hud_engine_mut(&mut self) -> &mut HudEngine {
+        &mut self.hud_engine
+    }
+
+    pub fn mode(&self) -> HudMode {
+        self.hud_engine.mode()
+    }
+
+    pub fn view_model(&self) -> HudViewModel {
+        self.hud_engine.view_model()
+    }
+
+    pub fn input_sm(&self) -> &HudEngine {
+        &self.hud_engine
     }
 
     pub fn hud(&self) -> &HudMenuState {
-        &self.hud
+        self.hud_engine.menu()
     }
 
-    pub fn consent(&self) -> &ConsentCardController {
-        &self.consent
+    pub fn consent(&self) -> &ConsentQueue {
+        self.hud_engine.consent()
     }
 
-    pub fn osk(&self) -> &DpadKeyboardModel {
-        &self.osk
+    pub fn osk(&self) -> &OskState {
+        self.hud_engine.osk()
+    }
+
+    pub fn workspace_scale(&self) -> f32 {
+        self.workspace_scale
+    }
+
+    pub fn manual_zoom_scale(&self) -> f32 {
+        self.manual_zoom_scale
     }
 
     pub fn reclaim_fence(&self, tile_id: u32) -> Option<&TileReclaimFence> {
@@ -280,8 +294,9 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
         self.decoders.contains_key(&tile_id)
     }
 
-    pub fn eviction_toast(&mut self, now_ms: u64) -> Option<&crate::hud::EvictionToastItem> {
-        self.eviction_toast.active(now_ms)
+    pub fn eviction_toast(&mut self, now_ms: u64) -> Option<&EvictionToastItem> {
+        self.hud_engine.tick_to(now_ms);
+        self.hud_engine.eviction_toast()
     }
 
     pub fn take_outbox_bus_lines(&mut self) -> Vec<String> {
@@ -293,28 +308,33 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
     }
 
     pub fn last_submitted_osk_text(&self) -> Option<&str> {
-        self.last_submitted_osk_text.as_deref()
+        self.hud_engine.last_submitted_text()
     }
 
-    /// §4.4 Applies an authoritative `hub/` state snapshot onto the box HUD, consent
-    /// projection, surround slots, and focus state (Hub single source of truth).
-    pub fn apply_hub_projection(
+    /// Applies an authoritative [`HubStateSnapshot`] onto the unified `lume-hud` engine,
+    /// FIFO surround slots, compositor, and reclaim fences. Discards stale snapshots cleanly.
+    pub fn apply_hub_state_snapshot(
         &mut self,
-        snapshot: &HubProjectionSnapshot,
-    ) -> Result<(), SceneError> {
-        self.hud.apply_hub_projection(snapshot);
-        self.consent
-            .replace_remembered_from_hub(&snapshot.remembered_peers);
+        snapshot: HubStateSnapshot,
+    ) -> Result<SnapshotApplyResult, SceneError> {
+        let apply_res = self.hud_engine.apply_snapshot(snapshot.clone());
+        if matches!(apply_res, SnapshotApplyResult::DiscardedStale { .. }) {
+            return Ok(apply_res);
+        }
+
+        let engine_intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&engine_intents, self.last_input_ms);
+
         let evicted = self
             .fifo_scene
-            .set_active_slot_limit(snapshot.slot_capacity.clamp(1, MAX_TILES))?;
+            .set_active_slot_limit(snapshot.slot_limit.clamp(1, MAX_TILES))?;
         for ev in &evicted {
             self.process_evicted_tile(ev, self.last_input_ms);
         }
 
         // Remove remote tiles no longer present in the authoritative Hub snapshot.
         let desired_remote_ids: Vec<u32> = snapshot
-            .slots
+            .tiles
             .iter()
             .filter(|s| s.kind != TileKind::Local && s.online)
             .map(|s| s.tile_id)
@@ -328,13 +348,14 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
             .collect();
         for old_id in existing_remote_ids {
             if !desired_remote_ids.contains(&old_id) {
-                let detach_effects = self.input_sm.on_tile_detached(old_id);
-                self.emit_effects_only(self.last_input_ms, &detach_effects);
+                self.hud_engine.on_tile_detached(old_id);
+                let detach_intents = self.hud_engine.take_intents();
+                self.process_hud_intents(&detach_intents, self.last_input_ms);
                 self.fifo_scene.remove_tile(old_id);
                 self.mark_tile_bus_evicted(old_id);
             }
         }
-        for slot in &snapshot.slots {
+        for slot in &snapshot.tiles {
             if slot.kind != TileKind::Local {
                 let desc = TileDescriptor {
                     tile_id: slot.tile_id,
@@ -343,8 +364,8 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                     width: slot.width,
                     height: slot.height,
                     online: slot.online,
-                    audio_active: false,
-                    single_window: false,
+                    audio_active: slot.audio_active,
+                    single_window: slot.single_window,
                 };
                 let outcome = self.fifo_scene.upsert_tile_fifo(desc)?;
                 if let Some(ev) = outcome.evicted {
@@ -352,9 +373,16 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                 }
             }
         }
-        self.input_sm
-            .update_focused_tile(snapshot.focused_tile_id);
         self.sync_compositor_from_fifo()?;
+        Ok(apply_res)
+    }
+
+    /// Legacy projection adapter delegating directly to [`Self::apply_hub_state_snapshot`].
+    pub fn apply_hub_projection(
+        &mut self,
+        snapshot: &HubProjectionSnapshot,
+    ) -> Result<(), SceneError> {
+        let _ = self.apply_hub_state_snapshot(snapshot.to_hub_state_snapshot())?;
         Ok(())
     }
 
@@ -374,6 +402,7 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
         now_ms: u64,
     ) -> Result<FifoUpsertOutcome, SceneError> {
         self.last_input_ms = now_ms;
+        self.hud_engine.tick_to(now_ms);
         let outcome = self.fifo_scene.upsert_tile_fifo(tile.clone())?;
         if let Some(evicted) = &outcome.evicted {
             self.process_evicted_tile(evicted, now_ms);
@@ -383,15 +412,28 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                 .entry(tile.tile_id)
                 .or_insert_with(|| TileReclaimFence::new(tile.tile_id, Vec::new(), None));
         }
+        self.hud_engine.upsert_local_tile_meta(HubTileSnapshot {
+            tile_id: tile.tile_id,
+            slot_index: outcome.slot_index,
+            kind: tile.kind,
+            label: tile.label.clone(),
+            width: tile.width,
+            height: tile.height,
+            online: tile.online,
+            audio_active: tile.audio_active,
+            single_window: tile.single_window,
+        });
         self.sync_compositor_from_fifo()?;
-        self.input_sm.update_focused_tile(Some(tile.tile_id));
+        self.hud_engine.update_focused_tile(Some(tile.tile_id));
         Ok(outcome)
     }
 
     /// Shared eviction pipeline used by FIFO capacity overflow, 6->3 shrink, and operator close.
     fn process_evicted_tile(&mut self, evicted: &EvictedTile, now_ms: u64) {
-        let detach_effects = self.input_sm.on_tile_detached(evicted.tile_id);
-        self.emit_effects_only(now_ms, &detach_effects);
+        self.hud_engine.tick_to(now_ms);
+        self.hud_engine.on_tile_detached(evicted.tile_id);
+        let detach_intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&detach_intents, now_ms);
 
         let mut wire = Vec::new();
         if write_eviction_sequence(&mut wire, &evicted.release_all, &evicted.evict).is_ok() {
@@ -403,7 +445,11 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
         }
         self.compositor.remove_tile(evicted.tile_id);
         self.mark_tile_bus_evicted(evicted.tile_id);
-        self.eviction_toast.show_from_evicted_tile(evicted, now_ms);
+        self.hud_engine.show_eviction_toast(
+            evicted.tile_id,
+            evicted.label.clone(),
+            evicted.evict.replaced_by_tile_id,
+        );
     }
 
     /// Marks Condition 1 (`BUS_EVICTED`) on a tile's dual-condition reclamation fence.
@@ -496,38 +542,32 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
         Ok(out)
     }
 
-    /// Enqueues an incoming zero-install consent request:
-    /// - If queued as active, releases `TileControl` and emits `input.release_all` into
-    ///   `outbox_bus_lines` + `pending_hub_intents`!
-    /// - If `AutoAllowed` (remembered peer), emits `SourceDecision(Allow)` immediately!
+    /// Enqueues an incoming zero-install consent request with explicit [`AuthStrength`].
+    pub fn enqueue_consent_item(
+        &mut self,
+        request: ConsentRequestItem,
+    ) -> (ConsentEnqueueResult, Vec<HudIntent>) {
+        let res = self.hud_engine.enqueue_consent(request);
+        let intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&intents, self.last_input_ms);
+        (res, intents)
+    }
+
+    /// Enqueues a Contract 3 v0.3 `SourceRequest`, passing `request.auth_strength` directly
+    /// through to the unified HUD consent queue (non-cryptographic peers stay fail-closed).
     pub fn enqueue_consent(
         &mut self,
         request: lume_scene::SourceRequest,
         rememberable: bool,
-    ) -> (ConsentEnqueueResult, Vec<BoxEffect>) {
-        let res = self.consent.enqueue(request, rememberable);
-        let effects = match &res {
-            ConsentEnqueueResult::Queued {
-                became_active: true,
-                ..
-            } => {
-                let eff = self.input_sm.on_consent_requested();
-                self.emit_effects_only(self.last_input_ms, &eff);
-                eff
-            }
-            ConsentEnqueueResult::AutoAllowed(req) => {
-                let decision = SourceDecision {
-                    v: TILE_CONTROL_BUS_VERSION,
-                    req_id: req.req_id.clone(),
-                    action: ConsentAction::Allow,
-                    base_rev: 0,
-                };
-                self.emit_consent_decision(&decision);
-                Vec::new()
-            }
-            _ => Vec::new(),
-        };
-        (res, effects)
+    ) -> (ConsentEnqueueResult, Vec<HudIntent>) {
+        self.enqueue_consent_item(ConsentRequestItem {
+            req_id: request.req_id,
+            protocol: request.protocol,
+            peer_id: request.peer_id,
+            label: request.label,
+            auth_strength: request.auth_strength,
+            rememberable,
+        })
     }
 
     fn emit_consent_decision(&mut self, decision: &SourceDecision) {
@@ -541,199 +581,168 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
             .push(HubIntent::ResolveConsent(decision.clone()));
     }
 
-    /// Advances the input state machine's deterministic clock (e.g. 1000 ms `Back` long-press)
-    /// and routes any emitted effects (`ReleaseAll`) into `outbox_bus_lines` and `pending_hub_intents`.
-    pub fn tick_input(&mut self, now_ms: u64) -> Vec<BoxEffect> {
+    /// Advances the unified HUD engine by `dt_ms` (focus zoom easing, virtual cursor
+    /// acceleration/deceleration, long-press timers) and applies emitted intents.
+    pub fn tick_hud(&mut self, dt_ms: u32) -> Vec<HudIntent> {
+        self.last_input_ms = self.last_input_ms.saturating_add(u64::from(dt_ms));
+        self.hud_engine.tick(dt_ms);
+        self.sync_compositor_focus_zoom();
+        let intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&intents, self.last_input_ms);
+        intents
+    }
+
+    /// Advances the unified HUD engine clock to `now_ms` and applies emitted intents.
+    pub fn tick_input(&mut self, now_ms: u64) -> Vec<HudIntent> {
         self.last_input_ms = now_ms;
-        let effects = self.input_sm.on_tick(now_ms);
-        self.emit_effects_only(now_ms, &effects);
-        effects
+        self.hud_engine.tick_to(now_ms);
+        self.sync_compositor_focus_zoom();
+        let intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&intents, now_ms);
+        intents
     }
 
     pub fn handle_evdev_bytes(
         &mut self,
         bytes: &[u8],
         layout: EvdevStructLayout,
-    ) -> Vec<BoxEffect> {
-        let mut all_effects = Vec::new();
+    ) -> Vec<HudIntent> {
+        let mut all_intents = Vec::new();
         for ev in parse_evdev_stream(bytes, layout) {
             self.last_input_ms = ev.timestamp_ms;
-            let res = if ev.pressed {
-                self.input_sm
-                    .on_key_down(ev.action, ev.timestamp_ms, ev.is_repeat)
+            self.hud_engine.tick_to(ev.timestamp_ms);
+            if ev.pressed {
+                self.hud_engine.on_key_down(ev.action, ev.is_repeat);
             } else {
-                self.input_sm.on_key_up(ev.action, ev.timestamp_ms)
-            };
-            self.apply_dispatch_effects(ev.action, ev.pressed, ev.timestamp_ms, &res);
-            all_effects.extend(res.effects);
+                self.hud_engine.on_key_up(ev.action);
+            }
+            let intents = self.hud_engine.take_intents();
+            self.process_hud_intents(&intents, ev.timestamp_ms);
+            all_intents.extend(intents);
         }
-        all_effects
+        all_intents
     }
 
-    pub fn handle_gpio_edge(&mut self, edge: &GpioEdgeEvent) -> Vec<BoxEffect> {
+    pub fn handle_gpio_edge(&mut self, edge: &GpioEdgeEvent) -> Vec<HudIntent> {
         let Some(ev) = self.gpio.process_edge(edge) else {
             return Vec::new();
         };
         self.last_input_ms = ev.timestamp_ms;
-        let res = if ev.pressed {
-            self.input_sm.on_key_down(ev.action, ev.timestamp_ms, false)
+        self.hud_engine.tick_to(ev.timestamp_ms);
+        if ev.pressed {
+            self.hud_engine.on_key_down(ev.action, false);
         } else {
-            self.input_sm.on_key_up(ev.action, ev.timestamp_ms)
-        };
-        self.apply_dispatch_effects(ev.action, ev.pressed, ev.timestamp_ms, &res);
-        res.effects
-    }
-
-    pub fn handle_action(&mut self, action: BoxAction, now_ms: u64) -> Vec<BoxEffect> {
-        self.last_input_ms = now_ms;
-        let res = self.input_sm.on_action(action, now_ms);
-        self.apply_dispatch_effects(action, true, now_ms, &res);
-        res.effects
-    }
-
-    fn apply_dispatch_effects(
-        &mut self,
-        action: BoxAction,
-        pressed: bool,
-        now_ms: u64,
-        res: &KeyDispatchResult,
-    ) {
-        if pressed && !res.consumed && self.input_sm.layer() == BoxInputLayer::HudMenu {
-            if let Some(cmd) = self.hud.handle_action(action) {
-                self.execute_hud_command(cmd, now_ms);
-            }
+            self.hud_engine.on_key_up(ev.action);
         }
-        self.emit_effects_only(now_ms, &res.effects);
+        let intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&intents, ev.timestamp_ms);
+        intents
     }
 
-    fn emit_effects_only(&mut self, _now_ms: u64, effects: &[BoxEffect]) {
-        for effect in effects {
-            match *effect {
-                BoxEffect::ReleaseAll(tile_id) => {
-                    let msg = InputReleaseAll::new(tile_id);
+    pub fn handle_action(&mut self, action: BoxAction, now_ms: u64) -> Vec<HudIntent> {
+        self.last_input_ms = now_ms;
+        self.hud_engine.tick_to(now_ms);
+        self.hud_engine.on_action(action);
+        let intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&intents, now_ms);
+        intents
+    }
+
+    pub fn dispatch_hud_action(&mut self, action: HudAction, now_ms: u64) -> Vec<HudIntent> {
+        self.last_input_ms = now_ms;
+        self.hud_engine.tick_to(now_ms);
+        self.hud_engine.dispatch_hud_action(action);
+        let intents = self.hud_engine.take_intents();
+        self.process_hud_intents(&intents, now_ms);
+        intents
+    }
+
+    fn sync_compositor_focus_zoom(&mut self) {
+        let zoom = self.hud_engine.view_model().focus_zoom;
+        let target_scale =
+            (self.manual_zoom_scale * (1.0 + 0.45 * zoom.eased_progress)).clamp(0.5, 2.0);
+        if (target_scale - self.workspace_scale).abs() > 1e-4 {
+            self.workspace_scale = target_scale;
+            let _ = self.compositor.configure_workspace(WorkspaceSettings {
+                scale: self.workspace_scale,
+                ..WorkspaceSettings::default()
+            });
+        }
+    }
+
+    fn process_hud_intents(&mut self, intents: &[HudIntent], now_ms: u64) {
+        for intent in intents {
+            match intent {
+                HudIntent::ReleaseAll { tile_id, base_rev } => {
+                    let msg = InputReleaseAll {
+                        v: TILE_CONTROL_BUS_VERSION,
+                        tile_id: *tile_id,
+                        base_rev: *base_rev,
+                    };
                     self.outbox_bus_lines.push(msg.to_ndjson_line());
                     self.pending_hub_intents
-                        .push(HubIntent::ReleaseAllInput { tile_id });
+                        .push(HubIntent::ReleaseAllInput { tile_id: *tile_id });
                 }
-                BoxEffect::FocusSlotStep(delta) => {
-                    self.step_focused_slot(delta);
+                HudIntent::FocusTile { tile_id, .. } => {
+                    self.pending_hub_intents
+                        .push(HubIntent::SetFocus { tile_id: *tile_id });
                 }
-                BoxEffect::ZoomStep(delta) => {
-                    self.workspace_scale =
-                        (self.workspace_scale + (delta as f32) * 0.1).clamp(0.5, 2.0);
-                    let _ = self.compositor.configure_workspace(WorkspaceSettings {
-                        scale: self.workspace_scale,
-                        ..WorkspaceSettings::default()
-                    });
+                HudIntent::SetFocusZoom { .. } => {
+                    // Drive compositor scale exclusively through smooth eased interpolation in tick_hud/tick_input.
+                    self.sync_compositor_focus_zoom();
                 }
-                BoxEffect::Recenter3Dof => {
+                HudIntent::TriggerZoom { delta, .. } => {
+                    self.manual_zoom_scale =
+                        (self.manual_zoom_scale + (*delta as f32) * 0.1).clamp(0.5, 2.0);
+                    self.sync_compositor_focus_zoom();
+                }
+                HudIntent::Recenter3Dof { .. } => {
                     let _ = self.pose.recenter();
                     self.compositor.recenter_workspace();
                 }
-                BoxEffect::SetHudMenuOpen(open) => self.hud.set_open(open),
-                BoxEffect::ConsentAction(act) => {
-                    if let Some(resolution) = self.consent.handle_action(act) {
-                        self.emit_consent_decision(&resolution.decision);
-                        if !self.consent.has_pending() {
-                            self.input_sm.on_consent_queue_drained();
-                        }
+                HudIntent::ResolveConsent {
+                    req_id,
+                    action,
+                    base_rev,
+                } => {
+                    let decision = SourceDecision {
+                        v: TILE_CONTROL_BUS_VERSION,
+                        req_id: req_id.clone(),
+                        action: *action,
+                        base_rev: *base_rev,
+                    };
+                    self.emit_consent_decision(&decision);
+                }
+                HudIntent::SwapSlots { slot_a, slot_b, .. } => {
+                    if self.fifo_scene.swap_slots(*slot_a, *slot_b) {
+                        let _ = self.sync_compositor_from_fifo();
+                        self.pending_hub_intents.push(HubIntent::SwapSlots {
+                            slot_a: *slot_a,
+                            slot_b: *slot_b,
+                        });
                     }
                 }
-                BoxEffect::OskAction(act) => match self.osk.handle_action(act) {
-                    DpadKeyboardOutcome::Submitted(text) => {
-                        self.last_submitted_osk_text = Some(text);
-                        self.input_sm.close_on_screen_keyboard(true);
-                        self.hud.set_open(true);
-                    }
-                    DpadKeyboardOutcome::Cancelled => {
-                        self.input_sm.close_on_screen_keyboard(true);
-                        self.hud.set_open(true);
-                    }
-                    DpadKeyboardOutcome::Continue => {}
-                },
-                BoxEffect::CloseOnScreenKeyboard => {
-                    self.input_sm.close_on_screen_keyboard(false);
-                }
-                BoxEffect::ReturnHomeWorkspace => {
-                    self.single_screen_zoom = false;
-                    self.workspace_scale = 1.0;
-                    let _ = self.compositor.configure_workspace(WorkspaceSettings::default());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn step_focused_slot(&mut self, delta: i32) {
-        let mut active_ids: Vec<u32> = self
-            .fifo_scene
-            .slot_assignments()
-            .into_iter()
-            .map(|a| a.tile_id)
-            .collect();
-        if active_ids.is_empty() {
-            active_ids = self
-                .compositor
-                .scene()
-                .tiles()
-                .iter()
-                .filter(|t| t.online)
-                .map(|t| t.tile_id)
-                .collect();
-        }
-        if active_ids.is_empty() {
-            return;
-        }
-        let current_idx = self
-            .input_sm
-            .focused_tile_id()
-            .and_then(|cur| active_ids.iter().position(|&id| id == cur))
-            .unwrap_or(0);
-        let len = active_ids.len() as i32;
-        let next_idx = (current_idx as i32 + delta).rem_euclid(len) as usize;
-        let next_id = active_ids[next_idx];
-        self.input_sm.update_focused_tile(Some(next_id));
-        self.pending_hub_intents
-            .push(HubIntent::SetFocus { tile_id: next_id });
-    }
-
-    fn execute_hud_command(&mut self, cmd: HudCommand, now_ms: u64) {
-        match cmd {
-            HudCommand::SwapSlots(a, b) => {
-                if self.fifo_scene.swap_slots(a, b) {
-                    let _ = self.sync_compositor_from_fifo();
-                    self.pending_hub_intents
-                        .push(HubIntent::SwapSlots { slot_a: a, slot_b: b });
-                }
-            }
-            HudCommand::ToggleSingleScreenZoom => {
-                self.single_screen_zoom = !self.single_screen_zoom;
-                let scale = if self.single_screen_zoom { 1.45 } else { 1.0 };
-                self.workspace_scale = scale;
-                let _ = self.compositor.configure_workspace(WorkspaceSettings {
-                    scale,
-                    ..WorkspaceSettings::default()
-                });
-            }
-            HudCommand::CloseFocusedTile => {
-                if let Some(tile_id) = self.input_sm.focused_tile_id() {
+                HudIntent::EvictTile {
+                    tile_id, reason, ..
+                } => {
                     let is_remote = self
                         .fifo_scene
                         .tiles()
                         .iter()
-                        .any(|t| t.tile_id == tile_id && t.kind != TileKind::Local);
+                        .any(|t| t.tile_id == *tile_id && t.kind != TileKind::Local);
                     if is_remote {
                         self.pending_hub_intents.push(HubIntent::RequestEvictTile {
-                            tile_id,
-                            reason: EvictReason::OperatorClose,
+                            tile_id: *tile_id,
+                            reason: *reason,
                         });
-                        let detach_effects = self.input_sm.on_tile_detached(tile_id);
-                        self.emit_effects_only(now_ms, &detach_effects);
-                        let rel = InputReleaseAll::new(tile_id);
+                        self.hud_engine.on_tile_detached(*tile_id);
+                        let detach_intents = self.hud_engine.take_intents();
+                        self.process_hud_intents(&detach_intents, now_ms);
+                        let rel = InputReleaseAll::new(*tile_id);
                         let evict = SourceEvict {
                             v: TILE_CONTROL_BUS_VERSION,
-                            tile_id,
-                            reason: EvictReason::OperatorClose,
+                            tile_id: *tile_id,
+                            reason: *reason,
                             replaced_by_tile_id: 0,
                         };
                         let mut wire = Vec::new();
@@ -744,76 +753,65 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                                 }
                             }
                         }
-                        self.fifo_scene.remove_tile(tile_id);
-                        self.compositor.remove_tile(tile_id);
-                        self.mark_tile_bus_evicted(tile_id);
+                        self.fifo_scene.remove_tile(*tile_id);
+                        self.compositor.remove_tile(*tile_id);
+                        self.mark_tile_bus_evicted(*tile_id);
                         let _ = self.sync_compositor_from_fifo();
                     }
                 }
-            }
-            HudCommand::ToggleSlotCapacity => {
-                let next = if self.fifo_scene.active_slot_limit() == DEFAULT_SURROUND_SLOTS {
-                    MAX_TILES
-                } else {
-                    DEFAULT_SURROUND_SLOTS
-                };
-                if let Ok(evicted_list) = self.fifo_scene.set_active_slot_limit(next) {
-                    self.hud.set_slot_capacity(next);
+                HudIntent::SetSlotLimit { limit, .. } => {
+                    if let Ok(evicted_list) = self.fifo_scene.set_active_slot_limit(*limit) {
+                        self.pending_hub_intents
+                            .push(HubIntent::SetSlotCapacity { limit: *limit });
+                        for evicted in &evicted_list {
+                            self.process_evicted_tile(evicted, now_ms);
+                        }
+                        let _ = self.sync_compositor_from_fifo();
+                    }
+                }
+                HudIntent::RevokeRememberedPeers { .. } => {
                     self.pending_hub_intents
-                        .push(HubIntent::SetSlotCapacity { limit: next });
-                    for evicted in &evicted_list {
-                        self.process_evicted_tile(evicted, now_ms);
-                    }
-                    let _ = self.sync_compositor_from_fifo();
+                        .push(HubIntent::RevokeRememberedPeers);
                 }
-            }
-            HudCommand::ClearRememberedPeers => {
-                self.consent.clear_remembered();
-                self.pending_hub_intents
-                    .push(HubIntent::RevokeRememberedPeers);
-            }
-            HudCommand::OpenStreamUrlOsk | HudCommand::OpenWifiPassphraseOsk => {
-                let eff = self.input_sm.open_on_screen_keyboard();
-                self.emit_effects_only(now_ms, &eff);
-            }
-            HudCommand::SetNetMode(mode) => {
-                self.hud.set_net_mode(mode);
-                self.pending_hub_intents.push(HubIntent::SetNetMode {
-                    mode: mode.to_string(),
-                });
-            }
-            HudCommand::ToggleSbs3D => {
-                let next = !self.hud.sbs_3d_enabled();
-                let next_backend = {
-                    let backend = self.compositor.quiesce();
-                    backend.clone_quiesced_with_sbs_3d(next)
-                };
-                if let Ok(reconfigured) = next_backend {
-                    if let Ok((new_compositor, _layout)) = build_compositor_from_backend(reconfigured) {
-                        self.compositor = new_compositor;
-                        self.hud.set_sbs_3d_enabled(next);
-                        let _ = self.compositor.configure_workspace(WorkspaceSettings {
-                            scale: self.workspace_scale,
-                            ..WorkspaceSettings::default()
-                        });
-                        let _ = self.sync_compositor_from_fifo();
+                HudIntent::SetNetMode { mode, .. } => {
+                    self.pending_hub_intents
+                        .push(HubIntent::SetNetMode { mode: mode.clone() });
+                }
+                HudIntent::ToggleSbs3D { enabled, .. } => {
+                    let next_backend = {
+                        let backend = self.compositor.quiesce();
+                        backend.clone_quiesced_with_sbs_3d(*enabled)
+                    };
+                    if let Ok(reconfigured) = next_backend {
+                        if let Ok((new_compositor, _layout)) =
+                            build_compositor_from_backend(reconfigured)
+                        {
+                            self.compositor = new_compositor;
+                            let _ = self.compositor.configure_workspace(WorkspaceSettings {
+                                scale: self.workspace_scale,
+                                ..WorkspaceSettings::default()
+                            });
+                            let _ = self.sync_compositor_from_fifo();
+                        }
                     }
                 }
+                HudIntent::SetAudioRoute {
+                    mode,
+                    tile_id,
+                    base_rev,
+                } => {
+                    let route = AudioRoute {
+                        v: TILE_CONTROL_BUS_VERSION,
+                        mode: *mode,
+                        tile_id: *tile_id,
+                        base_rev: *base_rev,
+                    };
+                    self.outbox_bus_lines.push(route.to_ndjson_line());
+                    self.pending_hub_intents
+                        .push(HubIntent::SetAudioRoute(route));
+                }
+                _ => {}
             }
-            HudCommand::Recenter3Dof => {
-                let _ = self.pose.recenter();
-                self.compositor.recenter_workspace();
-            }
-            HudCommand::CycleAudioRoute => {
-                let route = self.hud.cycle_audio_route(self.input_sm.focused_tile_id());
-                self.outbox_bus_lines.push(route.to_ndjson_line());
-                self.pending_hub_intents
-                    .push(HubIntent::SetAudioRoute(route));
-            }
-            HudCommand::ToggleProtocol(proto) => {
-                self.hud.toggle_protocol(proto);
-            }
-            _ => {}
         }
     }
 
@@ -981,8 +979,20 @@ pub fn run_self_test(target: LinuxBoxTarget) -> Result<SelfTestReport, String> {
         },
         EvdevStructLayout::Bit64,
     ));
-    let ev_effects = rt.handle_evdev_bytes(&evdev_buf, EvdevStructLayout::Bit64);
-    let input_reclaim_ok = ev_effects.contains(&BoxEffect::ReleaseAll(4));
+    let ev_intents = rt.handle_evdev_bytes(&evdev_buf, EvdevStructLayout::Bit64);
+    let input_reclaim_ok = ev_intents
+        .iter()
+        .any(|i| matches!(i, HudIntent::ReleaseAll { tile_id: 4, .. }));
+
+    // Exercise one-click focus zoom (NavUp -> Zoomed -> tick -> NavDown -> Overview).
+    rt.handle_action(BoxAction::NavUp, 1100);
+    rt.tick_hud(250);
+    let zoom_in_ok = rt.view_model().focus_zoom.state == FocusZoomState::Zoomed
+        && (rt.view_model().focus_zoom.progress - 1.0).abs() < 1e-4;
+    rt.handle_action(BoxAction::NavDown, 1360);
+    rt.tick_hud(250);
+    let zoom_out_ok = rt.view_model().focus_zoom.state == FocusZoomState::Overview
+        && rt.view_model().focus_zoom.progress.abs() < 1e-4;
 
     let (_enq, _) = rt.enqueue_consent(
         lume_scene::SourceRequest {
@@ -991,17 +1001,17 @@ pub fn run_self_test(target: LinuxBoxTarget) -> Result<SelfTestReport, String> {
             protocol: ConsentProtocol::Airplay,
             peer_id: "test-peer".to_string(),
             label: "Test Device".to_string(),
-            auth_strength: lume_scene::AuthStrength::Cryptographic,
+            auth_strength: AuthStrength::Cryptographic,
         },
         true,
     );
-    rt.handle_action(BoxAction::Confirm, 1200);
+    rt.handle_action(BoxAction::Confirm, 1700);
     let consent_out = rt.take_outbox_bus_lines();
     let consent_ok = consent_out
         .iter()
         .any(|l| l.contains("\"type\":\"source.decision\"") && l.contains(ConsentAction::Allow.as_str()));
 
-    let input_hud_osk_verified = input_reclaim_ok && consent_ok;
+    let input_hud_osk_verified = input_reclaim_ok && zoom_in_ok && zoom_out_ok && consent_ok;
 
     let web_bridge = Arc::new(Mutex::new(WebRemoteBridge::default()));
     let server =
@@ -1045,7 +1055,7 @@ mod tests {
     use super::*;
     use crate::hud::{HubProjectionSlot, RememberedPeer};
     use lume_glasses::StereoLayout;
-    use lume_scene::{AudioRoute, AudioRouteMode};
+    use lume_scene::{AudioRoute, AudioRouteMode, EvictReason};
 
     fn make_test_runtime() -> LinuxBoxRuntime<MockHidImuTransport> {
         let backend = VulkanDrmKmsBackend::new_mock(
@@ -1116,54 +1126,77 @@ mod tests {
         let mut rt = make_test_runtime();
         rt.attach_tile_fifo(TileDescriptor::desktop(1, "Workstation", 1920, 1080), 10)
             .unwrap();
-        // Enter TileControl on tile 1.
+        // Enter VirtualCursor (Desktop) on tile 1.
         rt.handle_action(BoxAction::Confirm, 20);
-        assert_eq!(rt.input_sm().layer(), BoxInputLayer::TileControl);
+        assert_eq!(rt.mode(), HudMode::VirtualCursor);
         let _ = rt.take_outbox_bus_lines();
 
-        // Incoming consent interrupts TileControl -> MUST emit input.release_all to outbox_bus_lines!
-        let (enq, _) = rt.enqueue_consent(
-            lume_scene::SourceRequest {
-                v: TILE_CONTROL_BUS_VERSION,
-                req_id: "c-1".into(),
-                protocol: ConsentProtocol::Airplay,
-                peer_id: "trusted-phone".into(),
-                label: "Phone".into(),
-                auth_strength: lume_scene::AuthStrength::Cryptographic,
-            },
-            true,
-        );
+        // Incoming cryptographic consent interrupts VirtualCursor -> MUST emit input.release_all!
+        let (enq, _) = rt.enqueue_consent_item(ConsentRequestItem {
+            req_id: "c-1".into(),
+            protocol: ConsentProtocol::Airplay,
+            peer_id: "trusted-phone".into(),
+            label: "Phone".into(),
+            auth_strength: AuthStrength::Cryptographic,
+            rememberable: true,
+        });
         assert!(matches!(enq, ConsentEnqueueResult::Queued { became_active: true, .. }));
         let out = rt.take_outbox_bus_lines();
         assert!(
             out.iter().any(|l| l.contains("\"type\":\"input.release_all\"") && l.contains("\"tile_id\":1")),
-            "consent request must emit input.release_all when interrupting TileControl: {out:?}"
+            "consent request must emit input.release_all when interrupting VirtualCursor: {out:?}"
         );
 
-        // Allow + Remember the peer.
+        // Allow + Remember the cryptographically verified peer.
         rt.handle_action(BoxAction::NavRight, 30);
         rt.handle_action(BoxAction::Confirm, 40);
         let _ = rt.take_outbox_bus_lines();
         let _ = rt.take_hub_intents();
 
-        // Reconnect from remembered peer -> AutoAllowed MUST emit source.decision allow!
-        let (enq2, _) = rt.enqueue_consent(
-            lume_scene::SourceRequest {
-                v: TILE_CONTROL_BUS_VERSION,
-                req_id: "c-2".into(),
-                protocol: ConsentProtocol::Airplay,
-                peer_id: "trusted-phone".into(),
-                label: "Phone".into(),
-                auth_strength: lume_scene::AuthStrength::Cryptographic,
-            },
-            true,
-        );
+        // Reconnect from cryptographically verified remembered peer -> AutoAllowed MUST emit source.decision allow!
+        let (enq2, _) = rt.enqueue_consent_item(ConsentRequestItem {
+            req_id: "c-2".into(),
+            protocol: ConsentProtocol::Airplay,
+            peer_id: "trusted-phone".into(),
+            label: "Phone".into(),
+            auth_strength: AuthStrength::Cryptographic,
+            rememberable: true,
+        });
         assert!(matches!(enq2, ConsentEnqueueResult::AutoAllowed(_)));
         let auto_lines = rt.take_outbox_bus_lines();
         assert!(
             auto_lines.iter().any(|l| l.contains("\"type\":\"source.decision\"") && l.contains("\"req_id\":\"c-2\"") && l.contains("\"allow\"")),
             "auto-allow must emit source.decision allow: {auto_lines:?}"
         );
+
+        // SourceRequest with AuthStrength::None passed through enqueue_consent MUST fail closed.
+        let (enq_fail_closed, _) = rt.enqueue_consent(
+            lume_scene::SourceRequest {
+                v: TILE_CONTROL_BUS_VERSION,
+                req_id: "c-3".into(),
+                protocol: ConsentProtocol::Airplay,
+                peer_id: "trusted-phone".into(),
+                label: "Phone".into(),
+                auth_strength: AuthStrength::None,
+            },
+            true,
+        );
+        assert!(matches!(enq_fail_closed, ConsentEnqueueResult::Queued { became_active: true, .. }));
+        assert!(!rt.view_model().consent.allow_remember_enabled);
+
+        // SourceRequest with AuthStrength::Cryptographic passed through enqueue_consent preserves trust & auto-allows!
+        let (enq_crypto_pass, _) = rt.enqueue_consent(
+            lume_scene::SourceRequest {
+                v: TILE_CONTROL_BUS_VERSION,
+                req_id: "c-4".into(),
+                protocol: ConsentProtocol::Airplay,
+                peer_id: "trusted-phone".into(),
+                label: "Phone".into(),
+                auth_strength: AuthStrength::Cryptographic,
+            },
+            true,
+        );
+        assert!(matches!(enq_crypto_pass, ConsentEnqueueResult::AutoAllowed(_)));
     }
 
     #[test]
@@ -1190,9 +1223,9 @@ mod tests {
         let intents = rt.take_hub_intents();
         assert!(intents.iter().any(|i| matches!(i, HubIntent::SetFocus { .. })));
 
-        // tick_input drives 1000 ms Back long-press out of TileControl with ReleaseAll.
+        // tick_input drives 1000 ms Back long-press out of VirtualCursor with ReleaseAll.
         rt.handle_action(BoxAction::Confirm, 200);
-        assert_eq!(rt.input_sm().layer(), BoxInputLayer::TileControl);
+        assert_eq!(rt.mode(), HudMode::VirtualCursor);
         let _ = rt.take_outbox_bus_lines();
         let ev_back_down = encode_evdev_event(
             RawInputEvent {
@@ -1206,8 +1239,8 @@ mod tests {
         rt.handle_evdev_bytes(&ev_back_down, EvdevStructLayout::Bit64);
         assert!(rt.tick_input(1299).is_empty());
         let reclaimed = rt.tick_input(1300);
-        assert_eq!(rt.input_sm().layer(), BoxInputLayer::BoxNav);
-        assert!(reclaimed.iter().any(|e| matches!(e, BoxEffect::ReleaseAll(_))));
+        assert_eq!(rt.mode(), HudMode::BoxNav);
+        assert!(reclaimed.iter().any(|i| matches!(i, HudIntent::ReleaseAll { .. })));
         assert!(rt
             .take_outbox_bus_lines()
             .iter()
@@ -1285,7 +1318,7 @@ mod tests {
                 v: TILE_CONTROL_BUS_VERSION,
                 mode: AudioRouteMode::MixAll,
                 tile_id: 0,
-                base_rev: 0,
+                base_rev: 2,
             },
             net_mode: "offline_ap".into(),
         };
@@ -1331,5 +1364,122 @@ mod tests {
         assert_eq!(box_rt.stats().frames_submitted, 1);
         let b = box_rt.quiesce();
         assert_eq!(b.live_import_count(), 0);
+    }
+
+    #[test]
+    fn linux_runtime_reuses_unified_hud_for_ecosystem_routing_and_auth_strength_guard() {
+        let mut rt = make_test_runtime();
+        let scrcpy_tile = TileDescriptor {
+            tile_id: 21,
+            kind: TileKind::Scrcpy,
+            label: "Android Phone".to_string(),
+            width: 1080,
+            height: 2400,
+            online: true,
+            audio_active: false,
+            single_window: false,
+        };
+        rt.attach_tile_fifo(scrcpy_tile, 10).unwrap();
+        rt.handle_action(BoxAction::Confirm, 20);
+        assert_eq!(rt.mode(), HudMode::TileControl);
+
+        // One-click ToggleVirtualCursor switches Android/Scrcpy to VirtualCursor with ReleaseAll.
+        let toggle_intents = rt.dispatch_hud_action(HudAction::ToggleVirtualCursor, 30);
+        assert_eq!(rt.mode(), HudMode::VirtualCursor);
+        assert!(toggle_intents
+            .iter()
+            .any(|i| matches!(i, HudIntent::ReleaseAll { tile_id: 21, .. })));
+
+        // Non-cryptographic (Token) consent request disables AllowRemember and never emits allow_remember.
+        let (enq, _) = rt.enqueue_consent_item(ConsentRequestItem {
+            req_id: "tok-1".to_string(),
+            protocol: ConsentProtocol::Airplay,
+            peer_id: "guest-1".to_string(),
+            label: "Guest".to_string(),
+            auth_strength: AuthStrength::Token,
+            rememberable: true,
+        });
+        assert!(matches!(enq, ConsentEnqueueResult::Queued { became_active: true, .. }));
+        assert_eq!(rt.mode(), HudMode::ConsentCard);
+        assert!(!rt.view_model().consent.allow_remember_enabled);
+        let _ = rt.take_outbox_bus_lines();
+        rt.handle_action(BoxAction::Confirm, 50);
+        let out = rt.take_outbox_bus_lines();
+        assert!(out.iter().any(|l| l.contains("\"allow\"")));
+        assert!(!out.iter().any(|l| l.contains("allow_remember")));
+    }
+
+    #[test]
+    fn focus_zoom_ramps_monotonically_without_first_frame_snap_and_preserves_manual_zoom() {
+        let mut rt = make_test_runtime();
+        rt.attach_tile_fifo(TileDescriptor::desktop(1, "Desk", 1920, 1080), 10)
+            .unwrap();
+
+        // Adjust manual zoom via Menu + VolumeUp chord (1.0 -> 1.1).
+        let mut chord_buf = Vec::new();
+        chord_buf.extend_from_slice(&encode_evdev_event(
+            RawInputEvent {
+                timestamp_ms: 20,
+                event_type: EV_KEY,
+                code: KEY_MENU,
+                value: 1,
+            },
+            EvdevStructLayout::Bit64,
+        ));
+        chord_buf.extend_from_slice(&encode_evdev_event(
+            RawInputEvent {
+                timestamp_ms: 30,
+                event_type: EV_KEY,
+                code: crate::evdev_gpio::KEY_VOLUMEUP,
+                value: 1,
+            },
+            EvdevStructLayout::Bit64,
+        ));
+        chord_buf.extend_from_slice(&encode_evdev_event(
+            RawInputEvent {
+                timestamp_ms: 40,
+                event_type: EV_KEY,
+                code: KEY_MENU,
+                value: 0,
+            },
+            EvdevStructLayout::Bit64,
+        ));
+        rt.handle_evdev_bytes(&chord_buf, EvdevStructLayout::Bit64);
+        assert!((rt.manual_zoom_scale() - 1.1).abs() < 1e-4);
+        assert!((rt.workspace_scale() - 1.1).abs() < 1e-4);
+
+        // Trigger focus zoom via NavUp: frame 0 must NOT jump immediately to 1.45*1.1!
+        rt.handle_action(BoxAction::NavUp, 50);
+        assert!(
+            (rt.workspace_scale() - 1.1).abs() < 1e-4,
+            "NavUp must not snap scale before tick easing; got {}",
+            rt.workspace_scale()
+        );
+
+        // Tick in 22 ms slices: scale must increase monotonically without any rebound.
+        let mut prev = rt.workspace_scale();
+        for _ in 0..12 {
+            rt.tick_hud(22);
+            let cur = rt.workspace_scale();
+            assert!(cur >= prev - 1e-5, "non-monotonic focus zoom: prev={prev} cur={cur}");
+            prev = cur;
+        }
+        let expected_zoomed = 1.1 * 1.45;
+        assert!(
+            (rt.workspace_scale() - expected_zoomed).abs() < 1e-3,
+            "expected zoomed scale {expected_zoomed}, got {}",
+            rt.workspace_scale()
+        );
+
+        // Zoom back out via NavDown -> returns smoothly to manual_zoom_scale (1.1), not 1.0!
+        rt.handle_action(BoxAction::NavDown, 400);
+        for _ in 0..12 {
+            rt.tick_hud(22);
+        }
+        assert!(
+            (rt.workspace_scale() - 1.1).abs() < 1e-3,
+            "manual zoom 1.1 must persist after focus zoom-out, got {}",
+            rt.workspace_scale()
+        );
     }
 }

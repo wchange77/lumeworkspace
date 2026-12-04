@@ -14,11 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use lume_hud::{HudEngine, HudIntent, HudMode, HudViewModel, OskTarget};
 use lume_scene::BoxAction;
-
-use crate::hud::{HudCommand, HudMenuState};
-use crate::input_sm::{BoxEffect, BoxInputLayer, BoxInputStateMachine};
-use crate::osk::{DpadKeyboardModel, DpadKeyboardOutcome};
 
 /// Hard ceiling on total HTTP request header block size (8 KiB).
 pub const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
@@ -30,7 +27,7 @@ pub const TOKEN_ENTROPY_BYTES: usize = 32;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 /// Strict total wall-clock deadline across all header + body reads per HTTP request.
 pub const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bounded history ring size for recorded `WebRemoteBridge::emitted_effects`.
+/// Bounded history ring size for recorded `WebRemoteBridge::emitted_intents`.
 pub const MAX_RECORDED_EFFECTS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,104 +120,74 @@ pub fn build_qr_uri(host: &str, port: u16, token: &str) -> Result<String, WebRem
 }
 
 /// Shared UI & state-machine bridge controlled by the LAN web remote.
+///
+/// Delegates all input transitions, HUD menu, consent, focus zoom, and offline OSK state
+/// directly to [`lume_hud::HudEngine`], recording recent [`HudIntent`] outputs in a bounded
+/// [`MAX_RECORDED_EFFECTS`] ring buffer for diagnostics and tests.
 #[derive(Debug, Default)]
 pub struct WebRemoteBridge {
-    pub input_sm: BoxInputStateMachine,
-    pub hud: HudMenuState,
-    pub osk: DpadKeyboardModel,
-    pub last_submitted_text: Option<String>,
-    pub last_hud_command: Option<HudCommand>,
-    pub emitted_effects: VecDeque<BoxEffect>,
+    pub engine: HudEngine,
+    pub emitted_intents: VecDeque<HudIntent>,
     pub now_ms: u64,
 }
 
 impl WebRemoteBridge {
-    fn record_effects(&mut self, effects: &[BoxEffect]) {
-        for &effect in effects {
-            if self.emitted_effects.len() >= MAX_RECORDED_EFFECTS {
-                self.emitted_effects.pop_front();
+    fn record_intents(&mut self, intents: &[HudIntent]) {
+        for intent in intents {
+            if self.emitted_intents.len() >= MAX_RECORDED_EFFECTS {
+                self.emitted_intents.pop_front();
             }
-            self.emitted_effects.push_back(effect);
+            self.emitted_intents.push_back(intent.clone());
         }
     }
 
-    pub fn dispatch_action(&mut self, action: BoxAction) -> Vec<BoxEffect> {
+    pub fn dispatch_action(&mut self, action: BoxAction) -> Vec<HudIntent> {
         self.now_ms = self.now_ms.saturating_add(50);
-        let res = self.input_sm.on_action(action, self.now_ms);
-        if !res.consumed && self.input_sm.layer() == BoxInputLayer::HudMenu {
-            if let Some(cmd) = self.hud.handle_action(action) {
-                self.last_hud_command = Some(cmd);
-                if matches!(
-                    cmd,
-                    HudCommand::OpenStreamUrlOsk | HudCommand::OpenWifiPassphraseOsk
-                ) {
-                    let osk_effects = self.input_sm.open_on_screen_keyboard();
-                    self.record_effects(&osk_effects);
-                }
-            }
-        }
-        for effect in &res.effects {
-            match *effect {
-                BoxEffect::SetHudMenuOpen(open) => self.hud.set_open(open),
-                BoxEffect::OskAction(osk_act) => match self.osk.handle_action(osk_act) {
-                    DpadKeyboardOutcome::Submitted(text) => {
-                        self.last_submitted_text = Some(text);
-                        self.input_sm.close_on_screen_keyboard(true);
-                        self.hud.set_open(true);
-                    }
-                    DpadKeyboardOutcome::Cancelled => {
-                        self.input_sm.close_on_screen_keyboard(true);
-                        self.hud.set_open(true);
-                    }
-                    DpadKeyboardOutcome::Continue => {}
-                },
-                BoxEffect::CloseOnScreenKeyboard => {
-                    self.input_sm.close_on_screen_keyboard(false);
-                }
-                _ => {}
-            }
-        }
-        self.record_effects(&res.effects);
-        res.effects
+        self.engine.tick_to(self.now_ms);
+        self.engine.on_action(action);
+        let intents = self.engine.take_intents();
+        self.record_intents(&intents);
+        intents
     }
 
     pub fn apply_text(&mut self, raw_text: &str, submit: bool) -> String {
-        self.osk.set_text(raw_text);
-        let sanitized = self.osk.text().to_string();
-        if submit {
-            let trimmed = sanitized.trim().to_string();
-            self.last_submitted_text = Some(trimmed.clone());
-            if self.input_sm.layer() == BoxInputLayer::OnScreenKeyboard {
-                self.input_sm.close_on_screen_keyboard(true);
-                self.hud.set_open(true);
-            }
-            return trimmed;
-        }
-        sanitized
+        let out = self.engine.apply_companion_text(raw_text, submit);
+        let intents = self.engine.take_intents();
+        self.record_intents(&intents);
+        out
+    }
+
+    pub fn open_osk(&mut self, target: OskTarget, initial_text: &str) {
+        self.engine.open_osk(target, initial_text);
+        let intents = self.engine.take_intents();
+        self.record_intents(&intents);
     }
 
     pub fn snapshot(&self) -> RemoteStateSnapshot {
+        let vm = self.engine.view_model();
         RemoteStateSnapshot {
-            layer: self.input_sm.layer(),
-            focused_tile_id: self.input_sm.focused_tile_id(),
-            controlled_tile_id: self.input_sm.controlled_tile_id(),
-            hud_open: self.hud.is_open(),
-            hud_section: self.hud.current_section().title().to_string(),
-            osk_text: self.osk.text().to_string(),
-            last_submitted_text: self.last_submitted_text.clone(),
+            layer: vm.mode,
+            focused_tile_id: vm.focused_tile_id,
+            controlled_tile_id: vm.controlled_tile_id,
+            hud_open: vm.menu.open,
+            hud_section: vm.menu.section_title.clone(),
+            osk_text: vm.osk.text.clone(),
+            last_submitted_text: self.engine.last_submitted_text().map(ToOwned::to_owned),
+            view_model: vm,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteStateSnapshot {
-    pub layer: BoxInputLayer,
+    pub layer: HudMode,
     pub focused_tile_id: Option<u32>,
     pub controlled_tile_id: Option<u32>,
     pub hud_open: bool,
     pub hud_section: String,
     pub osk_text: String,
     pub last_submitted_text: Option<String>,
+    pub view_model: HudViewModel,
 }
 
 #[derive(serde::Deserialize)]
@@ -1073,7 +1040,7 @@ mod tests {
     #[test]
     fn loopback_http_enforces_auth_csrf_bounds_and_roundtrips_dpad_and_osk() {
         let bridge = Arc::new(Mutex::new(WebRemoteBridge::default()));
-        bridge.lock().unwrap().input_sm.update_focused_tile(Some(2));
+        bridge.lock().unwrap().engine.update_focused_tile(Some(2));
         let server = WebRemoteServer::bind("127.0.0.1:0", Arc::clone(&bridge)).unwrap();
         let addr = server.local_addr();
         let tok = server.token().to_string();
@@ -1124,7 +1091,7 @@ mod tests {
         );
         assert_eq!(st, 200);
         let snap: RemoteStateSnapshot = serde_json::from_str(&resp_json).unwrap();
-        assert_eq!(snap.layer, BoxInputLayer::TileControl);
+        assert_eq!(snap.layer, HudMode::TileControl);
         assert_eq!(snap.controlled_tile_id, Some(2));
 
         let menu_body = r#"{"action":"menu_toggle"}"#;
@@ -1137,14 +1104,20 @@ mod tests {
         );
         assert_eq!(st, 200);
         let snap: RemoteStateSnapshot = serde_json::from_str(&resp_json).unwrap();
-        assert_eq!(snap.layer, BoxInputLayer::BoxNav);
+        assert_eq!(snap.layer, HudMode::BoxNav);
         assert!(bridge
             .lock()
             .unwrap()
-            .emitted_effects
-            .contains(&BoxEffect::ReleaseAll(2)));
+            .emitted_intents
+            .contains(&HudIntent::ReleaseAll {
+                tile_id: 2,
+                base_rev: 0,
+            }));
 
-        bridge.lock().unwrap().input_sm.open_on_screen_keyboard();
+        bridge
+            .lock()
+            .unwrap()
+            .open_osk(OskTarget::StreamUrl, "");
         let text_body = r#"{"text":"rtsp://172.24.42.10:8554/cam","submit":true}"#;
         let (st, resp_json) = send_raw_http(
             addr,
@@ -1159,7 +1132,7 @@ mod tests {
             snap.last_submitted_text.as_deref(),
             Some("rtsp://172.24.42.10:8554/cam")
         );
-        assert_eq!(snap.layer, BoxInputLayer::HudMenu);
+        assert_eq!(snap.layer, HudMode::HudMenu);
 
         server.shutdown();
     }

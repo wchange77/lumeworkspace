@@ -13,7 +13,7 @@ internal class RenderHost(
     sensors: SensorManager,
     private val hub: HubSession,
     private var profile: String? = null,
-    private val status: (String, Map<Int, Int>) -> Unit,
+    private val report: (RenderReport) -> Unit,
 ) {
     private val thread = HandlerThread("LumeBox render").apply { start() }
     private val handler = Handler(thread.looper)
@@ -58,7 +58,7 @@ internal class RenderHost(
                 runtime.pushImu(gx, gy, gz, ax, ay, az, time)
                 lastImu = time
             } catch (_: IllegalStateException) {
-                fail("IMU input stopped")
+                fail(RenderState.IMU_STOPPED)
             }
         }
     }
@@ -151,7 +151,7 @@ internal class RenderHost(
     }
 
     fun setTiles(tiles: List<HubTile>) = handler.post {
-        connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(6)
+        connected = tiles.filter { it.pairedSource && it.online && it.width in 1..8192 && it.height in 1..8192 }.take(MAX_VIDEO_SOURCES)
         safely { box?.let { syncTiles(it) } }
     }
 
@@ -184,9 +184,9 @@ internal class RenderHost(
             drawing = true
             frames.postFrameCallback(frameClock)
         } catch (_: IllegalArgumentException) {
-            fail("Invalid GlassesProfile")
+            fail(RenderState.INVALID_PROFILE)
         } catch (_: IllegalStateException) {
-            fail("Vulkan 1.1 display is unavailable")
+            fail(RenderState.VULKAN_UNAVAILABLE)
         }
     }
 
@@ -221,14 +221,18 @@ internal class RenderHost(
         if (connected.isEmpty() && hubAttached) {
             media.update(emptyList())
             if (media.ports.isNotEmpty()) {
-                status("Waiting for Hub to release media", emptyMap())
+                report(RenderReport(RenderState.RELEASING_MEDIA, emptyMap()))
                 return
             }
             runtime.detachHub()
             hubAttached = false
         } else if (connected.isNotEmpty() && !hubAttached) {
             hubAttached = hub.attachScene(runtime)
-            if (hubAttached) preview = false
+            if (hubAttached) {
+                preview = false
+                imu.recenterTilt()
+                runtime.recenter()
+            }
         }
         if (!hubAttached && !preview) {
             PREVIEW.forEach { runtime.setTile(it.id, it.width, it.height) }
@@ -237,33 +241,34 @@ internal class RenderHost(
         val video = hubAttached && runtime.supportsVideo()
         media.update(if (video) connected else emptyList())
         val ports = media.ports
-        val message = when {
-            connected.isEmpty() -> "Workspace preview"
-            !hubAttached -> "Waiting for scene authentication"
-            !video -> "Vulkan video import is unavailable"
-            ports.size < connected.size -> "A hardware video receiver could not start"
-            !media.forwarding -> "Hub media forwarding unavailable"
-            else -> "Vulkan workspace"
+        val state = when {
+            connected.isEmpty() -> RenderState.PREVIEW
+            !hubAttached -> RenderState.AUTHENTICATING
+            !video -> RenderState.VIDEO_UNAVAILABLE
+            ports.size < connected.size -> RenderState.RECEIVER_FAILED
+            !media.forwarding -> RenderState.FORWARDING_UNAVAILABLE
+            else -> RenderState.WORKSPACE
         }
-        if (diagnostics) {
+        val counts = if (diagnostics) {
             runtime.getPresentationStats(stats)
-            status("$message\nScene ${stats[LumeBox.SCENE_SUBMITTED]} · Present requests ${stats[LumeBox.PRESENT_ACCEPTED]} · Skipped ${stats[LumeBox.DISPLAY_SKIPPED]}", ports)
+            PresentationCounts(stats[LumeBox.SCENE_SUBMITTED], stats[LumeBox.PRESENT_ACCEPTED], stats[LumeBox.DISPLAY_SKIPPED])
         } else {
-            status(message, ports)
+            null
         }
+        report(RenderReport(state, ports, counts))
     }
 
     private fun safely(operation: () -> Unit) {
         try {
             operation()
         } catch (_: IllegalStateException) {
-            fail("The renderer stopped")
+            fail(RenderState.RENDERER_STOPPED)
         }
     }
 
-    private fun fail(message: String) {
+    private fun fail(state: RenderState) {
         stopBox()
-        status(message, emptyMap())
+        report(RenderReport(state, emptyMap()))
     }
 
     private fun stopBox() {
@@ -277,7 +282,7 @@ internal class RenderHost(
         try {
             receivers?.update(emptyList())
         } catch (_: IllegalStateException) {
-            status("A video receiver could not close", emptyMap())
+            report(RenderReport(RenderState.RECEIVER_CLOSE_FAILED, emptyMap()))
         } finally {
             if (receivers?.ports?.isNotEmpty() == true) hub.stopMediaOwner()
             receivers = null
@@ -289,7 +294,7 @@ internal class RenderHost(
                 try {
                     runtime.setSurface(null)
                 } catch (_: IllegalStateException) {
-                    status("The display could not detach", emptyMap())
+                    report(RenderReport(RenderState.DETACH_FAILED, emptyMap()))
                 }
             }
         }
@@ -298,7 +303,7 @@ internal class RenderHost(
     private fun closeOnce(runtime: LumeBox): Boolean = try {
         runtime.tryClose()
     } catch (_: IllegalStateException) {
-        status("The renderer could not release all resources", emptyMap())
+        report(RenderReport(RenderState.RELEASE_FAILED, emptyMap()))
         true // Every terminal destroy result consumes the native handle.
     }
 

@@ -11,8 +11,8 @@ options:
 settings:
   base:
     LUME_BUNDLE_PREFIX: org.lumeworkspace.cast
-    MARKETING_VERSION: "0.4.4"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "0.4.5"
+    CURRENT_PROJECT_VERSION: "8"
     SWIFT_VERSION: "5.0"
     ARCHS: "arm64"
     ONLY_ACTIVE_ARCH: NO
@@ -71,6 +71,7 @@ targets:
     dependencies:
       - target: LumeCastBroadcast
         embed: true
+      - sdk: AVFoundation.framework
       - sdk: ReplayKit.framework
       - sdk: VideoToolbox.framework
       - sdk: CoreMedia.framework

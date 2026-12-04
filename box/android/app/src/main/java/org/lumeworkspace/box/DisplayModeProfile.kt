@@ -5,9 +5,9 @@ import java.util.Locale
 import kotlin.math.atan
 import kotlin.math.tan
 
-internal enum class BoxDisplayMode(val prefValue: String, val buttonLabel: String) {
-    STEREO_SBS("sbs", "Display · 3D SBS"),
-    MONO_2D("mono", "Display · 2D Mirror"),
+internal enum class BoxDisplayMode(val prefValue: String) {
+    STEREO_SBS("sbs"),
+    MONO_2D("mono"),
     ;
 
     fun toggled(): BoxDisplayMode = if (this == STEREO_SBS) MONO_2D else STEREO_SBS
@@ -28,7 +28,8 @@ internal data class BuiltInDisplayProfile(
     val json: String,
     val stereoLayout: String,
     val overlayMode: OverlayStereoMode,
-    val summary: String,
+    val panelWidth: Int,
+    val panelHeight: Int,
 )
 
 internal const val DEFAULT_HORIZONTAL_FOV_DEG = 48.0
@@ -59,7 +60,6 @@ internal fun resolveBuiltInProfile(
     val overlayMode: OverlayStereoMode
     val eyeAspect: Double
     val eyeOffsetsJson: String
-    val modeLabel: String
 
     when (mode) {
         BoxDisplayMode.MONO_2D -> {
@@ -68,7 +68,6 @@ internal fun resolveBuiltInProfile(
             overlayMode = OverlayStereoMode.MONO
             eyeAspect = rawAspect
             eyeOffsetsJson = "[[0, 0, 0], [0, 0, 0]]"
-            modeLabel = "2D Mirror"
         }
         BoxDisplayMode.STEREO_SBS -> {
             panelWidth = (width and 1.inv()).coerceAtLeast(2)
@@ -77,13 +76,11 @@ internal fun resolveBuiltInProfile(
                 stereoLayout = "sbs_full"
                 overlayMode = OverlayStereoMode.SBS_FULL
                 eyeAspect = (panelWidth / 2.0) / height.toDouble()
-                modeLabel = "3D SBS full"
             } else {
                 // Standard 16:9 Android surface stretched 2x horizontally across dual 1080p eyes.
                 stereoLayout = "sbs_half"
                 overlayMode = OverlayStereoMode.SBS_HALF
                 eyeAspect = rawAspect
-                modeLabel = "3D SBS half"
             }
         }
     }
@@ -120,7 +117,8 @@ internal fun resolveBuiltInProfile(
         json = json,
         stereoLayout = stereoLayout,
         overlayMode = overlayMode,
-        summary = "$modeLabel · ${panelWidth}×${height}",
+        panelWidth = panelWidth,
+        panelHeight = height,
     )
 }
 

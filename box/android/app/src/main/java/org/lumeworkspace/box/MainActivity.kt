@@ -10,15 +10,20 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -28,6 +33,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -43,20 +49,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var stereoOverlay: StereoOverlayFrame
     private lateinit var overlayColumn: LinearLayout
+    private lateinit var hudCapsule: Button
+    private lateinit var hideButton: Button
+    private lateinit var panel: ScrollView
     private lateinit var hubText: TextView
-    private lateinit var pairingText: TextView
-    private lateinit var pairingFeedbackText: TextView
-    private lateinit var tilesText: TextView
-    private lateinit var airplayText: TextView
-    private lateinit var renderText: TextView
-    private lateinit var profileText: TextView
-    private lateinit var displayModeButton: Button
-    private lateinit var resetProfileButton: Button
     private lateinit var retryHubButton: Button
     private lateinit var pairingButton: Button
+    private lateinit var pairingHint: TextView
+    private lateinit var pairingCard: LinearLayout
+    private lateinit var qrView: PairingQrView
+    private lateinit var qrNote: TextView
+    private lateinit var codeText: TextView
+    private lateinit var countdownBar: ProgressBar
+    private lateinit var countdownText: TextView
+    private lateinit var pairingFeedbackText: TextView
+    private lateinit var screensList: LinearLayout
+    private lateinit var renderText: TextView
+    private lateinit var displayModeButton: Button
+    private lateinit var displayModeHelp: TextView
+    private lateinit var advancedButton: Button
+    private lateinit var advancedContent: LinearLayout
+    private lateinit var diagnosticsText: TextView
+    private lateinit var profileText: TextView
+    private lateinit var resetProfileButton: Button
+    private lateinit var pairingLinkText: TextView
     private lateinit var copyPairingButton: Button
-    private lateinit var airplayButton: Button
-    private lateinit var airplayPinButton: Button
+    private lateinit var airplaySwitch: Switch
+    private lateinit var airplayPinSwitch: Switch
+    private lateinit var airplayText: TextView
     private lateinit var licenseButton: Button
 
     private val documents = Executors.newSingleThreadExecutor()
@@ -67,8 +87,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var visible = false
     private var localVideo = false
     private var dualRow = false
+    private var panelOpen = true
+    private var advancedOpen = false
+    private var lastInteractionMs = 0L
     private var airplayEnabled = true
     private var airplayPinRequired = false
+    private var updatingAirPlaySwitches = false
+    private var airplayPinActive = false
     private var displayMode = BoxDisplayMode.STEREO_SBS
     private var surfaceWidth = 0
     private var surfaceHeight = 0
@@ -83,8 +108,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var pairingRequestSeq = 0L
     private var hubRetrySeq = 0L
     private var profileRequestSeq = 0L
-    private var hubStatus = HubStatus("Starting Hub")
-    private var receivers = emptyMap<Int, Int>()
+    private var hubStatus = HubStatus(HubPhase.STARTING)
+    private var render = RenderReport(RenderState.PREVIEW, emptyMap())
+    private var renderReported = false
+    private var shownSources: Triple<List<SourceStatus>, Map<Int, Int>, Boolean>? = null
+    private var qrSource: String? = null
+    private var qrCode: QrCode? = null
     private var licenseDialog: AlertDialog? = null
     @Volatile private var cachedLicenseNotice: String? = null
 
@@ -115,6 +144,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private val autoCollapse = Runnable { maybeAutoCollapse() }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -141,13 +172,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (visible && !isDestroyed) updateAirPlay(update)
             }
         }
-        renderer = RenderHost(getSystemService(SensorManager::class.java), hub) { text, ports ->
+        renderer = RenderHost(getSystemService(SensorManager::class.java), hub) { report ->
             runOnUiThread {
                 if (visible && !isDestroyed) {
-                    setRenderStatus(text)
-                    receivers = ports
-                    airplay.setMediaPort(ports[AIRPLAY_TILE_ID] ?: 0)
-                    showTiles()
+                    render = report
+                    renderReported = true
+                    airplay.setMediaPort(report.ports[AIRPLAY_TILE_ID] ?: 0)
+                    showRenderStatus()
+                    showSources()
                 }
             }
         }
@@ -156,12 +188,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 available = airplay.isAvailable,
                 enabled = airplayEnabled && airplay.isAvailable,
                 pinRequired = airplayPinRequired,
-                message = if (airplay.isAvailable) "AirPlay ready on start" else "AirPlay receiver not bundled",
+                phase = if (!airplay.isAvailable) AirPlayPhase.UNAVAILABLE else if (airplayEnabled) AirPlayPhase.STARTING else AirPlayPhase.OFF,
             ),
         )
         val initialProfile = buildCurrentDisplayProfile()
         stereoOverlay.stereoMode = initialProfile.overlayMode
-        setProfileStatus(initialProfile.summary, isError = false)
+        setProfileStatus(profileSummary(initialProfile), isError = false)
         @Suppress("DEPRECATION")
         val initialRotation = windowManager.defaultDisplay.rotation
         renderer.setInitialProfile(initialProfile.json, initialRotation)
@@ -176,7 +208,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         visible = true
         pairingInFlight = false
         hubRetryInFlight = false
-        updateHub(HubStatus("Starting Hub"))
+        lastInteractionMs = SystemClock.uptimeMillis()
+        updateHub(HubStatus(HubPhase.STARTING))
         renderer.resume()
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
@@ -200,6 +233,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         visible = false
         stopPairingTicker()
+        mainHandler.removeCallbacks(autoCollapse)
         clearPairingFeedback()
         pairingRequestSeq++
         hubRetrySeq++
@@ -209,7 +243,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         resetProfileButton.isEnabled = true
         pairingInFlight = false
         hubRetryInFlight = false
-        receivers = emptyMap()
+        render = RenderReport(RenderState.PREVIEW, emptyMap())
         airplay.setMediaPort(0)
         airplay.stop()
         renderer.pause()
@@ -232,6 +266,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) immerse()
+    }
+
+    // Any touch, key, remote or pointer input counts as activity and postpones the auto-fold.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        noteUserActivity()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        noteUserActivity()
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        noteUserActivity()
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     @Suppress("DEPRECATION")
@@ -267,7 +317,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!externalProfileActive) {
             val builtIn = resolveBuiltInProfile(displayMode, width, height, display.refreshRate)
             stereoOverlay.stereoMode = builtIn.overlayMode
-            setProfileStatus(builtIn.summary, isError = false)
+            setProfileStatus(profileSummary(builtIn), isError = false)
             renderer.setSurface(holder.surface, display.refreshRate, display.rotation, builtIn.json)
         } else {
             val external = externalProfileJson
@@ -291,28 +341,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(16))
         }
-        val panel = ScrollView(this).apply {
+        panel = ScrollView(this).apply {
             addView(content)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(Palette.PANEL_SURFACE)
-                setStroke(dp(1), Palette.PANEL_BORDER)
-                cornerRadius = dp(14).toFloat()
-            }
+            background = roundedRect(Palette.PANEL_SURFACE, Palette.PANEL_BORDER, 1, 14)
         }
 
-        val toggleButton = button("Hide controls") {}.apply {
-            setOnClickListener {
-                val show = panel.visibility != View.VISIBLE
-                panel.visibility = if (show) View.VISIBLE else View.GONE
-                text = if (show) "Hide controls" else "Show controls"
-            }
+        // Shown only while the panel is folded away; the panel header has its own hide button.
+        hudCapsule = button(getString(R.string.hud_show)) { setPanelOpen(true) }.apply {
+            background = capsuleBackground()
+            visibility = View.GONE
         }
 
         overlayColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(
-                toggleButton,
+                hudCapsule,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -379,114 +422,164 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         root.addView(stereoOverlay, FrameLayout.LayoutParams(-1, -1))
 
-        content.addView(label("LumeBox", 20, bold = true))
-
-        content.addView(sectionHeader("Display & Profile", withDivider = false))
-        renderText = label("Preparing display", color = Palette.TEXT_SECONDARY)
-        profileText = label("Preparing display mode...", color = Palette.TEXT_SECONDARY)
-        content.addView(renderText)
-        content.addView(profileText)
-        displayModeButton = button(displayMode.buttonLabel) { toggleDisplayMode() }
-        content.addView(
-            displayModeButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(4)
-            },
-        )
-        resetProfileButton = button("Reset profile") { resetProfile() }
-        content.addView(buttonRow(button("Open profile") { chooseProfile() }, resetProfileButton))
-
-        content.addView(sectionHeader("Workspace"))
-        val layoutButton = button("Layout · Theater arc") {}
-        layoutButton.setOnClickListener {
-            dualRow = !dualRow
-            renderer.setLayout(if (dualRow) LumeBox.DUAL_ROW else LumeBox.THEATER_ARC)
-            layoutButton.text = if (dualRow) "Layout · Dual row" else "Layout · Theater arc"
+        // Title and Hub state: the line a returning user reads first, beside the hide button.
+        val titleColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(getString(R.string.app_name), 20, bold = true).apply { setPadding(0, 0, 0, 0) })
+            hubText = label(getString(R.string.hub_starting), color = Palette.TEXT_SECONDARY).apply { setPadding(0, dp(2), 0, 0) }
+            addView(hubText)
         }
-        content.addView(buttonRow(layoutButton, button("Recenter") { renderer.recenter() }))
+        hideButton = button(getString(R.string.hud_hide)) { setPanelOpen(false) }.apply {
+            contentDescription = getString(R.string.hud_hide_description)
+        }
         content.addView(
-            Switch(this).apply {
-                text = "Local video via ADB"
-                textSize = 14f
-                setTextColor(Palette.TEXT_PRIMARY)
-                minHeight = dp(48)
-                minimumHeight = dp(48)
-                isFocusable = true
-                background = focusRingBackground()
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                setOnCheckedChangeListener { _, checked ->
-                    localVideo = checked
-                    renderer.setDiagnostics(checked)
-                    showTiles()
-                }
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(titleColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                })
+                addView(hideButton, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ))
             },
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(6)
-            },
+            fullWidth(),
         )
-
-        content.addView(sectionHeader("Hub & Pairing"))
-        hubText = label("Starting Hub", color = Palette.TEXT_SECONDARY)
-        content.addView(hubText)
-        retryHubButton = button("Retry Hub", emphasized = true) { retryHub() }.apply {
+        retryHubButton = button(getString(R.string.hub_retry), emphasized = true) { retryHub() }.apply {
             visibility = View.GONE
         }
-        content.addView(
-            retryHubButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(4)
-            },
-        )
-        pairingButton = button("Open pairing", emphasized = true) { togglePairing() }
-        copyPairingButton = button("Copy pairing URI") { copyPairingUri() }.apply {
-            isEnabled = false
-        }
-        content.addView(buttonRow(pairingButton, copyPairingButton))
+        content.addView(retryHubButton, fullWidth(top = 6, bottom = 4))
+
+        // Pairing comes first: it is the only task a new box has.
+        content.addView(sectionHeader(getString(R.string.section_pair)))
+        pairingButton = button(getString(R.string.pairing_open), emphasized = true) { togglePairing() }
+        content.addView(pairingButton, fullWidth(top = 4, bottom = 4))
+        pairingHint = label(getString(R.string.pairing_off_hint), size = 13, color = Palette.TEXT_SECONDARY)
+        content.addView(pairingHint)
         pairingFeedbackText = label("", size = 13, color = Palette.TEXT_SUCCESS).apply {
             visibility = View.GONE
         }
         content.addView(pairingFeedbackText)
-        pairingText = label("Pairing is off", color = Palette.TEXT_SECONDARY).apply {
-            setTextIsSelectable(true)
-            fontFeatureSettings = "tnum"
-        }
-        tilesText = label("No connected tiles", color = Palette.TEXT_SECONDARY).apply {
-            setTextIsSelectable(true)
-        }
-        content.addView(pairingText)
-        content.addView(tilesText)
+        pairingCard = buildPairingCard()
+        content.addView(pairingCard, fullWidth(top = 6))
 
-        content.addView(sectionHeader("AirPlay Mirroring"))
-        airplayText = label("Starting AirPlay...", color = Palette.TEXT_SECONDARY).apply {
+        content.addView(sectionHeader(getString(R.string.section_screens)))
+        screensList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(screensList)
+
+        content.addView(sectionHeader(getString(R.string.section_display)))
+        renderText = label(getString(R.string.render_preparing), size = 13, color = Palette.TEXT_SECONDARY).apply {
+            visibility = View.GONE
+        }
+        content.addView(renderText)
+        displayModeButton = button(displayModeLabel(displayMode)) { toggleDisplayMode() }
+        content.addView(displayModeButton, fullWidth(top = 4, bottom = 2))
+        displayModeHelp = label(displayModeHelpText(displayMode), size = 13, color = Palette.TEXT_SECONDARY)
+        content.addView(displayModeHelp)
+        val layoutButton = button(getString(R.string.layout_arc)) {}
+        layoutButton.setOnClickListener {
+            dualRow = !dualRow
+            renderer.setLayout(if (dualRow) LumeBox.DUAL_ROW else LumeBox.THEATER_ARC)
+            layoutButton.text = getString(if (dualRow) R.string.layout_rows else R.string.layout_arc)
+        }
+        content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { renderer.recenter() }))
+
+        content.addView(sectionHeader(getString(R.string.section_airplay)))
+        airplaySwitch = switch(getString(R.string.airplay_switch)) { checked ->
+            if (!updatingAirPlaySwitches) setAirPlayEnabled(checked)
+        }
+        content.addView(airplaySwitch, fullWidth())
+        airplayPinSwitch = switch(getString(R.string.airplay_pin_switch)) { checked ->
+            if (!updatingAirPlaySwitches) setAirPlayPinRequired(checked)
+        }
+        content.addView(airplayPinSwitch, fullWidth())
+        airplayText = label(getString(R.string.airplay_starting), size = 13, color = Palette.TEXT_SECONDARY).apply {
             fontFeatureSettings = "tnum"
         }
         content.addView(airplayText)
-        airplayButton = button("AirPlay · On") { toggleAirPlay() }
-        airplayPinButton = button("PIN · Off") { toggleAirPlayPin() }
-        content.addView(buttonRow(airplayButton, airplayPinButton))
 
-        content.addView(sectionHeader("About"))
-        licenseButton = button("About and license") { showLicense() }
-        content.addView(
-            licenseButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(6)
+        content.addView(sectionHeader(""))
+        advancedButton = button(getString(R.string.advanced_show)) { setAdvancedOpen(!advancedOpen) }
+        content.addView(advancedButton, fullWidth())
+        advancedContent = buildAdvancedContent()
+        content.addView(advancedContent, fullWidth(top = 6))
+
+        licenseButton = button(getString(R.string.about_button)) { showLicense() }
+        content.addView(licenseButton, fullWidth(top = 8))
+
+        showSources()
+    }
+
+    private fun buildPairingCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        visibility = View.GONE
+        codeText = TextView(this@MainActivity).apply {
+            textSize = 34f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            letterSpacing = 0.06f
+            setTextColor(Palette.TEXT_PRIMARY)
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        addView(codeText, fullWidth())
+        countdownBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            isIndeterminate = false
+            progressDrawable = countdownDrawable()
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        addView(countdownBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+            topMargin = dp(6)
+        })
+        countdownText = label("", size = 13, color = Palette.TEXT_SECONDARY).apply {
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        addView(countdownText, fullWidth(bottom = 4))
+        qrView = PairingQrView(this@MainActivity).apply {
+            contentDescription = getString(R.string.pairing_qr_description)
+            minimumWidth = dp(QR_SIDE_DP)
+        }
+        addView(qrView, LinearLayout.LayoutParams(dp(QR_SIDE_DP), dp(QR_SIDE_DP)))
+        qrNote = label("", size = 13, color = Palette.TEXT_WARNING).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+        }
+        addView(qrNote, fullWidth())
+    }
+
+    private fun buildAdvancedContent(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+        diagnosticsText = label(getString(R.string.render_preparing), size = 13, color = Palette.TEXT_SECONDARY).apply {
+            fontFeatureSettings = "tnum"
+        }
+        addView(diagnosticsText)
+        profileText = label("", size = 13, color = Palette.TEXT_SECONDARY)
+        addView(profileText)
+        resetProfileButton = button(getString(R.string.profile_reset)) { resetProfile() }
+        addView(buttonRow(button(getString(R.string.profile_open)) { chooseProfile() }, resetProfileButton))
+        addView(
+            switch(getString(R.string.local_video)) { checked ->
+                localVideo = checked
+                renderer.setDiagnostics(checked)
+                showSources()
             },
+            fullWidth(top = 6),
         )
+        addView(label(getString(R.string.pairing_link_title), size = 13, bold = true, color = Palette.TEXT_SECONDARY).apply {
+            setPadding(0, dp(10), 0, dp(2))
+        })
+        pairingLinkText = label(getString(R.string.pairing_link_none), size = 13, color = Palette.TEXT_SECONDARY).apply {
+            setTextIsSelectable(true)
+        }
+        addView(pairingLinkText)
+        copyPairingButton = button(getString(R.string.pairing_copy)) { copyPairingUri() }.apply {
+            isEnabled = false
+        }
+        addView(copyPairingButton, fullWidth(top = 4))
     }
 
     private fun updateOverlayGeometry(overlayFrame: View) {
@@ -511,18 +604,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun updateHub(state: HubStatus) {
         val wasReady = hubStatus.ready
+        val pairingEnded = hubStatus.pairing != null && state.pairing == null
+        val newlyFailed = state.failed && !hubStatus.failed
         hubStatus = state
-        hubText.text = state.message
-        val hubColor = when {
-            state.failed || state.message.startsWith("Pairing is unavailable") ||
-                state.message.startsWith("Could not close pairing") -> Palette.TEXT_ERROR
-            state.ready -> Palette.TEXT_PRIMARY
-            else -> Palette.TEXT_SECONDARY
+        // Give the new screen a full idle period on show before the panel folds.
+        if (pairingEnded) lastInteractionMs = SystemClock.uptimeMillis()
+        // A folded panel hides the Hub error and its retry button.
+        if (newlyFailed && !panelOpen) setPanelOpen(true)
+        // A failed pairing request is feedback on that tap; the status line keeps the Hub's state.
+        val pairingFailure = state.phase == HubPhase.PAIRING_UNAVAILABLE || state.phase == HubPhase.PAIRING_CLOSE_FAILED
+        val shownPhase = when {
+            !pairingFailure -> state.phase
+            state.ready -> HubPhase.RUNNING
+            else -> HubPhase.WAITING
         }
-        hubText.setTextColor(hubColor)
+        hubText.text = getString(hubPhaseText(shownPhase))
+        hubText.setTextColor(
+            when {
+                shownPhase.isError -> Palette.TEXT_ERROR
+                state.ready -> Palette.TEXT_PRIMARY
+                else -> Palette.TEXT_SECONDARY
+            },
+        )
         updateRetryControls()
-        updatePairingControls()
-        showTiles()
+        updatePairingControls(clearFeedback = pairingEnded)
+        if (pairingFailure) showPairingFeedback(getString(hubPhaseText(state.phase)), isError = true)
+        showSources()
+        updateHudToggle()
+        scheduleAutoCollapse()
         renderer.setTiles(if (state.ready) state.tiles else emptyList())
         if (state.ready && !wasReady) {
             airplay.onHubReady()
@@ -531,36 +640,63 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun toggleAirPlay() {
+    private fun setAirPlayEnabled(enabled: Boolean) {
         if (!airplay.isAvailable) return
-        airplayEnabled = !airplayEnabled
+        airplayEnabled = enabled
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putBoolean(PREF_AIRPLAY_ENABLED, airplayEnabled)
             .apply()
-        airplayButton.text = if (airplayEnabled) "AirPlay · On" else "AirPlay · Off"
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
 
-    private fun toggleAirPlayPin() {
+    private fun setAirPlayPinRequired(required: Boolean) {
         if (!airplay.isAvailable) return
-        airplayPinRequired = !airplayPinRequired
+        airplayPinRequired = required
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putBoolean(PREF_AIRPLAY_PIN, airplayPinRequired)
             .apply()
-        airplayPinButton.text = if (airplayPinRequired) "PIN · On" else "PIN · Off"
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
 
     private fun updateAirPlay(status: AirPlayStatus) {
+        val hadPin = airplayPinActive
+        airplayPinActive = !status.pinCode.isNullOrBlank()
+        if (airplayPinActive && !panelOpen) {
+            setPanelOpen(true)
+        } else if (hadPin && !airplayPinActive) {
+            lastInteractionMs = SystemClock.uptimeMillis()
+        }
         updateAirPlayControls(status)
+        scheduleAutoCollapse()
     }
 
     private fun updateAirPlayControls(status: AirPlayStatus) {
-        airplayButton.isEnabled = status.available
-        airplayPinButton.isEnabled = status.available
-        airplayButton.text = if (airplayEnabled && status.available) "AirPlay · On" else "AirPlay · Off"
-        airplayPinButton.text = if (airplayPinRequired) "PIN · On" else "PIN · Off"
-        airplayText.text = status.message
+        updatingAirPlaySwitches = true
+        try {
+            airplaySwitch.isEnabled = status.available
+            airplaySwitch.isChecked = status.available && airplayEnabled
+            airplayPinSwitch.isEnabled = status.available
+            airplayPinSwitch.isChecked = status.available && airplayPinRequired
+        } finally {
+            updatingAirPlaySwitches = false
+        }
+        val client = status.clientName?.ifBlank { null } ?: getString(R.string.source_kind_ios)
+        airplayText.text = when (status.phase) {
+            AirPlayPhase.UNAVAILABLE -> getString(R.string.airplay_unavailable)
+            AirPlayPhase.OFF -> getString(R.string.airplay_off)
+            AirPlayPhase.STARTING -> getString(R.string.airplay_starting)
+            AirPlayPhase.PAUSED -> getString(R.string.airplay_paused)
+            AirPlayPhase.READY -> getString(
+                if (status.pinRequired) R.string.airplay_ready_pin else R.string.airplay_ready,
+                status.displayName,
+            )
+            AirPlayPhase.PIN_PROMPT -> getString(R.string.airplay_pin_code, status.pinCode.orEmpty())
+            AirPlayPhase.CONNECTING -> getString(R.string.airplay_connecting, client)
+            AirPlayPhase.CONNECTED -> getString(R.string.airplay_connected, client)
+            AirPlayPhase.STREAMING -> getString(R.string.airplay_streaming, client, status.width, status.height)
+            AirPlayPhase.START_FAILED -> getString(R.string.airplay_failed_start)
+            AirPlayPhase.STOPPED -> getString(R.string.airplay_stopped)
+        }
         val color = when {
             status.failed -> Palette.TEXT_ERROR
             !status.pinCode.isNullOrBlank() || status.connected -> Palette.TEXT_SUCCESS
@@ -575,21 +711,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val showRetry = hubStatus.failed || hubRetryInFlight
         retryHubButton.visibility = if (showRetry) View.VISIBLE else View.GONE
         retryHubButton.isEnabled = hubStatus.failed && !hubRetryInFlight
-        retryHubButton.text = if (hubRetryInFlight) "Retrying Hub..." else "Retry Hub"
+        retryHubButton.text = getString(if (hubRetryInFlight) R.string.hub_retrying else R.string.hub_retry)
     }
 
-    private fun updatePairingControls() {
+    private fun updatePairingControls(clearFeedback: Boolean = false) {
         val activePairing = hubStatus.pairing
         pairingButton.isEnabled = hubStatus.ready && !pairingInFlight
-        pairingButton.text = when {
-            pairingInFlight && activePairing == null -> "Opening pairing..."
-            pairingInFlight -> "Closing pairing..."
-            activePairing == null -> "Open pairing"
-            else -> "Close pairing"
-        }
+        pairingButton.text = getString(
+            when {
+                pairingInFlight && activePairing == null -> R.string.pairing_opening
+                pairingInFlight -> R.string.pairing_closing
+                activePairing == null -> R.string.pairing_open
+                else -> R.string.pairing_close
+            },
+        )
         if (activePairing != null) {
             renderPairingDetails(activePairing)
-            pairingText.setTextColor(Palette.TEXT_PRIMARY)
             if (visible && pairingRemainingSeconds(activePairing.expires, Instant.now()) > 0L) {
                 startPairingTicker()
             } else {
@@ -597,20 +734,64 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         } else {
             stopPairingTicker()
-            clearPairingFeedback()
+            if (clearFeedback) clearPairingFeedback()
+            pairingCard.visibility = View.GONE
+            pairingHint.text = getString(R.string.pairing_off_hint)
             copyPairingButton.isEnabled = false
-            pairingText.setTextColor(Palette.TEXT_SECONDARY)
-            pairingText.text = "Pairing is off"
+            pairingLinkText.text = getString(R.string.pairing_link_none)
         }
     }
 
     private fun renderPairingDetails(pairing: Pairing) {
         val now = Instant.now()
         val remaining = pairingRemainingSeconds(pairing.expires, now)
-        val countdown = formatPairingCountdown(pairing.expires, now)
-        val address = pairing.uri?.toString() ?: "Connect to a LAN to share a pairing URI."
-        pairingText.text = "Code ${pairing.code}  ·  $countdown\n$address"
-        copyPairingButton.isEnabled = pairing.uri != null && remaining > 0L && !pairingInFlight
+        val uri = pairing.uri?.toString()
+        pairingCard.visibility = View.VISIBLE
+        pairingHint.text = getString(R.string.pairing_scan_hint)
+
+        val qr = if (uri == null) null else qrFor(uri)
+        qrView.code = if (remaining > 0L) qr else null
+        qrView.visibility = if (qr != null && remaining > 0L) View.VISIBLE else View.GONE
+        val note = when {
+            remaining <= 0L -> null
+            uri == null -> getString(R.string.pairing_no_lan)
+            qr == null -> getString(R.string.pairing_qr_too_long)
+            else -> null
+        }
+        qrNote.text = note.orEmpty()
+        qrNote.visibility = if (note == null) View.GONE else View.VISIBLE
+
+        val grouped = groupPairingCode(pairing.code)
+        codeText.text = grouped
+        codeText.contentDescription = getString(R.string.pairing_code_description, pairing.code.toCharArray().joinToString(" "))
+        codeText.setTextColor(if (remaining > 0L) Palette.TEXT_PRIMARY else Palette.TEXT_DISABLED)
+        countdownBar.progress = pairingProgressPermille(pairing.opened, pairing.expires, now)
+        countdownText.text = if (remaining > 0L) {
+            getString(R.string.pairing_expires_in, formatCountdownClock(remaining))
+        } else {
+            getString(R.string.pairing_expired)
+        }
+        countdownText.setTextColor(if (remaining > 0L) Palette.TEXT_SECONDARY else Palette.TEXT_WARNING)
+
+        pairingLinkText.text = uri ?: getString(R.string.pairing_no_lan)
+        copyPairingButton.isEnabled = uri != null && remaining > 0L && !pairingInFlight
+    }
+
+    /**
+     * Encodes once per pairing link; the ticker redraws every second. Tries the first
+     * three addresses, then fewer, so the code stays coarse enough to scan off the glasses.
+     */
+    private fun qrFor(uri: String): QrCode? {
+        if (qrSource != uri) {
+            qrSource = uri
+            qrCode = (QR_MAX_ADDRESSES downTo 1).asSequence()
+                .mapNotNull { pairingUriWithAddressLimit(uri, it) }
+                .mapNotNull { QrCode.encode(it, QrCode.Ecl.M, maxVersion = MAX_QR_VERSION) }
+                .firstOrNull()
+                // A link with other parameters is encoded as is.
+                ?: QrCode.encode(uri, QrCode.Ecl.M, maxVersion = MAX_QR_VERSION)
+        }
+        return qrCode
     }
 
     private fun startPairingTicker() {
@@ -659,14 +840,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val uri = hubStatus.pairing?.uri?.toString() ?: return
         val clipboard = getSystemService(ClipboardManager::class.java)
         if (clipboard == null) {
-            showPairingFeedback("Clipboard is unavailable", isError = true)
+            showPairingFeedback(getString(R.string.clipboard_unavailable), isError = true)
             return
         }
         try {
-            clipboard.setPrimaryClip(ClipData.newPlainText("LumeBox pairing URI", uri))
-            showPairingFeedback("Pairing URI copied", isError = false)
+            clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.pairing_link_title), uri))
+            showPairingFeedback(getString(R.string.pairing_copied), isError = false)
         } catch (_: Exception) {
-            showPairingFeedback("Could not copy pairing URI", isError = true)
+            showPairingFeedback(getString(R.string.pairing_copy_failed), isError = true)
         }
     }
 
@@ -684,28 +865,118 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pairingFeedbackText.visibility = View.GONE
     }
 
-    private fun showTiles() {
-        val summary = hubStatus.tiles.joinToString("\n") {
-            val connection = if (it.online) "connected" else "offline"
-            val port = if (localVideo) receivers[it.id]?.let { port -> " · 127.0.0.1:$port" }.orEmpty() else ""
-            "Tile ${it.wireId} · $connection$port"
+    private fun showSources() {
+        val sources = if (hubStatus.ready) hubStatus.sources else emptyList()
+        // The Hub reports every second; rebuild the rows only when what they show has changed.
+        val key = Triple(sources, render.ports, localVideo)
+        if (key == shownSources) return
+        shownSources = key
+        screensList.removeAllViews()
+        if (sources.isEmpty()) {
+            screensList.addView(label(getString(R.string.screens_empty), size = 13, color = Palette.TEXT_SECONDARY))
+            return
         }
-        if (summary.isEmpty()) {
-            tilesText.setTextColor(Palette.TEXT_SECONDARY)
-            tilesText.text = "No connected tiles"
-        } else {
-            tilesText.setTextColor(Palette.TEXT_PRIMARY)
-            tilesText.text = summary
+        for (source in sources) {
+            val port = render.ports[source.id]
+            val canReceive = !render.state.isError && render.ports.size < MAX_VIDEO_SOURCES
+            val state = sourceState(source, receiving = port != null, canReceive = canReceive)
+            val name = source.label.ifEmpty { getString(sourceKindText(source.kind)) }
+            var stateText = getString(sourceStateText(state))
+            if (localVideo && port != null) stateText = getString(R.string.source_port, stateText, port)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                minimumHeight = dp(48)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+                contentDescription = getString(R.string.source_row, name, stateText)
+            }
+            row.addView(label(name, color = Palette.TEXT_PRIMARY).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, 0, 0, 0)
+            })
+            row.addView(label(stateText, size = 13, color = sourceStateColor(state)).apply {
+                fontFeatureSettings = "tnum"
+                setPadding(0, 0, 0, 0)
+            })
+            screensList.addView(row)
         }
     }
 
-    private fun setRenderStatus(message: String) {
-        val isError = message.contains("unavailable", ignoreCase = true) ||
-            message.contains("stopped", ignoreCase = true) ||
-            message.contains("could not", ignoreCase = true) ||
-            message.contains("invalid", ignoreCase = true)
-        renderText.setTextColor(if (isError) Palette.TEXT_ERROR else Palette.TEXT_PRIMARY)
-        renderText.text = message
+    private fun showRenderStatus() {
+        val state = render.state
+        val text = getString(renderStateText(state))
+        renderText.text = text
+        renderText.setTextColor(if (state.isError) Palette.TEXT_ERROR else Palette.TEXT_SECONDARY)
+        renderText.visibility = if (state.showInPanel) View.VISIBLE else View.GONE
+        val counts = render.counts
+        diagnosticsText.text = if (counts == null) {
+            text
+        } else {
+            text + "\n" + getString(R.string.render_counts, counts.scenes, counts.presents, counts.skipped)
+        }
+        diagnosticsText.setTextColor(if (state.isError) Palette.TEXT_ERROR else Palette.TEXT_SECONDARY)
+    }
+
+    private fun streamingCount(): Int =
+        if (hubStatus.ready) hubStatus.sources.count { it.online } else 0
+
+    private fun noteUserActivity() {
+        lastInteractionMs = SystemClock.uptimeMillis()
+        scheduleAutoCollapse()
+    }
+
+    private fun scheduleAutoCollapse() {
+        mainHandler.removeCallbacks(autoCollapse)
+        if (!visible || !panelOpen || streamingCount() == 0 || hubStatus.pairing != null || airplayPinActive) return
+        val idle = SystemClock.uptimeMillis() - lastInteractionMs
+        mainHandler.postDelayed(autoCollapse, (HUD_AUTO_COLLAPSE_MS - idle).coerceAtLeast(MIN_COLLAPSE_CHECK_MS))
+    }
+
+    private fun maybeAutoCollapse() {
+        if (!visible || isDestroyed) return
+        val idle = SystemClock.uptimeMillis() - lastInteractionMs
+        if (shouldAutoCollapse(panelOpen, streamingCount() > 0, hubStatus.pairing != null || airplayPinActive, idle) &&
+            licenseDialog?.isShowing != true
+        ) {
+            setPanelOpen(false)
+        } else {
+            scheduleAutoCollapse()
+        }
+    }
+
+    private fun setPanelOpen(open: Boolean) {
+        val focusInside = panel.hasFocus()
+        // Hiding a focused view clears its focus, so read it before the capsule goes away.
+        val capsuleFocused = hudCapsule.hasFocus()
+        panelOpen = open
+        updateHudToggle()
+        panel.visibility = if (open) View.VISIBLE else View.GONE
+        // Keep a remote or keyboard user on a control they can press to bring the panel back.
+        if (!open && focusInside) hudCapsule.requestFocus()
+        if (open && capsuleFocused) hideButton.requestFocus()
+        if (open) noteUserActivity()
+    }
+
+    private fun updateHudToggle() {
+        val streaming = streamingCount()
+        hudCapsule.text = if (streaming > 0) {
+            resources.getQuantityString(R.plurals.hud_capsule, streaming, streaming)
+        } else {
+            getString(R.string.hud_show)
+        }
+        hudCapsule.visibility = if (panelOpen) View.GONE else View.VISIBLE
+    }
+
+    private fun setAdvancedOpen(open: Boolean) {
+        advancedOpen = open
+        advancedContent.visibility = if (open) View.VISIBLE else View.GONE
+        advancedButton.text = getString(if (open) R.string.advanced_hide else R.string.advanced_show)
+    }
+
+    private fun showDisplayModeHelp(error: String?) {
+        displayModeHelp.text = error ?: displayModeHelpText(displayMode)
+        displayModeHelp.setTextColor(if (error != null) Palette.TEXT_ERROR else Palette.TEXT_SECONDARY)
     }
 
     private fun setProfileStatus(message: String, isError: Boolean, muted: Boolean = false) {
@@ -716,6 +987,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         profileText.setTextColor(color)
         profileText.text = message
+    }
+
+    private fun profileSummary(profile: BuiltInDisplayProfile): String {
+        val layout = getString(
+            when (profile.stereoLayout) {
+                "sbs_full" -> R.string.profile_layout_sbs_full
+                "sbs_half" -> R.string.profile_layout_sbs_half
+                else -> R.string.profile_layout_mono
+            },
+        )
+        return getString(R.string.profile_summary, layout, profile.panelWidth, profile.panelHeight)
     }
 
     private fun buildDisplayProfile(mode: BoxDisplayMode): BuiltInDisplayProfile {
@@ -737,7 +1019,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val seq = ++profileRequestSeq
         displayModeButton.isEnabled = false
         resetProfileButton.isEnabled = false
-        setProfileStatus("Applying ${builtIn.summary}...", isError = false, muted = true)
+        setProfileStatus(getString(R.string.profile_applying, profileSummary(builtIn)), isError = false, muted = true)
         renderer.useProfile(builtIn.json) { ok ->
             runOnUiThread {
                 if (isDestroyed || isFinishing || seq != profileRequestSeq) return@runOnUiThread
@@ -749,14 +1031,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                             .putString(PREF_DISPLAY_MODE, targetMode.prefValue)
                             .apply()
-                        displayModeButton.text = targetMode.buttonLabel
+                        displayModeButton.text = displayModeLabel(targetMode)
                     }
                     externalProfileActive = false
                     externalProfileJson = null
                     stereoOverlay.stereoMode = builtIn.overlayMode
-                    setProfileStatus(builtIn.summary, isError = false)
+                    setProfileStatus(profileSummary(builtIn), isError = false)
+                    showDisplayModeHelp(error = null)
                 } else {
-                    setProfileStatus("Could not apply display mode", isError = true)
+                    setProfileStatus(getString(R.string.profile_apply_failed), isError = true)
+                    // The profile status sits in the collapsed Advanced section; say it next to the button too.
+                    showDisplayModeHelp(error = getString(R.string.profile_apply_failed))
                 }
             }
         }
@@ -780,7 +1065,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         try {
             startActivityForResult(intent, PICK_PROFILE)
         } catch (_: ActivityNotFoundException) {
-            setProfileStatus("No document picker is available", isError = true)
+            setProfileStatus(getString(R.string.profile_no_picker), isError = true)
         }
     }
 
@@ -810,7 +1095,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (!isDestroyed && !isFinishing && seq == profileRequestSeq) {
                     if (json == null) {
                         externalProfileLoading = false
-                        setProfileStatus("Choose a UTF-8 JSON profile up to 4 KiB", isError = true)
+                        setProfileStatus(getString(R.string.profile_too_large), isError = true)
                     } else {
                         renderer.useProfile(json) { ok ->
                             runOnUiThread {
@@ -822,9 +1107,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                         val w = if (surfaceWidth > 0) surfaceWidth else resources.displayMetrics.widthPixels
                                         val h = if (surfaceHeight > 0) surfaceHeight else resources.displayMetrics.heightPixels
                                         stereoOverlay.stereoMode = detectOverlayStereoMode(json, w, h)
-                                        setProfileStatus("External profile loaded", isError = false)
+                                        setProfileStatus(getString(R.string.profile_external), isError = false)
                                     } else {
-                                        setProfileStatus("Invalid GlassesProfile", isError = true)
+                                        setProfileStatus(getString(R.string.profile_invalid), isError = true)
                                     }
                                 }
                             }
@@ -847,10 +1132,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         licenseLoading = true
         licenseButton.isEnabled = false
-        licenseButton.text = "Loading license..."
+        licenseButton.text = getString(R.string.about_loading)
+        val header = getString(R.string.about_header, appVersion())
+        val readFailed = getString(R.string.about_read_failed)
         val queued = runOnDocuments {
             val loaded = try {
-                "LumeBox 0.4.4  ·  GPL-3.0-only\n\n" +
+                header + "\n\n" +
                     assets.open("LICENSE").bufferedReader().use { it.readText() } + "\n\n" +
                     assets.open("THIRD_PARTY_NOTICES.md").bufferedReader().use { it.readText() }
             } catch (_: Exception) {
@@ -861,17 +1148,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 licenseLoading = false
                 if (isDestroyed || isFinishing) return@runOnUiThread
                 licenseButton.isEnabled = true
-                licenseButton.text = "About and license"
-                presentLicenseDialog(
-                    loaded ?: "LumeBox 0.4.4  ·  GPL-3.0-only\n\nCould not read license files.",
-                )
+                licenseButton.text = getString(R.string.about_button)
+                presentLicenseDialog(loaded ?: "$header\n\n$readFailed")
             }
         }
         if (!queued) {
             licenseLoading = false
             licenseButton.isEnabled = true
-            licenseButton.text = "About and license"
+            licenseButton.text = getString(R.string.about_button)
         }
+    }
+
+    @Suppress("DEPRECATION") // The flags overload needs API 33; minSdk is 28.
+    private fun appVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+    } catch (_: Exception) {
+        ""
     }
 
     private fun presentLicenseDialog(body: String) {
@@ -882,9 +1174,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         licenseDialog?.dismiss()
         licenseDialog = AlertDialog.Builder(this)
-            .setTitle("About LumeBox")
+            .setTitle(R.string.about_title)
             .setView(ScrollView(this).apply { addView(notice) })
-            .setPositiveButton("Close", null)
+            .setPositiveButton(R.string.about_close, null)
             .setOnDismissListener { licenseDialog = null }
             .show()
     }
@@ -899,31 +1191,100 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun sectionHeader(title: String, withDivider: Boolean = true): View = LinearLayout(this).apply {
+    private fun hubPhaseText(phase: HubPhase): Int = when (phase) {
+        HubPhase.STARTING -> R.string.hub_starting
+        HubPhase.RESTARTING -> R.string.hub_restarting
+        HubPhase.WAITING -> R.string.hub_waiting
+        HubPhase.RUNNING -> R.string.hub_running
+        HubPhase.START_FAILED -> R.string.hub_start_failed
+        HubPhase.STOPPED -> R.string.hub_stopped
+        HubPhase.PAIRING_UNAVAILABLE -> R.string.hub_pairing_unavailable
+        HubPhase.PAIRING_CLOSE_FAILED -> R.string.hub_pairing_close_failed
+    }
+
+    private fun renderStateText(state: RenderState): Int = when (state) {
+        RenderState.PREVIEW -> if (renderReported) R.string.render_preview else R.string.render_preparing
+        RenderState.WORKSPACE -> R.string.render_workspace
+        RenderState.AUTHENTICATING -> R.string.render_authenticating
+        RenderState.RELEASING_MEDIA -> R.string.render_releasing_media
+        RenderState.VIDEO_UNAVAILABLE -> R.string.render_video_unavailable
+        RenderState.RECEIVER_FAILED -> R.string.render_receiver_failed
+        RenderState.FORWARDING_UNAVAILABLE -> R.string.render_forwarding_unavailable
+        RenderState.IMU_STOPPED -> R.string.render_imu_stopped
+        RenderState.INVALID_PROFILE -> R.string.render_invalid_profile
+        RenderState.VULKAN_UNAVAILABLE -> R.string.render_vulkan_unavailable
+        RenderState.RENDERER_STOPPED -> R.string.render_stopped
+        RenderState.RECEIVER_CLOSE_FAILED -> R.string.render_receiver_close_failed
+        RenderState.DETACH_FAILED -> R.string.render_detach_failed
+        RenderState.RELEASE_FAILED -> R.string.render_release_failed
+    }
+
+    private fun sourceStateText(state: SourceState): Int = when (state) {
+        SourceState.CONNECTING -> R.string.source_state_connecting
+        SourceState.NOT_SHOWN -> R.string.source_state_not_shown
+        SourceState.FOCUS -> R.string.source_state_focus
+        SourceState.IN_VIEW -> R.string.source_state_in_view
+        SourceState.PAUSED -> R.string.source_state_paused
+        SourceState.OFFLINE -> R.string.source_state_offline
+    }
+
+    private fun sourceStateColor(state: SourceState): Int = when (state) {
+        SourceState.FOCUS -> Palette.TEXT_SUCCESS
+        SourceState.CONNECTING -> Palette.TEXT_WARNING
+        else -> Palette.TEXT_SECONDARY
+    }
+
+    private fun sourceKindText(kind: String): Int = when (kind) {
+        "desktop" -> R.string.source_kind_desktop
+        "android" -> R.string.source_kind_android
+        "ios" -> R.string.source_kind_ios
+        "miracast" -> R.string.source_kind_miracast
+        else -> R.string.source_kind_other
+    }
+
+    private fun displayModeLabel(mode: BoxDisplayMode): String = getString(
+        if (mode == BoxDisplayMode.STEREO_SBS) R.string.display_mode_sbs else R.string.display_mode_mono,
+    )
+
+    private fun displayModeHelpText(mode: BoxDisplayMode): String = getString(
+        if (mode == BoxDisplayMode.STEREO_SBS) R.string.display_mode_sbs_help else R.string.display_mode_mono_help,
+    )
+
+    private fun sectionHeader(title: String): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        if (withDivider) {
+        addView(
+            View(this@MainActivity).apply {
+                setBackgroundColor(Palette.PANEL_BORDER)
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1),
+            ).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(10)
+            },
+        )
+        if (title.isNotEmpty()) {
             addView(
-                View(this@MainActivity).apply {
-                    setBackgroundColor(Palette.SECTION_DIVIDER)
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(1),
-                ).apply {
-                    topMargin = dp(12)
-                    bottomMargin = dp(10)
+                TextView(this@MainActivity).apply {
+                    text = title
+                    textSize = 14f
+                    setTextColor(Palette.TEXT_PRIMARY)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(0, 0, 0, dp(4))
+                    isFocusable = false
+                    isAccessibilityHeading = true
                 },
             )
         }
-        addView(
-            TextView(this@MainActivity).apply {
-                text = title
-                textSize = 13f
-                setTextColor(Palette.TEXT_SECONDARY)
-                setTypeface(typeface, Typeface.BOLD)
-                setPadding(0, if (withDivider) 0 else dp(8), 0, dp(4))
-            },
-        )
+    }
+
+    private fun fullWidth(top: Int = 0, bottom: Int = 0) = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+    ).apply {
+        topMargin = dp(top)
+        bottomMargin = dp(bottom)
     }
 
     private fun button(title: String, emphasized: Boolean = false, action: () -> Unit) = Button(this).apply {
@@ -932,7 +1293,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         isAllCaps = false
         isFocusable = true
         gravity = Gravity.CENTER
-        maxLines = 2
+        maxLines = 3
         ellipsize = TextUtils.TruncateAt.END
         minHeight = dp(48)
         minimumHeight = dp(48)
@@ -943,6 +1304,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         background = buttonBackground(emphasized)
         stateListAnimator = null
         setOnClickListener { action() }
+    }
+
+    private fun switch(title: String, onChange: (Boolean) -> Unit) = Switch(this).apply {
+        text = title
+        textSize = 14f
+        setTextColor(buttonTextColors())
+        minHeight = dp(48)
+        minimumHeight = dp(48)
+        isFocusable = true
+        background = focusRingBackground()
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+        setOnCheckedChangeListener { _, checked -> onChange(checked) }
     }
 
     private fun buttonRow(first: View, second: View): LinearLayout = LinearLayout(this).apply {
@@ -1003,29 +1376,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     )
 
     private fun buttonBackground(emphasized: Boolean): StateListDrawable {
-        val defaultFill = if (emphasized) Palette.ACCENT_DEFAULT else Palette.BUTTON_DEFAULT
-        val defaultBorder = if (emphasized) Palette.ACCENT_BORDER else Palette.BUTTON_BORDER
+        val defaultFill = if (emphasized) Palette.ACCENT else Palette.BUTTON_DEFAULT
+        val defaultBorder = if (emphasized) Palette.ACCENT else Palette.PANEL_BORDER
         val pressedFill = if (emphasized) Palette.ACCENT_PRESSED else Palette.BUTTON_PRESSED
-        val pressedBorder = if (emphasized) Palette.ACCENT_FOCUS_RING else Palette.BUTTON_PRESSED_BORDER
-        val focusedFill = if (emphasized) Palette.ACCENT_FOCUSED else Palette.BUTTON_FOCUSED
-        val focusRing = if (emphasized) Palette.ACCENT_FOCUS_RING else Palette.FOCUS_RING
+        val focusedFill = if (emphasized) Palette.ACCENT_PRESSED else Palette.BUTTON_PRESSED
 
         return StateListDrawable().apply {
             addState(
                 intArrayOf(-android.R.attr.state_enabled),
-                roundedRect(Palette.BUTTON_DISABLED, Palette.BUTTON_DISABLED_BORDER, 1, 10),
+                roundedRect(Palette.BUTTON_DISABLED, Palette.PANEL_BORDER, 1, 10),
             )
             addState(
                 intArrayOf(android.R.attr.state_focused, android.R.attr.state_pressed),
-                roundedRect(pressedFill, focusRing, 3, 10),
+                roundedRect(pressedFill, Palette.FOCUS_RING, 2, 10),
             )
             addState(
                 intArrayOf(android.R.attr.state_pressed),
-                roundedRect(pressedFill, pressedBorder, 2, 10),
+                roundedRect(pressedFill, defaultBorder, 1, 10),
             )
             addState(
                 intArrayOf(android.R.attr.state_focused),
-                roundedRect(focusedFill, focusRing, 3, 10),
+                roundedRect(focusedFill, Palette.FOCUS_RING, 2, 10),
             )
             addState(
                 intArrayOf(),
@@ -1034,19 +1405,44 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun focusRingBackground(): StateListDrawable = StateListDrawable().apply {
+    /** The folded panel: a translucent pill that leaves the curved screens clear. */
+    private fun capsuleBackground(): StateListDrawable = StateListDrawable().apply {
         addState(
             intArrayOf(android.R.attr.state_focused),
-            roundedRect(Palette.SWITCH_FOCUSED_BG, Palette.FOCUS_RING, 2, 8),
+            roundedRect(Palette.CAPSULE_FOCUSED, Palette.FOCUS_RING, 2, 24),
         )
         addState(
             intArrayOf(android.R.attr.state_pressed),
-            roundedRect(Palette.SWITCH_PRESSED_BG, Palette.PANEL_BORDER, 1, 8),
+            roundedRect(Palette.CAPSULE_FOCUSED, Palette.PANEL_BORDER, 1, 24),
+        )
+        addState(
+            intArrayOf(),
+            roundedRect(Palette.CAPSULE, Palette.PANEL_BORDER, 1, 24),
+        )
+    }
+
+    private fun focusRingBackground(): StateListDrawable = StateListDrawable().apply {
+        addState(
+            intArrayOf(android.R.attr.state_focused),
+            roundedRect(Palette.BUTTON_PRESSED, Palette.FOCUS_RING, 2, 8),
+        )
+        addState(
+            intArrayOf(android.R.attr.state_pressed),
+            roundedRect(Palette.BUTTON_DEFAULT, Palette.PANEL_BORDER, 1, 8),
         )
         addState(
             intArrayOf(),
             roundedRect(Color.TRANSPARENT, Color.TRANSPARENT, 0, 8),
         )
+    }
+
+    private fun countdownDrawable(): LayerDrawable {
+        val track = roundedRect(Palette.BUTTON_DEFAULT, Color.TRANSPARENT, 0, 3)
+        val fill = ClipDrawable(roundedRect(Palette.ACCENT_BRIGHT, Color.TRANSPARENT, 0, 3), Gravity.START, ClipDrawable.HORIZONTAL)
+        return LayerDrawable(arrayOf(track, fill)).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+        }
     }
 
     private fun roundedRect(fillColor: Int, strokeColor: Int, strokeWidthDp: Int, radiusDp: Int) =
@@ -1072,41 +1468,40 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
+    /** LumeBox tokens: slate canvas, panel surface, hairline border, one blue accent. */
     private object Palette {
-        val CANVAS_BG = Color.rgb(9, 16, 28)
-        val PANEL_SURFACE = Color.rgb(21, 31, 46)
-        val PANEL_BORDER = Color.rgb(45, 62, 86)
-        val SECTION_DIVIDER = Color.rgb(38, 52, 74)
+        val CANVAS_BG = Color.rgb(0x0B, 0x0F, 0x14)
+        val PANEL_SURFACE = Color.rgb(0x14, 0x1A, 0x22)
+        val PANEL_BORDER = Color.rgb(0x28, 0x33, 0x42)
 
-        val TEXT_PRIMARY = Color.rgb(231, 238, 246)
-        val TEXT_SECONDARY = Color.rgb(166, 184, 206)
-        val TEXT_DISABLED = Color.rgb(112, 128, 148)
-        val TEXT_ERROR = Color.rgb(255, 168, 168)
-        val TEXT_SUCCESS = Color.rgb(142, 230, 184)
+        val TEXT_PRIMARY = Color.rgb(0xF2, 0xF5, 0xF9)
+        val TEXT_SECONDARY = Color.rgb(0xA4, 0xB0, 0xC0)
+        val TEXT_DISABLED = Color.rgb(0x6B, 0x77, 0x88)
+        val TEXT_SUCCESS = Color.rgb(0x6B, 0xD2, 0x92)
+        val TEXT_WARNING = Color.rgb(0xF2, 0xC1, 0x66)
+        val TEXT_ERROR = Color.rgb(0xF0, 0x8A, 0x8A)
 
-        val BUTTON_DEFAULT = Color.rgb(34, 49, 71)
-        val BUTTON_BORDER = Color.rgb(66, 89, 120)
-        val BUTTON_PRESSED = Color.rgb(49, 72, 104)
-        val BUTTON_PRESSED_BORDER = Color.rgb(110, 182, 248)
-        val BUTTON_FOCUSED = Color.rgb(42, 63, 94)
-        val BUTTON_DISABLED = Color.rgb(25, 36, 52)
-        val BUTTON_DISABLED_BORDER = Color.rgb(43, 57, 77)
+        val BUTTON_DEFAULT = Color.rgb(0x1B, 0x23, 0x2E)
+        val BUTTON_PRESSED = Color.rgb(0x24, 0x2F, 0x3D)
+        val BUTTON_DISABLED = Color.rgb(0x17, 0x1D, 0x26)
 
-        val ACCENT_DEFAULT = Color.rgb(28, 92, 148)
-        val ACCENT_BORDER = Color.rgb(66, 144, 212)
-        val ACCENT_PRESSED = Color.rgb(38, 114, 178)
-        val ACCENT_FOCUSED = Color.rgb(35, 108, 170)
+        val ACCENT = Color.rgb(0x1D, 0x5D, 0x9B)
+        val ACCENT_PRESSED = Color.rgb(0x24, 0x6D, 0xB3)
+        val ACCENT_BRIGHT = Color.rgb(0x4A, 0x8F, 0xD4)
+        val FOCUS_RING = Color.rgb(0x9C, 0xCB, 0xF5)
 
-        val FOCUS_RING = Color.rgb(120, 206, 255)
-        val ACCENT_FOCUS_RING = Color.rgb(154, 224, 255)
-        val SWITCH_FOCUSED_BG = Color.rgb(32, 48, 72)
-        val SWITCH_PRESSED_BG = Color.rgb(29, 43, 64)
+        val CAPSULE = Color.argb(0xCC, 0x14, 0x1A, 0x22)
+        val CAPSULE_FOCUSED = Color.argb(0xE6, 0x24, 0x2F, 0x3D)
     }
 
     companion object {
         private const val PICK_PROFILE = 1
         private const val PAIRING_TICK_MS = 1000L
         private const val FEEDBACK_CLEAR_MS = 4000L
+        private const val MIN_COLLAPSE_CHECK_MS = 250L
+        private const val QR_SIDE_DP = 184
+        private const val MAX_QR_VERSION = 10
+        private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_stereo_mode"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"

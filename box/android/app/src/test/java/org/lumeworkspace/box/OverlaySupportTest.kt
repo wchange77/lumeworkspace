@@ -31,17 +31,53 @@ class OverlaySupportTest {
     @Test fun pairingCountdownFormatsRemainingWindowAndBoundaryStates() {
         val now = Instant.parse("2026-12-03T12:00:00Z")
         assertEquals(0L, pairingRemainingSeconds(now.minusSeconds(5), now))
-        assertEquals("Expired", formatPairingCountdown(now.minusSeconds(5), now))
         assertEquals(0L, pairingRemainingSeconds(now, now))
-        assertEquals("Expired", formatPairingCountdown(now, now))
-
         assertEquals(1L, pairingRemainingSeconds(now.plusMillis(1), now))
-        assertEquals("Expires in 0:01", formatPairingCountdown(now.plusMillis(450), now))
-        assertEquals("Expires in 0:01", formatPairingCountdown(now.plusSeconds(1), now))
-        assertEquals("Expires in 0:02", formatPairingCountdown(now.plusMillis(1001), now))
-        assertEquals("Expires in 4:05", formatPairingCountdown(now.plusSeconds(245), now))
-        assertEquals("Expires in 5:00", formatPairingCountdown(now.plusSeconds(300), now))
-        assertEquals("Expires in 1:02:03", formatPairingCountdown(now.plusSeconds(3723), now))
+        assertEquals(1L, pairingRemainingSeconds(now.plusMillis(450), now))
+        assertEquals(2L, pairingRemainingSeconds(now.plusMillis(1001), now))
+
+        assertEquals("0:00", formatCountdownClock(-3))
+        assertEquals("0:01", formatCountdownClock(1))
+        assertEquals("4:05", formatCountdownClock(245))
+        assertEquals("5:00", formatCountdownClock(300))
+        assertEquals("1:02:03", formatCountdownClock(3723))
+    }
+
+    @Test fun pairingProgressShrinksWithTheWindowAndClamps() {
+        val opened = Instant.parse("2026-12-03T12:00:00Z")
+        val expires = opened.plusSeconds(300)
+        assertEquals(1000, pairingProgressPermille(opened, expires, opened))
+        assertEquals(1000, pairingProgressPermille(opened, expires, opened.minusSeconds(10)))
+        assertEquals(500, pairingProgressPermille(opened, expires, opened.plusSeconds(150)))
+        assertEquals(0, pairingProgressPermille(opened, expires, expires))
+        assertEquals(0, pairingProgressPermille(opened, expires, expires.plusSeconds(1)))
+        assertEquals(0, pairingProgressPermille(expires, opened, opened))
+    }
+
+    @Test fun pairingCodeIsGroupedOnlyWhenItIsSixDigits() {
+        assertEquals("482 913", groupPairingCode("482913"))
+        assertEquals("48291", groupPairingCode("48291"))
+        assertEquals("48a913", groupPairingCode("48a913"))
+    }
+
+    @Test fun pairingUriAddressLimitKeepsCodeAndPinVerbatim() {
+        val pin = "ab".repeat(32)
+        val uri = "lume://pair?addr=203.0.113.4%3A4100&addr=%5B2001%3Adb8%3A%3A4%5D%3A4100&addr=198.51.100.7%3A4100&code=012345&pin=$pin"
+        assertEquals(
+            "lume://pair?addr=203.0.113.4%3A4100&code=012345&pin=$pin",
+            pairingUriWithAddressLimit(uri, 1),
+        )
+        assertEquals(uri, pairingUriWithAddressLimit(uri, 3))
+        assertEquals(uri, pairingUriWithAddressLimit(uri, 8))
+        // Hub-style ordering with code and pin first is kept valid too.
+        assertEquals(
+            "lume://pair?addr=203.0.113.4%3A4100&code=012345&pin=$pin",
+            pairingUriWithAddressLimit("lume://pair?code=012345&pin=$pin&addr=203.0.113.4%3A4100&addr=198.51.100.7%3A4100", 1),
+        )
+        assertNull(pairingUriWithAddressLimit("https://example.com/?addr=x&code=1&pin=2", 1))
+        assertNull(pairingUriWithAddressLimit("lume://pair?code=012345&pin=$pin", 1))
+        assertNull(pairingUriWithAddressLimit("lume://pair?addr=a&code=1&pin=2&extra=3", 1))
+        assertNull(pairingUriWithAddressLimit(uri, 0))
     }
 
     @Test fun computeOverlayPanelWidthCapsAtMaxDpOrProportionalFraction() {

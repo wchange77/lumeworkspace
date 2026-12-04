@@ -21,11 +21,13 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
-internal data class Pairing(val code: String, val uri: Uri?, val expires: Instant)
+/** [opened] is when this box asked for the window, used for the countdown bar. */
+internal data class Pairing(val code: String, val uri: Uri?, val expires: Instant, val opened: Instant = Instant.now())
 
 internal data class HubStatus(
-    val message: String,
+    val phase: HubPhase,
     val tiles: List<HubTile> = emptyList(),
+    val sources: List<SourceStatus> = emptyList(),
     val pairing: Pairing? = null,
     val ready: Boolean = false,
     val failed: Boolean = false,
@@ -63,6 +65,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private var pairing: Pairing? = null
     private var pairingBusy = false
     private var tiles = emptyList<HubTile>()
+    private var sources = emptyList<SourceStatus>()
     private var ready = false
     private var port = 0
     private var canRestart = false
@@ -78,12 +81,13 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             pairing = null
             pairingBusy = false
             tiles = emptyList()
+            sources = emptyList()
             ready = false
-            statusChanged(HubStatus("Starting Hub"))
+            statusChanged(HubStatus(HubPhase.STARTING))
             if (daemon?.isAlive == true || launch()) {
                 poll = executor.scheduleWithFixedDelay({ refresh() }, 0, 1, TimeUnit.SECONDS)
             } else {
-                statusChanged(HubStatus("Hub could not start", failed = true))
+                statusChanged(HubStatus(HubPhase.START_FAILED, failed = true))
             }
         } finally {
             onComplete()
@@ -141,7 +145,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             pairing = Pairing(code, uri, expires)
             refresh()
         } catch (_: Exception) {
-            statusChanged(HubStatus("Pairing is unavailable", tiles, pairing, ready))
+            statusChanged(HubStatus(HubPhase.PAIRING_UNAVAILABLE, tiles, sources, pairing, ready))
         } finally {
             pairingBusy = false
             onComplete()
@@ -156,7 +160,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             pairing = null
             refresh()
         } catch (_: Exception) {
-            statusChanged(HubStatus("Could not close pairing", tiles, pairing, ready))
+            statusChanged(HubStatus(HubPhase.PAIRING_CLOSE_FAILED, tiles, sources, pairing, ready))
         } finally {
             pairingBusy = false
             onComplete()
@@ -170,40 +174,49 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             ready = false
             pairing = null
             tiles = emptyList()
+            sources = emptyList()
             if (canRestart) {
                 canRestart = false
                 if (launch()) {
-                    statusChanged(HubStatus("Restarting Hub"))
+                    statusChanged(HubStatus(HubPhase.RESTARTING))
                     return
                 }
             }
             poll?.cancel(false)
             poll = null
-            statusChanged(HubStatus("Hub stopped", failed = true))
+            statusChanged(HubStatus(HubPhase.STOPPED, failed = true))
             return
         }
         try {
             val status = request("status").getJSONObject("status")
             port = status.optString("listen_address").substringAfterLast(':').toIntOrNull() ?: 0
             val entries = status.optJSONArray("tiles")
-            tiles = if (entries == null) {
-                emptyList()
-            } else {
-                (0 until entries.length().coerceAtMost(64)).mapNotNull { index ->
-                    val tile = entries.getJSONObject(index)
-                    val id = tile.getLong("tile_id")
-                    if (id !in 1L..0xffff_ffffL) null
-                    else HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), tile.getBoolean("online"),
-                        tile.optString("kind") in SOURCE_KINDS)
+            val parsedTiles = ArrayList<HubTile>()
+            val parsedSources = ArrayList<SourceStatus>()
+            for (index in 0 until (entries?.length() ?: 0).coerceAtMost(64)) {
+                val tile = entries?.getJSONObject(index) ?: break
+                val id = tile.getLong("tile_id")
+                if (id !in 1L..0xffff_ffffL) continue
+                val kind = tile.optString("kind")
+                val online = tile.getBoolean("online")
+                parsedTiles.add(HubTile(id.toInt(), tile.getInt("width"), tile.getInt("height"), online, kind in SOURCE_KINDS))
+                if (kind in SOURCE_KINDS) {
+                    parsedSources.add(
+                        SourceStatus(id.toInt(), truncateLabel(tile.optString("label").trim(), MAX_LABEL_CHARS), kind, online,
+                            tile.optBoolean("focused"), tile.optString("qos")),
+                    )
                 }
             }
+            tiles = parsedTiles
+            sources = parsedSources
             ready = true
-            statusChanged(HubStatus("Hub running", tiles, pairing, true))
+            statusChanged(HubStatus(HubPhase.RUNNING, tiles, sources, pairing, true))
             if (!sceneEnrolled) enrollScene()
         } catch (_: Exception) {
             ready = false
             tiles = emptyList()
-            statusChanged(HubStatus("Waiting for Hub", tiles, pairing))
+            sources = emptyList()
+            statusChanged(HubStatus(HubPhase.WAITING, tiles, sources, pairing))
         }
     }
 
@@ -349,6 +362,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         pairing = null
         pairingBusy = false
         tiles = emptyList()
+        sources = emptyList()
         ready = false
     }
 
@@ -367,5 +381,6 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private companion object {
         val SCENE_KEY_LOCK = Any()
         val SOURCE_KINDS = setOf("desktop", "android", "ios", "miracast")
+        const val MAX_LABEL_CHARS = 64
     }
 }

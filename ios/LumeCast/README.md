@@ -3,6 +3,16 @@
 
 Open-source iOS 16+ ReplayKit screen-broadcast companion for **LumeWorkspace** (`GPL-3.0-only`).
 
+## Pair and cast
+
+The app follows the iPhone's language (English or Simplified Chinese) and light or dark appearance.
+
+1. On the box, open the panel and tap **Show pairing code**.
+2. In LumeCast, tap **Scan QR code** and point the camera at the box. (The Camera app works too: it opens the `lume://pair` link in LumeCast.)
+3. Check that the 6 digits LumeCast shows match the box, then tap **Pair**.
+
+Once paired, LumeCast opens on **Cast to the box**: tap the broadcast button, choose LumeCast, then **Start Broadcast**. iOS does not let the box tap or type on the iPhone; to control it from the box, connect an ESP32 keyboard-and-mouse adapter (`hw/esp-hid`) and link it to this screen on the box.
+
 ## Architecture
 
 - **`Core/`** — Pure Swift protocol & cryptography core (zero UIKit/ReplayKit dependency, directly unit-tested with `swiftc -warnings-as-errors`):
@@ -16,7 +26,7 @@ Open-source iOS 16+ ReplayKit screen-broadcast companion for **LumeWorkspace** (
   - `LumeSharedConfig.swift`: App Group (`group.org.lumeworkspace.cast`) `UserDefaults` config & telemetry store + device-local Keychain Ed25519 seed (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`). Never persists 6-digit pairing codes or sensitive clipboard contents.
   - `LumeVideoToolboxEncoder.swift`: Hardware `VTCompressionSession` (`RealTime=true`, `AllowFrameReordering=false`, H.264 default, H.265 opt-in, dynamic bitrate/FPS QoS, immediate IDR on wake/request, bounded in-flight frames for the 50 MB extension budget).
   - `LumeHubSession.swift`: `Network.framework` TLS 1.3 pairing (`POST /v1/pair`) and `GET /v1/source` (`Upgrade: lume-source-v1`) control loop with `sec_protocol_options_set_verify_block` enforcing `LumeCryptoIdentity.verifyPinnedEd25519Certificate`, 1.25 s heartbeat watchdog, and `LAU1` TCP/UDP media sender with incoming key-frame request handling.
-- **`App/`** — SwiftUI iOS 16+ container app with `lume://pair` URI paste/URL-handler & manual pairing entry, saved Hub status + unpair/key-rotation, native `RPSystemBroadcastPickerView` bound to `org.lumeworkspace.cast.broadcast`, prominent iOS View-Only boundary notice, and GPL-3.0-only About/License sheet.
+- **`App/`** — SwiftUI iOS 16+ container app: in-app QR scanner (`AVCaptureMetadataOutput`, `PairingScannerView.swift`) and `lume://pair` URL handler, both ending in a check-the-code confirmation sheet; system `PasteButton` for pasted links; collapsed manual entry; saved box status + forget/key rotation; native `RPSystemBroadcastPickerView` bound to `org.lumeworkspace.cast.broadcast`; plain-language control boundary notice; About/License sheet. Text is in `Localizable.xcstrings` / `InfoPlist.xcstrings` (English and Simplified Chinese).
 - **`BroadcastExtension/`** — `RPBroadcastUploadExtension` (`com.apple.broadcast-services-upload`, `RPBroadcastProcessModeSampleBuffer`) streaming VideoToolbox Annex-B AUs over `LAU1`, handling `RPVideoSampleOrientationKey` rotations in place, and pausing strictly to 0 bps when `hidden`.
 
 ## iOS Input Boundary (View-Only vs Physical ESP-HID)

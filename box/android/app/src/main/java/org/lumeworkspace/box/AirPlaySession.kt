@@ -61,6 +61,7 @@ internal class AirPlaySession(
     private var multicastLock: WifiManager.MulticastLock? = null
     private var currentStatus = AirPlayStatus(
         available = isAvailable,
+        phase = if (isAvailable) AirPlayPhase.OFF else AirPlayPhase.UNAVAILABLE,
         message = if (isAvailable) "AirPlay off" else "AirPlay unavailable",
     )
 
@@ -69,7 +70,7 @@ internal class AirPlaySession(
         desiredEnabled = enabled
         desiredPinRequired = pinRequired
         if (!isAvailable) {
-            publish(AirPlayStatus(available = false, message = "AirPlay unavailable"))
+            publish(AirPlayStatus(available = false, phase = AirPlayPhase.UNAVAILABLE, message = "AirPlay unavailable"))
             return@post
         }
         if (!enabled) {
@@ -79,6 +80,7 @@ internal class AirPlaySession(
                     available = true,
                     enabled = false,
                     pinRequired = pinRequired,
+                    phase = AirPlayPhase.OFF,
                     message = "AirPlay off",
                 ),
             )
@@ -125,6 +127,11 @@ internal class AirPlaySession(
                 available = isAvailable,
                 enabled = desiredEnabled,
                 pinRequired = desiredPinRequired,
+                phase = when {
+                    !isAvailable -> AirPlayPhase.UNAVAILABLE
+                    desiredEnabled -> AirPlayPhase.PAUSED
+                    else -> AirPlayPhase.OFF
+                },
                 message = if (!isAvailable) "AirPlay unavailable" else if (desiredEnabled) "AirPlay paused" else "AirPlay off",
             ),
         )
@@ -168,6 +175,7 @@ internal class AirPlaySession(
                 available = true,
                 enabled = true,
                 pinRequired = desiredPinRequired,
+                phase = AirPlayPhase.STARTING,
                 message = "Starting AirPlay...",
             ),
         )
@@ -182,6 +190,7 @@ internal class AirPlaySession(
                     available = true,
                     enabled = true,
                     pinRequired = desiredPinRequired,
+                    phase = AirPlayPhase.START_FAILED,
                     message = "AirPlay could not start",
                     failed = true,
                 ),
@@ -235,6 +244,7 @@ internal class AirPlaySession(
                                     available = true,
                                     enabled = true,
                                     pinRequired = desiredPinRequired,
+                                    phase = AirPlayPhase.STOPPED,
                                     message = "AirPlay stopped",
                                     failed = true,
                                 ),
@@ -264,6 +274,8 @@ internal class AirPlaySession(
                         enabled = true,
                         pinRequired = desiredPinRequired,
                         running = true,
+                        phase = AirPlayPhase.READY,
+                        displayName = event.name.ifBlank { DISPLAY_NAME },
                         message = "AirPlay ready · ${event.name}$suffix",
                     ),
                 )
@@ -271,6 +283,7 @@ internal class AirPlaySession(
             is AirPlayEvent.Pin -> {
                 publish(
                     currentStatus.copy(
+                        phase = AirPlayPhase.PIN_PROMPT,
                         pinCode = event.code,
                         message = "AirPlay PIN: ${event.code}",
                         failed = false,
@@ -281,6 +294,7 @@ internal class AirPlaySession(
                 val label = event.name.ifBlank { event.model }.ifBlank { "iPhone" }
                 publish(
                     currentStatus.copy(
+                        phase = AirPlayPhase.CONNECTING,
                         clientName = label,
                         message = "AirPlay connecting · $label",
                         failed = false,
@@ -290,7 +304,15 @@ internal class AirPlaySession(
             AirPlayEvent.Connected -> {
                 val label = currentStatus.clientName
                 val msg = if (label.isNullOrBlank()) "AirPlay connected" else "AirPlay · $label"
-                publish(currentStatus.copy(connected = true, pinCode = null, message = msg, failed = false))
+                publish(
+                    currentStatus.copy(
+                        connected = true,
+                        phase = AirPlayPhase.CONNECTED,
+                        pinCode = null,
+                        message = msg,
+                        failed = false,
+                    ),
+                )
             }
             is AirPlayEvent.Resized -> {
                 hub.refreshNow()
@@ -299,6 +321,7 @@ internal class AirPlaySession(
                 publish(
                     currentStatus.copy(
                         connected = true,
+                        phase = AirPlayPhase.STREAMING,
                         pinCode = null,
                         width = event.width,
                         height = event.height,
@@ -316,6 +339,8 @@ internal class AirPlaySession(
                         enabled = true,
                         pinRequired = desiredPinRequired,
                         running = true,
+                        phase = AirPlayPhase.READY,
+                        displayName = DISPLAY_NAME,
                         message = "AirPlay ready · $DISPLAY_NAME$suffix",
                     ),
                 )

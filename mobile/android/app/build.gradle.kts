@@ -18,8 +18,8 @@ android {
         applicationId = "org.lumeworkspace.cast"
         minSdk = 33
         targetSdk = 35
-        versionCode = 407
-        versionName = "0.4.7"
+        versionCode = 500
+        versionName = "0.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

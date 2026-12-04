@@ -181,7 +181,7 @@ void lume_tile_qos_note_nonref_dropped(LumeTileQos* q, uint64_t seq) {
     if (q == NULL) {
         return;
     }
-    if (!q->have_expect || seq >= q->expect_seq) {
+    if (!q->have_expect || seq == q->expect_seq) {
         q->expect_seq = seq + 1;
         q->have_expect = true;
     }
@@ -196,8 +196,10 @@ void lume_tile_qos_begin_shadow_catchup(LumeTileQos* q, uint64_t target_seq) {
     q->idr_reason = 0;
     q->idr_attempt = 0;
     q->min_out_seq = target_seq;
-    q->have_expect = true;
-    q->expect_seq = target_seq + 1;
+    if (!q->have_expect || q->expect_seq < target_seq + 1u) {
+        q->expect_seq = target_seq + 1u;
+        q->have_expect = true;
+    }
 }
 
 bool lume_tile_visibility_parse(const char* s, LumeTileVisibility* out) {

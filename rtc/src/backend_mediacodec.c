@@ -149,6 +149,7 @@ void lume_mediacodec_suspend(void* p) {
 
 int lume_mediacodec_park(void* p) {
     McDec* d = p;
+    atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
     if (d->codec == NULL || !d->started) {
         drain_reader(d);
         return -EINVAL;
@@ -296,6 +297,7 @@ void lume_mediacodec_set_min_render_seq(void* p, uint64_t min_seq) {
 
 int lume_mediacodec_recover(void* p, bool flush) {
     McDec* d = p;
+    atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
     if (flush && d->codec != NULL) {
         return AMediaCodec_flush(d->codec) == AMEDIA_OK ? 0 : -EIO;
     }

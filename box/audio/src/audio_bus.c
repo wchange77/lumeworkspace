@@ -728,6 +728,43 @@ int lume_audio_bus_push_frame_s16(LumeAudioBus *bus, uint32_t tile_id,
                              frame->pts_us, frames_written_out);
 }
 
+static inline uint64_t pts_add_frames_sat(uint64_t base_pts_us, size_t frame_offset) {
+    if (base_pts_us == 0u || frame_offset == 0u) {
+        return base_pts_us;
+    }
+    uint64_t secs = (uint64_t)frame_offset / LUME_AUDIO_SAMPLE_RATE;
+    uint64_t rem = (uint64_t)frame_offset % LUME_AUDIO_SAMPLE_RATE;
+    uint64_t delta_us = (secs > UINT64_MAX / 1000000ULL)
+                            ? UINT64_MAX
+                            : (secs * 1000000ULL + (rem * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE);
+    if (delta_us >= UINT64_MAX - base_pts_us) {
+        return UINT64_MAX;
+    }
+    return base_pts_us + delta_us;
+}
+
+static void record_tile_overrun(LumeAudioBus *bus, uint32_t tile_id, uint64_t dropped) {
+    if (bus == NULL || tile_id == 0u || dropped == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < LUME_AUDIO_MAX_TILES; i++) {
+        LumeAudioSlot *s = &bus->slots[i];
+        uint64_t m = atomic_load_explicit(&s->meta, memory_order_acquire);
+        if (unpack_meta_tile(m) != tile_id) {
+            continue;
+        }
+        pthread_mutex_lock(&s->producer_lock);
+        uint64_t locked_m = atomic_load_explicit(&s->meta, memory_order_relaxed);
+        if (unpack_meta_tile(locked_m) == tile_id) {
+            atomic_fetch_add_explicit(&s->overrun_frames, dropped, memory_order_relaxed);
+            atomic_fetch_add_explicit(&bus->overrun_frames, dropped, memory_order_relaxed);
+            pthread_mutex_unlock(&s->producer_lock);
+            return;
+        }
+        pthread_mutex_unlock(&s->producer_lock);
+    }
+}
+
 int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
                                        const LumeAudioFrame *frame,
                                        size_t *frames_written_out) {
@@ -774,9 +811,7 @@ int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
                 chunk = LUME_AUDIO_CHUNK_FRAMES;
             }
             memcpy(tmp, src + done * bytes_per_frame, chunk * bytes_per_frame);
-            uint64_t pts_chunk = frame->pts_us != 0u
-                                     ? frame->pts_us + ((uint64_t)done * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE
-                                     : 0u;
+            uint64_t pts_chunk = pts_add_frames_sat(frame->pts_us, done);
             size_t w = 0u;
             int rc = push_f32_internal(bus, frame->tile_id, tmp, chunk, pts_chunk, &w);
             if (rc != LUME_AUDIO_OK) {
@@ -785,8 +820,12 @@ int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
                 }
                 return rc;
             }
+            size_t attempted_end = done + chunk;
             done += w;
             if (w < chunk) {
+                if (attempted_end < total) {
+                    record_tile_overrun(bus, frame->tile_id, (uint64_t)(total - attempted_end));
+                }
                 break;
             }
         }
@@ -823,9 +862,7 @@ int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
                 chunk = LUME_AUDIO_CHUNK_FRAMES;
             }
             memcpy(tmp, src + done * bytes_per_frame, chunk * bytes_per_frame);
-            uint64_t pts_chunk = frame->pts_us != 0u
-                                     ? frame->pts_us + ((uint64_t)done * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE
-                                     : 0u;
+            uint64_t pts_chunk = pts_add_frames_sat(frame->pts_us, done);
             size_t w = 0u;
             int rc = push_s16_internal(bus, frame->tile_id, tmp, chunk, pts_chunk, &w);
             if (rc != LUME_AUDIO_OK) {
@@ -834,8 +871,12 @@ int lume_audio_bus_push_contract_frame(LumeAudioBus *bus,
                 }
                 return rc;
             }
+            size_t attempted_end = done + chunk;
             done += w;
             if (w < chunk) {
+                if (attempted_end < total) {
+                    record_tile_overrun(bus, frame->tile_id, (uint64_t)(total - attempted_end));
+                }
                 break;
             }
         }

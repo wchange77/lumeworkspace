@@ -49,9 +49,14 @@ static void on_idr(void* ctx, uint32_t tile, uint32_t reason, uint32_t attempt) 
     }
 }
 
-/* Both transport adapters use this sink. */
+/* Transport adapters use these sinks (start_pts preserves decoupled media_pts_us). */
 static int push_to_ingress(void* ctx, uint64_t seq, uint64_t capture_ts_us, const uint8_t* au, size_t len) {
     return lume_decode_ingress_push_au(ctx, seq, capture_ts_us, au, len);
+}
+
+static int push_to_ingress_pts(void* ctx, uint64_t seq, uint64_t capture_ts_us, uint64_t media_pts_us,
+                               const uint8_t* au, size_t len) {
+    return lume_decode_ingress_push_au_pts(ctx, seq, capture_ts_us, media_pts_us, au, len);
 }
 
 static int rx_start(void* ctx, LumeVideoAuSinkFn sink, void* sink_ctx) {
@@ -123,8 +128,8 @@ int lume_rtc_tile_create(const LumeRtcTileConfig* cfg, LumeRtcTile** out) {
 int lume_rtc_tile_create_with_transport(const LumeRtcTileConfig* cfg, const LumeVideoTransport* transport,
                                          LumeRtcTile** out) {
     if (cfg == NULL || cfg->rx_transport != LUME_AU_TRANSPORT_NONE || transport == NULL ||
-        transport->start == NULL || transport->set_visibility == NULL || transport->request_idr == NULL ||
-        transport->stop == NULL) {
+        (transport->start == NULL && transport->start_pts == NULL) || transport->set_visibility == NULL ||
+        transport->request_idr == NULL || transport->stop == NULL) {
         return -EINVAL;
     }
     return create_tile(cfg, transport, out);
@@ -137,11 +142,15 @@ int lume_tile_scheduler_attach(LumeTileScheduler* s, LumeRtcTile* t) {
     if (t->scheduler != NULL) {
         return -EALREADY;
     }
-    uint64_t budget = lume_tile_scheduler_max_budget(s);
-    uint32_t max_w = budget > LUME_TILE_SCHEDULER_DEFAULT_MAX_PIXELS_PER_SEC ? 4096u : 1920u;
-    uint32_t max_h = budget > LUME_TILE_SCHEDULER_DEFAULT_MAX_PIXELS_PER_SEC ? 2160u : 1080u;
-    if (t->cfg.width > max_w || t->cfg.height > max_h || t->cfg.max_width > max_w || t->cfg.max_height > max_h) {
+    if (!lume_tile_scheduler_dims_allowed(s, t->cfg.width, t->cfg.height)) {
         return -ERANGE;
+    }
+    if (t->cfg.max_width != 0u || t->cfg.max_height != 0u) {
+        uint32_t eff_w = t->cfg.max_width != 0u ? t->cfg.max_width : t->cfg.width;
+        uint32_t eff_h = t->cfg.max_height != 0u ? t->cfg.max_height : t->cfg.height;
+        if (!lume_tile_scheduler_dims_allowed(s, eff_w, eff_h)) {
+            return -ERANGE;
+        }
     }
     int rc = lume_tile_scheduler_admit(s, t, t->cfg.tile_id, t->cfg.width, t->cfg.height, t->cfg.initial);
     if (rc == 0) {
@@ -189,7 +198,14 @@ int lume_rtc_tile_start(LumeRtcTile* t) {
     if (t->rx != NULL && t->cfg.codec == LUME_CODEC_ANY) {
         lume_au_receiver_set_codec_cb(t->rx, on_rx_codec, in);
     }
-    if (t->transport.start != NULL && (rc = t->transport.start(t->transport.ctx, push_to_ingress, in)) != 0) {
+    int start_rc = 0;
+    if (t->transport.start_pts != NULL) {
+        start_rc = t->transport.start_pts(t->transport.ctx, push_to_ingress_pts, in);
+    } else if (t->transport.start != NULL) {
+        start_rc = t->transport.start(t->transport.ctx, push_to_ingress, in);
+    }
+    if (start_rc != 0) {
+        rc = start_rc;
         t->transport.set_visibility(t->transport.ctx, LUME_TILE_HIDDEN);
         t->transport.stop(t->transport.ctx);
         if (t->rx != NULL) {
@@ -215,7 +231,7 @@ int lume_rtc_tile_push_au_pts(LumeRtcTile* t, uint64_t seq, uint64_t capture_ts_
     if (in == NULL || atomic_load(&t->stopped)) {
         return -EINVAL;
     }
-    if (t->transport.start != NULL) {
+    if (t->transport.start != NULL || t->transport.start_pts != NULL) {
         return -EBUSY; /* the transport is the tile's only AU source */
     }
     return lume_decode_ingress_push_au_pts(in, seq, capture_ts_us, media_pts_us, au, len);
@@ -338,6 +354,9 @@ int lume_rtc_tile_destroy_fenced(LumeRtcTile* t) {
     if (t == NULL) {
         return 0;
     }
+    if (lume_tile_fence_is_destroyed(&t->fence)) {
+        return -EALREADY;
+    }
     lume_rtc_tile_stop(t);
     /* Retire the pending frame (through the ingress, which is still alive). */
     uint32_t consumed = 0;
@@ -356,13 +375,14 @@ int lume_rtc_tile_destroy_fenced(LumeRtcTile* t) {
         }
     }
     (void)lume_tile_fence_mark_render_released(&t->fence);
-    int frc = lume_tile_fence_try_destroy(&t->fence);
+    int frc = lume_tile_fence_claim_destroy(&t->fence);
     if (frc != 0) {
-        return frc; /* -EBUSY until BUS_EVICTED is also satisfied */
+        return frc; /* -EBUSY until BUS_EVICTED is set, or -EALREADY if race lost */
     }
     if (in != NULL) {
         int rc = lume_decode_ingress_destroy(in);
         if (rc != 0) {
+            lume_tile_fence_abort_destroy(&t->fence);
             return rc;
         }
         atomic_store_explicit(&t->in, NULL, memory_order_release);
@@ -370,7 +390,9 @@ int lume_rtc_tile_destroy_fenced(LumeRtcTile* t) {
     lume_frame_pool_destroy(t->pool); /* empty: nothing calls back into the ingress */
     lume_au_receiver_destroy(t->rx);  /* after the ingress: it may request a key frame until destroyed */
     lume_tile_scheduler_detach(t->scheduler, t);
+    LumeTileFence done_fence = t->fence;
     free(t);
+    lume_tile_fence_finish_destroy(&done_fence);
     return 0;
 }
 

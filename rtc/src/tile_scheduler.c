@@ -20,6 +20,8 @@ typedef struct TileSlot {
     uint64_t window_start_us;
     uint64_t window_pixels_submitted;
     uint64_t last_submit_us;
+    bool has_window;
+    bool has_submitted;
     uint64_t dropped_nonref_budget;
 } TileSlot;
 
@@ -82,6 +84,18 @@ uint64_t lume_tile_scheduler_max_budget(const LumeTileScheduler* s) {
     return s != NULL ? s->max_pixels_per_sec : 0u;
 }
 
+bool lume_tile_scheduler_dims_allowed(const LumeTileScheduler* s, uint32_t width, uint32_t height) {
+    if (s == NULL || width == 0u || height == 0u) {
+        return false;
+    }
+    uint32_t long_side = width >= height ? width : height;
+    uint32_t short_side = width >= height ? height : width;
+    if (s->max_pixels_per_sec > LUME_TILE_SCHEDULER_DEFAULT_MAX_PIXELS_PER_SEC) {
+        return long_side <= 4096u && short_side <= 2160u;
+    }
+    return long_side <= 1920u && short_side <= 1080u;
+}
+
 int lume_tile_scheduler_admit(LumeTileScheduler* s, LumeRtcTile* t, uint32_t tile_id, uint32_t width,
                               uint32_t height, LumeTileVisibility v) {
     if (s == NULL || t == NULL) {
@@ -122,11 +136,15 @@ int lume_tile_scheduler_admit(LumeTileScheduler* s, LumeRtcTile* t, uint32_t til
         slot->window_start_us = 0u;
         slot->window_pixels_submitted = 0u;
         slot->last_submit_us = 0u;
+        slot->has_window = false;
+        slot->has_submitted = false;
         slot->dropped_nonref_budget = 0u;
     } else if (v == LUME_TILE_HIDDEN) {
         slot->window_start_us = 0u;
         slot->window_pixels_submitted = 0u;
         slot->last_submit_us = 0u;
+        slot->has_window = false;
+        slot->has_submitted = false;
     }
     pthread_mutex_unlock(&s->mu);
     return 0;
@@ -134,9 +152,11 @@ int lume_tile_scheduler_admit(LumeTileScheduler* s, LumeRtcTile* t, uint32_t til
 
 int lume_tile_scheduler_set_tile_stream_params(LumeTileScheduler* s, LumeRtcTile* t, uint32_t width,
                                                uint32_t height, uint32_t declared_fps) {
-    if (s == NULL || t == NULL || width == 0u || height == 0u || width > 4096u || height > 2160u ||
-        declared_fps > 240u) {
+    if (s == NULL || t == NULL || width == 0u || height == 0u || declared_fps > 240u) {
         return -EINVAL;
+    }
+    if (!lume_tile_scheduler_dims_allowed(s, width, height)) {
+        return -ERANGE;
     }
     pthread_mutex_lock(&s->mu);
     int rc = -ENOENT;
@@ -156,6 +176,9 @@ int lume_tile_scheduler_set_tile_stream_params(LumeTileScheduler* s, LumeRtcTile
 bool lume_tile_scheduler_filter_au(LumeTileScheduler* s, uint32_t tile_id, uint32_t codec, const uint8_t* au,
                                    size_t len, uint64_t now_us) {
     if (s == NULL || au == NULL || len == 0) {
+        return true;
+    }
+    if (lume_annexb_is_param_only(au, len, codec)) {
         return true;
     }
     pthread_mutex_lock(&s->mu);
@@ -186,8 +209,9 @@ bool lume_tile_scheduler_filter_au(LumeTileScheduler* s, uint32_t tile_id, uint3
         pthread_mutex_unlock(&s->mu);
         return true;
     }
-    if (target->window_start_us == 0u || now_us < target->window_start_us ||
+    if (!target->has_window || now_us < target->window_start_us ||
         now_us - target->window_start_us >= 1000000ull) {
+        target->has_window = true;
         target->window_start_us = now_us;
         target->window_pixels_submitted = 0u;
     }
@@ -201,7 +225,7 @@ bool lume_tile_scheduler_filter_au(LumeTileScheduler* s, uint32_t tile_id, uint3
                                (target->window_pixels_submitted + frame_px > tile_budget_px_s);
             uint64_t min_interval_us =
                 tile_budget_px_s > 0u ? ((frame_px * 1000000ull) / tile_budget_px_s) : UINT64_MAX;
-            bool over_rate = (target->last_submit_us != 0u && now_us >= target->last_submit_us &&
+            bool over_rate = (target->has_submitted && now_us >= target->last_submit_us &&
                               (now_us - target->last_submit_us) < min_interval_us);
             if (over_window || over_rate) {
                 target->dropped_nonref_budget++;
@@ -214,6 +238,7 @@ bool lume_tile_scheduler_filter_au(LumeTileScheduler* s, uint32_t tile_id, uint3
 
     target->window_pixels_submitted += frame_px;
     target->last_submit_us = now_us;
+    target->has_submitted = true;
     pthread_mutex_unlock(&s->mu);
     return true;
 }

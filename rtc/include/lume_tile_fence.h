@@ -65,11 +65,32 @@ LUME_RTC_EXPORT bool lume_tile_fence_is_ready(const LumeTileFence* f);
 LUME_RTC_EXPORT bool lume_tile_fence_is_destroyed(const LumeTileFence* f);
 
 /*
- * Attempts to destroy/reclaim the tile behind the dual fence:
+ * Two-phase atomic reclamation helpers for callers that must tear down
+ * underlying resources BEFORE invoking release_cb:
+ *
+ * - lume_tile_fence_claim_destroy():
+ *     * Returns -EINVAL if f == NULL.
+ *     * Returns -EALREADY if already claimed/destroyed (or lost a concurrent race).
+ *     * Returns -EBUSY if either BUS_EVICTED or RENDER_FRAMES_RELEASED is not set.
+ *     * Returns 0 ONLY for the unique caller winning the atomic 0 -> 1 transition.
+ * - lume_tile_fence_abort_destroy():
+ *     * Rolls back the 1 -> 0 claim if underlying teardown failed (e.g. -EBUSY),
+ *       leaving release_cb uninvoked so a later retry may succeed.
+ * - lume_tile_fence_finish_destroy():
+ *     * Invokes release_cb(release_ctx, tile_id) once after teardown completes.
+ */
+LUME_RTC_EXPORT int lume_tile_fence_claim_destroy(LumeTileFence* f);
+LUME_RTC_EXPORT void lume_tile_fence_abort_destroy(LumeTileFence* f);
+LUME_RTC_EXPORT void lume_tile_fence_finish_destroy(LumeTileFence* f);
+
+/*
+ * Attempts to destroy/reclaim the tile behind the dual fence in one step:
  * - Returns -EINVAL if f == NULL.
  * - Returns -EBUSY if either BUS_EVICTED or RENDER_FRAMES_RELEASED is not yet set.
- * - Returns 0 when both fences are set; invokes release_cb(release_ctx, tile_id)
- *   AT MOST ONCE across all sequential or concurrent callers.
+ * - Returns -EALREADY for any caller that loses the atomic 0 -> 1 race or calls
+ *   again after destruction has already been claimed.
+ * - Returns 0 ONLY for the unique caller winning destruction; invokes
+ *   release_cb(release_ctx, tile_id) once before returning 0.
  */
 LUME_RTC_EXPORT int lume_tile_fence_try_destroy(LumeTileFence* f);
 

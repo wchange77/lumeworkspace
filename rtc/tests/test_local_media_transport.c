@@ -37,6 +37,29 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002u
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#endif
+
 extern int (*lume_local_media_test_peer_uid_hook)(int client_fd, uid_t* out_uid);
 
 static int g_failures = 0;
@@ -310,7 +333,7 @@ static void test_slow_consumer_jumps_to_latest_idr(void) {
     scfg.socket_path = path;
     scfg.tile_id = 7u;
     scfg.codec = LUME_CODEC_H264;
-    scfg.ring_slots = 4u;
+    scfg.ring_slots = 12u; /* Larger than 9-frame burst to isolate receiver ring overflow */
     scfg.slot_bytes = 4096u;
 
     LumeLocalMediaSender* tx = NULL;
@@ -406,6 +429,23 @@ static int raw_send_with_fd(int sock, const LumeLocalMediaMsg* msg, int pass_fd)
 }
 
 static int make_small_shm(size_t size) {
+#if defined(__linux__)
+    int fd = -1;
+#if defined(__ANDROID__)
+    fd = (int)syscall(__NR_memfd_create, "lmt-test-shm", (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+#else
+    fd = memfd_create("lmt-test-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+#endif
+    if (fd < 0) {
+        return -1;
+    }
+    if (ftruncate(fd, (off_t)size) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+#else
     const char* tmp = getenv("TMPDIR");
     if (tmp == NULL || tmp[0] == '\0') {
         tmp = "/tmp";
@@ -421,6 +461,31 @@ static int make_small_shm(size_t size) {
         }
     }
     return fd;
+#endif
+}
+
+static int raw_send_with_many_fds(int sock, const LumeLocalMediaMsg* msg, const int* fds, size_t nfds) {
+    size_t payload_bytes = nfds * sizeof(int);
+    size_t ctl_bytes = CMSG_SPACE(payload_bytes);
+    char* ctl_buf = calloc(1, ctl_bytes);
+    if (ctl_buf == NULL) {
+        return -1;
+    }
+    struct iovec iov = {(void*)(uintptr_t)msg, sizeof *msg};
+    struct msghdr mh;
+    memset(&mh, 0, sizeof mh);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = ctl_buf;
+    mh.msg_controllen = (socklen_t)ctl_bytes;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&mh);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = (socklen_t)CMSG_LEN(payload_bytes);
+    memcpy(CMSG_DATA(c), fds, payload_bytes);
+    ssize_t rc = sendmsg(sock, &mh, 0);
+    free(ctl_buf);
+    return rc == (ssize_t)sizeof *msg ? 0 : -1;
 }
 
 static void test_malformed_bounds_and_abrupt_disconnect(void) {
@@ -479,7 +544,8 @@ static void test_malformed_bounds_and_abrupt_disconnect(void) {
     m.codec = LUME_CODEC_H264;
     m.au_len = 512u;
     m.seq = 1u;
-    m.shm_offset = 3800u; /* 3800 + 512 > 4096 */
+    m.shm_offset = 3800u; /* 3800 + 16 + 512 > 4096 */
+    m.expected_gen = 2u;
     CHECK(raw_send_with_fd(fd2, &m, -1) == 0);
 
     /* 2b. Integer wrap-around attack (UINT64_MAX - 10 + 100). */
@@ -500,24 +566,86 @@ static void test_malformed_bounds_and_abrupt_disconnect(void) {
     m.codec = LUME_CODEC_H265;
     CHECK(raw_send_with_fd(fd2, &m, -1) == 0);
 
-    /* 2e. Per-AU SCM_RIGHTS fd with out-of-bounds offset -> fd must be closed without leaking. */
+    /* 2e. Odd or zero seqlock expected_gen -> rejected as malformed. */
+    m.codec = LUME_CODEC_H264;
+    m.shm_offset = 0u;
+    m.au_len = 32u;
+    m.expected_gen = 3u;
+    CHECK(raw_send_with_fd(fd2, &m, -1) == 0);
+    m.expected_gen = 0u;
+    CHECK(raw_send_with_fd(fd2, &m, -1) == 0);
+
+    /* 2f. Per-AU SCM_RIGHTS fd with out-of-bounds offset -> fd must be closed without leaking. */
     int bad_au_fd = make_small_shm(128u);
     CHECK(bad_au_fd >= 0);
-    m.codec = LUME_CODEC_H264;
     m.shm_offset = 100u;
     m.au_len = 64u; /* 100 + 64 > 128 */
+    m.expected_gen = 0u;
     CHECK(raw_send_with_fd(fd2, &m, bad_au_fd) == 0);
     close(bad_au_fd);
 
-    /* 2f. Bad magic -> drops connection cleanly. */
+    /* 2g. Bad magic -> drops connection cleanly. */
     m.magic = 0xDEADBEEFu;
     CHECK(raw_send_with_fd(fd2, &m, -1) == 0);
     close(fd2);
 
+    /* 2h. Excess SCM_RIGHTS fds (> 8) -> cleanly closed & rejected without fd leak. */
+    int fd3 = raw_connect_and_read_auth(path);
+    CHECK(fd3 >= 0);
+    int flood_fds[10];
+    int base_fd = make_small_shm(4096u);
+    CHECK(base_fd >= 0);
+    for (int i = 0; i < 10; ++i) {
+        flood_fds[i] = base_fd;
+    }
+    CHECK(raw_send_with_many_fds(fd3, &hello, flood_fds, 10u) == 0);
+    close(base_fd);
+    close(fd3);
+
     WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st),
               st.rejected_bounds >= 3u && st.rejected_oversize >= 1u &&
-                  st.rejected_mismatch >= 2u && st.rejected_malformed >= 2u));
+                  st.rejected_mismatch >= 2u && st.rejected_malformed >= 5u));
     CHECK(st.aus_delivered == 0u);
+
+#if defined(__linux__)
+    /* 2i. Linux-only: unsealed memfd and unsealed regular file in HELLO MUST be rejected
+     * (prevents peer ftruncate SIGBUS via F_GET_SEALS & F_SEAL_SHRINK check). */
+    int fd4 = raw_connect_and_read_auth(path);
+    CHECK(fd4 >= 0);
+#if defined(__ANDROID__)
+    int unsealed = (int)syscall(__NR_memfd_create, "lmt-unsealed", (unsigned int)MFD_CLOEXEC);
+#else
+    int unsealed = memfd_create("lmt-unsealed", MFD_CLOEXEC);
+#endif
+    CHECK(unsealed >= 0 && ftruncate(unsealed, 4096) == 0);
+    uint64_t bounds_before = st.rejected_bounds;
+    CHECK(raw_send_with_fd(fd4, &hello, unsealed) == 0);
+    close(unsealed);
+    close(fd4);
+    WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st), st.rejected_bounds > bounds_before));
+
+    /* Also verify a regular non-memfd file (F_GET_SEALS returns -1/EINVAL) is rejected. */
+    int fd5 = raw_connect_and_read_auth(path);
+    CHECK(fd5 >= 0);
+    const char* td = getenv("TMPDIR");
+    if (td == NULL || td[0] == '\0') {
+        td = "/tmp";
+    }
+    char tmp_path[256];
+    snprintf(tmp_path, sizeof tmp_path, "%s/lmt_unsealed_XXXXXX", td);
+    int reg_fd = mkstemp(tmp_path);
+    if (reg_fd >= 0) {
+        (void)unlink(tmp_path);
+        CHECK(ftruncate(reg_fd, 4096) == 0);
+        bounds_before = st.rejected_bounds;
+        CHECK(raw_send_with_fd(fd5, &hello, reg_fd) == 0);
+        close(reg_fd);
+        close(fd5);
+        WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st), st.rejected_bounds > bounds_before));
+    } else {
+        close(fd5);
+    }
+#endif
 
     /* 3. Clean sender connects right after hostile peer and delivers normally. */
     LumeLocalMediaSenderConfig scfg = {
@@ -569,15 +697,21 @@ static void test_video_transport_with_rtc_tile(void) {
     };
     LumeLocalMediaSender* tx = NULL;
     CHECK(lume_local_media_sender_connect(&scfg, &tx) == 0);
+
+    /* P1-4 regression: verify decoupled media_pts_us flows end-to-end through LumeVideoTransport.start_pts! */
     CHECK(lume_local_media_sender_send_au(tx, 1u, 10000u, 555000u, k_h264_idr, sizeof k_h264_idr,
                                           LUME_LOCAL_MEDIA_FLAG_KEY) == 0);
-    CHECK(lume_local_media_sender_send_au(tx, 2u, 26667u, 588000u, k_h264_p, sizeof k_h264_p, 0u) == 0);
-
     LumeFrameDescriptor d;
     LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
     CHECK(wait_tile_frame(tile, &d, &tok));
     CHECK(d.tile_id == 11u && d.handle_kind == LUME_HANDLE_CPU_SHM && d.native_handle >= 0);
-    CHECK(d.width == 640u && d.height == 360u && (d.frame_seq == 1u || d.frame_seq == 2u));
+    CHECK(d.width == 640u && d.height == 360u && d.frame_seq == 1u);
+    CHECK(d.capture_ts_us == 10000u && d.media_pts_us == 555000u && d.media_pts_us != d.capture_ts_us);
+    CHECK(lume_rtc_tile_release_frame(tile, tok) == 0);
+
+    CHECK(lume_local_media_sender_send_au(tx, 2u, 26667u, 588000u, k_h264_p, sizeof k_h264_p, 0u) == 0);
+    CHECK(wait_tile_frame(tile, &d, &tok));
+    CHECK(d.frame_seq == 2u && d.capture_ts_us == 26667u && d.media_pts_us == 588000u);
     CHECK(lume_rtc_tile_release_frame(tile, tok) == 0);
 
     /* Ensure hidden pauses local media delivery without breaking session. */
@@ -592,12 +726,219 @@ static void test_video_transport_with_rtc_tile(void) {
     lume_local_media_receiver_destroy(rx);
 }
 
+typedef struct PatternCheckLog {
+    pthread_mutex_t mu;
+    uint32_t delivered;
+    uint32_t torn_count;
+    uint64_t last_seq;
+    bool slow_sink;
+} PatternCheckLog;
+
+static int pattern_pts_sink(void* ctx, uint64_t seq, uint64_t cap_ts, uint64_t media_pts,
+                            const uint8_t* au, size_t len) {
+    (void)cap_ts;
+    (void)media_pts;
+    PatternCheckLog* l = ctx;
+    uint8_t expect = (uint8_t)((seq * 37u) ^ 0x5Au);
+    bool torn = (len < sizeof k_h264_idr + 64u);
+    if (!torn) {
+        size_t hdr_len = (au[4] == 0x67) ? sizeof k_h264_idr : sizeof k_h264_p;
+        for (size_t i = hdr_len; i < len; ++i) {
+            if (au[i] != expect) {
+                torn = true;
+                break;
+            }
+        }
+    }
+    if (l->slow_sink && (seq & 3u) == 0u) {
+        sleep_us(200u);
+    }
+    pthread_mutex_lock(&l->mu);
+    l->delivered++;
+    if (torn) {
+        l->torn_count++;
+    }
+    l->last_seq = seq;
+    pthread_mutex_unlock(&l->mu);
+    return 0;
+}
+
+static bool pattern_last_seq_at_least(PatternCheckLog* l, uint64_t want) {
+    pthread_mutex_lock(&l->mu);
+    bool ok = l->last_seq >= want;
+    pthread_mutex_unlock(&l->mu);
+    return ok;
+}
+
+static void test_seqlock_lapped_ring_never_delivers_torn_data(void) {
+    char path[96];
+    make_sock_path(path, "seqlock");
+
+    LumeLocalMediaReceiverConfig rcfg;
+    memset(&rcfg, 0, sizeof rcfg);
+    rcfg.socket_path = path;
+    rcfg.tile_id = 13u;
+    rcfg.codec = LUME_CODEC_H264;
+    rcfg.ring_slots = 4u;
+    rcfg.max_au_bytes = 4096u;
+
+    LumeLocalMediaReceiver* rx = NULL;
+    CHECK(lume_local_media_receiver_create(&rcfg, &rx) == 0);
+
+    /* Part A: Deterministic raw seqlock mismatch (lapped even gen + mid-write odd gen). */
+    RecvLog log;
+    memset(&log, 0, sizeof log);
+    pthread_mutex_init(&log.mu, NULL);
+    pthread_cond_init(&log.cv, NULL);
+    CHECK(lume_local_media_receiver_start_pts(rx, log_pts_sink, &log) == 0);
+
+    int raw_fd = raw_connect_and_read_auth(path);
+    CHECK(raw_fd >= 0);
+    int shm = make_small_shm(4096u);
+    CHECK(shm >= 0);
+    uint8_t* map = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
+    CHECK(map != MAP_FAILED);
+
+    LumeLocalMediaMsg hello = {0};
+    hello.magic = LUME_LOCAL_MEDIA_MAGIC;
+    hello.version = LUME_LOCAL_MEDIA_VERSION;
+    hello.type = LUME_LOCAL_MSG_HELLO;
+    hello.tile_id = 13u;
+    hello.codec = LUME_CODEC_H264;
+    hello.au_len = 4096u - LUME_LOCAL_MEDIA_SLOT_HDR_BYTES;
+    hello.seq = 1u;
+    hello.shm_offset = 4096u;
+    CHECK(raw_send_with_fd(raw_fd, &hello, shm) == 0);
+    close(shm);
+
+    LumeLocalMediaSlotHdr* hdr = (LumeLocalMediaSlotHdr*)(void*)map;
+    uint8_t* payload = map + LUME_LOCAL_MEDIA_SLOT_HDR_BYTES;
+    memcpy(payload, k_h264_idr, sizeof k_h264_idr);
+
+    /* 1. Writer already lapped slot to gen=4 while message references gen=2 -> MUST drop & request IDR. */
+    hdr->au_len = (uint32_t)sizeof k_h264_idr;
+    __atomic_store_n(&hdr->gen, 4u, __ATOMIC_RELEASE);
+    LumeLocalMediaMsg au_msg = {0};
+    au_msg.magic = LUME_LOCAL_MEDIA_MAGIC;
+    au_msg.version = LUME_LOCAL_MEDIA_VERSION;
+    au_msg.type = LUME_LOCAL_MSG_AU;
+    au_msg.tile_id = 13u;
+    au_msg.codec = LUME_CODEC_H264;
+    au_msg.au_len = (uint32_t)sizeof k_h264_idr;
+    au_msg.seq = 1u;
+    au_msg.shm_offset = 0u;
+    au_msg.expected_gen = 2u;
+    CHECK(raw_send_with_fd(raw_fd, &au_msg, -1) == 0);
+
+    LumeLocalMediaReceiverStats st;
+    WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st), st.dropped_lapped_frames >= 1u));
+    CHECK(log.count == 0u);
+
+    /* Expect KEY_REQUEST back on socket after lap. */
+    LumeLocalMediaMsg kr_msg;
+    CHECK(recv(raw_fd, &kr_msg, sizeof kr_msg, MSG_WAITALL) == (ssize_t)sizeof kr_msg);
+    CHECK(kr_msg.type == LUME_LOCAL_MSG_KEY_REQUEST && kr_msg.tile_id == 13u);
+
+    /* 2. Writer currently mid-write (odd gen=5) while message says gen=4 -> MUST drop cleanly. */
+    __atomic_store_n(&hdr->gen, 5u, __ATOMIC_RELEASE);
+    au_msg.seq = 2u;
+    au_msg.expected_gen = 4u;
+    CHECK(raw_send_with_fd(raw_fd, &au_msg, -1) == 0);
+    WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st), st.dropped_lapped_frames >= 2u));
+    CHECK(log.count == 0u);
+
+    /* 3. Subsequent P-frame with valid gen=6 is STILL gated until a fresh IDR arrives. */
+    memcpy(payload, k_h264_p, sizeof k_h264_p);
+    hdr->au_len = (uint32_t)sizeof k_h264_p;
+    __atomic_store_n(&hdr->gen, 6u, __ATOMIC_RELEASE);
+    au_msg.seq = 3u;
+    au_msg.au_len = (uint32_t)sizeof k_h264_p;
+    au_msg.expected_gen = 6u;
+    CHECK(raw_send_with_fd(raw_fd, &au_msg, -1) == 0);
+    WAIT_FOR((lume_local_media_receiver_get_stats(rx, &st), st.aus_received >= 1u));
+    CHECK(log.count == 0u);
+
+    /* 4. Fresh IDR with matching gen=8 recovers cleanly and delivers intact. */
+    memcpy(payload, k_h264_idr, sizeof k_h264_idr);
+    hdr->au_len = (uint32_t)sizeof k_h264_idr;
+    __atomic_store_n(&hdr->gen, 8u, __ATOMIC_RELEASE);
+    au_msg.seq = 4u;
+    au_msg.au_len = (uint32_t)sizeof k_h264_idr;
+    au_msg.media_pts_us = 444000u;
+    au_msg.expected_gen = 8u;
+    CHECK(raw_send_with_fd(raw_fd, &au_msg, -1) == 0);
+    WAIT_FOR(log_has_count(&log, 1u));
+    CHECK(log.seqs[0] == 4u && log.media_pts[0] == 444000u && log.last_byte[0] == 0xAA);
+
+    munmap(map, 4096u);
+    close(raw_fd);
+    lume_local_media_receiver_stop(rx);
+
+    /* P2-2 regression: stop() cleared queue & wake pipe; restart works cleanly for burst stress. */
+    lume_local_media_receiver_get_stats(rx, &st);
+    CHECK(st.queue_depth == 0u);
+
+    /* Part B: High-frequency 2-slot ring burst lap stress -> ZERO torn bytes ever delivered! */
+    PatternCheckLog plog;
+    memset(&plog, 0, sizeof plog);
+    pthread_mutex_init(&plog.mu, NULL);
+    plog.slow_sink = true;
+    CHECK(lume_local_media_receiver_start_pts(rx, pattern_pts_sink, &plog) == 0);
+
+    LumeLocalMediaSenderConfig scfg = {
+        .socket_path = path, .tile_id = 13u, .codec = LUME_CODEC_H264,
+        .ring_slots = 2u, /* Deliberately tiny ring to maximize seqlock lap contention */
+        .slot_bytes = 3072u,
+    };
+    LumeLocalMediaSender* tx = NULL;
+    CHECK(lume_local_media_sender_connect(&scfg, &tx) == 0);
+
+    /* Initial calm IDR(1) establishes baseline delivery before blasting the 2-slot ring. */
+    uint8_t frame_buf[2048];
+    memcpy(frame_buf, k_h264_idr, sizeof k_h264_idr);
+    memset(frame_buf + sizeof k_h264_idr, (int)((1u * 37u) ^ 0x5Au), sizeof frame_buf - sizeof k_h264_idr);
+    CHECK(lume_local_media_sender_send_au(tx, 1u, 1000u, 16667u, frame_buf, sizeof frame_buf,
+                                          LUME_LOCAL_MEDIA_FLAG_KEY) == 0);
+    WAIT_FOR(pattern_last_seq_at_least(&plog, 1u));
+
+    /* Blast 400 frames back-to-back into a 2-slot ring: sender WILL lap slots; zero torn bytes may pass! */
+    for (uint64_t seq = 2u; seq <= 401u; ++seq) {
+        bool is_key = ((seq - 1u) % 20u) == 0u;
+        size_t hdr_len = is_key ? sizeof k_h264_idr : sizeof k_h264_p;
+        memcpy(frame_buf, is_key ? k_h264_idr : k_h264_p, hdr_len);
+        memset(frame_buf + hdr_len, (int)((seq * 37u) ^ 0x5Au), sizeof frame_buf - hdr_len);
+        CHECK(lume_local_media_sender_send_au(tx, seq, seq * 1000u, seq * 16667u, frame_buf, sizeof frame_buf,
+                                              is_key ? LUME_LOCAL_MEDIA_FLAG_KEY : 0u) == 0);
+    }
+    /* Send a calm final IDR so receiver reliably settles and delivers seq 402. */
+    sleep_ms(30);
+    memcpy(frame_buf, k_h264_idr, sizeof k_h264_idr);
+    memset(frame_buf + sizeof k_h264_idr, (int)((402u * 37u) ^ 0x5Au), sizeof frame_buf - sizeof k_h264_idr);
+    CHECK(lume_local_media_sender_send_au(tx, 402u, 402000u, 4020000u, frame_buf, sizeof frame_buf,
+                                          LUME_LOCAL_MEDIA_FLAG_KEY) == 0);
+
+    WAIT_FOR(pattern_last_seq_at_least(&plog, 402u));
+    pthread_mutex_lock(&plog.mu);
+    CHECK(plog.torn_count == 0u);
+    CHECK(plog.delivered >= 2u);
+    pthread_mutex_unlock(&plog.mu);
+    lume_local_media_receiver_get_stats(rx, &st);
+    CHECK(st.dropped_lapped_frames >= 1u);
+
+    lume_local_media_sender_close(tx);
+    lume_local_media_receiver_destroy(rx);
+    pthread_mutex_destroy(&plog.mu);
+    pthread_cond_destroy(&log.cv);
+    pthread_mutex_destroy(&log.mu);
+}
+
 int main(void) {
     test_normal_h264_h265_and_pts();
     test_peer_uid_auth_rejection();
     test_slow_consumer_jumps_to_latest_idr();
     test_malformed_bounds_and_abrupt_disconnect();
     test_video_transport_with_rtc_tile();
+    test_seqlock_lapped_ring_never_delivers_torn_data();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_local_media_transport: %d failure(s)\n", g_failures);

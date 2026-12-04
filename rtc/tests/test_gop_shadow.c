@@ -138,6 +138,69 @@ static void test_shadow_buffer_bounds_and_semantics(void) {
     lume_gop_shadow_destroy(s);
 }
 
+/* P1-5 regression: split VPS/SPS/PPS caching + mid-GOP param-only AU continuity. */
+static void test_split_param_sets_and_mid_gop_params(void) {
+    static const uint8_t h265_vps[] = {0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB};
+    static const uint8_t h265_sps[] = {0, 0, 0, 1, 0x42, 0x01, 0xCC, 0xDD};
+    static const uint8_t h265_pps[] = {0, 0, 0, 1, 0x44, 0x01, 0xEE};
+    static const uint8_t h265_idr_bare[] = {0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x99};
+    static const uint8_t h264_sps_only[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28};
+    static const uint8_t h264_pps_only[] = {0, 0, 0, 1, 0x68, 0xEE, 0x3C};
+    static const uint8_t h264_sps_plus_idr[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 1, 0x65, 0x88, 0x77};
+
+    LumeGopShadow* s = NULL;
+    CHECK(lume_gop_shadow_create(0u, &s) == 0);
+
+    /* 1. H.265 split VPS + SPS + PPS arrive in separate AUs without overwriting each other. */
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H265, 1u, 10u, 100u, h265_vps, sizeof h265_vps) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H265, 2u, 20u, 200u, h265_sps, sizeof h265_sps) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H265, 3u, 30u, 300u, h265_pps, sizeof h265_pps) == 0);
+    CHECK(!lume_gop_shadow_has_gop(s));
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H265, 4u, 40u, 400u, h265_idr_bare, sizeof h265_idr_bare) == 0);
+    CHECK(lume_gop_shadow_has_gop(s));
+
+    LumeGopShadowSnapshot snap;
+    CHECK(lume_gop_shadow_snapshot(s, &snap) == 0);
+    size_t want_len = sizeof h265_vps + sizeof h265_sps + sizeof h265_pps + sizeof h265_idr_bare;
+    CHECK(snap.count == 1u && snap.frames[0].len == want_len);
+    size_t off = 0u;
+    CHECK(memcmp(snap.data + off, h265_vps, sizeof h265_vps) == 0);
+    off += sizeof h265_vps;
+    CHECK(memcmp(snap.data + off, h265_sps, sizeof h265_sps) == 0);
+    off += sizeof h265_sps;
+    CHECK(memcmp(snap.data + off, h265_pps, sizeof h265_pps) == 0);
+    off += sizeof h265_pps;
+    CHECK(memcmp(snap.data + off, h265_idr_bare, sizeof h265_idr_bare) == 0);
+    lume_gop_shadow_snapshot_free(&snap);
+
+    /* 2. H.264 split SPS + PPS, then IDR carrying only SPS -> missing PPS is still prepended! */
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 10u, 100u, 1000u, h264_sps_only, sizeof h264_sps_only) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 11u, 110u, 1100u, h264_pps_only, sizeof h264_pps_only) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 12u, 120u, 1200u, h264_sps_plus_idr, sizeof h264_sps_plus_idr) == 0);
+    CHECK(lume_gop_shadow_snapshot(s, &snap) == 0);
+    CHECK(snap.frames[0].len == sizeof h264_pps_only + sizeof h264_sps_plus_idr);
+    CHECK(memcmp(snap.data, h264_pps_only, sizeof h264_pps_only) == 0);
+    CHECK(memcmp(snap.data + sizeof h264_pps_only, h264_sps_plus_idr, sizeof h264_sps_plus_idr) == 0);
+    lume_gop_shadow_snapshot_free(&snap);
+
+    /* 3. Mid-GOP param-only AU preserves last_seq continuity for subsequent P-frames. */
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 20u, 200u, 2000u, k_h264_idr, sizeof k_h264_idr) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 21u, 210u, 2100u, k_h264_p, sizeof k_h264_p) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 22u, 220u, 2200u, k_h264_ps_only, sizeof k_h264_ps_only) == 0);
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 23u, 230u, 2300u, k_h264_p, sizeof k_h264_p) == 0);
+    CHECK(lume_gop_shadow_has_gop(s));
+    CHECK(lume_gop_shadow_snapshot(s, &snap) == 0);
+    CHECK(snap.count == 3u && snap.target_seq == 23u);
+    CHECK(snap.frames[0].seq == 20u && snap.frames[1].seq == 21u && snap.frames[2].seq == 23u);
+    lume_gop_shadow_snapshot_free(&snap);
+
+    /* 4. Sequence gap before a mid-GOP param-only AU cleanly discards the broken GOP. */
+    CHECK(lume_gop_shadow_push(s, LUME_CODEC_H264, 30u, 300u, 3000u, k_h264_ps_only, sizeof k_h264_ps_only) == 0);
+    CHECK(!lume_gop_shadow_has_gop(s));
+
+    lume_gop_shadow_destroy(s);
+}
+
 static void run_fast_catchup_scenario(const char* backend, LumeHandleKind expected_kind) {
     if (strcmp(backend, "mediacodec") == 0) {
         fake_ndk_reset();
@@ -350,11 +413,107 @@ static void test_concurrent_hide_resume_stress(void) {
           f.images_live == 0 && f.codecs_live == 0 && f.readers_live == 0);
 }
 
+typedef struct AbortRaceCtx {
+    LumeDecodeIngress* in;
+    LumeTileVisibility target;
+} AbortRaceCtx;
+
+static void* visibility_worker(void* arg) {
+    AbortRaceCtx* c = arg;
+    lume_decode_ingress_set_visibility(c->in, c->target);
+    return NULL;
+}
+
+/* P1-3 & P2-3 regression: concurrent FOCUS(catchup)->HIDDEN->FOCUS clears min_render_seq and
+ * never lets a subsequent wake bypass codec suspend/flush. */
+static void test_aborted_catchup_and_concurrent_hide_focus_race(void) {
+    fake_ndk_reset();
+    fake_ndk_set_decode_us(1500u);
+
+    LumeFramePool* pool = NULL;
+    CHECK(lume_frame_pool_create(9u, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+
+    LumeDecodeIngressConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.backend = "mediacodec";
+    cfg.tile_id = 9u;
+    cfg.codec = LUME_CODEC_H264;
+    cfg.width = 640u;
+    cfg.height = 360u;
+    cfg.initial = LUME_TILE_HIDDEN;
+    cfg.request_idr = noop_idr;
+    cfg.enable_gop_shadow = true;
+
+    LumeDecodeIngress* in = NULL;
+    CHECK(lume_decode_ingress_create(&cfg, pool, &in) == 0);
+
+    uint64_t seq = 1u;
+    for (int round = 0; round < 16; ++round) {
+        /* Build a 12-frame shadow GOP while hidden. */
+        for (int f = 0; f < 12; ++f) {
+            const uint8_t* au = (f == 0) ? k_h264_idr : k_h264_p;
+            size_t len = (f == 0) ? sizeof k_h264_idr : sizeof k_h264_p;
+            (void)lume_decode_ingress_push_au_pts(in, seq, now_us(), seq * 33333u, au, len);
+            seq++;
+        }
+        /* Race FOCUS (starts catch-up) against HIDDEN + FOCUS! */
+        AbortRaceCtx w1 = {in, LUME_TILE_FOCUS};
+        AbortRaceCtx w2 = {in, LUME_TILE_HIDDEN};
+        AbortRaceCtx w3 = {in, LUME_TILE_FOCUS};
+        pthread_t t1, t2, t3;
+        CHECK(pthread_create(&t1, NULL, visibility_worker, &w1) == 0);
+        sleep_us(500u);
+        CHECK(pthread_create(&t2, NULL, visibility_worker, &w2) == 0);
+        sleep_us(500u);
+        CHECK(pthread_create(&t3, NULL, visibility_worker, &w3) == 0);
+        pthread_join(t1, NULL);
+        pthread_join(t2, NULL);
+        pthread_join(t3, NULL);
+
+        /* Ensure visible at end of round and verify a fresh live IDR is NOT swallowed by stale min_render_seq! */
+        lume_decode_ingress_set_visibility(in, LUME_TILE_FOCUS);
+        uint64_t live_seq = seq++;
+        uint64_t live_pts = 999000000ull + live_seq * 1000u;
+        CHECK(lume_decode_ingress_push_au_pts(in, live_seq, now_us(), live_pts, k_h264_idr, sizeof k_h264_idr) == 0);
+        LumeFrameDescriptor d;
+        LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
+        bool got_live = false;
+        uint64_t end = now_us() + 1000000u;
+        while (now_us() < end) {
+            if (lume_frame_pool_consume_latest(pool, &d, &tok) == LUME_POOL_OK) {
+                FakeAhbInfo info;
+                CHECK(fake_ndk_ahb_info((void*)(uintptr_t)d.native_handle, &info) && !info.corrupt);
+                uint64_t got_seq = d.frame_seq;
+                uint64_t got_pts = d.media_pts_us;
+                CHECK(lume_frame_pool_release(pool, tok) == LUME_POOL_OK);
+                if (got_seq == live_seq) {
+                    CHECK(got_pts == live_pts);
+                    got_live = true;
+                    break;
+                }
+            }
+            sleep_us(500u);
+        }
+        CHECK(got_live);
+        lume_decode_ingress_set_visibility(in, LUME_TILE_HIDDEN);
+    }
+
+    lume_decode_ingress_stop(in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(in) == 0);
+    FakeNdkStats f;
+    fake_ndk_get_stats(&f);
+    CHECK(f.corrupt_rendered == 0 && f.bad_calls == 0 && f.ahb_live == 0 &&
+          f.images_live == 0 && f.codecs_live == 0 && f.readers_live == 0);
+}
+
 int main(void) {
     test_shadow_buffer_bounds_and_semantics();
+    test_split_param_sets_and_mid_gop_params();
     run_fast_catchup_scenario("mediacodec", LUME_HANDLE_AHARDWAREBUFFER);
     run_fast_catchup_scenario("cpu_shm", LUME_HANDLE_CPU_SHM);
     test_concurrent_hide_resume_stress();
+    test_aborted_catchup_and_concurrent_hide_focus_race();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_gop_shadow: %d failure(s)\n", g_failures);

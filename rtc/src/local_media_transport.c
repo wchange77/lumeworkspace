@@ -2,9 +2,14 @@
 /*
  * Same-host secure low-latency media transport implementation.
  *
- * Linux: AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS memfd_create() + SO_PEERCRED.
- * macOS: AF_UNIX SOCK_STREAM + fixed-size LumeLocalMediaMsg + SCM_RIGHTS
- *        anonymous unlinked shm fd + getpeereid().
+ * Linux/Android: AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS sealed memfd_create()
+ *                (F_SEAL_SHRINK verified on receive) + SO_PEERCRED same-UID auth.
+ * macOS/BSD:     AF_UNIX SOCK_STREAM + fixed-size LumeLocalMediaMsg +
+ *                SCM_RIGHTS anonymous unlinked shm fd + getpeereid() same-UID auth.
+ *
+ * Per-slot atomic seqlock generation headers prevent torn reads when a fast
+ * producer laps a slow consumer; lapped slots are discarded cleanly, gating
+ * until the next IDR and emitting a KEY_REQUEST.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -35,6 +40,32 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002u
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#endif
 
 #include "lume_annexb.h"
 #include "lume_rtc_wire.h"
@@ -67,6 +98,35 @@ int (*lume_local_media_test_peer_uid_hook)(int client_fd, uid_t* out_uid);
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 static _Atomic uint32_t g_local_shm_seq = 1u;
 #endif
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int poll_retry(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
+    if (timeout_ms <= 0) {
+        int r;
+        do {
+            r = poll(fds, nfds, timeout_ms);
+        } while (r < 0 && errno == EINTR);
+        return r;
+    }
+    uint64_t deadline = mono_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        uint64_t now = mono_ms();
+        int rem = now < deadline ? (int)(deadline - now) : 0;
+        int r = poll(fds, nfds, rem);
+        if (r < 0 && errno == EINTR) {
+            if (mono_ms() >= deadline) {
+                return 0;
+            }
+            continue;
+        }
+        return r;
+    }
+}
 
 static void set_fd_cloexec(int fd) {
     if (fd >= 0) {
@@ -128,23 +188,28 @@ static int create_local_shm_fd(size_t size) {
     if (size == 0 || size > LUME_LOCAL_MEDIA_MAX_TOTAL_SHM) {
         return -EINVAL;
     }
-#if defined(__linux__) && !defined(__ANDROID__)
-    int fd = memfd_create("lume-local-media", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+#if defined(__linux__)
+    int fd = -1;
+#if defined(__ANDROID__)
+    fd = (int)syscall(__NR_memfd_create, "lume-local-media", (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+#else
+    fd = memfd_create("lume-local-media", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+#endif
     if (fd < 0) {
-        fd = memfd_create("lume-local-media", MFD_CLOEXEC);
+        return -errno;
     }
-    if (fd >= 0) {
-        if (ftruncate(fd, (off_t)size) != 0) {
-            int err = errno;
-            close(fd);
-            return -err;
-        }
-#if defined(F_ADD_SEALS) && defined(F_SEAL_SHRINK) && defined(F_SEAL_GROW) && defined(F_SEAL_SEAL)
-        (void)fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
-#endif
-        return fd;
+    if (ftruncate(fd, (off_t)size) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
     }
-#endif
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    return fd;
+#else
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
     char name[32];
     uint32_t id = atomic_fetch_add(&g_local_shm_seq, 1u);
@@ -182,6 +247,39 @@ static int create_local_shm_fd(size_t size) {
         return -err;
     }
     return fd2;
+#endif
+}
+
+/* Verifies a received shm fd is safe to mmap without SIGBUS risk. */
+static bool validate_received_shm_fd(int fd, uint64_t required_size, uint64_t* out_actual_size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+#if defined(__linux__)
+    if (!S_ISREG(st.st_mode)) {
+        return false;
+    }
+#else
+    /* macOS/BSD shm_open() fds report st_mode with S_IFMT == 0; reject sockets/pipes/dirs/devices. */
+    if (!S_ISREG(st.st_mode) && (st.st_mode & S_IFMT) != 0) {
+        return false;
+    }
+#endif
+    uint64_t actual = (uint64_t)st.st_size;
+    if (actual > LUME_LOCAL_MEDIA_MAX_TOTAL_SHM || actual < required_size) {
+        return false;
+    }
+#if defined(__linux__)
+    int seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 || (seals & F_SEAL_SHRINK) == 0) {
+        return false; /* Reject unsealed fds to prevent peer ftruncate SIGBUS */
+    }
+#endif
+    if (out_actual_size != NULL) {
+        *out_actual_size = actual;
+    }
+    return true;
 }
 
 static int local_send_msg(int fd, const LumeLocalMediaMsg* msg, int pass_fd, bool nonblock) {
@@ -223,9 +321,8 @@ static int local_send_msg(int fd, const LumeLocalMediaMsg* msg, int pass_fd, boo
                 if (sent == 0 && nonblock) {
                     return -EAGAIN;
                 }
-                /* Partial stream write: wait briefly for writability so framing stays intact. */
                 struct pollfd pfd = {fd, POLLOUT, 0};
-                int pr = poll(&pfd, 1, 200);
+                int pr = poll_retry(&pfd, 1, 200);
                 if (pr <= 0) {
                     return -EPIPE;
                 }
@@ -248,7 +345,7 @@ static int local_send_msg(int fd, const LumeLocalMediaMsg* msg, int pass_fd, boo
 
 /* Returns (ssize_t)sizeof(LumeLocalMediaMsg) on complete message, 0 on clean EOF,
  * -EAGAIN when nonblocking with no data, or negative -errno on malformed/error.
- * Guarantees zero leaked fds on every error path. */
+ * Guarantees zero leaked fds even when hostile peers pack > MAX_FDS descriptors. */
 static ssize_t local_recv_msg(int fd, LumeLocalMediaMsg* out, int* out_fd, bool nonblock) {
     enum { MAX_FDS = 8 };
     if (out_fd != NULL) {
@@ -284,7 +381,7 @@ static ssize_t local_recv_msg(int fd, LumeLocalMediaMsg* out, int* out_fd, bool 
             }
             if ((err == EAGAIN || err == EWOULDBLOCK) && got > 0) {
                 struct pollfd pfd = {fd, POLLIN, 0};
-                int pr = poll(&pfd, 1, 200);
+                int pr = poll_retry(&pfd, 1, 200);
                 if (pr > 0) {
                     continue;
                 }
@@ -298,6 +395,9 @@ static ssize_t local_recv_msg(int fd, LumeLocalMediaMsg* out, int* out_fd, bool 
 
         int fds[MAX_FDS];
         int nfds = 0;
+        bool overflow_fds = false;
+        size_t ctl_bytes = mh.msg_controllen < sizeof ctl.buf ? (size_t)mh.msg_controllen : sizeof ctl.buf;
+        const uint8_t* ctl_end = (const uint8_t*)ctl.buf + ctl_bytes;
         for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c != NULL; c = CMSG_NXTHDR(&mh, c)) {
             if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
                 continue;
@@ -305,13 +405,28 @@ static ssize_t local_recv_msg(int fd, LumeLocalMediaMsg* out, int* out_fd, bool 
             if (c->cmsg_len < CMSG_LEN(0)) {
                 continue;
             }
-            size_t k = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t i = 0; i < k && nfds < MAX_FDS; ++i) {
+            const uint8_t* data_start = CMSG_DATA(c);
+            const uint8_t* data_end = (const uint8_t*)c + c->cmsg_len;
+            /* Clamp against actual received control buffer (BSD/macOS leaves untruncated cmsg_len on MSG_CTRUNC). */
+            if (data_end > ctl_end) {
+                data_end = ctl_end;
+                overflow_fds = true;
+            }
+            if (data_end <= data_start) {
+                continue;
+            }
+            size_t k = (size_t)(data_end - data_start) / sizeof(int);
+            for (size_t i = 0; i < k; ++i) {
                 int rfd = -1;
-                memcpy(&rfd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+                memcpy(&rfd, data_start + i * sizeof(int), sizeof(int));
                 if (rfd >= 0) {
                     set_fd_cloexec(rfd);
-                    fds[nfds++] = rfd;
+                    if (nfds < MAX_FDS) {
+                        fds[nfds++] = rfd;
+                    } else {
+                        close(rfd);
+                        overflow_fds = true;
+                    }
                 }
             }
         }
@@ -325,13 +440,14 @@ static ssize_t local_recv_msg(int fd, LumeLocalMediaMsg* out, int* out_fd, bool 
             if (saved_fd >= 0) {
                 close(saved_fd);
             }
-            if (got == 0 && nfds == 0 && !ctrunc) {
+            if (got == 0 && nfds == 0 && !overflow_fds && !ctrunc) {
                 return 0; /* clean EOF */
             }
-            return -EBADMSG; /* truncated mid-message or 0-byte with fds */
+            return -EBADMSG;
         }
 
-        bool bad_fds = ctrunc || nfds > 1 || (nfds == 1 && (out_fd == NULL || saved_fd >= 0 || got > 0));
+        bool bad_fds = ctrunc || overflow_fds || nfds > 1 ||
+                       (nfds == 1 && (out_fd == NULL || saved_fd >= 0 || got > 0));
         if (trunc || bad_fds) {
             for (int i = 0; i < nfds; ++i) {
                 close(fds[i]);
@@ -381,7 +497,7 @@ typedef struct LocalRingSlot {
 } LocalRingSlot;
 
 struct LumeLocalMediaReceiver {
-    char socket_path[108];
+    char socket_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
     uint32_t tile_id;
     uint32_t codec;
     uint32_t ring_slots;
@@ -464,6 +580,15 @@ static void ring_clear_locked(LumeLocalMediaReceiver* rx, bool count_dropped) {
     rx->st.queue_depth = 0;
 }
 
+static void handle_lapped_frame(LumeLocalMediaReceiver* rx) {
+    pthread_mutex_lock(&rx->mu);
+    rx->st.dropped_lapped_frames++;
+    rx->st.dropped_old_frames++;
+    rx->q_dropping_until_idr = true;
+    pthread_mutex_unlock(&rx->mu);
+    queue_key_request(rx, LUME_QOS_IDR_GAP, 1u);
+}
+
 /* Enqueues one validated AU into the bounded latest-GOP ring queue.
  * On overflow: drops stale frames and jumps straight to the newest IDR. */
 static void ring_enqueue(LumeLocalMediaReceiver* rx, uint64_t seq, uint64_t capture_ts_us,
@@ -479,8 +604,6 @@ static void ring_enqueue(LumeLocalMediaReceiver* rx, uint64_t seq, uint64_t capt
     }
 
     if (is_key) {
-        /* If queue is full or we were dropping due to overflow, drop all stale
-         * older frames and jump directly to this fresh IDR. */
         if (rx->q_dropping_until_idr || rx->q_count >= rx->ring_slots ||
             len > rx->max_queue_bytes - rx->q_bytes) {
             if (rx->q_count > 0) {
@@ -496,7 +619,6 @@ static void ring_enqueue(LumeLocalMediaReceiver* rx, uint64_t seq, uint64_t capt
             return;
         }
         if (rx->q_count >= rx->ring_slots || len > rx->max_queue_bytes - rx->q_bytes) {
-            /* Try to jump forward to a newer IDR already buffered in the ring. */
             int latest_idr = -1;
             for (uint32_t i = 1; i < rx->q_count; ++i) {
                 uint32_t idx = (rx->q_head + i) % rx->ring_slots;
@@ -515,8 +637,6 @@ static void ring_enqueue(LumeLocalMediaReceiver* rx, uint64_t seq, uint64_t capt
                 rx->st.gop_jumps++;
             }
             if (rx->q_count >= rx->ring_slots || len > rx->max_queue_bytes - rx->q_bytes) {
-                /* Still full without a newer IDR: drop incoming non-IDR and
-                 * wait for next IDR (never leave orphaned P-frames). */
                 rx->st.dropped_old_frames++;
                 rx->q_dropping_until_idr = true;
                 rx->st.queue_depth = rx->q_count;
@@ -542,9 +662,15 @@ static void ring_enqueue(LumeLocalMediaReceiver* rx, uint64_t seq, uint64_t capt
         rx->st.queue_depth = rx->q_count;
         pthread_cond_signal(&rx->cv);
     } else {
+        /* OOM while staging AU: gate until next IDR so broken refs are never delivered. */
         rx->st.dropped_old_frames++;
+        rx->q_dropping_until_idr = true;
+        ask_idr = true;
     }
     pthread_mutex_unlock(&rx->mu);
+    if (ask_idr) {
+        queue_key_request(rx, LUME_QOS_IDR_GAP, 1u);
+    }
 }
 
 static void* dispatch_main(void* arg) {
@@ -574,7 +700,9 @@ static void* dispatch_main(void* arg) {
                 rx->q_bytes -= len;
                 rx->st.queue_depth = rx->q_count;
                 rx->st.dropped_old_frames++;
+                rx->q_dropping_until_idr = true;
                 pthread_mutex_unlock(&rx->mu);
+                queue_key_request(rx, LUME_QOS_IDR_GAP, 1u);
                 continue;
             }
             scratch = nb;
@@ -614,6 +742,8 @@ typedef struct ActivePeer {
     uint8_t* shm_map;
     size_t shm_size;
     uint32_t codec;
+    uint8_t* stage_buf;
+    size_t stage_cap;
 } ActivePeer;
 
 static void peer_reset(ActivePeer* p) {
@@ -633,6 +763,19 @@ static void peer_reset(ActivePeer* p) {
     p->codec = 0;
 }
 
+static uint8_t* peer_ensure_stage(ActivePeer* p, size_t len) {
+    if (len <= p->stage_cap) {
+        return p->stage_buf;
+    }
+    uint8_t* nb = realloc(p->stage_buf, len);
+    if (nb == NULL) {
+        return NULL;
+    }
+    p->stage_buf = nb;
+    p->stage_cap = len;
+    return nb;
+}
+
 static void send_auth_result(int fd, uint32_t tile_id, int32_t status) {
     LumeLocalMediaMsg rsp;
     memset(&rsp, 0, sizeof rsp);
@@ -642,6 +785,32 @@ static void send_auth_result(int fd, uint32_t tile_id, int32_t status) {
     rsp.tile_id = tile_id;
     rsp.flags = (uint32_t)status;
     (void)local_send_msg(fd, &rsp, -1, true);
+}
+
+/* Performs a seqlock-verified snapshot copy from a PROT_READ shm mapping.
+ * Returns 0 on tear-free copy into peer->stage_buf, -EAGAIN if lapped/torn, -ENOMEM on OOM. */
+static int copy_seqlock_slot(ActivePeer* peer, const uint8_t* shm_base, size_t shm_offset,
+                             size_t au_len, uint64_t expected_gen) {
+    const LumeLocalMediaSlotHdr* hdr = (const LumeLocalMediaSlotHdr*)(const void*)(shm_base + shm_offset);
+    uint64_t g1 = __atomic_load_n(&hdr->gen, __ATOMIC_ACQUIRE);
+    if (g1 != expected_gen || (g1 & 1u) != 0u) {
+        return -EAGAIN;
+    }
+    uint32_t hdr_len = hdr->au_len;
+    if (hdr_len != au_len) {
+        return -EAGAIN;
+    }
+    uint8_t* dst = peer_ensure_stage(peer, au_len);
+    if (dst == NULL) {
+        return -ENOMEM;
+    }
+    memcpy(dst, shm_base + shm_offset + LUME_LOCAL_MEDIA_SLOT_HDR_BYTES, au_len);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t g2 = __atomic_load_n(&hdr->gen, __ATOMIC_ACQUIRE);
+    if (g2 != expected_gen || g2 != g1) {
+        return -EAGAIN;
+    }
+    return 0;
 }
 
 static bool handle_peer_message(LumeLocalMediaReceiver* rx, ActivePeer* peer) {
@@ -658,7 +827,7 @@ static bool handle_peer_message(LumeLocalMediaReceiver* rx, ActivePeer* peer) {
         pthread_mutex_lock(&rx->mu);
         rx->st.rejected_malformed++;
         pthread_mutex_unlock(&rx->mu);
-        return false; /* malformed / truncated / bad SCM_RIGHTS: drop connection */
+        return false;
     }
 
     if (m.magic != LUME_LOCAL_MEDIA_MAGIC || m.version != LUME_LOCAL_MEDIA_VERSION) {
@@ -703,10 +872,7 @@ static bool handle_peer_message(LumeLocalMediaReceiver* rx, ActivePeer* peer) {
             pthread_mutex_unlock(&rx->mu);
             return false;
         }
-        struct stat st;
-        if (fstat(rfd, &st) != 0 || st.st_size <= 0 ||
-            (uint64_t)st.st_size < m.shm_offset ||
-            (uint64_t)st.st_size > LUME_LOCAL_MEDIA_MAX_TOTAL_SHM) {
+        if (!validate_received_shm_fd(rfd, m.shm_offset, NULL)) {
             close(rfd);
             pthread_mutex_lock(&rx->mu);
             rx->st.rejected_bounds++;
@@ -755,19 +921,27 @@ static bool handle_peer_message(LumeLocalMediaReceiver* rx, ActivePeer* peer) {
         }
 
         if (rfd >= 0) {
-            /* Per-AU SCM_RIGHTS fd path: validate fstat bounds, copy out, close fd immediately. */
-            struct stat st;
-            if (fstat(rfd, &st) != 0 || st.st_size <= 0 ||
-                (uint64_t)st.st_size > LUME_LOCAL_MEDIA_MAX_TOTAL_SHM ||
-                m.shm_offset > (uint64_t)st.st_size ||
-                (uint64_t)m.au_len > (uint64_t)st.st_size - m.shm_offset) {
+            /* Per-AU SCM_RIGHTS fd path: verify regular + sealed + bounds, copy out, close fd. */
+            uint64_t actual_size = 0;
+            if (!validate_received_shm_fd(rfd, 1u, &actual_size)) {
                 close(rfd);
                 pthread_mutex_lock(&rx->mu);
                 rx->st.rejected_bounds++;
                 pthread_mutex_unlock(&rx->mu);
                 return true;
             }
-            void* map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, rfd, 0);
+            bool use_seqlock = (m.expected_gen != 0u);
+            size_t hdr_bytes = use_seqlock ? LUME_LOCAL_MEDIA_SLOT_HDR_BYTES : 0u;
+            if ((use_seqlock && ((m.expected_gen & 1u) != 0u || (m.shm_offset & 7u) != 0u)) ||
+                m.shm_offset > actual_size || hdr_bytes > actual_size - m.shm_offset ||
+                (uint64_t)m.au_len > actual_size - m.shm_offset - hdr_bytes) {
+                close(rfd);
+                pthread_mutex_lock(&rx->mu);
+                rx->st.rejected_bounds++;
+                pthread_mutex_unlock(&rx->mu);
+                return true;
+            }
+            void* map = mmap(NULL, (size_t)actual_size, PROT_READ, MAP_SHARED, rfd, 0);
             if (map == MAP_FAILED) {
                 close(rfd);
                 pthread_mutex_lock(&rx->mu);
@@ -775,17 +949,36 @@ static bool handle_peer_message(LumeLocalMediaReceiver* rx, ActivePeer* peer) {
                 pthread_mutex_unlock(&rx->mu);
                 return true;
             }
-            pthread_mutex_lock(&rx->mu);
-            rx->st.aus_received++;
-            pthread_mutex_unlock(&rx->mu);
-            ring_enqueue(rx, m.seq, m.capture_ts_us, m.media_pts_us, m.codec,
-                         (const uint8_t*)map + (size_t)m.shm_offset, m.au_len);
-            munmap(map, (size_t)st.st_size);
-            close(rfd);
+            if (use_seqlock) {
+                int crc = copy_seqlock_slot(peer, (const uint8_t*)map, (size_t)m.shm_offset, m.au_len,
+                                            m.expected_gen);
+                munmap(map, (size_t)actual_size);
+                close(rfd);
+                if (crc == -EAGAIN) {
+                    handle_lapped_frame(rx);
+                    return true;
+                }
+                if (crc != 0) {
+                    handle_lapped_frame(rx);
+                    return true;
+                }
+                pthread_mutex_lock(&rx->mu);
+                rx->st.aus_received++;
+                pthread_mutex_unlock(&rx->mu);
+                ring_enqueue(rx, m.seq, m.capture_ts_us, m.media_pts_us, m.codec, peer->stage_buf, m.au_len);
+            } else {
+                pthread_mutex_lock(&rx->mu);
+                rx->st.aus_received++;
+                pthread_mutex_unlock(&rx->mu);
+                ring_enqueue(rx, m.seq, m.capture_ts_us, m.media_pts_us, m.codec,
+                             (const uint8_t*)map + (size_t)m.shm_offset, m.au_len);
+                munmap(map, (size_t)actual_size);
+                close(rfd);
+            }
             return true;
         }
 
-        /* Registered shared-ring memfd path. */
+        /* Registered shared-ring memfd path: check bounds first, then even seqlock expected_gen & alignment. */
         if (peer->shm_map == NULL || peer->shm_fd < 0) {
             pthread_mutex_lock(&rx->mu);
             rx->st.rejected_malformed++;
@@ -796,17 +989,30 @@ static bool handle_peer_message(LumeLocalMediaReceiver* rx, ActivePeer* peer) {
         if (fstat(peer->shm_fd, &cur_st) != 0 || cur_st.st_size <= 0 ||
             (uint64_t)cur_st.st_size < peer->shm_size ||
             m.shm_offset > peer->shm_size ||
-            (uint64_t)m.au_len > peer->shm_size - m.shm_offset) {
+            LUME_LOCAL_MEDIA_SLOT_HDR_BYTES > peer->shm_size - m.shm_offset ||
+            (uint64_t)m.au_len > peer->shm_size - m.shm_offset - LUME_LOCAL_MEDIA_SLOT_HDR_BYTES) {
             pthread_mutex_lock(&rx->mu);
             rx->st.rejected_bounds++;
             pthread_mutex_unlock(&rx->mu);
             return true;
         }
+        if (m.expected_gen == 0u || (m.expected_gen & 1u) != 0u || (m.shm_offset & 7u) != 0u) {
+            pthread_mutex_lock(&rx->mu);
+            rx->st.rejected_malformed++;
+            pthread_mutex_unlock(&rx->mu);
+            return true;
+        }
+
+        int crc = copy_seqlock_slot(peer, peer->shm_map, (size_t)m.shm_offset, m.au_len, m.expected_gen);
+        if (crc != 0) {
+            /* Writer lapped reader (or transient OOM): drop cleanly, gate to next IDR, never decode torn data. */
+            handle_lapped_frame(rx);
+            return true;
+        }
         pthread_mutex_lock(&rx->mu);
         rx->st.aus_received++;
         pthread_mutex_unlock(&rx->mu);
-        ring_enqueue(rx, m.seq, m.capture_ts_us, m.media_pts_us, m.codec,
-                     peer->shm_map + (size_t)m.shm_offset, m.au_len);
+        ring_enqueue(rx, m.seq, m.capture_ts_us, m.media_pts_us, m.codec, peer->stage_buf, m.au_len);
         return true;
     }
 
@@ -849,7 +1055,9 @@ static void maybe_send_key_request(LumeLocalMediaReceiver* rx, ActivePeer* peer)
 
 static void* io_main(void* arg) {
     LumeLocalMediaReceiver* rx = arg;
-    ActivePeer peer = {.fd = -1, .shm_fd = -1, .shm_map = NULL, .shm_size = 0, .codec = 0};
+    ActivePeer peer = {
+        .fd = -1, .shm_fd = -1, .shm_map = NULL, .shm_size = 0, .codec = 0, .stage_buf = NULL, .stage_cap = 0,
+    };
     uid_t my_uid = geteuid();
 
     while (!atomic_load(&rx->quit)) {
@@ -863,11 +1071,8 @@ static void* io_main(void* arg) {
             pfds[nfds++] = (struct pollfd){peer.fd, POLLIN, 0};
         }
 
-        int r = poll(pfds, nfds, 50);
+        int r = poll_retry(pfds, nfds, 50);
         if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
             break;
         }
         if (r == 0) {
@@ -879,6 +1084,7 @@ static void* io_main(void* arg) {
                 break;
             }
         }
+        bool peer_replaced = false;
         if (pfds[1].revents & POLLIN) {
             for (;;) {
                 int cfd = accept(rx->listen_fd, NULL, NULL);
@@ -898,25 +1104,24 @@ static void* io_main(void* arg) {
                     continue;
                 }
 
-                /* Replace any stale prior peer cleanly. */
                 peer_reset(&peer);
                 peer.fd = cfd;
+                peer_replaced = true;
                 send_auth_result(cfd, rx->tile_id, 0);
                 pthread_mutex_lock(&rx->mu);
                 rx->st.connections_accepted++;
                 pthread_mutex_unlock(&rx->mu);
             }
         }
-        if (nfds == 3 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+        if (!peer_replaced && nfds == 3 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
             while (!atomic_load(&rx->quit)) {
                 bool alive = handle_peer_message(rx, &peer);
                 if (!alive) {
                     peer_reset(&peer);
                     break;
                 }
-                /* Drain only currently readable messages so wake/accept stay responsive. */
                 struct pollfd probe = {peer.fd, POLLIN, 0};
-                if (poll(&probe, 1, 0) <= 0) {
+                if (poll_retry(&probe, 1, 0) <= 0) {
                     break;
                 }
             }
@@ -924,6 +1129,7 @@ static void* io_main(void* arg) {
     }
 
     peer_reset(&peer);
+    free(peer.stage_buf);
     return NULL;
 }
 
@@ -1005,7 +1211,6 @@ int lume_local_media_receiver_create(const LumeLocalMediaReceiverConfig* cfg, Lu
         free(rx);
         return -err;
     }
-    /* Restrict socket permissions to owner (defense-in-depth alongside SO_PEERCRED). */
     (void)chmod(rx->socket_path, 0600);
 
     if (pthread_mutex_init(&rx->mu, NULL) != 0) {
@@ -1082,6 +1287,10 @@ static int transport_start(void* ctx, LumeVideoAuSinkFn sink, void* sink_ctx) {
     return lume_local_media_receiver_start((LumeLocalMediaReceiver*)ctx, sink, sink_ctx);
 }
 
+static int transport_start_pts(void* ctx, LumeVideoAuPtsSinkFn sink, void* sink_ctx) {
+    return lume_local_media_receiver_start_pts((LumeLocalMediaReceiver*)ctx, sink, sink_ctx);
+}
+
 static void transport_stop(void* ctx) {
     lume_local_media_receiver_stop((LumeLocalMediaReceiver*)ctx);
 }
@@ -1096,6 +1305,7 @@ int lume_local_media_receiver_as_transport(LumeLocalMediaReceiver* rx, LumeVideo
         .set_visibility = lume_local_media_receiver_set_visibility,
         .request_idr = lume_local_media_receiver_request_idr,
         .stop = transport_stop,
+        .start_pts = transport_start_pts,
     };
     return 0;
 }
@@ -1142,6 +1352,16 @@ void lume_local_media_receiver_stop(LumeLocalMediaReceiver* rx) {
     pthread_mutex_unlock(&rx->mu);
     pthread_join(rx->io_thread, NULL);
     pthread_join(rx->dispatch_thread, NULL);
+
+    /* Drain residual queue, key requests, and wake pipe so any restart begins clean. */
+    pthread_mutex_lock(&rx->mu);
+    ring_clear_locked(rx, false);
+    rx->q_dropping_until_idr = false;
+    pthread_mutex_unlock(&rx->mu);
+    pthread_mutex_lock(&rx->kr_mu);
+    rx->kr_pending = false;
+    pthread_mutex_unlock(&rx->kr_mu);
+    drain_wake_pipe(rx->wake_pipe[0]);
     rx->running = false;
 }
 
@@ -1182,8 +1402,14 @@ struct LumeLocalMediaSender {
     uint32_t codec;
     uint32_t ring_slots;
     uint32_t slot_bytes;
+    size_t slot_stride;
     uint32_t next_slot;
+    uint64_t slot_gen[LUME_LOCAL_MEDIA_MAX_SLOTS];
 };
+
+static size_t align16(size_t n) {
+    return (n + 15u) & ~(size_t)15u;
+}
 
 int lume_local_media_sender_connect(const LumeLocalMediaSenderConfig* cfg, LumeLocalMediaSender** out) {
     if (cfg == NULL || out == NULL || cfg->socket_path == NULL || cfg->socket_path[0] == '\0' ||
@@ -1200,7 +1426,8 @@ int lume_local_media_sender_connect(const LumeLocalMediaSenderConfig* cfg, LumeL
         slot_bytes == 0 || slot_bytes > LUME_LOCAL_MEDIA_LIMIT_MAX_AU) {
         return -EINVAL;
     }
-    size_t total_shm = (size_t)slots * (size_t)slot_bytes;
+    size_t slot_stride = align16((size_t)LUME_LOCAL_MEDIA_SLOT_HDR_BYTES + (size_t)slot_bytes);
+    size_t total_shm = (size_t)slots * slot_stride;
     if (total_shm > LUME_LOCAL_MEDIA_MAX_TOTAL_SHM) {
         return -EINVAL;
     }
@@ -1216,6 +1443,7 @@ int lume_local_media_sender_connect(const LumeLocalMediaSenderConfig* cfg, LumeL
     tx->codec = cfg->codec;
     tx->ring_slots = slots;
     tx->slot_bytes = slot_bytes;
+    tx->slot_stride = slot_stride;
     tx->shm_size = total_shm;
 
     tx->fd = socket(AF_UNIX, LUME_LOCAL_SOCK_TYPE, 0);
@@ -1235,9 +1463,8 @@ int lume_local_media_sender_connect(const LumeLocalMediaSenderConfig* cfg, LumeL
         return -err;
     }
 
-    /* Wait for receiver's peer-UID authentication verdict before sending shm fd. */
     struct pollfd pfd = {tx->fd, POLLIN, 0};
-    int pr = poll(&pfd, 1, LUME_LOCAL_AUTH_TIMEOUT_MS);
+    int pr = poll_retry(&pfd, 1, LUME_LOCAL_AUTH_TIMEOUT_MS);
     if (pr <= 0) {
         lume_local_media_sender_close(tx);
         return pr == 0 ? -ETIMEDOUT : -errno;
@@ -1252,7 +1479,7 @@ int lume_local_media_sender_connect(const LumeLocalMediaSenderConfig* cfg, LumeL
     int32_t auth_status = (int32_t)auth.flags;
     if (auth_status != 0) {
         lume_local_media_sender_close(tx);
-        return auth_status;
+        return auth_status < 0 ? auth_status : -EACCES;
     }
 
     tx->shm_fd = create_local_shm_fd(total_shm);
@@ -1275,7 +1502,7 @@ int lume_local_media_sender_connect(const LumeLocalMediaSenderConfig* cfg, LumeL
     hello.type = LUME_LOCAL_MSG_HELLO;
     hello.tile_id = tx->tile_id;
     hello.codec = tx->codec;
-    hello.au_len = tx->slot_bytes;
+    hello.au_len = (uint32_t)tx->slot_stride;
     hello.seq = tx->ring_slots;
     hello.shm_offset = tx->shm_size;
     int rc = local_send_msg(tx->fd, &hello, tx->shm_fd, false);
@@ -1298,8 +1525,23 @@ int lume_local_media_sender_send_au(LumeLocalMediaSender* tx, uint64_t seq, uint
     }
     uint32_t slot = tx->next_slot;
     tx->next_slot = (tx->next_slot + 1u) % tx->ring_slots;
-    size_t offset = (size_t)slot * (size_t)tx->slot_bytes;
-    memcpy(tx->shm_map + offset, au, len);
+    size_t offset = (size_t)slot * tx->slot_stride;
+
+    uint64_t next_even = tx->slot_gen[slot] + 2u;
+    if (next_even == 0u) {
+        next_even = 2u;
+    }
+    uint64_t writing_odd = next_even - 1u;
+
+    LumeLocalMediaSlotHdr* hdr = (LumeLocalMediaSlotHdr*)(void*)(tx->shm_map + offset);
+    /* Mark slot odd before mutating payload so any concurrent reader detects the lap. */
+    __atomic_store_n(&hdr->gen, writing_odd, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    hdr->au_len = (uint32_t)len;
+    hdr->reserved = 0u;
+    memcpy(tx->shm_map + offset + LUME_LOCAL_MEDIA_SLOT_HDR_BYTES, au, len);
+    __atomic_store_n(&hdr->gen, next_even, __ATOMIC_RELEASE);
+    tx->slot_gen[slot] = next_even;
 
     LumeLocalMediaMsg m;
     memset(&m, 0, sizeof m);
@@ -1314,6 +1556,7 @@ int lume_local_media_sender_send_au(LumeLocalMediaSender* tx, uint64_t seq, uint
     m.capture_ts_us = capture_ts_us;
     m.media_pts_us = media_pts_us;
     m.shm_offset = offset;
+    m.expected_gen = next_even;
     return local_send_msg(tx->fd, &m, -1, false);
 }
 
@@ -1323,10 +1566,7 @@ int lume_local_media_sender_poll_key_request(LumeLocalMediaSender* tx, LumeLocal
         return -EINVAL;
     }
     struct pollfd pfd = {tx->fd, POLLIN, 0};
-    int pr;
-    do {
-        pr = poll(&pfd, 1, timeout_ms);
-    } while (pr < 0 && errno == EINTR);
+    int pr = poll_retry(&pfd, 1, timeout_ms);
     if (pr < 0) {
         return -errno;
     }

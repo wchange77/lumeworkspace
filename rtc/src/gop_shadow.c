@@ -10,6 +10,10 @@
 #include "lume_annexb.h"
 #include "lume_rtc_wire.h"
 
+#define PARAM_BIT_VPS (1u << 0)
+#define PARAM_BIT_SPS (1u << 1)
+#define PARAM_BIT_PPS (1u << 2)
+
 struct LumeGopShadow {
     size_t max_bytes;
     uint8_t* buf;
@@ -19,41 +23,131 @@ struct LumeGopShadow {
     uint32_t count;
     uint64_t last_seq;
     bool overflowed;
-    uint8_t param_buf[LUME_GOP_SHADOW_MAX_PARAM_BYTES];
-    size_t param_len;
+    uint32_t param_codec;
+    uint8_t vps_buf[LUME_GOP_SHADOW_MAX_PARAM_BYTES];
+    size_t vps_len;
+    uint8_t sps_buf[LUME_GOP_SHADOW_MAX_PARAM_BYTES];
+    size_t sps_len;
+    uint8_t pps_buf[LUME_GOP_SHADOW_MAX_PARAM_BYTES];
+    size_t pps_len;
     LumeGopShadowStats st;
 };
 
-static bool au_has_param_sets(const uint8_t* au, size_t len, uint32_t codec) {
-    size_t i = 0;
-    while (len - i >= 3) {
-        if (au[i + 2] > 1) {
-            i += 3;
-            continue;
-        }
-        if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) {
-            size_t p = i + 3;
-            if (p < len) {
-                if (codec == LUME_CODEC_H265) {
-                    if (len - p >= 2) {
-                        int t = (au[p] >> 1) & 0x3f;
-                        if (t == 32 || t == 33 || t == 34) {
-                            return true;
-                        }
-                    }
-                } else if (codec == LUME_CODEC_H264) {
-                    int t = au[p] & 0x1f;
-                    if (t == 7 || t == 8) {
-                        return true;
-                    }
-                }
+static bool find_next_sc(const uint8_t* au, size_t len, size_t pos, size_t* sc_start, size_t* hdr_pos) {
+    for (size_t i = pos; i + 2u < len; ++i) {
+        if (au[i] == 0u && au[i + 1u] == 0u) {
+            if (au[i + 2u] == 1u) {
+                *sc_start = i;
+                *hdr_pos = i + 3u;
+                return true;
             }
-            i += 3;
-            continue;
+            if (i + 3u < len && au[i + 2u] == 0u && au[i + 3u] == 1u) {
+                *sc_start = i;
+                *hdr_pos = i + 4u;
+                return true;
+            }
         }
-        i++;
     }
     return false;
+}
+
+static uint32_t nalu_param_bit(const uint8_t* au, size_t hdr_pos, size_t nalu_end, uint32_t codec) {
+    if (hdr_pos >= nalu_end) {
+        return 0u;
+    }
+    if (codec == LUME_CODEC_H265) {
+        if (nalu_end - hdr_pos < 2u) {
+            return 0u;
+        }
+        int t = (au[hdr_pos] >> 1) & 0x3f;
+        if (t == 32) {
+            return PARAM_BIT_VPS;
+        }
+        if (t == 33) {
+            return PARAM_BIT_SPS;
+        }
+        if (t == 34) {
+            return PARAM_BIT_PPS;
+        }
+        return 0u;
+    }
+    if (codec == LUME_CODEC_H264) {
+        int t = au[hdr_pos] & 0x1f;
+        if (t == 7) {
+            return PARAM_BIT_SPS;
+        }
+        if (t == 8) {
+            return PARAM_BIT_PPS;
+        }
+    }
+    return 0u;
+}
+
+static uint32_t au_param_mask(const uint8_t* au, size_t len, uint32_t codec) {
+    uint32_t mask = 0u;
+    size_t sc = 0u, hdr = 0u;
+    if (!find_next_sc(au, len, 0u, &sc, &hdr)) {
+        return 0u;
+    }
+    for (;;) {
+        size_t next_sc = 0u, next_hdr = 0u;
+        bool has_next = find_next_sc(au, len, hdr, &next_sc, &next_hdr);
+        size_t end = has_next ? next_sc : len;
+        mask |= nalu_param_bit(au, hdr, end, codec);
+        if (!has_next) {
+            break;
+        }
+        sc = next_sc;
+        hdr = next_hdr;
+    }
+    return mask;
+}
+
+static void reset_param_cache(LumeGopShadow* s, uint32_t codec) {
+    s->param_codec = codec;
+    s->vps_len = 0u;
+    s->sps_len = 0u;
+    s->pps_len = 0u;
+}
+
+static void store_param_slot(LumeGopShadow* s, uint8_t* dst, size_t* dst_len,
+                             size_t other_bytes, const uint8_t* src, size_t nlen) {
+    if (nlen == 0u || nlen > LUME_GOP_SHADOW_MAX_PARAM_BYTES ||
+        other_bytes > LUME_GOP_SHADOW_MAX_PARAM_BYTES - nlen ||
+        other_bytes + nlen > s->max_bytes) {
+        return;
+    }
+    memcpy(dst, src, nlen);
+    *dst_len = nlen;
+}
+
+static void cache_param_nalus(LumeGopShadow* s, uint32_t codec, const uint8_t* au, size_t len) {
+    if (s->param_codec != codec) {
+        reset_param_cache(s, codec);
+    }
+    size_t sc = 0u, hdr = 0u;
+    if (!find_next_sc(au, len, 0u, &sc, &hdr)) {
+        return;
+    }
+    for (;;) {
+        size_t next_sc = 0u, next_hdr = 0u;
+        bool has_next = find_next_sc(au, len, hdr, &next_sc, &next_hdr);
+        size_t end = has_next ? next_sc : len;
+        uint32_t bit = nalu_param_bit(au, hdr, end, codec);
+        size_t nlen = end - sc;
+        if (bit == PARAM_BIT_VPS) {
+            store_param_slot(s, s->vps_buf, &s->vps_len, s->sps_len + s->pps_len, au + sc, nlen);
+        } else if (bit == PARAM_BIT_SPS) {
+            store_param_slot(s, s->sps_buf, &s->sps_len, s->vps_len + s->pps_len, au + sc, nlen);
+        } else if (bit == PARAM_BIT_PPS) {
+            store_param_slot(s, s->pps_buf, &s->pps_len, s->vps_len + s->sps_len, au + sc, nlen);
+        }
+        if (!has_next) {
+            break;
+        }
+        sc = next_sc;
+        hdr = next_hdr;
+    }
 }
 
 static int ensure_cap(LumeGopShadow* s, size_t needed) {
@@ -113,6 +207,7 @@ void lume_gop_shadow_clear(LumeGopShadow* s) {
     s->count = 0;
     s->used = 0;
     s->overflowed = false;
+    reset_param_cache(s, 0u);
     s->st.frame_count = 0;
     s->st.bytes_used = 0;
 }
@@ -126,17 +221,37 @@ int lume_gop_shadow_push(LumeGopShadow* s, uint32_t codec, uint64_t seq,
     }
 
     if (lume_annexb_is_param_only(au, len, codec)) {
-        if (len <= LUME_GOP_SHADOW_MAX_PARAM_BYTES && len <= s->max_bytes) {
-            memcpy(s->param_buf, au, len);
-            s->param_len = len;
+        cache_param_nalus(s, codec, au, len);
+        if (s->count > 0) {
+            if (seq == s->last_seq + 1u) {
+                s->last_seq = seq;
+            } else {
+                s->count = 0;
+                s->used = 0;
+                s->st.frame_count = 0;
+                s->st.bytes_used = 0;
+                s->st.frames_dropped_gap++;
+            }
         }
         return 0;
     }
 
     bool is_key = lume_annexb_is_key(au, len, codec);
     if (is_key) {
-        bool need_prefix = (s->param_len > 0) && !au_has_param_sets(au, len, codec);
-        size_t prefix_len = need_prefix ? s->param_len : 0;
+        if (s->param_codec != codec) {
+            reset_param_cache(s, codec);
+        }
+        uint32_t have = au_param_mask(au, len, codec);
+        uint32_t required = (codec == LUME_CODEC_H265)
+                                ? (PARAM_BIT_VPS | PARAM_BIT_SPS | PARAM_BIT_PPS)
+                                : (PARAM_BIT_SPS | PARAM_BIT_PPS);
+        uint32_t missing = required & ~have;
+        bool add_vps = ((missing & PARAM_BIT_VPS) != 0u) && s->vps_len > 0u;
+        bool add_sps = ((missing & PARAM_BIT_SPS) != 0u) && s->sps_len > 0u;
+        bool add_pps = ((missing & PARAM_BIT_PPS) != 0u) && s->pps_len > 0u;
+        size_t prefix_len = (add_vps ? s->vps_len : 0u) +
+                            (add_sps ? s->sps_len : 0u) +
+                            (add_pps ? s->pps_len : 0u);
         if (s->count > 0) {
             s->st.gops_overwritten++;
         }
@@ -162,10 +277,23 @@ int lume_gop_shadow_push(LumeGopShadow* s, uint32_t codec, uint64_t seq,
             s->st.bytes_used = 0;
             return rc;
         }
-        if (prefix_len > 0) {
-            memcpy(s->buf, s->param_buf, prefix_len);
+        size_t pos = 0u;
+        if (add_vps) {
+            memcpy(s->buf + pos, s->vps_buf, s->vps_len);
+            pos += s->vps_len;
         }
-        memcpy(s->buf + prefix_len, au, len);
+        if (add_sps) {
+            memcpy(s->buf + pos, s->sps_buf, s->sps_len);
+            pos += s->sps_len;
+        }
+        if (add_pps) {
+            memcpy(s->buf + pos, s->pps_buf, s->pps_len);
+            pos += s->pps_len;
+        }
+        memcpy(s->buf + pos, au, len);
+        if (have != 0u) {
+            cache_param_nalus(s, codec, au, len);
+        }
         s->frames[0] = (LumeGopShadowFrame){
             .seq = seq,
             .capture_ts_us = capture_ts_us,

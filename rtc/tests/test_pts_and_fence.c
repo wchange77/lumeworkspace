@@ -290,6 +290,8 @@ static void on_fence_release(void* ctx, uint32_t tile_id) {
 typedef struct RaceArgs {
     LumeTileFence* fence;
     int role;
+    atomic_uint* wins;
+    atomic_uint* already;
 } RaceArgs;
 
 static void* fence_race_worker(void* arg) {
@@ -300,9 +302,36 @@ static void* fence_race_worker(void* arg) {
         lume_tile_fence_mark_render_released(a->fence);
     }
     for (int i = 0; i < 16; ++i) {
-        (void)lume_tile_fence_try_destroy(a->fence);
+        int rc = lume_tile_fence_try_destroy(a->fence);
+        if (rc == 0) {
+            atomic_fetch_add(a->wins, 1u);
+        } else if (rc == -EALREADY) {
+            atomic_fetch_add(a->already, 1u);
+        } else {
+            CHECK(rc == -EBUSY);
+        }
     }
     return NULL;
+}
+
+typedef struct TeardownOrderCtx {
+    LumeTileScheduler* sched;
+    atomic_uint calls;
+    atomic_bool resources_already_freed;
+} TeardownOrderCtx;
+
+static void on_teardown_order_release(void* ctx, uint32_t tile_id) {
+    (void)tile_id;
+    TeardownOrderCtx* c = ctx;
+    FakeNdkStats fs;
+    fake_ndk_get_stats(&fs);
+    LumeTileSchedulerStats sst;
+    lume_tile_scheduler_get_stats(c->sched, &sst);
+    bool clean = (fs.codecs_live == 0 && fs.readers_live == 0 && fs.ahb_live == 0 &&
+                  fs.images_live == 0 && sst.active_focus == 0u &&
+                  sst.active_peripheral == 0u && sst.active_hidden == 0u);
+    atomic_store(&c->resources_already_freed, clean);
+    atomic_fetch_add(&c->calls, 1u);
 }
 
 static void test_dual_fence_reclamation(void) {
@@ -317,8 +346,8 @@ static void test_dual_fence_reclamation(void) {
     CHECK(lume_tile_fence_is_ready(&f1));
     CHECK(lume_tile_fence_try_destroy(&f1) == 0 && atomic_load(&fc1.calls) == 1u &&
           atomic_load(&fc1.last_tile_id) == 101u);
-    /* Second try_destroy must NEVER double-release. */
-    CHECK(lume_tile_fence_try_destroy(&f1) == 0 && atomic_load(&fc1.calls) == 1u);
+    /* P0-2 regression: second try_destroy MUST return -EALREADY and NEVER double-release. */
+    CHECK(lume_tile_fence_try_destroy(&f1) == -EALREADY && atomic_load(&fc1.calls) == 1u);
 
     /* 2. Order B: RENDER_FRAMES_RELEASED first -> -EBUSY, then BUS_EVICTED -> single release. */
     FenceCounter fc2 = {0};
@@ -329,24 +358,33 @@ static void test_dual_fence_reclamation(void) {
     CHECK(lume_tile_fence_mark_bus_evicted(&f2) == LUME_TILE_FENCE_ALL);
     CHECK(lume_tile_fence_try_destroy(&f2) == 0 && atomic_load(&fc2.calls) == 1u &&
           atomic_load(&fc2.last_tile_id) == 202u);
-    CHECK(lume_tile_fence_try_destroy(&f2) == 0 && atomic_load(&fc2.calls) == 1u);
+    CHECK(lume_tile_fence_try_destroy(&f2) == -EALREADY && atomic_load(&fc2.calls) == 1u);
 
-    /* 3. Concurrent race across 4 threads x 100 iterations: strictly 1 release per fence. */
+    /* 3. Concurrent race across 4 threads x 100 iterations: strictly 1 winner (0), all others -EALREADY. */
     for (int iter = 0; iter < 100; ++iter) {
         FenceCounter fc = {0};
         LumeTileFence f;
+        atomic_uint wins = 0u;
+        atomic_uint already = 0u;
         CHECK(lume_tile_fence_init(&f, (uint32_t)(300 + iter), on_fence_release, &fc) == 0);
         pthread_t th[4];
         RaceArgs args[4];
         for (int i = 0; i < 4; ++i) {
-            args[i] = (RaceArgs){&f, i};
+            args[i] = (RaceArgs){&f, i, &wins, &already};
             CHECK(pthread_create(&th[i], NULL, fence_race_worker, &args[i]) == 0);
         }
         for (int i = 0; i < 4; ++i) {
             pthread_join(th[i], NULL);
         }
-        CHECK(lume_tile_fence_try_destroy(&f) == 0);
+        int final_rc = lume_tile_fence_try_destroy(&f);
+        if (final_rc == 0) {
+            atomic_fetch_add(&wins, 1u);
+        } else {
+            CHECK(final_rc == -EALREADY);
+        }
+        CHECK(atomic_load(&wins) == 1u);
         CHECK(atomic_load(&fc.calls) == 1u);
+        CHECK(lume_tile_fence_try_destroy(&f) == -EALREADY);
     }
 
     /* 4. Integrated LumeRtcTile fenced destroy — Order A (BUS_EVICTED while GPU holds frame). */
@@ -392,6 +430,167 @@ static void test_dual_fence_reclamation(void) {
     lume_rtc_tile_mark_bus_evicted(tb);
     CHECK(lume_rtc_tile_destroy(tb) == 0 && atomic_load(&tfc_b.calls) == 1u &&
           atomic_load(&tfc_b.last_tile_id) == 42u);
+
+    /* 6. P0-2 teardown ordering: fence_release_cb runs strictly AFTER decoder/pool/scheduler teardown! */
+    fake_ndk_reset();
+    fake_ndk_set_decode_us(0u);
+    LumeTileScheduler* sched = NULL;
+    CHECK(lume_tile_scheduler_create(&sched) == 0);
+    TeardownOrderCtx ord = {.sched = sched};
+    atomic_init(&ord.calls, 0u);
+    atomic_init(&ord.resources_already_freed, false);
+    LumeRtcTileConfig cfg_ord = {
+        .tile_id = 43u, .codec = LUME_CODEC_H264, .width = 640u, .height = 360u,
+        .initial = LUME_TILE_FOCUS, .backend = "mediacodec",
+        .require_bus_evict_fence = true,
+        .fence_release_cb = on_teardown_order_release, .fence_release_ctx = &ord,
+    };
+    LumeRtcTile* tord = NULL;
+    CHECK(lume_rtc_tile_create(&cfg_ord, &tord) == 0);
+    CHECK(lume_tile_scheduler_attach(sched, tord) == 0);
+    CHECK(lume_rtc_tile_start(tord) == 0);
+    CHECK(lume_rtc_tile_push_au_pts(tord, 1u, now_us(), 3000u, k_h264_idr, sizeof k_h264_idr) == 0);
+    LumeFrameDescriptor dord;
+    LumeFrameToken tokord = LUME_FRAME_TOKEN_INVALID;
+    CHECK(wait_tile_frame(tord, &dord, &tokord));
+    CHECK(lume_rtc_tile_release_frame(tord, tokord) == 0);
+    lume_rtc_tile_mark_bus_evicted(tord);
+    CHECK(lume_rtc_tile_destroy_fenced(tord) == 0);
+    CHECK(atomic_load(&ord.calls) == 1u);
+    CHECK(atomic_load(&ord.resources_already_freed));
+    CHECK(lume_tile_scheduler_destroy(sched) == 0);
+}
+
+static atomic_uint g_gap_idr_count = 0u;
+
+static void count_gap_idr(void* ctx, uint32_t tile_id, uint32_t reason, uint32_t attempt) {
+    (void)ctx;
+    (void)tile_id;
+    (void)attempt;
+    if (reason == LUME_QOS_IDR_GAP) {
+        atomic_fetch_add(&g_gap_idr_count, 1u);
+    }
+}
+
+/* P1-2, P2-3, P2-5 regression tests:
+ *  - Packet-loss seq gap followed by non-ref AU MUST trigger IDR_GAP (never swallowed by budget drop).
+ *  - 32-slot FIFO PTS map avoids mod-32 aliasing (seq 1 & seq 33 simultaneously in flight).
+ *  - Param-only AU bypasses pixel budget; now_us == 0 sets has_submitted; portrait 1080x1920 allowed. */
+static void test_audit_regressions_gap_pts_and_scheduler(void) {
+    /* 1. P1-2: Gap followed by non-ref AU on peripheral tile MUST gate & emit IDR_GAP. */
+    atomic_store(&g_gap_idr_count, 0u);
+    LumeTileScheduler* sched = NULL;
+    CHECK(lume_tile_scheduler_create(&sched) == 0);
+    LumeRtcTileConfig cf = {
+        .tile_id = 51u, .codec = LUME_CODEC_H264, .width = 1920u, .height = 1080u,
+        .initial = LUME_TILE_FOCUS, .backend = "cpu_shm",
+    };
+    LumeRtcTileConfig cp = {
+        .tile_id = 52u, .codec = LUME_CODEC_H264, .width = 1280u, .height = 720u,
+        .initial = LUME_TILE_PERIPHERAL, .backend = "cpu_shm",
+        .request_idr = count_gap_idr,
+    };
+    LumeRtcTile *tf = NULL, *tp = NULL;
+    CHECK(lume_rtc_tile_create(&cf, &tf) == 0);
+    CHECK(lume_rtc_tile_create(&cp, &tp) == 0);
+    CHECK(lume_tile_scheduler_attach(sched, tf) == 0);
+    CHECK(lume_tile_scheduler_attach(sched, tp) == 0);
+    CHECK(lume_rtc_tile_start(tf) == 0);
+    CHECK(lume_rtc_tile_start(tp) == 0);
+
+    CHECK(lume_rtc_tile_push_au_pts(tp, 1u, now_us(), 1000u, k_h264_idr, sizeof k_h264_idr) == 0);
+    /* Lose seq 2, immediately send non-ref B at seq 3: MUST be gated (IDR_GAP), NOT budget-dropped! */
+    int rc_gap = lume_rtc_tile_push_au_pts(tp, 3u, now_us(), 3000u, k_h264_nonref_b, sizeof k_h264_nonref_b);
+    CHECK(rc_gap == LUME_QOS_AU_GATED);
+    LumeRtcTileStats stp;
+    lume_rtc_tile_get_stats(tp, &stp);
+    CHECK(stp.ingress.dropped_nonref_budget == 0u);
+    CHECK(stp.ingress.qos.aus_gated == 1u);
+    /* Wait briefly for paced IDR poll to fire IDR_GAP. */
+    uint64_t end = now_us() + 500000u;
+    while (atomic_load(&g_gap_idr_count) == 0u && now_us() < end) {
+        sleep_us(2000u);
+    }
+    CHECK(atomic_load(&g_gap_idr_count) >= 1u);
+
+    /* 2. P2-5: Portrait 1080x1920 accepted on RK3566 default scheduler; 2560x1440 & 1920x1920 rejected. */
+    LumeRtcTileConfig cport = {
+        .tile_id = 53u, .codec = LUME_CODEC_H264, .width = 1080u, .height = 1920u,
+        .initial = LUME_TILE_PERIPHERAL, .backend = "cpu_shm",
+    };
+    LumeRtcTileConfig cwide = {
+        .tile_id = 54u, .codec = LUME_CODEC_H264, .width = 2560u, .height = 1440u,
+        .initial = LUME_TILE_HIDDEN, .backend = "cpu_shm",
+    };
+    LumeRtcTileConfig csq = {
+        .tile_id = 55u, .codec = LUME_CODEC_H264, .width = 1920u, .height = 1920u,
+        .initial = LUME_TILE_HIDDEN, .backend = "cpu_shm",
+    };
+    LumeRtcTile *tport = NULL, *twide = NULL, *tsq = NULL;
+    CHECK(lume_rtc_tile_create(&cport, &tport) == 0);
+    CHECK(lume_rtc_tile_create(&cwide, &twide) == 0);
+    CHECK(lume_rtc_tile_create(&csq, &tsq) == 0);
+    CHECK(lume_tile_scheduler_attach(sched, tport) == 0);
+    CHECK(lume_tile_scheduler_attach(sched, twide) == -ERANGE);
+    CHECK(lume_tile_scheduler_attach(sched, tsq) == -ERANGE);
+    CHECK(lume_tile_scheduler_set_tile_stream_params(sched, tport, 2560u, 1440u, 30u) == -ERANGE);
+    CHECK(lume_tile_scheduler_set_tile_stream_params(sched, tport, 1080u, 1920u, 15u) == 0);
+
+    /* 3. P2-5: Param-only AU bypasses budget & now_us == 0 still paces subsequent non-ref AU. */
+    static const uint8_t k_ps_only[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 1, 0x68, 0xEE};
+    CHECK(lume_tile_scheduler_filter_au(sched, 53u, LUME_CODEC_H264, k_ps_only, sizeof k_ps_only, 0u) == true);
+    /* Param-only did NOT mark has_submitted, so first real IDR at now_us == 0 is accepted & arms has_submitted. */
+    CHECK(lume_tile_scheduler_filter_au(sched, 53u, LUME_CODEC_H264, k_h264_idr, sizeof k_h264_idr, 0u) == true);
+    /* Non-ref 5 ms later (now_us == 5000) MUST be dropped even though last_submit_us == 0! */
+    CHECK(lume_tile_scheduler_filter_au(sched, 53u, LUME_CODEC_H264, k_h264_nonref_b, sizeof k_h264_nonref_b, 5000u) == false);
+    /* Param-only AU under rate pressure is STILL allowed without dropping. */
+    CHECK(lume_tile_scheduler_filter_au(sched, 53u, LUME_CODEC_H264, k_ps_only, sizeof k_ps_only, 6000u) == true);
+
+    CHECK(lume_rtc_tile_destroy(tf) == 0);
+    CHECK(lume_rtc_tile_destroy(tp) == 0);
+    CHECK(lume_rtc_tile_destroy(tport) == 0);
+    CHECK(lume_rtc_tile_destroy(twide) == 0);
+    CHECK(lume_rtc_tile_destroy(tsq) == 0);
+    CHECK(lume_tile_scheduler_destroy(sched) == 0);
+
+    /* 4. P2-3: 32-slot FIFO PTS map avoids mod-32 aliasing (seq 1 & seq 33 in flight together). */
+    fake_ndk_reset();
+    fake_ndk_set_decode_us(25000u); /* keep seq 1 in flight while seq 33 is pushed */
+    LumeFramePool* pool = NULL;
+    CHECK(lume_frame_pool_create(60u, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+    LumeDecodeIngressConfig cfg = {
+        .backend = "mediacodec", .tile_id = 60u, .codec = LUME_CODEC_H264,
+        .width = 640u, .height = 360u, .initial = LUME_TILE_FOCUS, .request_idr = noop_idr,
+    };
+    LumeDecodeIngress* in = NULL;
+    CHECK(lume_decode_ingress_create(&cfg, pool, &in) == 0);
+    CHECK(lume_decode_ingress_push_au_pts(in, 1u, 100000u, 111111u, k_h264_idr, sizeof k_h264_idr) == 0);
+    /* Push seq 33 (33 % 32 == 1 % 32!) as an IDR while seq 1 is still decoding: must NOT overwrite seq 1's PTS! */
+    CHECK(lume_decode_ingress_push_au_pts(in, 33u, 330000u, 333333u, k_h264_idr, sizeof k_h264_idr) == 0);
+
+    bool saw1 = false, saw33 = false;
+    uint64_t wait_end = now_us() + 1000000u;
+    while ((!saw1 || !saw33) && now_us() < wait_end) {
+        LumeFrameDescriptor d;
+        LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
+        if (lume_frame_pool_consume_latest(pool, &d, &tok) == LUME_POOL_OK) {
+            if (d.frame_seq == 1u) {
+                CHECK(d.capture_ts_us == 100000u && d.media_pts_us == 111111u);
+                saw1 = true;
+            } else if (d.frame_seq == 33u) {
+                CHECK(d.capture_ts_us == 330000u && d.media_pts_us == 333333u);
+                saw33 = true;
+            }
+            CHECK(lume_frame_pool_release(pool, tok) == LUME_POOL_OK);
+        } else {
+            sleep_us(1000u);
+        }
+    }
+    CHECK(saw33);
+    /* Wait for seq 1 if pool didn't supersede it; either way verify no aliased PTS ever occurred. */
+    lume_decode_ingress_stop(in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(in) == 0);
 }
 
 int main(void) {
@@ -399,6 +598,7 @@ int main(void) {
     run_pts_decoupling_for_backend("cpu_shm", LUME_HANDLE_CPU_SHM);
     test_pixel_budget_scheduler_and_nonref_drop();
     test_dual_fence_reclamation();
+    test_audit_regressions_gap_pts_and_scheduler();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_pts_and_fence: %d failure(s)\n", g_failures);

@@ -44,9 +44,13 @@ extern "C" {
 /* Exported from liblume_rtc.so even when the build uses -fvisibility=hidden
  * (the version script then decides what is global). */
 #if defined(__GNUC__) || defined(__clang__)
+#ifndef LUME_RTC_EXPORT
 #define LUME_RTC_EXPORT __attribute__((visibility("default")))
+#endif
 #else
+#ifndef LUME_RTC_EXPORT
 #define LUME_RTC_EXPORT
+#endif
 #endif
 
 typedef struct LumeRtcTile LumeRtcTile;

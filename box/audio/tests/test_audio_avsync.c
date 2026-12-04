@@ -561,6 +561,87 @@ static void test_contract5_audio_frame_and_latency_report(void) {
     lume_audio_bus_destroy(bus);
 }
 
+/* P2-4 regression: unaligned multi-chunk overrun accounting & saturating PTS arithmetic. */
+static void test_unaligned_contract5_overrun_and_pts_saturation(void) {
+    LumeAudioBusConfig cfg;
+    lume_audio_bus_config_init(&cfg);
+    cfg.ring_capacity_frames = 1024u;
+
+    LumeAudioBus *bus = NULL;
+    CHECK(lume_audio_bus_create(&cfg, &bus) == LUME_AUDIO_OK, "create p2-4 bus");
+    CHECK(lume_audio_bus_attach_tile(bus, 4u) == LUME_AUDIO_OK, "attach tile 4");
+    CHECK(lume_audio_bus_set_focused_tile(bus, 4u) == LUME_AUDIO_OK, "focus tile 4");
+
+    /* 1. Unaligned multi-chunk PCM_F32 overrun: 724 prefilled -> 300 free; push 600 -> 300 written, 300 overrun. */
+    float fill_f32[724 * 2];
+    fill_sine_f32(fill_f32, 724u, 440.0, 0.25, 0u);
+    size_t w = 0u;
+    CHECK(lume_audio_bus_push_f32(bus, 4u, fill_f32, 724u, &w) == LUME_AUDIO_OK && w == 724u,
+          "prefill 724 frames");
+
+    float big_f32[600 * 2];
+    fill_sine_f32(big_f32, 600u, 440.0, 0.25, 724u);
+    uint8_t unaligned_f32[sizeof(big_f32) + 1u];
+    memcpy(unaligned_f32 + 1u, big_f32, sizeof(big_f32));
+    LumeAudioFrame cf32 = {
+        .tile_id = 4u,
+        .sample_rate_hz = 48000u,
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_PCM_F32,
+        .pts_us = UINT64_MAX - 10ULL, /* Exercises saturating PTS across chunks */
+        .data = unaligned_f32 + 1u,
+        .data_bytes = sizeof(big_f32),
+        .frames = 600u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &cf32, &w) == LUME_AUDIO_OK && w == 300u,
+          "unaligned f32 partial write 300/600");
+
+    LumeAudioTileStats ts;
+    CHECK(lume_audio_bus_get_tile_stats(bus, 4u, &ts) == LUME_AUDIO_OK, "f32 overrun stats");
+    CHECK(ts.overrun_frames == 300u, "unaligned f32 counted ALL 300 dropped frames including trailing chunks");
+
+    /* Render cleanly against saturated UINT64_MAX PTS without UBSan or NaN. */
+    float out_buf[256 * 2];
+    CHECK(lume_audio_bus_render_at_f32(bus, out_buf, 256u, 5000000ULL) == 256u,
+          "render after saturated f32 pts");
+
+    /* 2. Unaligned multi-chunk PCM_S16 overrun: reset slot, prefill 724, push 600 -> 300 written, 300 overrun. */
+    CHECK(lume_audio_bus_detach_tile(bus, 4u) == LUME_AUDIO_OK, "detach tile 4");
+    CHECK(lume_audio_bus_render_at_f32(bus, out_buf, 256u, 5005333ULL) == 256u, "sync detached slot");
+    CHECK(lume_audio_bus_attach_tile(bus, 5u) == LUME_AUDIO_OK, "attach tile 5");
+    CHECK(lume_audio_bus_set_focused_tile(bus, 5u) == LUME_AUDIO_OK, "focus tile 5");
+    CHECK(lume_audio_bus_push_f32(bus, 5u, fill_f32, 724u, &w) == LUME_AUDIO_OK && w == 724u,
+          "prefill tile 5 724 frames");
+
+    int16_t big_s16[600 * 2];
+    for (size_t i = 0u; i < 600u; i++) {
+        big_s16[i * 2u] = 8000;
+        big_s16[i * 2u + 1u] = -8000;
+    }
+    uint8_t unaligned_s16[sizeof(big_s16) + 1u];
+    memcpy(unaligned_s16 + 1u, big_s16, sizeof(big_s16));
+    LumeAudioFrame cs16 = {
+        .tile_id = 5u,
+        .sample_rate_hz = 48000u,
+        .channels = 2u,
+        .reserved = 0u,
+        .codec = LUME_AUDIO_CODEC_PCM_S16,
+        .pts_us = UINT64_MAX - 5ULL,
+        .data = unaligned_s16 + 1u,
+        .data_bytes = sizeof(big_s16),
+        .frames = 600u,
+    };
+    CHECK(lume_audio_bus_push_contract_frame(bus, &cs16, &w) == LUME_AUDIO_OK && w == 300u,
+          "unaligned s16 partial write 300/600");
+    CHECK(lume_audio_bus_get_tile_stats(bus, 5u, &ts) == LUME_AUDIO_OK, "s16 overrun stats");
+    CHECK(ts.overrun_frames == 300u, "unaligned s16 counted ALL 300 dropped frames including trailing chunks");
+    CHECK(lume_audio_bus_render_at_f32(bus, out_buf, 256u, 5010666ULL) == 256u,
+          "render after saturated s16 pts");
+
+    lume_audio_bus_destroy(bus);
+}
+
 int main(void) {
     test_latency_compensation_40ms();
     run_clock_drift_case(+2000);
@@ -568,6 +649,7 @@ int main(void) {
     test_gross_skew_recovery();
     test_timed_s16_and_detached_slot_reuse();
     test_contract5_audio_frame_and_latency_report();
+    test_unaligned_contract5_overrun_and_pts_saturation();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_audio_avsync: %d FAILURE(S)\n", g_failures);

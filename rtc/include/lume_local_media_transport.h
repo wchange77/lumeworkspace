@@ -37,8 +37,24 @@ extern "C" {
 #define LUME_LOCAL_MEDIA_DEFAULT_MAX_AU (1024u * 1024u)
 #define LUME_LOCAL_MEDIA_LIMIT_MAX_AU (2u * 1024u * 1024u)
 #define LUME_LOCAL_MEDIA_MAX_TOTAL_SHM (16u * 1024u * 1024u)
+#define LUME_LOCAL_MEDIA_SLOT_HDR_BYTES 16u
 
 #define LUME_LOCAL_MEDIA_FLAG_KEY (1u << 0)
+
+/* Atomic per-slot seqlock header inside shared memory rings (16 bytes).
+ * Writer transitions gen: old_even -> odd (writing) -> new_even (committed).
+ * Receiver verifies gen == expected_gen (even) before and after reading payload. */
+typedef struct LumeLocalMediaSlotHdr {
+    uint64_t gen;
+    uint32_t au_len;
+    uint32_t reserved;
+} LumeLocalMediaSlotHdr;
+
+#ifdef __cplusplus
+static_assert(sizeof(LumeLocalMediaSlotHdr) == LUME_LOCAL_MEDIA_SLOT_HDR_BYTES, "LumeLocalMediaSlotHdr layout");
+#else
+_Static_assert(sizeof(LumeLocalMediaSlotHdr) == LUME_LOCAL_MEDIA_SLOT_HDR_BYTES, "LumeLocalMediaSlotHdr layout");
+#endif
 
 typedef enum LumeLocalMediaMsgType {
     LUME_LOCAL_MSG_HELLO = 1,
@@ -47,7 +63,7 @@ typedef enum LumeLocalMediaMsgType {
     LUME_LOCAL_MSG_KEY_REQUEST = 4
 } LumeLocalMediaMsgType;
 
-/* Fixed-size same-host wire header (56 bytes, native byte order). */
+/* Fixed-size same-host wire header (64 bytes, native byte order). */
 typedef struct LumeLocalMediaMsg {
     uint32_t magic;
     uint16_t version;
@@ -55,22 +71,22 @@ typedef struct LumeLocalMediaMsg {
     uint32_t tile_id;
     uint32_t codec;         /* LumeCodec; or reason for KEY_REQUEST */
     uint32_t flags;         /* LUME_LOCAL_MEDIA_FLAG_*; int32_t status in AUTH_RESULT; attempt in KEY_REQUEST */
-    uint32_t au_len;        /* AU bytes; or slot_size in HELLO */
+    uint32_t au_len;        /* AU bytes; or slot_stride in HELLO */
     uint64_t seq;           /* AU seq; or slot_count in HELLO */
     uint64_t capture_ts_us; /* CLOCK_MONOTONIC capture timestamp */
     uint64_t media_pts_us;  /* True media PTS (microseconds) */
-    uint64_t shm_offset;    /* Offset inside shm fd; or total shm_size in HELLO */
+    uint64_t shm_offset;    /* Slot offset inside shm fd; or total shm_size in HELLO */
+    uint64_t expected_gen;  /* Expected even seqlock generation in slot header (0 = per-AU raw fd) */
 } LumeLocalMediaMsg;
 
 #ifdef __cplusplus
-static_assert(sizeof(LumeLocalMediaMsg) == 56u, "LumeLocalMediaMsg layout");
+static_assert(sizeof(LumeLocalMediaMsg) == 64u, "LumeLocalMediaMsg layout");
 #else
-_Static_assert(sizeof(LumeLocalMediaMsg) == 56u, "LumeLocalMediaMsg layout");
+_Static_assert(sizeof(LumeLocalMediaMsg) == 64u, "LumeLocalMediaMsg layout");
 #endif
 
 /* PTS-preserving sink callback (maps directly to lume_decode_ingress_push_au_pts). */
-typedef int (*LumeLocalMediaAuPtsSinkFn)(void* ctx, uint64_t seq, uint64_t capture_ts_us,
-                                         uint64_t media_pts_us, const uint8_t* au, size_t len);
+typedef LumeVideoAuPtsSinkFn LumeLocalMediaAuPtsSinkFn;
 
 typedef struct LumeLocalMediaReceiver LumeLocalMediaReceiver;
 typedef struct LumeLocalMediaSender LumeLocalMediaSender;
@@ -92,8 +108,9 @@ typedef struct LumeLocalMediaReceiverStats {
     uint64_t aus_delivered;      /* handed to sink */
     uint64_t aus_sink_refused;   /* sink returned != 0 */
     uint64_t aus_hidden;         /* dropped while hidden */
-    uint64_t dropped_old_frames; /* evicted when consumer fell behind */
-    uint64_t gop_jumps;          /* direct jumps to latest IDR on queue overflow */
+    uint64_t dropped_old_frames;    /* evicted when consumer fell behind or ring lapped */
+    uint64_t dropped_lapped_frames; /* seqlock generation mismatch (writer lapped reader) */
+    uint64_t gop_jumps;             /* direct jumps to latest IDR on queue overflow */
     uint64_t rejected_malformed; /* bad magic/version/type/truncation/fd errors */
     uint64_t rejected_oversize;  /* au_len == 0 or > max_au_bytes or shm > ceiling */
     uint64_t rejected_bounds;    /* offset + length out of shm bounds */

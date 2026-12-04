@@ -53,20 +53,43 @@ bool lume_tile_fence_is_destroyed(const LumeTileFence* f) {
     return __atomic_load_n(&f->destroyed, __ATOMIC_ACQUIRE) != 0u;
 }
 
-int lume_tile_fence_try_destroy(LumeTileFence* f) {
+int lume_tile_fence_claim_destroy(LumeTileFence* f) {
     if (f == NULL) {
         return -EINVAL;
+    }
+    if (__atomic_load_n(&f->destroyed, __ATOMIC_ACQUIRE) != 0u) {
+        return -EALREADY;
     }
     uint32_t cur = __atomic_load_n(&f->mask, __ATOMIC_ACQUIRE);
     if ((cur & LUME_TILE_FENCE_ALL) != LUME_TILE_FENCE_ALL) {
         return -EBUSY;
     }
     uint32_t expected = 0u;
-    if (__atomic_compare_exchange_n(&f->destroyed, &expected, 1u, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        if (f->release_cb != NULL) {
-            f->release_cb(f->release_ctx, f->tile_id);
-        }
+    if (!__atomic_compare_exchange_n(&f->destroyed, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return -EALREADY;
     }
+    return 0;
+}
+
+void lume_tile_fence_abort_destroy(LumeTileFence* f) {
+    if (f == NULL) {
+        return;
+    }
+    __atomic_store_n(&f->destroyed, 0u, __ATOMIC_RELEASE);
+}
+
+void lume_tile_fence_finish_destroy(LumeTileFence* f) {
+    if (f != NULL && f->release_cb != NULL) {
+        f->release_cb(f->release_ctx, f->tile_id);
+    }
+}
+
+int lume_tile_fence_try_destroy(LumeTileFence* f) {
+    int rc = lume_tile_fence_claim_destroy(f);
+    if (rc != 0) {
+        return rc;
+    }
+    lume_tile_fence_finish_destroy(f);
     return 0;
 }

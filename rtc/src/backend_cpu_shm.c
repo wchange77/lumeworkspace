@@ -30,6 +30,29 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002u
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#endif
+
 #include "lume_annexb.h"
 #include "lume_frame_ingress.h"
 #include "lume_rtc_wire.h"
@@ -96,17 +119,27 @@ static struct timespec cv_deadline(uint64_t deadline_us) {
 
 static int create_anon_shm_fd(size_t size) {
     int fd = -1;
-#if defined(__linux__) && !defined(__ANDROID__)
-    fd = memfd_create("lume-cpu-shm", MFD_CLOEXEC);
-    if (fd >= 0) {
-        if (ftruncate(fd, (off_t)size) != 0) {
-            int err = errno;
-            close(fd);
-            return -err;
-        }
-        return fd;
-    }
+#if defined(__linux__)
+#if defined(__ANDROID__)
+    fd = (int)syscall(__NR_memfd_create, "lume-cpu-shm", (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+#else
+    fd = memfd_create("lume-cpu-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 #endif
+    if (fd < 0) {
+        return -errno;
+    }
+    if (ftruncate(fd, (off_t)size) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    return fd;
+#else
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
     /* POSIX shm_open + immediate shm_unlink (macOS / BSD). */
     char name[32];
@@ -146,6 +179,7 @@ static int create_anon_shm_fd(size_t size) {
         return -err;
     }
     return fd;
+#endif
 }
 
 static void cpu_shm_close(void* p) {
@@ -315,9 +349,6 @@ static int cpu_shm_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) 
         pthread_mutex_unlock(&d->mu);
         return 0;
     }
-    if (min_seq != 0u && seq >= min_seq) {
-        atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
-    }
 
     int free_idx = -1;
     for (uint32_t i = 0; i < CPU_SHM_BUFS; ++i) {
@@ -329,6 +360,10 @@ static int cpu_shm_put_au(void* p, const uint8_t* au, size_t len, uint64_t seq) 
     if (free_idx < 0 || d->q_len >= CPU_SHM_BUFS) {
         pthread_mutex_unlock(&d->mu);
         return -EAGAIN;
+    }
+    /* Clear min_render_seq only after confirming a free output slot was acquired. */
+    if (min_seq != 0u && seq >= min_seq) {
+        atomic_store_explicit(&d->min_render_seq, 0u, memory_order_release);
     }
 
     CpuShmBuf* b = &d->bufs[free_idx];

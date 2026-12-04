@@ -64,6 +64,7 @@
     <string name="invalid_port">Enter a box port from 1 to 65535.</string>
     <string name="invalid_tile">The tile ID must be a whole number.</string>
     <string name="invalid_media_port">The diagnostic port must be from 1 to 65535.</string>
+    <string name="pair_save_failed">The box accepted this phone, but the phone could not save the pairing. Show a new code on the box and pair again.</string>
     <string name="pair_failed">Could not pair. Check that the code has not expired and that the phone and box are on the same network.</string>
     <string name="technical_detail">Details: %1$s</string>
     <string name="confirm_title">Pair with this box?</string>

@@ -559,7 +559,7 @@ class ScreenCastService : Service() {
                     mediaCtrl.onControlDetached()
                     hwEncoder.pauseVideoOutput()
                     if (sessionGen.get() == gen && !stopping.get()) {
-                        requestStop("Disconnected: $reason")
+                        requestStop("Disconnected: $reason", CastPhase.STOPPED)
                     }
                 }
             },
@@ -729,7 +729,7 @@ class ScreenCastService : Service() {
             latestStatus.updateAndGet { cur ->
                 if (!cur.active) cur else cur.copy(
                     statusText = "Streaming (${resumeQoS.visibility.wireName} · ${resumeQoS.targetFps}fps · ${resumeQoS.maxBitrateKbps}kbps)",
-                    phase = CastPhase.STREAMING,
+                    phase = liveOrPendingPhase(cur.phase),
                     visibility = resumeQoS.visibility,
                     touchEnabled = LumeAccessibilityService.isEnabled() && currentTouchPolicy.allowsTouchInjection,
                     touchPolicy = currentTouchPolicy,
@@ -981,13 +981,12 @@ class ScreenCastService : Service() {
         val updatedPhase = when {
             locked -> CastPhase.SCREEN_LOCKED
             !contentVisible -> CastPhase.APP_HIDDEN
-            resumeQoS != null -> CastPhase.STREAMING
             else -> null
         }
         latestStatus.updateAndGet { cur ->
             cur.copy(
                 statusText = updatedStatusText ?: cur.statusText,
-                phase = updatedPhase ?: cur.phase,
+                phase = updatedPhase ?: if (resumeQoS != null) liveOrPendingPhase(cur.phase) else cur.phase,
                 width = encW,
                 height = encH,
                 rotationDegrees = snap.display.rotation.degrees,
@@ -1017,6 +1016,14 @@ class ScreenCastService : Service() {
                 hwEnc.pauseVideoOutput()
             }
         }
+    }
+
+    /** Casting is only shown once video reaches the box; until then keep the connecting state. */
+    private fun liveOrPendingPhase(current: CastPhase): CastPhase = when {
+        mediaController?.isTunnelOpen() == true -> CastPhase.STREAMING
+        current == CastPhase.SCREEN_LOCKED || current == CastPhase.APP_HIDDEN ||
+            current == CastPhase.OUT_OF_VIEW || current == CastPhase.STREAMING -> CastPhase.OPENING_MEDIA
+        else -> current
     }
 
     private fun requestStop(reason: String, phase: CastPhase = CastPhase.FAILED) {

@@ -234,6 +234,15 @@ int lume_ml_adapter_open_session(LumeMlAdapter *ad,
         return -EINVAL;
     }
 
+    /* Prevent re-entering an already-connected session or reopening a reclaimed adapter. */
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    if (ad->session_connected || ad->reclaimed) {
+        if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+        source_req_json_out[0] = '\0';
+        return -EBUSY;
+    }
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+
     /* Fail-closed cryptographic gate: verify host_id is paired and server cert matches pinned SHA-256. */
     char verified_fp[LUME_ML_SHA256_HEX_LEN + 1u];
     int rc = lume_ml_trust_verify_server_cert(ad->trust_store, host_id,
@@ -262,6 +271,11 @@ int lume_ml_adapter_open_session(LumeMlAdapter *ad,
     /* Contract 3 consent gate: record pending_req_id and wait for a matching
      * source.decision ("allow" / "allow_remember") before starting the stream! */
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    if (ad->session_connected || ad->reclaimed) {
+        if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+        source_req_json_out[0] = '\0';
+        return -EBUSY;
+    }
     ad->peer_verified = true;
     ad->consent_pending = true;
     ad->session_connected = false;

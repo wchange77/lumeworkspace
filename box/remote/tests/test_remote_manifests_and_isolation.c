@@ -86,6 +86,12 @@ static int test_three_manifests_and_specs(void) {
     CHECK(saw_cert_deny);
     CHECK(saw_cert_fp);
 
+    /* IPv6 FreeRDP host MUST be bracketed as /v:[::1]:3389 */
+    req.host = "::1";
+    CHECK(lume_remote_build_launch_plan(&req, &plan) == 0);
+    CHECK(strcmp(plan.argv[1], "/v:[::1]:3389") == 0);
+    req.host = "127.0.0.1";
+
     /* tile.upsert supports rdp and vnc, rejects non-video deskflow and malformed labels */
     char upsert[512];
     CHECK(lume_remote_format_tile_upsert(LUME_REMOTE_KIND_RDP, 10u, "Win11-RDP", 1920u, 1080u,
@@ -139,9 +145,18 @@ static int test_three_manifests_and_specs(void) {
     df_req.host = "127.0.0.1";
     CHECK(lume_remote_build_launch_plan(&df_req, &plan) == 0);
     CHECK(strcmp(plan.argv[0], "deskflow-core") == 0);
+    for (size_t i = 0u; i < plan.argc; i++) {
+        CHECK(strstr(plan.argv[i], "--tls-fingerprint") == NULL);
+    }
     CHECK(plan.argc >= 3u && strcmp(plan.argv[plan.argc - 2u], "--") == 0);
     CHECK(strcmp(plan.argv[plan.argc - 1u], "127.0.0.1:24800") == 0);
     CHECK(plan.granted_auth_strength == LUME_REMOTE_AUTH_CRYPTOGRAPHIC);
+
+    /* IPv6 Deskflow host MUST be bracketed as [::1]:24800 */
+    df_req.host = "::1";
+    CHECK(lume_remote_build_launch_plan(&df_req, &plan) == 0);
+    CHECK(strcmp(plan.argv[plan.argc - 2u], "--") == 0);
+    CHECK(strcmp(plan.argv[plan.argc - 1u], "[::1]:24800") == 0);
     return 0;
 }
 

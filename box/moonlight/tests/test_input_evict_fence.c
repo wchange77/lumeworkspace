@@ -395,6 +395,10 @@ static int test_focus_loss_and_dual_fence_both_orders(void) {
         CHECK(rec.last_tile_id == 22u);
         CHECK(lume_ml_adapter_try_reclaim(&ad) == -EALREADY);
         CHECK(rec.reclaim_count == 1u);
+        /* Reopening an already-reclaimed adapter MUST fail with -EBUSY */
+        CHECK(lume_ml_adapter_open_session(&ad, "req-reopen", "pc-input-test", "Workstation",
+                                           "127.0.0.1", k_srv, sizeof(k_srv) - 1u,
+                                           LUME_ML_CODEC_H265, 3020ULL, req_json, sizeof(req_json)) == -EBUSY);
         lume_ml_adapter_destroy(&ad);
         lume_ml_mock_backend_destroy(&mock);
     }

@@ -170,7 +170,7 @@ static int run_self_test(void) {
     memset(&aucfg, 0, sizeof(aucfg));
     aucfg.tile_id = 3u;
     aucfg.audio_bus = bus;
-    LumeMlAudioPipeline ap;
+    LumeMlAudioPipeline ap = {0};
     int16_t pcm[240 * 2];
     for (size_t i = 0u; i < 240u * 2u; i++) pcm[i] = 1000;
     LumeAudioFrame af;

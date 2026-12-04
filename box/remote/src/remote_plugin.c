@@ -183,6 +183,15 @@ static bool push_arg(LumeRemoteLaunchPlan *plan, const char *arg) {
     return true;
 }
 
+static bool format_host_port(char *dst, size_t cap, const char *host, uint16_t port) {
+    if (!dst || cap == 0u || !host || port == 0u) return false;
+    /* Bracket IPv6 addresses (any host containing ':') as [host]:port. */
+    int n = (strchr(host, ':') != NULL)
+                ? snprintf(dst, cap, "[%s]:%u", host, (unsigned)port)
+                : snprintf(dst, cap, "%s:%u", host, (unsigned)port);
+    return n > 0 && (size_t)n < cap;
+}
+
 int lume_remote_verify_manifest_for_kind(LumeRemoteBackendKind kind, const LumeRemoteManifest *m) {
     const LumeRemotePluginSpec *spec = lume_remote_get_spec(kind);
     if (!spec || !m) return -EINVAL;
@@ -221,8 +230,10 @@ int lume_remote_build_launch_plan(const LumeRemoteLaunchRequest *req, LumeRemote
             return -EACCES;
         }
         const char *bin = req->prefer_wayland ? spec->fallback_binary : spec->primary_binary;
+        char endpoint[LUME_REMOTE_ARG_MAX];
+        if (!format_host_port(endpoint, sizeof(endpoint), req->host, req->port)) return -ENOBUFS;
         if (!push_arg(out, bin)) return -ENOBUFS;
-        if (snprintf(buf, sizeof(buf), "/v:%s:%u", req->host, (unsigned)req->port) >= (int)sizeof(buf) ||
+        if (snprintf(buf, sizeof(buf), "/v:%s", endpoint) >= (int)sizeof(buf) ||
             !push_arg(out, buf)) return -ENOBUFS;
         if (!push_arg(out, "/sec:nla")) return -ENOBUFS;
         if (!push_arg(out, "/cert:deny")) return -ENOBUFS;
@@ -258,21 +269,23 @@ int lume_remote_build_launch_plan(const LumeRemoteLaunchRequest *req, LumeRemote
     }
 
     if (req->kind == LUME_REMOTE_KIND_DESKFLOW) {
-        /* GPL-2.0-only external process boundary with mandatory TLS fingerprint pinning
-         * (paired with 0600 trusted-servers SHA-256 trust store managed by the launcher). */
+        /* GPL-2.0-only external process boundary with mandatory TLS fingerprint pinning.
+         * Upstream deskflow-core enforces SHA-256 pinning via its 0600 trusted-servers
+         * trust store (populated by the launcher outside GPL-3.0 core before execv), NOT
+         * via a CLI fingerprint flag. We still fail closed here unless a valid 64-hex
+         * SHA-256 fingerprint is provided before granting auth_strength:"cryptographic". */
         if (!valid_sha256_hex(req->tls_cert_sha256_hex)) {
             out->granted_auth_strength = LUME_REMOTE_AUTH_NONE;
             return -EACCES;
         }
+        char endpoint[LUME_REMOTE_ARG_MAX];
+        if (!format_host_port(endpoint, sizeof(endpoint), req->host, req->port)) return -ENOBUFS;
         if (!push_arg(out, spec->primary_binary)) return -ENOBUFS;
         if (!push_arg(out, "client")) return -ENOBUFS;
         if (!push_arg(out, "--no-daemon")) return -ENOBUFS;
         if (!push_arg(out, "--enable-crypto")) return -ENOBUFS;
-        if (snprintf(buf, sizeof(buf), "--tls-fingerprint=%s", req->tls_cert_sha256_hex) >= (int)sizeof(buf) ||
-            !push_arg(out, buf)) return -ENOBUFS;
         if (!push_arg(out, "--")) return -ENOBUFS;
-        if (snprintf(buf, sizeof(buf), "%s:%u", req->host, (unsigned)req->port) >= (int)sizeof(buf) ||
-            !push_arg(out, buf)) return -ENOBUFS;
+        if (!push_arg(out, endpoint)) return -ENOBUFS;
         out->granted_auth_strength = LUME_REMOTE_AUTH_CRYPTOGRAPHIC;
         return 0;
     }

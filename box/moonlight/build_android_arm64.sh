@@ -134,7 +134,7 @@ for src in "${srcs[@]}"; do
         -I"$repo_root/rtc/src" \
         -I"$repo_root/box/audio/include" \
         -I"$repo_root/box/audio/src" \
-        "${extra_cflags[@]}" \
+        ${extra_cflags[@]+"${extra_cflags[@]}"} \
         -c "$src" -o "$obj"
     objs+=("$obj")
     idx=$((idx + 1))
@@ -142,7 +142,7 @@ done
 
 "$cc" -fPIE -pie -Wl,-z,max-page-size=16384 \
     "${objs[@]}" \
-    "${extra_ldflags[@]}" \
+    ${extra_ldflags[@]+"${extra_ldflags[@]}"} \
     -lm \
     -o "$out"
 

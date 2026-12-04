@@ -617,7 +617,13 @@ static int li_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStream
     cl.connectionStarted = li_cl_started;
     cl.connectionTerminated = li_cl_terminated;
 
-    return LiStartConnection(&srv, &sc, &cl, &dr, &ar, NULL, 0, NULL, 0);
+    int start_rc = LiStartConnection(&srv, &sc, &cl, &dr, &ar, NULL, 0, NULL, 0);
+    if (start_rc != 0) {
+        pthread_mutex_lock(&g_li_mu);
+        memset(&g_li_cbs, 0, sizeof(g_li_cbs));
+        pthread_mutex_unlock(&g_li_mu);
+    }
+    return start_rc;
 }
 
 static void li_stop(void *ctx) {

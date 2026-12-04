@@ -249,6 +249,12 @@ static int test_pairing_trust_store_and_fail_closed(void) {
     CHECK(ad.session_connected);
     CHECK(ad.lifecycle.active_tiles == 1u);
 
+    /* Re-entering open_session while already connected MUST fail with -EBUSY */
+    CHECK(lume_ml_adapter_open_session(&ad, "req-reenter", "host-alpha", "Gaming PC", "127.0.0.1",
+                                       k_srv_cert, sizeof(k_srv_cert) - 1u, LUME_ML_CODEC_H265,
+                                       5019ULL, req_json, sizeof(req_json)) == -EBUSY);
+    CHECK(ad.session_connected);
+
     /* Unexpected remote disconnect resets peer_verified, auth_strength, and active_tiles -> idle */
     lume_ml_mock_inject_disconnect(&mock, -1);
     CHECK(!ad.session_connected);

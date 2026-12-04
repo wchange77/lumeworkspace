@@ -250,6 +250,31 @@ jobs:
           ./build/lume-offline-net --guide rk3588 --json >/dev/null
           ./build/lume-offline-net --guide rk3566_android_nonroot --json >/dev/null
 
+  box-miracast:
+    name: Box Miracast Tier 2 Plugin (C11 Gate OFF + ASan/UBSan ON)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Tier 2 feature gate default OFF builds zero targets
+        working-directory: box/miracast
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-off -DLUME_ENABLE_MIRACAST=OFF
+          cmake --build build-off
+          test ! -e build-off/lume-miracast
+          test ! -e build-off/liblume_miracast.a
+
+      - name: Build and test box/miracast with ASan/UBSan (LUME_ENABLE_MIRACAST=ON)
+        working-directory: box/miracast
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-on -DLUME_ENABLE_MIRACAST=ON -DLUME_MIRACAST_ENABLE_SANITIZERS=ON
+          cmake --build build-on
+          ctest --test-dir build-on --output-on-failure -V
+          ./build-on/lume-miracast --self-test
+
   cross-abi-interop:
     name: Cross-Subsystem C11/C++17 ABI Interop
     runs-on: ubuntu-latest

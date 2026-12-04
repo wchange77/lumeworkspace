@@ -158,6 +158,152 @@ static size_t encode_test_alac_compressed(
     return bw_bytes(&bw);
 }
 
+static void bw_dyn_encode_residuals(
+    test_bitwriter_t *bw,
+    const int32_t *res,
+    uint32_t nframes,
+    unsigned int chan_bits,
+    uint32_t pb_local,
+    uint32_t kb
+) {
+    uint32_t mb = 10u;
+    uint32_t zmode = 0u;
+    uint32_t c = 0u;
+    while (c < nframes) {
+        uint32_t k = 31u - test_clz32((mb >> 9) + 3u);
+        if (k > kb) k = kb;
+        int32_t r = res[c++];
+        uint32_t n = (r < 0) ? (uint32_t)((-r) * 2 - 1) : (uint32_t)(r * 2);
+        assert(n >= zmode);
+        bw_dyn_put(bw, n - zmode, k, chan_bits);
+        zmode = 0u;
+        if (n > 0xFFFFu) mb = 0xFFFFu;
+        else mb = mb + pb_local * n - ((mb * pb_local) >> 9);
+        if ((mb << 2) < 512u && c < nframes) {
+            uint32_t run = 0u;
+            while (c + run < nframes && res[c + run] == 0 && run < 0xFFFFu) run++;
+            uint32_t k_run = test_clz32(mb) - 24u + ((mb + 16u) >> 6);
+            if (k_run > 16u) k_run = 16u;
+            bw_dyn_put(bw, run, k_run, 16u);
+            c += run;
+            if (run < 0xFFFFu) zmode = 1u;
+            mb = 0u;
+        }
+    }
+}
+
+static int64_t test_ashr64(int64_t v, unsigned int shift) {
+    if (shift == 0u) return v;
+    if (v >= 0) return v >> shift;
+    return -(((-v - 1) >> shift) + 1);
+}
+
+/* Forward adaptive LPC predictor matching ALAC spec (produces residuals for decode verification). */
+static void test_lpc_forward(
+    const int32_t *sig,
+    int32_t *res,
+    uint32_t nframes,
+    const int16_t *init_coefs,
+    unsigned int num_coefs,
+    unsigned int den_shift
+) {
+    int16_t coefs[32];
+    memcpy(coefs, init_coefs, num_coefs * sizeof(int16_t));
+    uint32_t warmup = num_coefs + 1u;
+    if (warmup > nframes) warmup = nframes;
+    res[0] = sig[0];
+    for (uint32_t i = 1u; i < warmup; i++) {
+        res[i] = sig[i] - sig[i - 1u];
+    }
+    int64_t den_half = (den_shift > 0u) ? ((int64_t)1 << (den_shift - 1u)) : 0;
+    for (uint32_t i = warmup; i < nframes; i++) {
+        int32_t top = sig[i - num_coefs - 1u];
+        int64_t sum = den_half;
+        for (unsigned int j = 0u; j < num_coefs; j++) {
+            sum += ((int64_t)sig[i - 1u - j] - (int64_t)top) * (int64_t)coefs[j];
+        }
+        int32_t pred = (int32_t)test_ashr64(sum, den_shift);
+        int32_t err = sig[i] - top - pred;
+        res[i] = err;
+        if (err > 0) {
+            for (unsigned int j = 0u; j < num_coefs && err > 0; j++) {
+                int32_t d = top - sig[i - 1u - (num_coefs - 1u - j)];
+                int32_t sgn = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
+                coefs[num_coefs - 1u - j] = (int16_t)(coefs[num_coefs - 1u - j] - sgn);
+                if (d != 0) {
+                    int64_t abs_d = (d < 0) ? -(int64_t)d : (int64_t)d;
+                    int64_t step = (abs_d >> den_shift) * (int64_t)(j + 1u);
+                    err = (step >= err) ? 0 : (int32_t)((int64_t)err - step);
+                }
+            }
+        } else if (err < 0) {
+            for (unsigned int j = 0u; j < num_coefs && err < 0; j++) {
+                int32_t d = top - sig[i - 1u - (num_coefs - 1u - j)];
+                int32_t sgn = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
+                coefs[num_coefs - 1u - j] = (int16_t)(coefs[num_coefs - 1u - j] + sgn);
+                if (d != 0) {
+                    int64_t neg_abs_d = (d < 0) ? (int64_t)d : -(int64_t)d;
+                    int64_t step = -test_ashr64(neg_abs_d, den_shift) * (int64_t)(j + 1u);
+                    err = (step >= -(int64_t)err) ? 0 : (int32_t)((int64_t)err + step);
+                }
+            }
+        }
+    }
+}
+
+/* Encodes mono SCE compressed ALAC frame (with Apple/FFmpeg 16-bit mix_bits/mix_res=0 header)
+ * using adaptive LPC (num_coefs=4) and selectable mode (0 or 15). */
+static size_t encode_test_alac_mono_lpc(
+    const int16_t *mono,
+    uint32_t nframes,
+    unsigned int mode,
+    uint8_t *out,
+    size_t out_cap
+) {
+    assert(nframes <= 512u);
+    const unsigned int den_shift = 9u;
+    const unsigned int num_coefs = 4u;
+    const int16_t init_coefs[4] = {1024, -512, 256, -64};
+
+    test_bitwriter_t bw = {out, out_cap, 0u};
+    bw_write(&bw, 0u, 3u); /* ID_SCE mono */
+    bw_write(&bw, 0u, 4u);
+    bw_write(&bw, 0u, 12u);
+    bw_write(&bw, 1u, 1u); /* has_size */
+    bw_write(&bw, 0u, 2u); /* extra_bytes */
+    bw_write(&bw, 0u, 1u); /* compressed */
+    bw_write(&bw, nframes, 32u);
+    bw_write(&bw, 0u, 8u); /* mix_bits = 0 (Apple CoreAudio + FFmpeg SCE header) */
+    bw_write(&bw, 0u, 8u); /* mix_res = 0 */
+
+    bw_write(&bw, mode, 4u);
+    bw_write(&bw, den_shift, 4u);
+    bw_write(&bw, 4u, 3u); /* pb_factor = 4 */
+    bw_write(&bw, num_coefs, 5u);
+    for (unsigned int j = 0u; j < num_coefs; j++) {
+        bw_write(&bw, (uint16_t)init_coefs[j], 16u);
+    }
+
+    int32_t sig[512], lpc_res[512], final_res[512];
+    for (uint32_t i = 0u; i < nframes; i++) sig[i] = mono[i];
+    test_lpc_forward(sig, lpc_res, nframes, init_coefs, num_coefs, den_shift);
+
+    if (mode == 15u) {
+        /* Mode 15 decoder runs 1st-order delta FIRST, then adaptive LPC SECOND ->
+         * forward encoder computes LPC residual first, then differentiates it! */
+        final_res[0] = lpc_res[0];
+        for (uint32_t i = 1u; i < nframes; i++) {
+            final_res[i] = lpc_res[i] - lpc_res[i - 1u];
+        }
+    } else {
+        memcpy(final_res, lpc_res, nframes * sizeof(int32_t));
+    }
+
+    bw_dyn_encode_residuals(&bw, final_res, nframes, 16u, 40u, 14u);
+    bw_write(&bw, 7u, 3u);
+    return bw_bytes(&bw);
+}
+
 static size_t encode_test_alac_uncompressed(const int16_t *stereo, uint32_t nframes, uint8_t *out, size_t cap) {
     test_bitwriter_t bw = {out, cap, 0u};
     bw_write(&bw, 1u, 3u); /* CPE stereo */
@@ -224,8 +370,10 @@ static void test_ntp_pts_and_volume(void) {
     assert(pts == mono - 12000ull);
     /* Zero NTP -> monotonic fallback */
     assert(lume_airplay_ntp_to_monotonic_us_at(0ull, rt, mono) == mono);
-    /* Wild wall-clock jump (> 10 s) -> monotonic fallback */
+    /* Wild wall-clock jump (> 10 s) and extreme unsigned values -> monotonic fallback with zero UB */
     assert(lume_airplay_ntp_to_monotonic_us_at((rt + 60000000ull) * 1000ull, rt, mono) == mono);
+    assert(lume_airplay_ntp_to_monotonic_us_at(UINT64_MAX, rt, mono) == mono);
+    assert(lume_airplay_ntp_to_monotonic_us_at(1000ull, rt, mono) == mono);
 
     assert(lume_airplay_raop_db_to_gain(-144.0f) == 0.0f);
     assert(lume_airplay_raop_db_to_gain(0.0f) == 1.0f);
@@ -270,6 +418,25 @@ static void test_alac_decoder_and_fuzz(void) {
     got = lume_airplay_alac_decode(pkt, clen1, 352u, dec, 512u);
     assert(got == (int)n);
     assert(memcmp(src, dec, n * 2u * sizeof(int16_t)) == 0);
+
+    /* 3b. P2-1: Mono SCE adaptive LPC (num_coefs=4, mode=0) and mode=15 (delta-first then LPC). */
+    int16_t mono_src[128];
+    for (uint32_t i = 0u; i < 128u; i++) {
+        mono_src[i] = (int16_t)(8000.0 * sin(2.0 * M_PI * 660.0 * (double)i / 44100.0));
+    }
+    size_t mlen0 = encode_test_alac_mono_lpc(mono_src, 128u, 0u, pkt, sizeof(pkt));
+    got = lume_airplay_alac_decode(pkt, mlen0, 352u, dec, 512u);
+    assert(got == 128);
+    for (uint32_t i = 0u; i < 128u; i++) {
+        assert(dec[i * 2u] == mono_src[i] && dec[i * 2u + 1u] == mono_src[i]);
+    }
+
+    size_t mlen15 = encode_test_alac_mono_lpc(mono_src, 128u, 15u, pkt, sizeof(pkt));
+    got = lume_airplay_alac_decode(pkt, mlen15, 352u, dec, 512u);
+    assert(got == 128);
+    for (uint32_t i = 0u; i < 128u; i++) {
+        assert(dec[i * 2u] == mono_src[i] && dec[i * 2u + 1u] == mono_src[i]);
+    }
 
     /* 4. Bounds & fuzz hardening: truncated + 2,000 deterministic malformed packets. */
     assert(lume_airplay_alac_decode(NULL, 10u, 352u, dec, 512u) == -1);
@@ -506,12 +673,38 @@ static void test_consent_aac_and_contract5_audio_bus_interop(void) {
     (void)unlink(sock_path);
 }
 
+static int mock_aac_overflow_decode(void *vctx, uint8_t ct, const uint8_t *in, size_t in_len,
+                                    int16_t *out, size_t max_out, uint32_t *out_sr) {
+    (void)vctx; (void)ct; (void)in; (void)in_len; (void)out; (void)max_out; (void)out_sr;
+    return (int)LUME_AIRPLAY_ALAC_MAX_SPF + 1;
+}
+
+static void test_aac_decoded_frames_upper_bound(void) {
+    lume_airplay_audio_t *audio = (lume_airplay_audio_t *)calloc(1u, sizeof(*audio));
+    assert(audio != NULL);
+    lume_airplay_audio_init(audio, 9001u);
+    lume_airplay_aac_decoder_ops_t bad_ops = {
+        .ctx = NULL,
+        .configure = NULL,
+        .decode = mock_aac_overflow_decode,
+        .flush = NULL,
+        .destroy = NULL
+    };
+    lume_airplay_audio_set_aac_decoder(audio, &bad_ops);
+    const uint8_t pkt[4] = {1, 2, 3, 4};
+    assert(!lume_airplay_audio_process(audio, LUME_RAOP_CT_AAC_LC, pkt, sizeof(pkt), 0ull, true));
+    assert(audio->packets_decode_failed == 1u);
+    lume_airplay_audio_destroy(audio);
+    free(audio);
+}
+
 int main(void) {
     test_laf1_header_layout();
     test_ntp_pts_and_volume();
     test_alac_decoder_and_fuzz();
     test_resampler_phase_continuity();
     test_consent_aac_and_contract5_audio_bus_interop();
+    test_aac_decoded_frames_upper_bound();
     printf("[PASS] box/airplay airplay_audio + Contract 5 LumeAudioBus interop tests\n");
     return 0;
 }

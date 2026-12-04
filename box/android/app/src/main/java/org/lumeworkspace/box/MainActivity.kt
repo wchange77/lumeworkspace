@@ -371,7 +371,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pairingInFlight = false
         hubRetryInFlight = false
         render = RenderReport(RenderState.PREVIEW, emptyMap())
-        airplayConsent.reset()
+        applyAirPlayConsentEffects(airplayConsent.onActivityStopped(hubStatus.ready))
         latestAirPlayStatus = AirPlayStatus()
         airplay.setMediaPort(0)
         airplay.stop()
@@ -985,7 +985,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val detachEffects = inputStateMachine.onTileDetached(eviction.tileId)
                 if (detachEffects.isNotEmpty()) applyInputEffects(detachEffects)
                 applyAirPlayConsentEffects(
-                    airplayConsent.onSourceEvicted(eviction.tileId, state.ready, state.stateRev),
+                    airplayConsent.onSourceEvicted(eviction.tileId, state.ready),
                 )
                 val toastMessage = if (eviction.label.isNotEmpty()) {
                     getString(R.string.fifo_eviction_toast, eviction.label)
@@ -1004,7 +1004,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 airplayConsent.onHubReadyChanged(
                     hubReady = true,
                     latestAirPlayStatus = latestAirPlayStatus,
-                    hubStateRev = state.stateRev,
                     defaultLabel = getString(R.string.source_kind_ios),
                 ),
             )
@@ -1014,7 +1013,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 airplayConsent.onHubReadyChanged(
                     hubReady = false,
                     latestAirPlayStatus = latestAirPlayStatus,
-                    hubStateRev = state.stateRev,
                     defaultLabel = getString(R.string.source_kind_ios),
                 ),
             )
@@ -2074,7 +2072,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val effects = airplayConsent.onAirPlayStatus(
             status = status,
             hubReady = hubStatus.ready,
-            hubStateRev = hubStatus.stateRev,
             defaultLabel = getString(R.string.source_kind_ios),
         )
         applyAirPlayConsentEffects(effects)
@@ -2108,7 +2105,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     ) { result ->
                         runOnUiThread {
                             if (!isDestroyed) {
-                                onHubConsentDecisionCompleted(effect.reqId, effect.action, result)
+                                onHubConsentDecisionCompleted(effect.request, effect.action, result)
                             }
                         }
                     }
@@ -2123,8 +2120,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 is AirPlayConsentEffect.ApproveAirPlay -> {
                     airplay.approveCurrentClient(effect.seq, effect.epoch)
                 }
-                AirPlayConsentEffect.RejectAirPlay -> {
-                    airplay.rejectCurrentClient()
+                is AirPlayConsentEffect.RejectAirPlay -> {
+                    airplay.rejectCurrentClient(effect.expectedSeq, effect.expectedEpoch)
                 }
                 AirPlayConsentEffect.RefreshHub -> {
                     hub.refreshNow()
@@ -2139,10 +2136,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun onHubConsentDecisionCompleted(
-        reqId: String,
+        submittedRequest: ConsentRequest,
         action: ConsentDecisionAction,
         result: HubDecisionResult,
     ) {
+        val reqId = submittedRequest.reqId
         val effects = airplayConsent.onHubDecisionResult(reqId, action, result.ok, result.errorCode)
         applyAirPlayConsentEffects(effects)
         if (!result.ok) {
@@ -2153,27 +2151,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             return
         }
         val resolved = consentGate.resolveById(reqId, action)
-        val req = resolved?.request
-        if (req != null) {
-            if (action == ConsentDecisionAction.ALLOW_REMEMBER &&
-                req.authStrength == AuthStrength.CRYPTOGRAPHIC &&
-                ConsentGateController.isRememberablePeerId(req.peerId)
-            ) {
-                val key = req.protocol.lowercase(Locale.US) to req.peerId
-                if (!rememberedPeers.containsKey(key) && rememberedPeers.size >= ConsentGateController.MAX_REMEMBERED_PEERS) {
-                    rememberedPeers.keys.firstOrNull()?.let(rememberedPeers::remove)
-                }
-                rememberedPeers[key] = RememberedPeer(peerId = req.peerId, protocol = req.protocol, label = req.label)
-                persistRememberedPeers()
-                renderRememberedDevices()
+        val req = resolved?.request ?: submittedRequest
+        if (action == ConsentDecisionAction.ALLOW_REMEMBER &&
+            req.authStrength == AuthStrength.CRYPTOGRAPHIC &&
+            ConsentGateController.isRememberablePeerId(req.peerId)
+        ) {
+            val key = req.protocol.lowercase(Locale.US) to req.peerId
+            if (!rememberedPeers.containsKey(key) && rememberedPeers.size >= ConsentGateController.MAX_REMEMBERED_PEERS) {
+                rememberedPeers.keys.firstOrNull()?.let(rememberedPeers::remove)
             }
-            val toastRes = when (action) {
-                ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
-                ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
-                ConsentDecisionAction.DENY -> R.string.consent_denied_toast
-            }
-            showWorkspaceToast(getString(toastRes, req.label))
+            rememberedPeers[key] = RememberedPeer(peerId = req.peerId, protocol = req.protocol, label = req.label)
+            persistRememberedPeers()
+            renderRememberedDevices()
         }
+        val toastRes = when (action) {
+            ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
+            ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
+            ConsentDecisionAction.DENY -> R.string.consent_denied_toast
+        }
+        showWorkspaceToast(getString(toastRes, req.label))
         syncConsentOverlay(hadPendingBefore = true)
     }
 
@@ -2281,13 +2277,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
             )
-            val forgetBtn = button(getString(R.string.remembered_device_forget)) {
-                val key = peer.protocol.lowercase(Locale.US) to peer.peerId
-                if (rememberedPeers.remove(key) != null) {
-                    persistRememberedPeers()
-                    hub.forgetRememberedPeer(peer.protocol, peer.peerId, hubStatus.stateRev)
-                    renderRememberedDevices()
-                    showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+            lateinit var forgetBtn: Button
+            forgetBtn = button(getString(R.string.remembered_device_forget)) {
+                forgetBtn.isEnabled = false
+                hub.forgetRememberedPeer(peer.protocol, peer.peerId, baseRev = 0L) { ok ->
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        if (ok) {
+                            val key = peer.protocol.lowercase(Locale.US) to peer.peerId
+                            rememberedPeers.remove(key)
+                            persistRememberedPeers()
+                            if (peer.protocol.equals(AirPlayHubConsentCoordinator.AIRPLAY_PROTOCOL, ignoreCase = true) &&
+                                peer.peerId.startsWith("ed25519:")
+                            ) {
+                                airplay.revokeTrustedClient(peer.peerId)
+                            }
+                            renderRememberedDevices()
+                            showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+                        } else {
+                            forgetBtn.isEnabled = true
+                            hub.refreshNow()
+                        }
+                    }
                 }
             }
             row.addView(

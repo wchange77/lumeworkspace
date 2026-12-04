@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__linux__) || defined(__ANDROID__)
+#if defined(__ANDROID__)
 #include <dlfcn.h>
 #endif
 
@@ -146,12 +146,16 @@ uint64_t lume_airplay_ntp_to_monotonic_us_at(
         return now_monotonic_us;
     }
     uint64_t ntp_us = ntp_time_local_ns / 1000ull;
-    int64_t delta = (int64_t)ntp_us - (int64_t)now_realtime_us;
-    /* Guard against wall-clock jumps or uninitialized NTP sync (> +-10 seconds). */
-    if (delta >= -10000000ll && delta <= 10000000ll) {
-        int64_t mapped = (int64_t)now_monotonic_us + delta;
-        if (mapped > 0) {
-            return (uint64_t)mapped;
+    /* Guard against wall-clock jumps or uninitialized NTP sync (> +-10 seconds) using unsigned diff. */
+    if (ntp_us >= now_realtime_us) {
+        uint64_t diff = ntp_us - now_realtime_us;
+        if (diff <= 10000000ull && now_monotonic_us <= UINT64_MAX - diff) {
+            return now_monotonic_us + diff;
+        }
+    } else {
+        uint64_t diff = now_realtime_us - ntp_us;
+        if (diff <= 10000000ull && now_monotonic_us > diff) {
+            return now_monotonic_us - diff;
         }
     }
     return now_monotonic_us;
@@ -246,6 +250,7 @@ static inline uint32_t alac_lg3a(uint32_t x) {
 }
 
 static inline int32_t alac_sign_extend(uint32_t v, unsigned int bits) {
+    if (bits == 0u) return 0;
     if (bits >= 32u) return (int32_t)v;
     uint32_t mask = (1u << bits) - 1u;
     uint32_t sign = 1u << (bits - 1u);
@@ -475,11 +480,15 @@ int lume_airplay_alac_decode(
         return (int)num_samples;
     }
 
+    /* Both ID_SCE (mono) and ID_CPE (stereo) compressed ALAC frames carry the 16-bit
+     * mix_bits/mix_res header (verified against Apple CoreAudio afconvert and FFmpeg
+     * mono ALAC streams: 0x00 0x00 precede the channel predictor header). */
     uint32_t mix_bits = 0u, mix_res = 0u;
     if (!alac_read_bits(&bits, 8u, &mix_bits) || !alac_read_bits(&bits, 8u, &mix_res)) {
         return -1;
     }
     if (mix_bits > 31u) return -1;
+    if (nch == 1u && mix_res != 0u) return -1;
 
     unsigned int mode[2] = {0u, 0u};
     unsigned int den_shift[2] = {0u, 0u};
@@ -553,8 +562,9 @@ int lume_airplay_alac_decode(
             return -1;
         }
         if (mode[ch] == 15u) {
+            /* ALAC mode 15: 1st-order delta pass (num_coefs=31) in-place FIRST, then adaptive LPC. */
+            alac_unpc_block(res_buf, res_buf, num_samples, NULL, 31u, chan_bits, 0u);
             alac_unpc_block(res_buf, pred_buf[ch], num_samples, coefs[ch], num_coefs[ch], chan_bits, den_shift[ch]);
-            alac_unpc_block(pred_buf[ch], pred_buf[ch], num_samples, coefs[ch], 31u, chan_bits, 0u);
         } else {
             alac_unpc_block(res_buf, pred_buf[ch], num_samples, coefs[ch], num_coefs[ch], chan_bits, den_shift[ch]);
         }
@@ -597,6 +607,8 @@ int lume_airplay_alac_decode(
 
 /* ---- Pluggable Runtime AAC-LC / AAC-ELD Decoder (Zero Static Links) ---- */
 
+#if defined(__ANDROID__)
+
 static size_t build_aac_asc(uint8_t ct, uint32_t sample_rate_hz, uint8_t asc_out[4]) {
     /* ISO/IEC 14496-3 AudioSpecificConfig for stereo AAC-LC or AAC-ELD. */
     uint8_t sr_idx = (sample_rate_hz == 48000u) ? 3u : 4u; /* 3=48kHz, 4=44.1kHz */
@@ -616,8 +628,6 @@ static size_t build_aac_asc(uint8_t ct, uint32_t sample_rate_hz, uint8_t asc_out
     return 2u;
 }
 
-#if defined(__ANDROID__)
-
 typedef struct AMediaCodec AMediaCodec;
 typedef struct AMediaFormat AMediaFormat;
 typedef struct {
@@ -631,6 +641,7 @@ typedef struct {
     void *lib;
     AMediaCodec *codec;
     uint32_t sample_rate_hz;
+    uint16_t out_channels;
     AMediaCodec *(*create_dec)(const char *mime);
     int (*configure)(AMediaCodec *, const AMediaFormat *, void *, void *, uint32_t);
     int (*start)(AMediaCodec *);
@@ -643,11 +654,13 @@ typedef struct {
     ssize_t (*deq_out)(AMediaCodec *, aac_mediacodec_buf_info_t *, int64_t);
     uint8_t *(*get_out)(AMediaCodec *, size_t, size_t *);
     int (*rel_out)(AMediaCodec *, size_t, bool);
+    AMediaFormat *(*get_out_fmt)(AMediaCodec *);
     AMediaFormat *(*fmt_new)(void);
-    void (*fmt_del)(AMediaFormat *);
+    int (*fmt_del)(AMediaFormat *);
     void (*fmt_set_str)(AMediaFormat *, const char *, const char *);
     void (*fmt_set_i32)(AMediaFormat *, const char *, int32_t);
     void (*fmt_set_buf)(AMediaFormat *, const char *, const void *, size_t);
+    bool (*fmt_get_i32)(AMediaFormat *, const char *, int32_t *);
 } android_aac_ctx_t;
 
 static bool android_load_sym(void *lib, const char *name, void *dst_fn_ptr) {
@@ -682,13 +695,14 @@ static bool android_aac_configure(void *vctx, uint8_t ct, uint32_t sample_rate_h
     c->fmt_set_i32(fmt, "is-adts", 0);
     c->fmt_set_buf(fmt, "csd-0", asc, asc_len);
     int rc = c->configure(mc, fmt, NULL, NULL, 0u);
-    c->fmt_del(fmt);
+    (void)c->fmt_del(fmt);
     if (rc != 0 || c->start(mc) != 0) {
         c->del(mc);
         return false;
     }
     c->codec = mc;
     c->sample_rate_hz = sample_rate_hz;
+    c->out_channels = (channels == 1u) ? 1u : 2u;
     return true;
 }
 
@@ -701,7 +715,11 @@ static int android_aac_decode(void *vctx, uint8_t ct, const uint8_t *in_data, si
     if (in_idx < 0) return -1;
     size_t cap = 0u;
     uint8_t *dst = c->get_in(c->codec, (size_t)in_idx, &cap);
-    if (!dst || cap < in_len) return -1;
+    if (!dst || cap < in_len) {
+        /* Return dequeued input buffer to MediaCodec so it does not leak. */
+        (void)c->q_in(c->codec, (size_t)in_idx, 0, 0u, 0ull, 0u);
+        return -1;
+    }
     memcpy(dst, in_data, in_len);
     if (c->q_in(c->codec, (size_t)in_idx, 0, in_len, 0ull, 0u) != 0) return -1;
 
@@ -710,19 +728,48 @@ static int android_aac_decode(void *vctx, uint8_t ct, const uint8_t *in_data, si
         aac_mediacodec_buf_info_t info;
         memset(&info, 0, sizeof(info));
         ssize_t out_idx = c->deq_out(c->codec, &info, tries == 0 ? 5000 : 0);
-        if (out_idx == -2) continue; /* INFO_OUTPUT_FORMAT_CHANGED */
+        if (out_idx == -2) {
+            /* INFO_OUTPUT_FORMAT_CHANGED: refresh output sample rate and channel count. */
+            if (c->get_out_fmt && c->fmt_get_i32) {
+                AMediaFormat *ofmt = c->get_out_fmt(c->codec);
+                if (ofmt) {
+                    int32_t sr = 0;
+                    int32_t ch = 0;
+                    if (c->fmt_get_i32(ofmt, "sample-rate", &sr) && sr >= 8000 && sr <= 192000) {
+                        c->sample_rate_hz = (uint32_t)sr;
+                    }
+                    if (c->fmt_get_i32(ofmt, "channel-count", &ch) && (ch == 1 || ch == 2)) {
+                        c->out_channels = (uint16_t)ch;
+                    }
+                    (void)c->fmt_del(ofmt);
+                }
+            }
+            continue;
+        }
         if (out_idx == -3) continue; /* INFO_OUTPUT_BUFFERS_CHANGED */
         if (out_idx < 0) break;
         size_t out_cap = 0u;
         uint8_t *src = c->get_out(c->codec, (size_t)out_idx, &out_cap);
         if (src && info.size > 0 && info.offset >= 0 &&
             (size_t)info.offset + (size_t)info.size <= out_cap) {
-            size_t frames = (size_t)info.size / (2u * sizeof(int16_t));
+            uint16_t ch = (c->out_channels == 1u) ? 1u : 2u;
+            size_t frame_bytes = (size_t)ch * sizeof(int16_t);
+            size_t frames = (size_t)info.size / frame_bytes;
             if (total_frames + frames > max_out_frames) {
                 frames = max_out_frames - total_frames;
             }
             if (frames > 0u) {
-                memcpy(out_pcm + total_frames * 2u, src + info.offset, frames * 2u * sizeof(int16_t));
+                if (ch == 1u) {
+                    const uint8_t *p = src + info.offset;
+                    for (size_t i = 0u; i < frames; i++) {
+                        int16_t s = 0;
+                        memcpy(&s, p + i * sizeof(int16_t), sizeof(int16_t));
+                        out_pcm[(total_frames + i) * 2u] = s;
+                        out_pcm[(total_frames + i) * 2u + 1u] = s;
+                    }
+                } else {
+                    memcpy(out_pcm + total_frames * 2u, src + info.offset, frames * 2u * sizeof(int16_t));
+                }
                 total_frames += frames;
             }
         }
@@ -759,6 +806,7 @@ static bool init_runtime_aac_decoder(lume_airplay_aac_decoder_ops_t *ops) {
         return false;
     }
     c->lib = lib;
+    c->out_channels = 2u;
     bool ok =
         android_load_sym(lib, "AMediaCodec_createDecoderByType", &c->create_dec) &&
         android_load_sym(lib, "AMediaCodec_configure", &c->configure) &&
@@ -777,6 +825,8 @@ static bool init_runtime_aac_decoder(lume_airplay_aac_decoder_ops_t *ops) {
         android_load_sym(lib, "AMediaFormat_setString", &c->fmt_set_str) &&
         android_load_sym(lib, "AMediaFormat_setInt32", &c->fmt_set_i32) &&
         android_load_sym(lib, "AMediaFormat_setBuffer", &c->fmt_set_buf);
+    (void)android_load_sym(lib, "AMediaCodec_getOutputFormat", &c->get_out_fmt);
+    (void)android_load_sym(lib, "AMediaFormat_getInt32", &c->fmt_get_i32);
     if (!ok) {
         dlclose(lib);
         free(c);
@@ -790,87 +840,11 @@ static bool init_runtime_aac_decoder(lume_airplay_aac_decoder_ops_t *ops) {
     return true;
 }
 
-#elif defined(__linux__)
-
-/* Minimal ABI-safe runtime dlopen probe for libavcodec on Linux hosts.
- * Because AVCodecContext/AVFrame struct field offsets vary across FFmpeg major versions,
- * we probe libavcodec.so presence cleanly and use avcodec_find_decoder/avcodec_alloc_context3
- * only via version-checked symbols; if absent or unsupported, degrade cleanly without crashing. */
-typedef struct {
-    void *avcodec_lib;
-    void *avutil_lib;
-    uint32_t sample_rate_hz;
-    uint8_t asc[4];
-    size_t asc_len;
-} linux_aac_ctx_t;
-
-static bool linux_aac_configure(void *vctx, uint8_t ct, uint32_t sample_rate_hz,
-                                uint16_t channels, uint16_t spf) {
-    (void)channels;
-    (void)spf;
-    linux_aac_ctx_t *c = (linux_aac_ctx_t *)vctx;
-    if (!c || !c->avcodec_lib) return false;
-    c->sample_rate_hz = sample_rate_hz;
-    c->asc_len = build_aac_asc(ct, sample_rate_hz, c->asc);
-    return true;
-}
-
-static int linux_aac_decode(void *vctx, uint8_t ct, const uint8_t *in_data, size_t in_len,
-                            int16_t *out_pcm, size_t max_out_frames, uint32_t *out_sample_rate_hz) {
-    (void)vctx;
-    (void)ct;
-    (void)in_data;
-    (void)in_len;
-    (void)out_pcm;
-    (void)max_out_frames;
-    (void)out_sample_rate_hz;
-    /* Linux runtime AAC decode requires injecting a version-matched decoder or Android MediaCodec. */
-    return -1;
-}
-
-static void linux_aac_flush(void *vctx) { (void)vctx; }
-
-static void linux_aac_destroy(void *vctx) {
-    linux_aac_ctx_t *c = (linux_aac_ctx_t *)vctx;
-    if (!c) return;
-    if (c->avcodec_lib) dlclose(c->avcodec_lib);
-    if (c->avutil_lib) dlclose(c->avutil_lib);
-    free(c);
-}
-
-static bool init_runtime_aac_decoder(lume_airplay_aac_decoder_ops_t *ops) {
-    static const char *const kAvCodecNames[] = {
-        "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58", "libavcodec.so"
-    };
-    void *lib = NULL;
-    for (size_t i = 0; i < sizeof(kAvCodecNames) / sizeof(kAvCodecNames[0]); i++) {
-        lib = dlopen(kAvCodecNames[i], RTLD_LAZY);
-        if (lib) break;
-    }
-    if (!lib) return false;
-    if (!dlsym(lib, "avcodec_find_decoder")) {
-        dlclose(lib);
-        return false;
-    }
-    linux_aac_ctx_t *c = (linux_aac_ctx_t *)calloc(1u, sizeof(*c));
-    if (!c) {
-        dlclose(lib);
-        return false;
-    }
-    c->avcodec_lib = lib;
-    ops->ctx = c;
-    ops->configure = linux_aac_configure;
-    ops->decode = linux_aac_decode;
-    ops->flush = linux_aac_flush;
-    ops->destroy = linux_aac_destroy;
-    return true;
-}
-
 #else
 
+/* Non-Android hosts use injected AAC decoder ops cleanly without holding unused dlopen handles. */
 static bool init_runtime_aac_decoder(lume_airplay_aac_decoder_ops_t *ops) {
     (void)ops;
-    (void)build_aac_asc;
     return false;
 }
 
@@ -906,6 +880,7 @@ static inline float rs_virtual_sample(
 }
 
 static inline int16_t clamp_s16(float x) {
+    if (!isfinite(x)) return 0;
     if (x >= 32767.0f) return 32767;
     if (x <= -32768.0f) return -32768;
     return (int16_t)lrintf(x);
@@ -1281,7 +1256,7 @@ bool lume_airplay_audio_process(
     }
 
     uint8_t eff_ct = ct ? ct : audio->active_ct;
-    int16_t decoded[LUME_AIRPLAY_ALAC_MAX_SPF * 2u];
+    int16_t *decoded = audio->decoded_scratch;
     int decoded_frames = -1;
     uint32_t decoded_rate = audio->input_sample_rate_hz;
 
@@ -1340,8 +1315,8 @@ bool lume_airplay_audio_process(
         return false;
     }
 
-    if (decoded_frames <= 0) {
-        if (decoded_frames < 0) audio->packets_decode_failed++;
+    if (decoded_frames <= 0 || (size_t)decoded_frames > LUME_AIRPLAY_ALAC_MAX_SPF) {
+        if (decoded_frames != 0) audio->packets_decode_failed++;
         return false;
     }
 
@@ -1350,7 +1325,7 @@ bool lume_airplay_audio_process(
         lume_airplay_resampler_reset(&audio->resampler, decoded_rate);
     }
 
-    int16_t resampled[LUME_AIRPLAY_AUDIO_MAX_FRAMES * 2u];
+    int16_t *resampled = audio->resampled_scratch;
     size_t out_frames = lume_airplay_resampler_process(
         &audio->resampler, decoded, (size_t)decoded_frames,
         resampled, LUME_AIRPLAY_AUDIO_MAX_FRAMES);
@@ -1375,11 +1350,10 @@ bool lume_airplay_audio_process(
     hdr.pts_us = pts_us;
 
     size_t pkt_len = (size_t)LUME_LAF1_HEADER_SIZE + (size_t)data_bytes;
-    uint8_t *pkt = (uint8_t *)malloc(pkt_len);
-    if (!pkt) return false;
+    if (pkt_len > sizeof(audio->pkt_scratch)) return false;
+    uint8_t *pkt = audio->pkt_scratch;
 
     if (!lume_laf1_encode_header(pkt, &hdr)) {
-        free(pkt);
         return false;
     }
     /* Encode PCM payload explicitly in little-endian S16LE. */
@@ -1392,7 +1366,6 @@ bool lume_airplay_audio_process(
         audio->sink_cb(audio->sink_ctx, pkt, pkt_len);
     }
     bool sent = send_audio_packet(audio, pkt, pkt_len);
-    free(pkt);
 
     if (sent || audio->sink_cb) {
         audio->packets_forwarded++;

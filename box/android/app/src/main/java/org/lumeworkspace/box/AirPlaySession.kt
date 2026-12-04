@@ -121,7 +121,7 @@ internal class AirPlaySession(
         }
     }
 
-    private fun canForwardMediaLocked(): Boolean = desiredPinRequired || currentClientApproved
+    private fun canForwardMediaLocked(): Boolean = currentClientApproved
 
     fun setMediaPort(port: Int) = post {
         val clamped = if (port in 1..65535) port else 0
@@ -164,12 +164,10 @@ internal class AirPlaySession(
         if (expectedSeq != 0L && expectedSeq != clientSeq) return@post
         val epoch = clientEpoch
         if (expectedEpoch != 0L && expectedEpoch != epoch) return@post
-        if (!desiredPinRequired && epoch <= 0L) return@post
+        if (epoch <= 0L) return@post
         currentClientApproved = true
         if (activeProcess?.isAlive == true) {
-            if (epoch > 0L) {
-                sendCommandLocked("ADMIT $epoch")
-            }
+            sendCommandLocked("ADMIT $epoch")
             if (lastMediaPort in 1..65535) {
                 lastSentMediaPort = lastMediaPort
                 sendCommandLocked("PORT $lastMediaPort")
@@ -177,11 +175,38 @@ internal class AirPlaySession(
         }
     }
 
+    /** Revokes a persisted Ed25519 AirPlay client fingerprint from liblumeairplay.so and disk. */
+    fun revokeTrustedClient(peerId: String) = post {
+        val fp = ConsentGateController.normalizeVerifiedPkFp(peerId) ?: return@post
+        if (activeProcess?.isAlive == true) {
+            sendCommandLocked("REVOKE_CLIENT_PK $fp")
+        } else {
+            val file = File(stateDir, TRUSTED_CLIENTS_FILE)
+            if (file.isFile) {
+                runCatching {
+                    val kept = file.readLines(StandardCharsets.UTF_8)
+                        .filterNot { line -> line.startsWith("$fp\t") }
+                    val tmp = File(stateDir, "$TRUSTED_CLIENTS_FILE.tmp")
+                    tmp.writeText(
+                        if (kept.isEmpty()) "" else kept.joinToString("\n", postfix = "\n"),
+                        StandardCharsets.UTF_8,
+                    )
+                    if (!tmp.renameTo(file)) {
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Cleanly disconnects an unapproved AirPlay client by zeroing the media port, sending `REJECT`,
-     * tearing down the receiver process, and restarting discovery.
+     * tearing down the receiver process, and restarting discovery. If [expectedSeq] or [expectedEpoch]
+     * is non-zero, ignores stale requests so a freshly restarted session is never torn down.
      */
-    fun rejectCurrentClient() = post {
+    fun rejectCurrentClient(expectedSeq: Long = 0L, expectedEpoch: Long = 0L) = post {
+        if (expectedSeq != 0L && expectedSeq != clientSeq) return@post
+        if (expectedEpoch != 0L && expectedEpoch != clientEpoch) return@post
         currentClientApproved = false
         clientEpoch = 0L
         lastMediaPort = 0
@@ -246,6 +271,7 @@ internal class AirPlaySession(
         clientEpoch = 0L
         lastSentMediaPort = -1
         val keyfile = File(stateDir, "airplay.key").path
+        val trustedFile = File(stateDir, TRUSTED_CLIENTS_FILE).path
         val hubKeyfile = File(stateDir, "hub.key").path
         val pinMode = if (desiredPinRequired) "1" else "0"
         val args = mutableListOf(
@@ -253,15 +279,14 @@ internal class AirPlaySession(
             "--name", DISPLAY_NAME,
             "--mac", macAddress,
             "--keyfile", keyfile,
+            "--trusted-clients-file", trustedFile,
             "--hub-keyfile", hubKeyfile,
             "--hub-socket", hub.busSocketPath,
             "--tile-id", AIRPLAY_TILE_ID.toString(),
             "--pin-mode", pinMode,
+            "--consent",
             "--no-mdns",
         )
-        if (!desiredPinRequired) {
-            args.add("--consent")
-        }
         streamHandoffSocketPath?.let {
             args.add("--stream-handoff-socket")
             args.add(it)
@@ -527,5 +552,6 @@ internal class AirPlaySession(
         private const val LOG_TAG = "LumeAirPlay"
         private const val DISPLAY_NAME = "LumeBox"
         private const val PREF_MAC = "mac"
+        private const val TRUSTED_CLIENTS_FILE = "trusted_clients.tsv"
     }
 }

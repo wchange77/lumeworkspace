@@ -370,23 +370,48 @@ internal class ConsentGateController(
         }
 
         /**
+         * Validates and normalizes a 64-hex-character SHA-256 Ed25519 public-key fingerprint
+         * (accepting an optional `"ed25519:"` prefix). Returns lowercase 64 hex chars or null.
+         */
+        fun normalizeVerifiedPkFp(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim()
+            val hex = if (trimmed.startsWith("ed25519:")) trimmed.substring(8) else trimmed
+            if (hex.length != 64) return null
+            val sb = StringBuilder(64)
+            for (ch in hex) {
+                when (ch) {
+                    in '0'..'9', in 'a'..'f' -> sb.append(ch)
+                    in 'A'..'F' -> sb.append((ch.code - 'A'.code + 'a'.code).toChar())
+                    else -> return null
+                }
+            }
+            return sb.toString()
+        }
+
+        /**
          * Derives Hub Contract 3 `(peerId, AuthStrength)` for an AirPlay client.
-         * Only a verified non-anonymous device ID (`did`) qualifies as [AuthStrength.CRYPTOGRAPHIC];
-         * anonymous or name-only fallback identities remain fail-closed [AuthStrength.NONE] so
-         * wildcard or spoofed LAN names can never be remembered or auto-allowed.
+         * ONLY a cryptographically proven Ed25519 public-key fingerprint (`verifiedPkFp`, emitted
+         * by `liblumeairplay.so` exclusively after UxPlay `register_client` or `check_register` +
+         * `pair-verify`) qualifies as [AuthStrength.CRYPTOGRAPHIC] (`peerId = "ed25519:<fp>"`).
+         * Self-asserted open-LAN `did`/name/model identities ALWAYS remain fail-closed
+         * [AuthStrength.NONE] so spoofable LAN headers can never be remembered or auto-allowed.
          */
         fun airplayHubAuthIdentity(
-            deviceId: String?,
-            clientName: String?,
-            clientModel: String?,
+            verifiedPkFp: String? = null,
+            deviceId: String? = null,
+            clientName: String? = null,
+            clientModel: String? = null,
         ): Pair<String, AuthStrength> {
-            val did = sanitizeField(deviceId.orEmpty(), 64).orEmpty()
-            if (did.isNotEmpty() && isRememberablePeerId(did)) {
-                return did to AuthStrength.CRYPTOGRAPHIC
+            val fp = normalizeVerifiedPkFp(verifiedPkFp)
+            if (fp != null) {
+                return "ed25519:$fp" to AuthStrength.CRYPTOGRAPHIC
             }
+            val did = sanitizeField(deviceId.orEmpty(), 64).orEmpty()
             val name = sanitizeField(clientName.orEmpty(), 64).orEmpty()
             val model = sanitizeField(clientModel.orEmpty(), 48).orEmpty()
             val fallback = when {
+                did.isNotEmpty() && isRememberablePeerId(did) -> did
                 name.isNotEmpty() && model.isNotEmpty() -> "$name|$model"
                 name.isNotEmpty() -> name
                 model.isNotEmpty() -> model

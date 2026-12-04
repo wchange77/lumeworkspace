@@ -156,17 +156,39 @@ class ConsentGateTest {
         assertFalse(gate.hasPending)
     }
 
-    @Test fun airplayHubAuthIdentityRequiresVerifiedDeviceIdForCryptographic() {
-        val (didPeer, didStrength) = ConsentGateController.airplayHubAuthIdentity(
+    @Test fun airplayHubAuthIdentityRequiresVerifiedEd25519PkFpForCryptographic() {
+        val sampleFp = "a".repeat(64)
+        val (verifiedPeer, verifiedStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = sampleFp,
             deviceId = "02:11:22:33:44:55",
             clientName = "Phone",
             clientModel = "iPhone17,2",
         )
-        assertEquals("02:11:22:33:44:55", didPeer)
-        assertEquals(AuthStrength.CRYPTOGRAPHIC, didStrength)
+        assertEquals("ed25519:$sampleFp", verifiedPeer)
+        assertEquals(AuthStrength.CRYPTOGRAPHIC, verifiedStrength)
 
-        // Name-only or model-only without verified did MUST stay fail-closed NONE.
+        // P0-1: Self-asserted open-LAN deviceId WITHOUT verified Ed25519 pkFp MUST stay fail-closed NONE!
+        val (spoofableDidPeer, spoofableDidStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = null,
+            deviceId = "02:11:22:33:44:55",
+            clientName = "Phone",
+            clientModel = "iPhone17,2",
+        )
+        assertEquals("02:11:22:33:44:55", spoofableDidPeer)
+        assertEquals(AuthStrength.NONE, spoofableDidStrength)
+
+        // Malformed/short pkFp MUST NOT qualify as CRYPTOGRAPHIC.
+        val (_, badFpStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = "not-a-64-hex-fingerprint",
+            deviceId = "02:11:22:33:44:55",
+            clientName = "Phone",
+            clientModel = "iPhone17,2",
+        )
+        assertEquals(AuthStrength.NONE, badFpStrength)
+
+        // Name-only or anonymous wildcard IDs MUST stay fail-closed NONE.
         val (namePeer, nameStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = "",
             deviceId = "",
             clientName = "Spoofable Name",
             clientModel = "iPhone17,2",
@@ -174,8 +196,8 @@ class ConsentGateTest {
         assertEquals("Spoofable Name|iPhone17,2", namePeer)
         assertEquals(AuthStrength.NONE, nameStrength)
 
-        // Anonymous wildcard device IDs MUST stay fail-closed NONE.
         val (anonDidPeer, anonDidStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = null,
             deviceId = "airplay-client",
             clientName = "",
             clientModel = "",

@@ -27,6 +27,8 @@ internal data class AirPlayStatus(
     val displayName: String = "LumeBox",
     val pinCode: String? = null,
     val clientDeviceId: String? = null,
+    val clientVerifiedPkFp: String? = null,
+    val clientAuthStrength: AuthStrength = AuthStrength.NONE,
     val clientName: String? = null,
     val clientModel: String? = null,
     val clientSeq: Long = 0L,
@@ -52,7 +54,21 @@ internal sealed interface AirPlayEvent {
     ) : AirPlayEvent
 
     data class Pin(val code: String) : AirPlayEvent
-    data class Client(val name: String, val model: String, val deviceId: String = "", val epoch: Long = 0L) : AirPlayEvent
+    data class Client(
+        val name: String,
+        val model: String,
+        val deviceId: String = "",
+        val epoch: Long = 0L,
+        val authStrength: AuthStrength = AuthStrength.NONE,
+        val verifiedPkFp: String = "",
+    ) : AirPlayEvent
+    data class ClientVerified(
+        val pkFp: String,
+        val deviceId: String = "",
+        val name: String = "",
+        val model: String = "",
+        val epoch: Long = 0L,
+    ) : AirPlayEvent
     data class Connected(val epoch: Long = 0L) : AirPlayEvent
     data class Resized(val width: Int, val height: Int, val codec: String, val epoch: Long = 0L) : AirPlayEvent
     data class VideoUrl(
@@ -126,7 +142,17 @@ internal fun reduceAirPlayEvent(
         val cleanName = event.name.trim().ifBlank { null }
         val cleanModel = event.model.trim().ifBlank { null }
         val label = cleanName ?: cleanModel ?: "iPhone"
-        val (_, authStrength) = ConsentGateController.airplayHubAuthIdentity(cleanDid, cleanName, cleanModel)
+        val verifiedFp = if (event.authStrength == AuthStrength.CRYPTOGRAPHIC) {
+            ConsentGateController.normalizeVerifiedPkFp(event.verifiedPkFp)
+        } else {
+            null
+        }
+        val (_, authStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = verifiedFp,
+            deviceId = cleanDid,
+            clientName = cleanName,
+            clientModel = cleanModel,
+        )
         val rememberable = authStrength == AuthStrength.CRYPTOGRAPHIC
         val nextPhase = when (currentStatus.phase) {
             AirPlayPhase.CONNECTED, AirPlayPhase.STREAMING -> currentStatus.phase
@@ -141,6 +167,8 @@ internal fun reduceAirPlayEvent(
             status = currentStatus.copy(
                 phase = nextPhase,
                 clientDeviceId = cleanDid,
+                clientVerifiedPkFp = verifiedFp,
+                clientAuthStrength = authStrength,
                 clientName = label,
                 clientModel = cleanModel,
                 clientSeq = nextSeq,
@@ -151,8 +179,47 @@ internal fun reduceAirPlayEvent(
             ),
             clientSeq = nextSeq,
             clientEpoch = nextEpoch,
-            approved = if (pinRequired) currentApproved else false,
-            sendZeroPort = !pinRequired,
+            approved = false,
+            sendZeroPort = true,
+        )
+    }
+    is AirPlayEvent.ClientVerified -> {
+        val verifiedFp = ConsentGateController.normalizeVerifiedPkFp(event.pkFp)
+        val nextSeq = currentSeq + 1L
+        val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch.takeIf { it > 0L } ?: nextSeq
+        val cleanDid = event.deviceId.trim().ifBlank { null } ?: currentStatus.clientDeviceId
+        val cleanName = event.name.trim().ifBlank { null } ?: currentStatus.clientName
+        val cleanModel = event.model.trim().ifBlank { null } ?: currentStatus.clientModel
+        val label = cleanName ?: cleanModel ?: "iPhone"
+        val authStrength = if (verifiedFp != null) AuthStrength.CRYPTOGRAPHIC else AuthStrength.NONE
+        val nextPhase = when (currentStatus.phase) {
+            AirPlayPhase.CONNECTED, AirPlayPhase.STREAMING -> currentStatus.phase
+            else -> AirPlayPhase.CONNECTING
+        }
+        val nextMessage = when (nextPhase) {
+            AirPlayPhase.STREAMING -> "AirPlay · $label · ${currentStatus.width}×${currentStatus.height}"
+            AirPlayPhase.CONNECTED -> "AirPlay · $label"
+            else -> "AirPlay connecting · $label"
+        }
+        AirPlayTransition(
+            status = currentStatus.copy(
+                phase = nextPhase,
+                pinCode = null,
+                clientDeviceId = cleanDid,
+                clientVerifiedPkFp = verifiedFp,
+                clientAuthStrength = authStrength,
+                clientName = label,
+                clientModel = cleanModel,
+                clientSeq = nextSeq,
+                clientEpoch = nextEpoch,
+                clientRememberable = verifiedFp != null,
+                message = nextMessage,
+                failed = false,
+            ),
+            clientSeq = nextSeq,
+            clientEpoch = nextEpoch,
+            approved = false,
+            sendZeroPort = true,
         )
     }
     is AirPlayEvent.Connected -> {
@@ -161,7 +228,7 @@ internal fun reduceAirPlayEvent(
         // If Client arrived before Connected, Connected resets consent in liblumeairplay.so with a
         // fresh conn_epoch; advance clientSeq so MainActivity re-evaluates consent and re-issues
         // ADMIT <newEpoch> instead of stalling on the prior clientSeq.
-        val hadClientPrompt = !pinRequired && currentStatus.clientSeq > 0L
+        val hadClientPrompt = currentStatus.clientSeq > 0L
         val nextSeq = if (hadClientPrompt) currentSeq + 1L else currentSeq
         val nextStatusSeq = if (hadClientPrompt) nextSeq else currentStatus.clientSeq
         val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
@@ -170,6 +237,9 @@ internal fun reduceAirPlayEvent(
                 connected = true,
                 phase = AirPlayPhase.CONNECTED,
                 pinCode = null,
+                clientVerifiedPkFp = null,
+                clientAuthStrength = AuthStrength.NONE,
+                clientRememberable = false,
                 clientSeq = nextStatusSeq,
                 clientEpoch = nextEpoch,
                 message = msg,
@@ -177,8 +247,8 @@ internal fun reduceAirPlayEvent(
             ),
             clientSeq = nextSeq,
             clientEpoch = nextEpoch,
-            approved = if (pinRequired) currentApproved else false,
-            sendZeroPort = !pinRequired,
+            approved = false,
+            sendZeroPort = true,
         )
     }
     is AirPlayEvent.Resized -> {
@@ -187,7 +257,7 @@ internal fun reduceAirPlayEvent(
         val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
         var rememberable = currentStatus.clientRememberable
         var zeroPort = false
-        if (!pinRequired && !currentApproved && statusSeq == 0L) {
+        if (!currentApproved && statusSeq == 0L) {
             nextSeq = currentSeq + 1L
             statusSeq = nextSeq
             rememberable = false
@@ -273,6 +343,169 @@ internal const val AIRPLAY_TILE_ID = 9001
 internal const val MAX_AIRPLAY_VIDEO_URL_LEN = 2048
 private val AIRPLAY_VIDEO_ACTIONS = setOf("play", "scrub", "rate", "stop")
 
+private fun isValidUrlPort(portStr: String): Boolean {
+    if (portStr.isEmpty() || portStr.length > 5) return false
+    var port = 0
+    for (ch in portStr) {
+        if (ch !in '0'..'9') return false
+        port = port * 10 + (ch.code - '0'.code)
+    }
+    return port in 1..65535
+}
+
+private fun isBlockedIpv4Octets(a: Int, b: Int): Boolean =
+    a == 0 || a == 127 || (a == 169 && b == 254)
+
+private fun parseCanonicalIpv4(s: String): IntArray? {
+    val parts = s.split('.')
+    if (parts.size != 4) return null
+    val octets = IntArray(4)
+    for (i in 0 until 4) {
+        val p = parts[i]
+        if (p.isEmpty() || p.length > 3) return null
+        if (p.length > 1 && p[0] == '0') return null
+        var v = 0
+        for (ch in p) {
+            if (ch !in '0'..'9') return null
+            v = v * 10 + (ch.code - '0'.code)
+        }
+        if (v > 255) return null
+        octets[i] = v
+    }
+    return octets
+}
+
+private fun parseIpv6Bytes(literal: String): ByteArray? {
+    if (literal.isEmpty() || literal.length >= 64) return null
+    if (literal.indexOf('%') >= 0 || literal.indexOf('[') >= 0 || literal.indexOf(']') >= 0) return null
+    val doubleColon = literal.indexOf("::")
+    if (doubleColon >= 0 && literal.indexOf("::", doubleColon + 2) >= 0) return null
+
+    fun parseGroups(segment: String, allowTrailingIpv4: Boolean): List<Int>? {
+        if (segment.isEmpty()) return emptyList()
+        val parts = segment.split(':')
+        val out = ArrayList<Int>(8)
+        for (idx in parts.indices) {
+            val part = parts[idx]
+            if (part.isEmpty()) return null
+            if (allowTrailingIpv4 && idx == parts.lastIndex && part.contains('.')) {
+                val v4 = parseCanonicalIpv4(part) ?: return null
+                out.add((v4[0] shl 8) or v4[1])
+                out.add((v4[2] shl 8) or v4[3])
+            } else {
+                if (part.length > 4) return null
+                var v = 0
+                for (ch in part) {
+                    val nib = when (ch) {
+                        in '0'..'9' -> ch.code - '0'.code
+                        in 'a'..'f' -> 10 + (ch.code - 'a'.code)
+                        in 'A'..'F' -> 10 + (ch.code - 'A'.code)
+                        else -> return null
+                    }
+                    v = (v shl 4) or nib
+                }
+                out.add(v)
+            }
+        }
+        return out
+    }
+
+    val words: IntArray = if (doubleColon >= 0) {
+        val leftStr = literal.substring(0, doubleColon)
+        val rightStr = literal.substring(doubleColon + 2)
+        val left = parseGroups(leftStr, allowTrailingIpv4 = false) ?: return null
+        val right = parseGroups(rightStr, allowTrailingIpv4 = true) ?: return null
+        if (left.size + right.size >= 8) return null
+        val zeros = 8 - left.size - right.size
+        IntArray(8).also { arr ->
+            var k = 0
+            for (w in left) arr[k++] = w
+            k += zeros
+            for (w in right) arr[k++] = w
+        }
+    } else {
+        val all = parseGroups(literal, allowTrailingIpv4 = true) ?: return null
+        if (all.size != 8) return null
+        IntArray(8) { all[it] }
+    }
+    val bytes = ByteArray(16)
+    for (i in 0 until 8) {
+        bytes[i * 2] = ((words[i] ushr 8) and 0xFF).toByte()
+        bytes[i * 2 + 1] = (words[i] and 0xFF).toByte()
+    }
+    return bytes
+}
+
+private fun isBlockedIpv6Bytes(b: ByteArray): Boolean {
+    fun u(idx: Int): Int = b[idx].toInt() and 0xFF
+    var first15Zero = true
+    for (i in 0 until 15) {
+        if (u(i) != 0) {
+            first15Zero = false
+            break
+        }
+    }
+    if (first15Zero && (u(15) == 0 || u(15) == 1)) return true
+    if (u(0) == 0xFE && (u(1) and 0xC0) == 0x80) return true
+    val ec2 = intArrayOf(0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54)
+    if ((0 until 16).all { u(it) == ec2[it] }) return true
+    val first10Zero = (0 until 10).all { u(it) == 0 }
+    if (first10Zero && u(10) == 0xFF && u(11) == 0xFF) {
+        return isBlockedIpv4Octets(u(12), u(13))
+    }
+    if (first10Zero && u(10) == 0 && u(11) == 0) {
+        return isBlockedIpv4Octets(u(12), u(13))
+    }
+    val nat64 = intArrayOf(0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0)
+    if ((0 until 12).all { u(it) == nat64[it] }) {
+        return isBlockedIpv4Octets(u(12), u(13))
+    }
+    return false
+}
+
+private fun validateVideoHostnameOrIpv4(host: String): Boolean {
+    if (host.isEmpty() || host.length > 255 || host[0] == '.') return false
+    for (ch in host) {
+        val ok = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '-'
+        if (!ok) return false
+    }
+    val norm = if (host.endsWith('.')) host.dropLast(1) else host
+    if (norm.isEmpty() || norm.endsWith('.')) return false
+    val lower = norm.lowercase(Locale.US)
+    if (lower == "localhost" || lower.endsWith(".localhost")) return false
+
+    val labels = norm.split('.')
+    var allNumeric = true
+    var anyHexOrBadNumeric = false
+    var anyLeadingZero = false
+    val octets = IntArray(4)
+    for (idx in labels.indices) {
+        val lbl = labels[idx]
+        if (lbl.isEmpty() || lbl.length > 63 || lbl.startsWith('-') || lbl.endsWith('-')) return false
+        val isHexToken = lbl.length >= 3 && lbl[0] == '0' && (lbl[1] == 'x' || lbl[1] == 'X') &&
+            lbl.substring(2).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val isDecToken = lbl.all { it in '0'..'9' }
+        if (isHexToken) {
+            anyHexOrBadNumeric = true
+        } else if (isDecToken) {
+            if (lbl.length > 1 && lbl[0] == '0') anyLeadingZero = true
+            if (idx < 4 && lbl.length <= 3) {
+                val v = lbl.toIntOrNull() ?: 999
+                if (v <= 255) octets[idx] = v else anyHexOrBadNumeric = true
+            } else {
+                anyHexOrBadNumeric = true
+            }
+        } else {
+            allNumeric = false
+        }
+    }
+    if (allNumeric) {
+        if (labels.size != 4 || anyHexOrBadNumeric || anyLeadingZero) return false
+        if (isBlockedIpv4Octets(octets[0], octets[1])) return false
+    }
+    return true
+}
+
 internal fun isValidAirPlayVideoUrl(url: String): Boolean {
     if (url.isEmpty() || url.length > MAX_AIRPLAY_VIDEO_URL_LEN) return false
     val schemeLen = when {
@@ -286,16 +519,28 @@ internal fun isValidAirPlayVideoUrl(url: String): Boolean {
     val remainder = url.substring(schemeLen)
     if (remainder.isEmpty()) return false
     val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isEmpty()) return false
+    for (ch in authority) {
+        if (ch == '\\' || ch == '"' || ch == '<' || ch == '>') return false
+    }
     val hostPort = authority.substringAfterLast('@')
     if (hostPort.isEmpty()) return false
-    val host = if (hostPort.startsWith("[")) {
+    if (hostPort.startsWith("[")) {
         val close = hostPort.indexOf(']')
         if (close <= 1) return false
-        hostPort.substring(1, close)
-    } else {
-        hostPort.substringBefore(':')
+        val v6Literal = hostPort.substring(1, close)
+        val v6Bytes = parseIpv6Bytes(v6Literal) ?: return false
+        if (isBlockedIpv6Bytes(v6Bytes)) return false
+        val after = hostPort.substring(close + 1)
+        if (after.isNotEmpty()) {
+            if (!after.startsWith(":") || !isValidUrlPort(after.substring(1))) return false
+        }
+        return true
     }
-    return host.isNotEmpty()
+    val colon = hostPort.indexOf(':')
+    val host = if (colon >= 0) hostPort.substring(0, colon) else hostPort
+    if (colon >= 0 && !isValidUrlPort(hostPort.substring(colon + 1))) return false
+    return validateVideoHostnameOrIpv4(host)
 }
 
 /**
@@ -340,12 +585,34 @@ internal fun parseAirPlayEvent(line: String): AirPlayEvent? {
             val code = extractJsonString(trimmed, "code")?.trim().orEmpty()
             if (code.isEmpty()) null else AirPlayEvent.Pin(code)
         }
-        "client" -> AirPlayEvent.Client(
-            name = extractJsonString(trimmed, "name").orEmpty(),
-            model = extractJsonString(trimmed, "model").orEmpty(),
-            deviceId = extractJsonString(trimmed, "did").orEmpty(),
-            epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
-        )
+        "client" -> {
+            val rawStrength = AuthStrength.fromWire(extractJsonString(trimmed, "auth_strength"))
+            val verifiedFp = if (rawStrength == AuthStrength.CRYPTOGRAPHIC) {
+                ConsentGateController.normalizeVerifiedPkFp(extractJsonString(trimmed, "pk_fp"))
+            } else {
+                null
+            }
+            AirPlayEvent.Client(
+                name = extractJsonString(trimmed, "name").orEmpty(),
+                model = extractJsonString(trimmed, "model").orEmpty(),
+                deviceId = extractJsonString(trimmed, "did").orEmpty(),
+                epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
+                authStrength = if (verifiedFp != null) AuthStrength.CRYPTOGRAPHIC else AuthStrength.NONE,
+                verifiedPkFp = verifiedFp.orEmpty(),
+            )
+        }
+        "client_verified" -> {
+            val rawStrength = AuthStrength.fromWire(extractJsonString(trimmed, "auth_strength"))
+            val pkFp = ConsentGateController.normalizeVerifiedPkFp(extractJsonString(trimmed, "pk_fp"))
+            if (rawStrength != AuthStrength.CRYPTOGRAPHIC || pkFp == null) return null
+            AirPlayEvent.ClientVerified(
+                pkFp = pkFp,
+                deviceId = extractJsonString(trimmed, "did").orEmpty(),
+                name = extractJsonString(trimmed, "name").orEmpty(),
+                model = extractJsonString(trimmed, "model").orEmpty(),
+                epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
+            )
+        }
         "connected" -> AirPlayEvent.Connected(
             epoch = extractJsonLong(trimmed, "epoch")?.coerceAtLeast(0L) ?: 0L,
         )

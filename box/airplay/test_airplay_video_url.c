@@ -69,7 +69,7 @@ static ssize_t recv_with_timeout(int fd, char *buf, size_t cap, int timeout_ms) 
 static void test_url_validation(void) {
     assert(lume_airplay_validate_video_url("http://example.com/video.m3u8"));
     assert(lume_airplay_validate_video_url("https://cdn.example.org:8443/stream/index.m3u8?token=abc_123&hd=1#t=10"));
-    assert(lume_airplay_validate_video_url("http://[::1]:8080/live.mp4"));
+    assert(lume_airplay_validate_video_url("http://[2001:db8::1]:8080/live.mp4"));
     assert(lume_airplay_validate_video_url("https://user@media.example.net/clip.mp4"));
 
     /* Max length boundary: 2048 accepted, 2049 rejected. */
@@ -103,6 +103,37 @@ static void test_url_validation(void) {
     assert(!lume_airplay_validate_video_url("http://example.com/ctrl\x07"));
     assert(!lume_airplay_validate_video_url("http://example.com/del\x7f"));
     assert(!lume_airplay_validate_video_url("http://example.com/c1\xC2\x85"));
+
+    /* P1-6 SSRF & strict authority validation (loopback, unspecified, link-local, IMDS, obfuscated IPs, bad ports/chars). */
+    assert(lume_airplay_validate_video_url("http://203.0.113.10:8080/video.mp4"));
+    assert(lume_airplay_validate_video_url("https://[2001:db8::1]:8443/live.m3u8"));
+    assert(!lume_airplay_validate_video_url("http://localhost/admin"));
+    assert(!lume_airplay_validate_video_url("https://LOCALHOST:8080/a"));
+    assert(!lume_airplay_validate_video_url("http://sub.localhost/a"));
+    assert(!lume_airplay_validate_video_url("http://localhost./a"));
+    assert(!lume_airplay_validate_video_url("http://127.0.0.1/a"));
+    assert(!lume_airplay_validate_video_url("http://127.255.0.1:8080/a"));
+    assert(!lume_airplay_validate_video_url("http://0.0.0.0/a"));
+    assert(!lume_airplay_validate_video_url("http://169.254.169.254/latest/meta-data/"));
+    assert(!lume_airplay_validate_video_url("http://[::1]/a"));
+    assert(!lume_airplay_validate_video_url("http://[::]/a"));
+    assert(!lume_airplay_validate_video_url("http://[fe80::1]/a"));
+    assert(!lume_airplay_validate_video_url("http://[fd00:ec2::254]/latest"));
+    assert(!lume_airplay_validate_video_url("http://[::ffff:127.0.0.1]/a"));
+    assert(!lume_airplay_validate_video_url("http://[::ffff:169.254.169.254]/a"));
+    assert(!lume_airplay_validate_video_url("http://[64:ff9b::127.0.0.1]/a"));
+    assert(!lume_airplay_validate_video_url("http://[2001:db8::1%25eth0]/a"));
+    assert(!lume_airplay_validate_video_url("http://127.1/a"));
+    assert(!lume_airplay_validate_video_url("http://0x7f000001/a"));
+    assert(!lume_airplay_validate_video_url("http://2130706433/a"));
+    assert(!lume_airplay_validate_video_url("http://0177.0.0.1/a"));
+    assert(!lume_airplay_validate_video_url("http://example.com:0/a"));
+    assert(!lume_airplay_validate_video_url("http://example.com:65536/a"));
+    assert(!lume_airplay_validate_video_url("http://example.com:999999/a"));
+    assert(!lume_airplay_validate_video_url("http://example.com\\evil/a"));
+    assert(!lume_airplay_validate_video_url("http://example.com\"evil/a"));
+    assert(!lume_airplay_validate_video_url("http://example.com<evil>/a"));
+    assert(!lume_airplay_validate_video_url("http://[2001:db8::1]garbage/a"));
 }
 
 static void test_formatting_and_cmd_parse(void) {

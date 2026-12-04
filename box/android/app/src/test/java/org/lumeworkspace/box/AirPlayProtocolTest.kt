@@ -74,7 +74,10 @@ class AirPlayProtocolTest {
         assertEquals("02:11:22:33:44:55", afterClient.status.clientDeviceId)
         assertEquals("Living Room iPhone", afterClient.status.clientName)
         assertEquals("iPhone17,2", afterClient.status.clientModel)
-        assertTrue(afterClient.status.clientRememberable)
+        // P0-1: Self-asserted open-LAN Client (without verified Ed25519 pk_fp) is strictly non-rememberable.
+        assertFalse(afterClient.status.clientRememberable)
+        assertEquals(AuthStrength.NONE, afterClient.status.clientAuthStrength)
+        assertNull(afterClient.status.clientVerifiedPkFp)
         assertFalse(afterClient.approved)
         assertTrue(afterClient.sendZeroPort)
 
@@ -158,7 +161,7 @@ class AirPlayProtocolTest {
         assertTrue(resized.sendZeroPort)
         assertFalse(resized.approved)
 
-        // When Client later reports real identity, seq + epoch advance cleanly and become rememberable.
+        // When Client later reports self-asserted identity (unverified), stays fail-closed non-rememberable.
         val identified = reduceAirPlayEvent(
             resized.status,
             resized.clientSeq,
@@ -170,8 +173,48 @@ class AirPlayProtocolTest {
         assertEquals(AirPlayPhase.STREAMING, identified.status.phase)
         assertEquals(2L, identified.status.clientSeq)
         assertEquals(2L, identified.clientEpoch)
-        assertTrue(identified.status.clientRememberable)
+        assertFalse(identified.status.clientRememberable)
+        assertEquals(AuthStrength.NONE, identified.status.clientAuthStrength)
         assertFalse(identified.approved)
+
+        // Only after Ed25519 client_verified arrives does clientRememberable become true!
+        val fp = "0123456789abcdef".repeat(4)
+        val verified = reduceAirPlayEvent(
+            identified.status,
+            identified.clientSeq,
+            identified.approved,
+            pinRequired = true,
+            "LumeBox",
+            AirPlayEvent.ClientVerified(pkFp = fp, deviceId = "02:55:66:77:88:99", name = "Travel iPhone", epoch = 2L),
+        )
+        assertEquals(3L, verified.status.clientSeq)
+        assertEquals(2L, verified.clientEpoch)
+        assertEquals(fp, verified.status.clientVerifiedPkFp)
+        assertEquals(AuthStrength.CRYPTOGRAPHIC, verified.status.clientAuthStrength)
+        assertTrue(verified.status.clientRememberable)
+        assertFalse(verified.approved)
+        assertTrue(verified.sendZeroPort)
+    }
+
+    @Test fun parsesClientVerifiedAndRejectsSpoofedAuthStrengthWithoutPkFp() {
+        val fp = "abcdef0123456789".repeat(4)
+        val verifiedEv = parseAirPlayEvent(
+            """{"event":"client_verified","epoch":9,"pk_fp":"$fp","did":"02:11:22:33:44:55","name":"Paired Phone","auth_strength":"cryptographic"}""",
+        ) as AirPlayEvent.ClientVerified
+        assertEquals(fp, verifiedEv.pkFp)
+        assertEquals(9L, verifiedEv.epoch)
+        assertEquals("Paired Phone", verifiedEv.name)
+
+        // Reject client_verified with missing/bad pk_fp or non-cryptographic strength.
+        assertNull(parseAirPlayEvent("""{"event":"client_verified","epoch":9,"pk_fp":"short","auth_strength":"cryptographic"}"""))
+        assertNull(parseAirPlayEvent("""{"event":"client_verified","epoch":9,"pk_fp":"$fp","auth_strength":"none"}"""))
+
+        // Spoofed client event claiming auth_strength=cryptographic WITHOUT valid pk_fp downgrades to NONE.
+        val downgraded = parseAirPlayEvent(
+            """{"event":"client","epoch":2,"did":"02:11:22:33:44:55","name":"Fake","model":"iPhone","auth_strength":"cryptographic"}""",
+        ) as AirPlayEvent.Client
+        assertEquals(AuthStrength.NONE, downgraded.authStrength)
+        assertEquals("", downgraded.verifiedPkFp)
     }
 
     @Test fun parsesAndValidatesVideoUrlEventsAndClearsOnDisconnect() {
@@ -196,13 +239,40 @@ class AirPlayProtocolTest {
         val stopEv = parseAirPlayEvent("""{"event":"video_url","action":"stop","url":"","pos":0.0,"rate":0.0,"epoch":4}""") as AirPlayEvent.VideoUrl
         assertEquals("stop", stopEv.action)
 
-        // Reject unsafe schemes, control chars, whitespace, empty host, oversized URLs, and unknown actions.
+        // Reject unsafe schemes, control chars, whitespace, SSRF targets, obfuscated IPs, bad ports/authority chars.
         assertFalse(isValidAirPlayVideoUrl("file:///etc/passwd"))
         assertFalse(isValidAirPlayVideoUrl("rtsp://example.org/live"))
         assertFalse(isValidAirPlayVideoUrl("http://example.org/a b"))
         assertFalse(isValidAirPlayVideoUrl("https://example.org/a\r\nb"))
         assertFalse(isValidAirPlayVideoUrl("https:///missing-host"))
         assertFalse(isValidAirPlayVideoUrl("https://example.org/" + "a".repeat(MAX_AIRPLAY_VIDEO_URL_LEN)))
+        assertFalse(isValidAirPlayVideoUrl("http://localhost/admin"))
+        assertFalse(isValidAirPlayVideoUrl("https://LOCALHOST:8080/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://sub.localhost/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://localhost./a"))
+        assertFalse(isValidAirPlayVideoUrl("http://127.0.0.1/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://127.255.0.1:8080/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://0.0.0.0/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://169.254.169.254/latest/meta-data/"))
+        assertFalse(isValidAirPlayVideoUrl("http://[::1]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[::]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[fe80::1]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[fd00:ec2::254]/latest"))
+        assertFalse(isValidAirPlayVideoUrl("http://[::ffff:127.0.0.1]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[::ffff:169.254.169.254]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[64:ff9b::127.0.0.1]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[2001:db8::1%25eth0]/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://127.1/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://0x7f000001/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://2130706433/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://0177.0.0.1/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://example.org:0/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://example.org:65536/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://example.org\\evil/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://example.org\"evil/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://example.org<evil>/a"))
+        assertFalse(isValidAirPlayVideoUrl("http://[2001:db8::1]garbage/a"))
+        assertTrue(isValidAirPlayVideoUrl("http://203.0.113.10:8080/video.mp4"))
         assertTrue(isValidAirPlayVideoUrl("http://example.org:8080/video.mp4"))
         assertTrue(isValidAirPlayVideoUrl("https://[2001:db8::1]:8443/live.m3u8"))
 

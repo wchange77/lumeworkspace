@@ -31,14 +31,16 @@ internal sealed interface AirPlayConsentEffect {
     ) : AirPlayConsentEffect
 
     data class SendHubDecision(
-        val reqId: String,
+        val request: ConsentRequest,
         val action: ConsentDecisionAction,
         val baseRev: Long,
-    ) : AirPlayConsentEffect
+    ) : AirPlayConsentEffect {
+        val reqId: String get() = request.reqId
+    }
 
     data class CancelHubPending(
         val reqId: String,
-        val baseRev: Long,
+        val baseRev: Long = 0L,
     ) : AirPlayConsentEffect
 
     data class ApproveAirPlay(
@@ -46,7 +48,10 @@ internal sealed interface AirPlayConsentEffect {
         val epoch: Long,
     ) : AirPlayConsentEffect
 
-    data object RejectAirPlay : AirPlayConsentEffect
+    data class RejectAirPlay(
+        val expectedSeq: Long = 0L,
+        val expectedEpoch: Long = 0L,
+    ) : AirPlayConsentEffect
     data object RefreshHub : AirPlayConsentEffect
 }
 
@@ -67,14 +72,13 @@ internal class AirPlayHubConsentCoordinator {
     fun onAirPlayStatus(
         status: AirPlayStatus,
         hubReady: Boolean,
-        hubStateRev: Long,
         defaultLabel: String = "iPhone",
     ): List<AirPlayConsentEffect> {
         val connectingOrActive = status.phase == AirPlayPhase.CONNECTING ||
             status.phase == AirPlayPhase.CONNECTED ||
             status.phase == AirPlayPhase.STREAMING
         if (!connectingOrActive) {
-            return clearAndCancelPending(hubReady, hubStateRev)
+            return clearAndCancelPending(hubReady)
         }
 
         currentConnected = true
@@ -85,20 +89,21 @@ internal class AirPlayHubConsentCoordinator {
         }
         currentSession = session
 
-        if (status.pinRequired || !hubReady || session == null || session == lastSubmittedSession) {
+        if (!hubReady || session == null || session == lastSubmittedSession) {
             return emptyList()
         }
 
         val effects = ArrayList<AirPlayConsentEffect>()
-        // Cancel any superseded dangling AirPlay pending requests for older epochs.
+        // Cancel any superseded dangling AirPlay pending requests for older epochs unconditionally (baseRev=0).
         val staleIds = pendingByReqId.keys.toList()
         for (oldId in staleIds) {
             pendingByReqId.remove(oldId)
             inFlightDecisions.remove(oldId)
-            effects.add(AirPlayConsentEffect.CancelHubPending(oldId, hubStateRev))
+            effects.add(AirPlayConsentEffect.CancelHubPending(oldId, baseRev = 0L))
         }
 
         val (peerId, authStrength) = ConsentGateController.airplayHubAuthIdentity(
+            verifiedPkFp = status.clientVerifiedPkFp,
             deviceId = status.clientDeviceId,
             clientName = status.clientName,
             clientModel = status.clientModel,
@@ -122,7 +127,6 @@ internal class AirPlayHubConsentCoordinator {
     fun onHubReadyChanged(
         hubReady: Boolean,
         latestAirPlayStatus: AirPlayStatus,
-        hubStateRev: Long,
         defaultLabel: String = "iPhone",
     ): List<AirPlayConsentEffect> {
         if (!hubReady) {
@@ -131,7 +135,7 @@ internal class AirPlayHubConsentCoordinator {
             lastSubmittedSession = null
             return emptyList()
         }
-        return onAirPlayStatus(latestAirPlayStatus, hubReady = true, hubStateRev = hubStateRev, defaultLabel = defaultLabel)
+        return onAirPlayStatus(latestAirPlayStatus, hubReady = true, defaultLabel = defaultLabel)
     }
 
     fun onSourceRequestResult(
@@ -169,7 +173,7 @@ internal class AirPlayHubConsentCoordinator {
         if (!inFlightDecisions.add(request.reqId)) {
             return emptyList()
         }
-        return listOf(AirPlayConsentEffect.SendHubDecision(request.reqId, action, hubStateRev))
+        return listOf(AirPlayConsentEffect.SendHubDecision(request, action, hubStateRev))
     }
 
     fun onHubDecisionResult(
@@ -197,7 +201,7 @@ internal class AirPlayHubConsentCoordinator {
             return emptyList()
         }
         return if (action == ConsentDecisionAction.DENY) {
-            listOf(AirPlayConsentEffect.RejectAirPlay)
+            listOf(AirPlayConsentEffect.RejectAirPlay(expectedSeq = session.seq, expectedEpoch = session.epoch))
         } else {
             listOf(AirPlayConsentEffect.ApproveAirPlay(session.seq, session.epoch))
         }
@@ -206,14 +210,26 @@ internal class AirPlayHubConsentCoordinator {
     fun onSourceEvicted(
         tileId: Int,
         hubReady: Boolean,
-        hubStateRev: Long,
     ): List<AirPlayConsentEffect> {
         if (tileId != AIRPLAY_TILE_ID) return emptyList()
+        val wasActive = currentConnected || pendingByReqId.isNotEmpty()
+        val activeSession = currentSession
         val effects = ArrayList<AirPlayConsentEffect>()
-        effects.addAll(clearAndCancelPending(hubReady, hubStateRev))
-        effects.add(AirPlayConsentEffect.RejectAirPlay)
+        effects.addAll(clearAndCancelPending(hubReady))
+        if (wasActive) {
+            effects.add(
+                AirPlayConsentEffect.RejectAirPlay(
+                    expectedSeq = activeSession?.seq ?: 0L,
+                    expectedEpoch = activeSession?.epoch ?: 0L,
+                ),
+            )
+        }
         return effects
     }
+
+    /** Cancels any live pending AirPlay Hub requests before tearing down on Activity stop. */
+    fun onActivityStopped(hubReady: Boolean): List<AirPlayConsentEffect> =
+        clearAndCancelPending(hubReady)
 
     fun reset() {
         currentSession = null
@@ -223,7 +239,7 @@ internal class AirPlayHubConsentCoordinator {
         inFlightDecisions.clear()
     }
 
-    private fun clearAndCancelPending(hubReady: Boolean, hubStateRev: Long): List<AirPlayConsentEffect> {
+    private fun clearAndCancelPending(hubReady: Boolean): List<AirPlayConsentEffect> {
         currentSession = null
         currentConnected = false
         lastSubmittedSession = null
@@ -232,7 +248,7 @@ internal class AirPlayHubConsentCoordinator {
         val staleIds = pendingByReqId.keys.toList()
         pendingByReqId.clear()
         if (!hubReady) return emptyList()
-        return staleIds.map { AirPlayConsentEffect.CancelHubPending(it, hubStateRev) }
+        return staleIds.map { AirPlayConsentEffect.CancelHubPending(it, baseRev = 0L) }
     }
 
     companion object {

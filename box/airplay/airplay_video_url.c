@@ -9,9 +9,11 @@
 #include "airplay_video_url.h"
 #include "lau1_frame.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -76,6 +78,195 @@ const char *lume_airplay_video_action_name(lume_airplay_video_action_t action) {
     }
 }
 
+static bool is_valid_port_range(const char *start, const char *end) {
+    if (!start || !end || start >= end) return false;
+    size_t len = (size_t)(end - start);
+    if (len > 5u) return false;
+    unsigned int port = 0u;
+    for (const char *p = start; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        port = port * 10u + (unsigned int)(*p - '0');
+    }
+    return port >= 1u && port <= 65535u;
+}
+
+static bool is_blocked_ipv4_octets(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    (void)c;
+    (void)d;
+    /* Block unspecified (0.0.0.0/8), loopback (127.0.0.0/8), and link-local/metadata (169.254.0.0/16). */
+    return a == 0u || a == 127u || (a == 169u && b == 254u);
+}
+
+static bool is_blocked_ipv6_bytes(const uint8_t b[16]) {
+    /* :: (unspecified) and ::1 (loopback). */
+    bool first15_zero = true;
+    for (size_t i = 0u; i < 15u; i++) {
+        if (b[i] != 0u) {
+            first15_zero = false;
+            break;
+        }
+    }
+    if (first15_zero && (b[15] == 0u || b[15] == 1u)) {
+        return true;
+    }
+    /* Link-local fe80::/10. */
+    if (b[0] == 0xfeu && (b[1] & 0xc0u) == 0x80u) {
+        return true;
+    }
+    /* Cloud IMDS IPv6 fd00:ec2::254. */
+    static const uint8_t kEc2Imds[16] = {
+        0xfd, 0x00, 0x0e, 0xc2, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x54
+    };
+    if (memcmp(b, kEc2Imds, 16u) == 0) {
+        return true;
+    }
+    /* IPv4-mapped ::ffff:a.b.c.d */
+    bool v4_mapped = true;
+    for (size_t i = 0u; i < 10u; i++) {
+        if (b[i] != 0u) {
+            v4_mapped = false;
+            break;
+        }
+    }
+    if (v4_mapped && b[10] == 0xffu && b[11] == 0xffu) {
+        return is_blocked_ipv4_octets(b[12], b[13], b[14], b[15]);
+    }
+    /* Deprecated IPv4-compatible ::a.b.c.d (first 12 bytes zero). */
+    bool v4_compat = v4_mapped && b[10] == 0u && b[11] == 0u;
+    if (v4_compat) {
+        return is_blocked_ipv4_octets(b[12], b[13], b[14], b[15]);
+    }
+    /* NAT64 well-known prefix 64:ff9b::/96. */
+    static const uint8_t kNat64[12] = {0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (memcmp(b, kNat64, 12u) == 0) {
+        return is_blocked_ipv4_octets(b[12], b[13], b[14], b[15]);
+    }
+    return false;
+}
+
+static char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool ascii_ieq(const char *a, size_t alen, const char *lit) {
+    size_t llen = strlen(lit);
+    if (alen != llen) return false;
+    for (size_t i = 0u; i < alen; i++) {
+        if (ascii_lower(a[i]) != lit[i]) return false;
+    }
+    return true;
+}
+
+static bool ascii_ends_with_ci(const char *s, size_t len, const char *suffix) {
+    size_t slen = strlen(suffix);
+    if (len < slen) return false;
+    const char *p = s + (len - slen);
+    for (size_t i = 0u; i < slen; i++) {
+        if (ascii_lower(p[i]) != suffix[i]) return false;
+    }
+    return true;
+}
+
+static bool is_numeric_label_token(const char *s, size_t len, bool *is_hex, bool *has_leading_zero) {
+    if (len == 0u) return false;
+    if (len >= 3u && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        for (size_t i = 2u; i < len; i++) {
+            char c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                return false;
+            }
+        }
+        if (is_hex) *is_hex = true;
+        return true;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    if (len > 1u && s[0] == '0' && has_leading_zero) {
+        *has_leading_zero = true;
+    }
+    return true;
+}
+
+static bool validate_hostname_or_ipv4(const char *host, size_t host_len) {
+    if (!host || host_len == 0u || host_len > 255u) return false;
+    /* Reject leading dot or invalid host characters. */
+    if (host[0] == '.') return false;
+    for (size_t i = 0u; i < host_len; i++) {
+        unsigned char c = (unsigned char)host[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+
+    /* Strip at most one trailing dot (FQDN form), rejecting double dots. */
+    size_t norm_len = host_len;
+    if (norm_len > 0u && host[norm_len - 1u] == '.') {
+        norm_len--;
+    }
+    if (norm_len == 0u) return false;
+    if (host[norm_len - 1u] == '.') return false;
+
+    /* Reject localhost and *.localhost. */
+    if (ascii_ieq(host, norm_len, "localhost") ||
+        ascii_ends_with_ci(host, norm_len, ".localhost")) {
+        return false;
+    }
+
+    /* Inspect dot-separated labels for empty segments and IPv4/obfuscated numeric forms. */
+    size_t label_count = 0u;
+    bool all_numeric = true;
+    bool any_hex = false;
+    bool any_leading_zero = false;
+    uint8_t octets[4] = {0, 0, 0, 0};
+
+    size_t pos = 0u;
+    while (pos < norm_len) {
+        size_t start = pos;
+        while (pos < norm_len && host[pos] != '.') pos++;
+        size_t llen = pos - start;
+        if (llen == 0u || llen > 63u) return false;
+        if (host[start] == '-' || host[start + llen - 1u] == '-') return false;
+
+        bool lbl_hex = false;
+        bool lbl_lz = false;
+        if (is_numeric_label_token(host + start, llen, &lbl_hex, &lbl_lz)) {
+            if (lbl_hex) any_hex = true;
+            if (lbl_lz) any_leading_zero = true;
+            if (label_count < 4u && !lbl_hex && !lbl_lz && llen <= 3u) {
+                unsigned int val = 0u;
+                for (size_t k = 0u; k < llen; k++) {
+                    val = val * 10u + (unsigned int)(host[start + k] - '0');
+                }
+                if (val <= 255u) {
+                    octets[label_count] = (uint8_t)val;
+                } else {
+                    any_hex = true; /* Force rejection as invalid numeric IPv4 below. */
+                }
+            } else if (label_count < 4u) {
+                any_hex = true;
+            }
+        } else {
+            all_numeric = false;
+        }
+
+        label_count++;
+        if (pos < norm_len && host[pos] == '.') pos++;
+    }
+
+    if (all_numeric) {
+        /* Reject shortened (127.1, 2130706433), hex (0x7f000001), octal (0177.0.0.1), or >255 numeric IPs. */
+        if (label_count != 4u || any_hex || any_leading_zero) {
+            return false;
+        }
+        if (is_blocked_ipv4_octets(octets[0], octets[1], octets[2], octets[3])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool lume_airplay_validate_video_url(const char *url) {
     if (!url || url[0] == '\0') {
         return false;
@@ -120,6 +311,9 @@ bool lume_airplay_validate_video_url(const char *url) {
 
     const char *auth_end = auth;
     while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+        if (*auth_end == '\\' || *auth_end == '"' || *auth_end == '<' || *auth_end == '>') {
+            return false;
+        }
         auth_end++;
     }
     /* Strip optional userinfo@ prefix if present. */
@@ -134,38 +328,53 @@ bool lume_airplay_validate_video_url(const char *url) {
     }
 
     if (*host_start == '[') {
-        /* IPv6 literal: require matching ']' with non-empty interior. */
+        /* IPv6 literal: require matching ']', valid inet_pton(AF_INET6), non-blocked addr, valid optional :port. */
         const char *close_b = memchr(host_start, ']', (size_t)(auth_end - host_start));
         if (!close_b || close_b <= host_start + 1) {
             return false;
         }
+        size_t v6_len = (size_t)(close_b - (host_start + 1));
+        if (v6_len >= 64u) {
+            return false;
+        }
+        char v6_buf[64];
+        for (size_t i = 0u; i < v6_len; i++) {
+            char c = host_start[1u + i];
+            /* Disallow zone IDs ('%') and unexpected chars. */
+            if (c == '%' || c == '[' || c == ']') return false;
+            v6_buf[i] = c;
+        }
+        v6_buf[v6_len] = '\0';
+
+        struct in6_addr addr6;
+        if (inet_pton(AF_INET6, v6_buf, &addr6) != 1) {
+            return false;
+        }
+        if (is_blocked_ipv6_bytes(addr6.s6_addr)) {
+            return false;
+        }
+
         const char *after = close_b + 1;
         if (after < auth_end) {
-            if (*after != ':' || after + 1 >= auth_end) {
+            if (*after != ':' || !is_valid_port_range(after + 1, auth_end)) {
                 return false;
-            }
-            for (const char *p = after + 1; p < auth_end; p++) {
-                if (*p < '0' || *p > '9') return false;
             }
         }
         return true;
     }
 
-    /* Hostname / IPv4: non-empty host before optional :port. */
+    /* Hostname / IPv4: non-empty host before optional :port (strictly 1..65535). */
     const char *colon = memchr(host_start, ':', (size_t)(auth_end - host_start));
     const char *host_end = colon ? colon : auth_end;
     if (host_end <= host_start) {
         return false;
     }
     if (colon) {
-        if (colon + 1 >= auth_end) {
+        if (!is_valid_port_range(colon + 1, auth_end)) {
             return false;
         }
-        for (const char *p = colon + 1; p < auth_end; p++) {
-            if (*p < '0' || *p > '9') return false;
-        }
     }
-    return true;
+    return validate_hostname_or_ipv4(host_start, (size_t)(host_end - host_start));
 }
 
 bool lume_airplay_format_video_url_event(

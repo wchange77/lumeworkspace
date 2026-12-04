@@ -45,6 +45,7 @@
 
 #include "airplay_audio.h"
 #include "airplay_local_transport.h"
+#include "airplay_trusted_clients.h"
 #include "airplay_video_url.h"
 #include "dnssd.h"
 #include "lau1_frame.h"
@@ -65,6 +66,7 @@ typedef struct {
     char mac_str[24];
     unsigned char mac_bytes[6];
     char keyfile[512];
+    char trusted_clients_file[512];
     char hub_keyfile[512];
     char hub_socket[512];
     char media_socket[512];
@@ -110,11 +112,19 @@ typedef struct {
     pthread_mutex_t video_url_mu;
     lume_airplay_video_url_t video_url;
 
+    pthread_mutex_t trusted_mu;
+    lume_airplay_trusted_store_t trusted_clients;
+
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
     bool mirror_active;
     bool client_admitted;
     bool session_evicted;
+    bool client_event_emitted;
+    bool client_pk_verified;
+    char verified_pk_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u];
+    char pending_check_pk_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u];
+    uint64_t pending_check_epoch;
     uint64_t conn_epoch;
     int mirror_width;
     int mirror_height;
@@ -125,6 +135,7 @@ typedef struct {
     atomic_bool stop;
     atomic_bool tile_hidden;
     atomic_bool media_admitted;
+    atomic_uint_least64_t active_epoch;
 } airplay_app_t;
 
 static airplay_app_t g_app;
@@ -257,18 +268,26 @@ static bool ensure_lmt_connected_locked(airplay_app_t *app, uint8_t codec) {
             lume_airplay_lmt_close(&app->lmt_tx);
             app->need_irap = true;
         } else {
-            uint32_t reason = 0u, attempt = 0u;
-            int pr = lume_airplay_lmt_poll_incoming(&app->lmt_tx, &reason, &attempt);
-            if (pr == 0) {
-                return true;
-            }
-            if (pr == 1) {
-                /* Receiver requested a keyframe; force cached IRAP replay if available. */
+            bool closed = false;
+            for (int iter = 0; iter < 64; iter++) {
+                uint32_t reason = 0u, attempt = 0u;
+                int pr = lume_airplay_lmt_poll_incoming(&app->lmt_tx, &reason, &attempt);
+                if (pr == 0) {
+                    break;
+                }
+                if (pr == 1) {
+                    /* Receiver requested a keyframe; drain any additional queued requests. */
+                    app->need_irap = true;
+                    continue;
+                }
+                lume_airplay_lmt_close(&app->lmt_tx);
                 app->need_irap = true;
+                closed = true;
+                break;
+            }
+            if (!closed) {
                 return true;
             }
-            lume_airplay_lmt_close(&app->lmt_tx);
-            app->need_irap = true;
         }
     }
 
@@ -657,22 +676,29 @@ static uint32_t read_process_open_fds(void) {
 #endif
 }
 
+static bool openssl_sha256_cb(const uint8_t *data, size_t len, uint8_t out_digest[32]) {
+    if (!data || !out_digest) return false;
+    unsigned int out_len = 0u;
+    return EVP_Digest(data, len, out_digest, &out_len, EVP_sha256(), NULL) == 1 && out_len == 32u;
+}
+
 static bool send_contract6_heartbeat(int fd, int wake_fd, const char *state,
-                                     uint64_t idle_ms, uint32_t active_tiles) {
-    if (fd < 0 || !state) return false;
+                                     const char *auth_strength, uint64_t idle_ms,
+                                     uint32_t active_tiles, int timeout_ms) {
+    if (fd < 0 || !state || !auth_strength) return false;
     char msg[320];
     int n = snprintf(
         msg, sizeof(msg),
         "{\"v\":1,\"type\":\"adapter.heartbeat\",\"adapter\":\"airplay\",\"state\":\"%s\","
-        "\"auth_strength\":\"cryptographic\",\"idle_ms\":%llu,\"rss_mb\":%u,\"open_fds\":%u,"
+        "\"auth_strength\":\"%s\",\"idle_ms\":%llu,\"rss_mb\":%u,\"open_fds\":%u,"
         "\"active_tiles\":%u}\n",
-        state, (unsigned long long)idle_ms, (unsigned int)read_process_rss_mb(),
+        state, auth_strength, (unsigned long long)idle_ms, (unsigned int)read_process_rss_mb(),
         (unsigned int)read_process_open_fds(), (unsigned int)active_tiles
     );
     if (n <= 0 || (size_t)n >= sizeof(msg)) return false;
     char ack[512];
     return bus_send_line(fd, msg) &&
-           read_line_unix_raw(fd, wake_fd, ack, sizeof(ack), 1500, false) &&
+           read_line_unix_raw(fd, wake_fd, ack, sizeof(ack), timeout_ms, false) &&
            strstr(ack, "\"ok\":true") != NULL;
 }
 
@@ -688,12 +714,15 @@ static void *heartbeat_thread_main(void *arg) {
 
     while (!atomic_load(&app->stop)) {
         pthread_mutex_lock(&app->state_mu);
-        bool active_mirror = app->mirror_active && !app->session_evicted;
+        bool active_mirror = app->mirror_active && !app->session_evicted &&
+                             (!app->cfg.consent_required || app->client_admitted);
+        bool client_verified = app->client_pk_verified;
         pthread_mutex_unlock(&app->state_mu);
         pthread_mutex_lock(&app->video_url_mu);
-        bool active_vurl = app->video_url.active;
+        bool active_vurl = app->video_url.active && atomic_load(&app->media_admitted);
         pthread_mutex_unlock(&app->video_url_mu);
 
+        const char *auth_str = (app->cfg.pin_mode != 0u || client_verified) ? "cryptographic" : "none";
         bool active = active_mirror || active_vurl;
         uint32_t active_tiles = active ? 1u : 0u;
         uint64_t now_ms = monotonic_us() / 1000ull;
@@ -710,7 +739,8 @@ static void *heartbeat_thread_main(void *arg) {
                 sent_starting = false;
             }
             if (fd >= 0 && !sent_starting) {
-                if (send_contract6_heartbeat(fd, app->hb_wake_pipe[0], "starting", 0ull, active_tiles)) {
+                if (send_contract6_heartbeat(fd, app->hb_wake_pipe[0], "starting", auth_str,
+                                             0ull, active_tiles, 1500)) {
                     sent_starting = true;
                 } else {
                     close(fd);
@@ -721,8 +751,8 @@ static void *heartbeat_thread_main(void *arg) {
 
         if (app->cfg.idle_timeout_ms > 0u && !active && idle_ms >= (uint64_t)app->cfg.idle_timeout_ms) {
             if (fd >= 0) {
-                (void)send_contract6_heartbeat(fd, -1, "draining", idle_ms, 0u);
-                (void)send_contract6_heartbeat(fd, -1, "stopped", idle_ms, 0u);
+                (void)send_contract6_heartbeat(fd, -1, "draining", auth_str, idle_ms, 0u, 200);
+                (void)send_contract6_heartbeat(fd, -1, "stopped", auth_str, idle_ms, 0u, 200);
                 close(fd);
                 fd = -1;
             }
@@ -734,7 +764,8 @@ static void *heartbeat_thread_main(void *arg) {
 
         if (fd >= 0) {
             const char *st = active ? "active" : "idle";
-            if (!send_contract6_heartbeat(fd, app->hb_wake_pipe[0], st, idle_ms, active_tiles)) {
+            if (!send_contract6_heartbeat(fd, app->hb_wake_pipe[0], st, auth_str,
+                                          idle_ms, active_tiles, 1500)) {
                 close(fd);
                 fd = -1;
             }
@@ -766,10 +797,11 @@ static void *heartbeat_thread_main(void *arg) {
     }
 
     if (fd >= 0) {
+        const char *auth_str = (app->cfg.pin_mode != 0u) ? "cryptographic" : "none";
         uint64_t now_ms = monotonic_us() / 1000ull;
         uint64_t idle_ms = (now_ms >= idle_since_ms) ? (now_ms - idle_since_ms) : 0ull;
-        (void)send_contract6_heartbeat(fd, -1, "draining", idle_ms, 0u);
-        (void)send_contract6_heartbeat(fd, -1, "stopped", idle_ms, 0u);
+        (void)send_contract6_heartbeat(fd, -1, "draining", auth_str, idle_ms, 0u, 200);
+        (void)send_contract6_heartbeat(fd, -1, "stopped", auth_str, idle_ms, 0u, 200);
         close(fd);
     }
     return NULL;
@@ -842,7 +874,12 @@ static void run_bus_session(airplay_app_t *app) {
             app->session_evicted = true;
             app->mirror_active = false;
             app->client_admitted = false;
+            app->client_pk_verified = false;
+            app->client_event_emitted = false;
+            app->verified_pk_fp[0] = '\0';
+            app->pending_check_pk_fp[0] = '\0';
             app->conn_epoch++;
+            atomic_store(&app->active_epoch, app->conn_epoch);
             atomic_store(&app->media_admitted, false);
             pthread_mutex_lock(&app->media_mu);
             app->media_port = 0;
@@ -916,10 +953,40 @@ static bool parse_admit_epoch(const char *line, uint64_t *epoch_out) {
     return true;
 }
 
+static void revoke_active_session(airplay_app_t *app) {
+    pthread_mutex_lock(&app->state_mu);
+    app->client_admitted = false;
+    app->mirror_active = false;
+    app->client_pk_verified = false;
+    app->client_event_emitted = false;
+    app->verified_pk_fp[0] = '\0';
+    app->pending_check_pk_fp[0] = '\0';
+    app->conn_epoch++;
+    atomic_store(&app->active_epoch, app->conn_epoch);
+    atomic_store(&app->media_admitted, false);
+    pthread_mutex_lock(&app->media_mu);
+    app->media_port = 0;
+    close_media_locked(app);
+    lume_gop_cache_clear(&app->gop_cache);
+    app->cached_params_len = 0;
+    app->need_irap = true;
+    pthread_mutex_unlock(&app->media_mu);
+    pthread_mutex_unlock(&app->state_mu);
+    pthread_mutex_lock(&app->audio_mu);
+    lume_airplay_audio_on_flush(&app->audio);
+    pthread_mutex_unlock(&app->audio_mu);
+    pthread_mutex_lock(&app->video_url_mu);
+    lume_airplay_video_url_reset(&app->video_url);
+    pthread_mutex_unlock(&app->video_url_mu);
+    wake_bus(app);
+    wake_hb();
+}
+
 static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should_quit) {
     uint16_t port = 0;
     uint64_t admit_epoch = 0;
     char sock_path[512];
+    char revoke_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u];
     if (lume_airplay_parse_port_cmd(line, &port)) {
         pthread_mutex_lock(&app->state_mu);
         bool active = app->mirror_active && !app->session_evicted;
@@ -959,6 +1026,36 @@ static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should
         pthread_mutex_lock(&app->video_url_mu);
         (void)lume_airplay_video_url_set_socket(&app->video_url, sock_path);
         pthread_mutex_unlock(&app->video_url_mu);
+    } else if (lume_airplay_parse_revoke_pk_cmd(line, revoke_fp)) {
+        pthread_mutex_lock(&app->trusted_mu);
+        (void)lume_airplay_trusted_revoke_fp(&app->trusted_clients, revoke_fp, NULL);
+        pthread_mutex_unlock(&app->trusted_mu);
+        bool revoke_live = false;
+        pthread_mutex_lock(&app->state_mu);
+        if (strcmp(app->pending_check_pk_fp, revoke_fp) == 0) {
+            app->pending_check_pk_fp[0] = '\0';
+        }
+        if (app->client_pk_verified && strcmp(app->verified_pk_fp, revoke_fp) == 0) {
+            revoke_live = true;
+        }
+        pthread_mutex_unlock(&app->state_mu);
+        if (revoke_live) {
+            revoke_active_session(app);
+        }
+    } else if (lume_airplay_parse_clear_trusted_cmd(line)) {
+        pthread_mutex_lock(&app->trusted_mu);
+        lume_airplay_trusted_clear(&app->trusted_clients);
+        pthread_mutex_unlock(&app->trusted_mu);
+        bool revoke_live = false;
+        pthread_mutex_lock(&app->state_mu);
+        app->pending_check_pk_fp[0] = '\0';
+        if (app->client_pk_verified) {
+            revoke_live = true;
+        }
+        pthread_mutex_unlock(&app->state_mu);
+        if (revoke_live) {
+            revoke_active_session(app);
+        }
     } else if (parse_admit_epoch(line, &admit_epoch)) {
         bool admitted_now = false;
         bool active = false;
@@ -972,37 +1069,23 @@ static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should
         pthread_mutex_unlock(&app->state_mu);
         if (admitted_now) {
             wake_bus(app);
+            wake_hb();
             pthread_mutex_lock(&app->media_mu);
             if (active && (app->media_socket[0] != '\0' || app->media_port != 0) &&
-                atomic_load(&app->media_admitted)) {
+                atomic_load(&app->media_admitted) &&
+                atomic_load(&app->active_epoch) == admit_epoch) {
                 try_replay_cached_gop_locked(app);
             }
             pthread_mutex_unlock(&app->media_mu);
             pthread_mutex_lock(&app->video_url_mu);
-            (void)lume_airplay_video_url_on_admitted(&app->video_url, admit_epoch);
+            if (atomic_load(&app->media_admitted) &&
+                atomic_load(&app->active_epoch) == admit_epoch) {
+                (void)lume_airplay_video_url_on_admitted(&app->video_url, admit_epoch);
+            }
             pthread_mutex_unlock(&app->video_url_mu);
         }
     } else if (strcmp(line, "REJECT") == 0) {
-        pthread_mutex_lock(&app->state_mu);
-        app->client_admitted = false;
-        app->mirror_active = false;
-        app->conn_epoch++;
-        atomic_store(&app->media_admitted, false);
-        pthread_mutex_lock(&app->media_mu);
-        app->media_port = 0;
-        close_media_locked(app);
-        lume_gop_cache_clear(&app->gop_cache);
-        app->cached_params_len = 0;
-        app->need_irap = true;
-        pthread_mutex_unlock(&app->media_mu);
-        pthread_mutex_unlock(&app->state_mu);
-        pthread_mutex_lock(&app->audio_mu);
-        lume_airplay_audio_on_flush(&app->audio);
-        pthread_mutex_unlock(&app->audio_mu);
-        pthread_mutex_lock(&app->video_url_mu);
-        lume_airplay_video_url_reset(&app->video_url);
-        pthread_mutex_unlock(&app->video_url_mu);
-        wake_bus(app);
+        revoke_active_session(app);
     } else if (strncmp(line, "QUIT", 4) == 0) {
         *should_quit = true;
     }
@@ -1228,12 +1311,20 @@ static void set_mirror_state(airplay_app_t *app, bool active, int w, int h) {
     wake_bus(app);
 }
 
-static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
+static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted, bool preserve_pending_check) {
     pthread_mutex_lock(&app->state_mu);
     app->conn_epoch++;
     uint64_t ep = app->conn_epoch;
+    atomic_store(&app->active_epoch, ep);
     if (clear_evicted) {
         app->session_evicted = false;
+    }
+    app->client_pk_verified = false;
+    app->verified_pk_fp[0] = '\0';
+    app->client_event_emitted = false;
+    if (!preserve_pending_check) {
+        app->pending_check_pk_fp[0] = '\0';
+        app->pending_check_epoch = 0ull;
     }
     app->client_admitted = !app->cfg.consent_required;
     atomic_store(&app->media_admitted, app->client_admitted);
@@ -1255,12 +1346,14 @@ static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
         pthread_mutex_unlock(&app->video_url_mu);
     }
     wake_bus(app);
+    wake_hb();
     return ep;
 }
 
 static void cb_conn_init(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
-    uint64_t ep = reset_client_consent(app, true);
+    if (!app || atomic_load(&app->stop)) return;
+    uint64_t ep = reset_client_consent(app, true, false);
     char msg[96];
     snprintf(msg, sizeof(msg), "{\"event\":\"connected\",\"epoch\":%llu}", (unsigned long long)ep);
     emit_json_line(app, msg);
@@ -1268,7 +1361,8 @@ static void cb_conn_init(void *cls) {
 
 static void cb_conn_destroy(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
-    (void)reset_client_consent(app, false);
+    if (!app || atomic_load(&app->stop)) return;
+    (void)reset_client_consent(app, false, false);
     set_mirror_state(app, false, 0, 0);
     pthread_mutex_lock(&app->audio_mu);
     lume_airplay_audio_on_flush(&app->audio);
@@ -1281,9 +1375,16 @@ static void cb_conn_destroy(void *cls) {
 
 static void cb_video_reset(void *cls, reset_type_t rt) {
     airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || atomic_load(&app->stop)) return;
     if (rt == RESET_TYPE_RTP_SHUTDOWN || rt == RESET_TYPE_NOHOLD) {
-        (void)reset_client_consent(app, false);
+        (void)reset_client_consent(app, false, false);
         set_mirror_state(app, false, 0, 0);
+        pthread_mutex_lock(&app->audio_mu);
+        lume_airplay_audio_on_flush(&app->audio);
+        pthread_mutex_unlock(&app->audio_mu);
+        pthread_mutex_lock(&app->video_url_mu);
+        lume_airplay_video_url_reset(&app->video_url);
+        pthread_mutex_unlock(&app->video_url_mu);
         emit_json_line(app, "{\"event\":\"disconnected\"}");
     }
 }
@@ -1292,11 +1393,13 @@ static int cb_video_size(void *cls, video_codec_t codec, unsigned short ws, unsi
                          unsigned short xo, unsigned short yo, unsigned short w, unsigned short h) {
     (void)xo; (void)yo;
     airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || atomic_load(&app->stop)) return 0;
     pthread_mutex_lock(&app->state_mu);
     bool evicted = app->session_evicted;
     uint64_t ep = app->conn_epoch;
     if (!evicted && ep == 0) {
         app->conn_epoch = 1;
+        atomic_store(&app->active_epoch, 1);
         ep = 1;
     }
     pthread_mutex_unlock(&app->state_mu);
@@ -1319,6 +1422,7 @@ static int cb_video_size(void *cls, video_codec_t codec, unsigned short ws, unsi
 
 static void cb_mirror_running(void *cls, bool running) {
     airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || atomic_load(&app->stop)) return;
     if (!running) {
         set_mirror_state(app, false, 0, 0);
     }
@@ -1327,22 +1431,65 @@ static void cb_mirror_running(void *cls, bool running) {
 static void cb_report_client(void *cls, char *did, char *model, char *name, bool *admit) {
     airplay_app_t *app = (airplay_app_t *)cls;
     if (admit) *admit = true;
-    uint64_t ep = reset_client_consent(app, true);
+    if (!app || atomic_load(&app->stop)) return;
+
+    /* Check if this connection already passed cb_check_register + pair-verify Ed25519 signature check. */
+    char candidate_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u] = {0};
+    bool has_candidate = false;
+    pthread_mutex_lock(&app->state_mu);
+    if (app->cfg.pin_mode == 1u &&
+        app->pending_check_pk_fp[0] != '\0' &&
+        app->pending_check_epoch == app->conn_epoch) {
+        memcpy(candidate_fp, app->pending_check_pk_fp, sizeof(candidate_fp));
+        has_candidate = true;
+    }
+    app->pending_check_pk_fp[0] = '\0';
+    app->pending_check_epoch = 0ull;
+    pthread_mutex_unlock(&app->state_mu);
+
+    bool verified = false;
+    if (has_candidate) {
+        pthread_mutex_lock(&app->trusted_mu);
+        verified = lume_airplay_trusted_contains_fp(&app->trusted_clients, candidate_fp);
+        pthread_mutex_unlock(&app->trusted_mu);
+    }
+
+    uint64_t ep = reset_client_consent(app, true, false);
+    pthread_mutex_lock(&app->state_mu);
+    app->client_event_emitted = true;
+    if (verified) {
+        app->client_pk_verified = true;
+        memcpy(app->verified_pk_fp, candidate_fp, sizeof(app->verified_pk_fp));
+    }
+    pthread_mutex_unlock(&app->state_mu);
+
     char esc_did[128] = {0};
     char esc_name[128] = {0};
     char esc_model[128] = {0};
     if (did) lume_airplay_json_escape(esc_did, sizeof(esc_did), did, strlen(did));
     if (name) lume_airplay_json_escape(esc_name, sizeof(esc_name), name, strlen(name));
     if (model) lume_airplay_json_escape(esc_model, sizeof(esc_model), model, strlen(model));
-    char msg[512];
-    snprintf(msg, sizeof(msg),
-             "{\"event\":\"client\",\"epoch\":%llu,\"did\":\"%s\",\"name\":\"%s\",\"model\":\"%s\"}",
-             (unsigned long long)ep, esc_did, esc_name, esc_model);
-    emit_json_line(app, msg);
+
+    if (verified) {
+        char msg[640];
+        snprintf(msg, sizeof(msg),
+                 "{\"event\":\"client_verified\",\"epoch\":%llu,\"pk_fp\":\"%s\","
+                 "\"did\":\"%s\",\"name\":\"%s\",\"model\":\"%s\",\"auth_strength\":\"cryptographic\"}",
+                 (unsigned long long)ep, candidate_fp, esc_did, esc_name, esc_model);
+        emit_json_line(app, msg);
+    } else {
+        char msg[576];
+        snprintf(msg, sizeof(msg),
+                 "{\"event\":\"client\",\"epoch\":%llu,\"did\":\"%s\",\"name\":\"%s\","
+                 "\"model\":\"%s\",\"auth_strength\":\"none\"}",
+                 (unsigned long long)ep, esc_did, esc_name, esc_model);
+        emit_json_line(app, msg);
+    }
 }
 
 static void cb_display_pin(void *cls, char *pin) {
     airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || atomic_load(&app->stop)) return;
     char esc[32] = {0};
     if (pin) lume_airplay_json_escape(esc, sizeof(esc), pin, strlen(pin));
     char msg[96];
@@ -1353,10 +1500,18 @@ static void cb_display_pin(void *cls, char *pin) {
 static void cb_video_pause(void *cls) { (void)cls; }
 static void cb_video_resume(void *cls) { (void)cls; }
 static void cb_conn_feedback(void *cls) { (void)cls; }
-static void cb_conn_reset(void *cls, int reason) { (void)cls; (void)reason; }
+static void cb_conn_reset(void *cls, int reason) {
+    (void)reason;
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || atomic_load(&app->stop)) return;
+    pthread_mutex_lock(&app->state_mu);
+    app->pending_check_pk_fp[0] = '\0';
+    app->pending_check_epoch = 0ull;
+    pthread_mutex_unlock(&app->state_mu);
+}
 static void cb_audio_flush(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
-    if (!app) return;
+    if (!app || atomic_load(&app->stop)) return;
     pthread_mutex_lock(&app->audio_mu);
     lume_airplay_audio_on_flush(&app->audio);
     pthread_mutex_unlock(&app->audio_mu);
@@ -1365,7 +1520,7 @@ static void cb_video_flush(void *cls) { (void)cls; }
 static double cb_audio_set_client_volume(void *cls) { (void)cls; return 0.0; }
 static void cb_audio_set_volume(void *cls, float vol) {
     airplay_app_t *app = (airplay_app_t *)cls;
-    if (!app) return;
+    if (!app || atomic_load(&app->stop)) return;
     pthread_mutex_lock(&app->audio_mu);
     lume_airplay_audio_on_volume(&app->audio, vol);
     pthread_mutex_unlock(&app->audio_mu);
@@ -1378,13 +1533,75 @@ static void cb_audio_progress(void *cls, uint32_t *a, uint32_t *b, uint32_t *c) 
 static void cb_audio_format(void *cls, unsigned char *ct, unsigned short *spf, bool *u, bool *m, uint64_t *af) {
     (void)u; (void)m;
     airplay_app_t *app = (airplay_app_t *)cls;
-    if (!app) return;
+    if (!app || atomic_load(&app->stop)) return;
     pthread_mutex_lock(&app->audio_mu);
     lume_airplay_audio_on_format(&app->audio, ct ? *ct : 0u, spf ? *spf : 0u, af ? *af : 0ull);
     pthread_mutex_unlock(&app->audio_mu);
 }
-static void cb_register_client(void *cls, const char *d, const char *pk, const char *n) { (void)cls; (void)d; (void)pk; (void)n; }
-static bool cb_check_register(void *cls, const char *pk) { (void)cls; (void)pk; return false; }
+static void cb_register_client(void *cls, const char *did, const char *pk_str, const char *name) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || !pk_str || atomic_load(&app->stop)) return;
+    char pk_fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u] = {0};
+    if (app->cfg.pin_mode == 1u) {
+        pthread_mutex_lock(&app->trusted_mu);
+        bool stored = lume_airplay_trusted_upsert(&app->trusted_clients, pk_str, did, name, pk_fp);
+        pthread_mutex_unlock(&app->trusted_mu);
+        if (!stored && !lume_airplay_compute_pk_fp(openssl_sha256_cb, pk_str, pk_fp, NULL)) {
+            return;
+        }
+    } else if (!lume_airplay_compute_pk_fp(openssl_sha256_cb, pk_str, pk_fp, NULL)) {
+        return;
+    }
+
+    pthread_mutex_lock(&app->state_mu);
+    if (app->session_evicted) {
+        pthread_mutex_unlock(&app->state_mu);
+        return;
+    }
+    if (app->conn_epoch == 0ull) {
+        app->conn_epoch = 1ull;
+        atomic_store(&app->active_epoch, 1ull);
+    }
+    uint64_t ep = app->conn_epoch;
+    app->client_pk_verified = true;
+    app->client_event_emitted = true;
+    memcpy(app->verified_pk_fp, pk_fp, sizeof(app->verified_pk_fp));
+    pthread_mutex_unlock(&app->state_mu);
+    wake_hb();
+
+    char esc_did[128] = {0};
+    char esc_name[128] = {0};
+    if (did) lume_airplay_json_escape(esc_did, sizeof(esc_did), did, strlen(did));
+    if (name) lume_airplay_json_escape(esc_name, sizeof(esc_name), name, strlen(name));
+    char msg[640];
+    snprintf(msg, sizeof(msg),
+             "{\"event\":\"client_verified\",\"epoch\":%llu,\"pk_fp\":\"%s\","
+             "\"did\":\"%s\",\"name\":\"%s\",\"auth_strength\":\"cryptographic\"}",
+             (unsigned long long)ep, pk_fp, esc_did, esc_name);
+    emit_json_line(app, msg);
+}
+static bool cb_check_register(void *cls, const char *pk_str) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || !pk_str || atomic_load(&app->stop)) return false;
+    /* Only pin_mode == 1 (PIN remembered) permits returning pair-verify without fresh PIN. */
+    if (app->cfg.pin_mode != 1u) return false;
+
+    char fp[LUME_AIRPLAY_PK_FP_HEX_LEN + 1u] = {0};
+    pthread_mutex_lock(&app->trusted_mu);
+    bool known = lume_airplay_trusted_check_pk(&app->trusted_clients, pk_str, fp);
+    pthread_mutex_unlock(&app->trusted_mu);
+
+    pthread_mutex_lock(&app->state_mu);
+    if (known) {
+        memcpy(app->pending_check_pk_fp, fp, sizeof(app->pending_check_pk_fp));
+        app->pending_check_epoch = app->conn_epoch;
+    } else {
+        app->pending_check_pk_fp[0] = '\0';
+        app->pending_check_epoch = 0ull;
+    }
+    pthread_mutex_unlock(&app->state_mu);
+    return known;
+}
 static const char *cb_passwd(void *cls, int *len) { (void)cls; if (len) *len = 0; return ""; }
 static void cb_export_dacp(void *cls, const char *a, const char *b) { (void)cls; (void)a; (void)b; }
 
@@ -1394,6 +1611,7 @@ static uint64_t current_valid_epoch(airplay_app_t *app, bool *evicted_out) {
     uint64_t ep = app->conn_epoch;
     if (!ev && ep == 0u) {
         app->conn_epoch = 1u;
+        atomic_store(&app->active_epoch, 1u);
         ep = 1u;
     }
     pthread_mutex_unlock(&app->state_mu);
@@ -1408,6 +1626,25 @@ static void cb_on_play(void *cls, const char *loc, const float pos) {
     uint64_t ep = current_valid_epoch(app, &evicted);
     if (evicted) return;
     bool admitted = atomic_load(&app->media_admitted);
+    /* P2-7: Standalone AirPlay Video push before client identification still needs a
+     * non-rememberable prompt on Android/Hub without leaking or forwarding the URL. */
+    if (!admitted) {
+        bool emit_prompt = false;
+        pthread_mutex_lock(&app->state_mu);
+        if (!app->session_evicted && app->conn_epoch == ep && !app->client_event_emitted) {
+            app->client_event_emitted = true;
+            emit_prompt = true;
+        }
+        pthread_mutex_unlock(&app->state_mu);
+        if (emit_prompt) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "{\"event\":\"client\",\"epoch\":%llu,\"did\":\"\",\"name\":\"AirPlay Video\","
+                     "\"model\":\"\",\"auth_strength\":\"none\"}",
+                     (unsigned long long)ep);
+            emit_json_line(app, msg);
+        }
+    }
     pthread_mutex_lock(&app->video_url_mu);
     (void)lume_airplay_video_url_on_play(&app->video_url, loc, pos, ep, admitted);
     pthread_mutex_unlock(&app->video_url_mu);
@@ -1439,7 +1676,7 @@ static void cb_on_rate(void *cls, const float rate) {
 
 static void cb_on_stop(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
-    if (!app || app->cfg.no_video_url) return;
+    if (!app || app->cfg.no_video_url || atomic_load(&app->stop)) return;
     bool evicted = false;
     uint64_t ep = current_valid_epoch(app, &evicted);
     bool admitted = !evicted && atomic_load(&app->media_admitted);
@@ -1546,6 +1783,7 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&g_app.media_mu, NULL);
     pthread_mutex_init(&g_app.audio_mu, NULL);
     pthread_mutex_init(&g_app.video_url_mu, NULL);
+    pthread_mutex_init(&g_app.trusted_mu, NULL);
     pthread_mutex_init(&g_app.state_mu, NULL);
     pthread_cond_init(&g_app.state_cv, NULL);
 
@@ -1570,6 +1808,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--keyfile") == 0 && i + 1 < argc) {
             snprintf(g_app.cfg.keyfile, sizeof(g_app.cfg.keyfile), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--trusted-clients-file") == 0 && i + 1 < argc) {
+            snprintf(g_app.cfg.trusted_clients_file, sizeof(g_app.cfg.trusted_clients_file), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--hub-keyfile") == 0 && i + 1 < argc) {
             snprintf(g_app.cfg.hub_keyfile, sizeof(g_app.cfg.hub_keyfile), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--hub-socket") == 0 && i + 1 < argc) {
@@ -1622,6 +1862,9 @@ int main(int argc, char **argv) {
     if (g_app.cfg.stream_handoff_socket[0] != '\0') {
         (void)lume_airplay_video_url_set_socket(&g_app.video_url, g_app.cfg.stream_handoff_socket);
     }
+    lume_airplay_trusted_init(&g_app.trusted_clients, g_app.cfg.trusted_clients_file, openssl_sha256_cb);
+    (void)lume_airplay_trusted_load(&g_app.trusted_clients);
+    atomic_store(&g_app.active_epoch, 0ull);
 
     g_app.client_admitted = !g_app.cfg.consent_required;
     atomic_store(&g_app.media_admitted, g_app.client_admitted);
@@ -1791,6 +2034,8 @@ int main(int argc, char **argv) {
         dnssd_unregister_raop(dnssd);
     }
     raop_stop_httpd(raop);
+    /* P1-5: Join all UxPlay threads via raop_destroy strictly BEFORE tearing down shared state. */
+    raop_destroy(raop);
     if (bus_started) pthread_join(bus_thr, NULL);
     if (stdin_started) pthread_join(stdin_thr, NULL);
     if (hb_started) pthread_join(hb_thr, NULL);
@@ -1808,7 +2053,6 @@ int main(int argc, char **argv) {
     lume_airplay_video_url_destroy(&g_app.video_url);
     pthread_mutex_unlock(&g_app.video_url_mu);
 
-    raop_destroy(raop);
     dnssd_destroy(dnssd);
     if (g_app.hub_key) EVP_PKEY_free(g_app.hub_key);
     atomic_exchange(&g_bus_wake_fd, -1);

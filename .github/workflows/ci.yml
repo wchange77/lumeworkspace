@@ -539,6 +539,11 @@ jobs:
           "$RUNNER_TEMP/test_lau1_frame"
 
           cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay box/airplay/test_airplay_trusted_clients.c box/airplay/airplay_trusted_clients.c \
+            -o "$RUNNER_TEMP/test_airplay_trusted_clients"
+          "$RUNNER_TEMP/test_airplay_trusted_clients"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Ibox/airplay box/airplay/test_airplay_video_url.c box/airplay/airplay_video_url.c \
             -lm -o "$RUNNER_TEMP/test_airplay_video_url"
           "$RUNNER_TEMP/test_airplay_video_url"

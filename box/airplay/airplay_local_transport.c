@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
@@ -112,6 +113,10 @@ static void lmt_configure_socket(int fd) {
     int sz = 512 * 1024;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+    struct timeval tv;
+    tv.tv_sec = LMT_SEND_TIMEOUT_MS / 1000;
+    tv.tv_usec = (LMT_SEND_TIMEOUT_MS % 1000) * 1000;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 static int lmt_check_peer_uid(int fd) {
@@ -201,6 +206,7 @@ static int lmt_send_msg(int fd, const lume_airplay_lmt_msg_t *msg, int pass_fd) 
     const uint8_t *p = (const uint8_t *)msg;
     size_t sent = 0u;
     size_t total = sizeof(*msg);
+    uint64_t deadline = lmt_mono_ms() + (uint64_t)LMT_SEND_TIMEOUT_MS;
 
     while (sent < total) {
         union {
@@ -228,13 +234,18 @@ static int lmt_send_msg(int fd, const lume_airplay_lmt_msg_t *msg, int pass_fd) 
 
         ssize_t n;
         do {
-            n = sendmsg(fd, &mh, MSG_NOSIGNAL);
+            n = sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (n < 0 && errno == EINTR);
         if (n < 0) {
             int err = errno;
             if (err == EAGAIN || err == EWOULDBLOCK) {
+                uint64_t now = lmt_mono_ms();
+                if (now >= deadline) {
+                    return -EPIPE;
+                }
+                int rem = (int)(deadline - now);
                 struct pollfd pfd = {fd, POLLOUT, 0};
-                if (lmt_poll_retry(&pfd, 1, LMT_SEND_TIMEOUT_MS) <= 0) {
+                if (lmt_poll_retry(&pfd, 1, rem) <= 0) {
                     return -EPIPE;
                 }
                 continue;

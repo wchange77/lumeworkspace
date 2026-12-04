@@ -101,6 +101,10 @@ typedef struct {
     uint64_t packets_blocked_consent;
     uint64_t packets_decode_failed;
     uint64_t packets_send_dropped;
+
+    int16_t decoded_scratch[LUME_AIRPLAY_ALAC_MAX_SPF * LUME_AIRPLAY_AUDIO_OUT_CHANNELS];
+    int16_t resampled_scratch[LUME_AIRPLAY_AUDIO_MAX_FRAMES * LUME_AIRPLAY_AUDIO_OUT_CHANNELS];
+    uint8_t pkt_scratch[LUME_LAF1_HEADER_SIZE + LUME_AIRPLAY_AUDIO_MAX_FRAMES * LUME_AIRPLAY_AUDIO_OUT_CHANNELS * 2u];
 } lume_airplay_audio_t;
 
 /* ---- LAF1 32-byte Little-Endian Header Codec ---- */

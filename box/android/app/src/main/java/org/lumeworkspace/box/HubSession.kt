@@ -94,7 +94,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private var audioRoute = AudioRouteState()
     private var pendingRequests = emptyList<ConsentRequest>()
     private var lastEviction: EvictionNotice? = null
-    private var stateRev = 0L
+    @Volatile private var stateRev = 0L
     private var ready = false
     private var everReady = false
     private var port = 0
@@ -557,8 +557,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         } catch (_: Exception) {
             HubDecisionResult(ok = false, stateRev = stateRev)
         }
-        refresh()
         onResult(result)
+        refresh()
     }
 
     fun setAudioRoute(
@@ -703,8 +703,8 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         } catch (_: Exception) {
             false
         }
-        if (ok) refresh()
         onResult(ok)
+        if (ok) refresh()
     }
 
     fun focusTile(

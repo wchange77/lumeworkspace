@@ -128,7 +128,7 @@ class ProtectedMediaTunnelTest {
         }
 
         // Oversized response headers over TLS 1.3 MUST fail closed (bounded header read).
-        val hubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
         val server = PairingAndTlsTest.startMockHubTlsServer(hubId) { sock, _ ->
             val input = BufferedInputStream(sock.inputStream)
@@ -282,9 +282,9 @@ class ProtectedMediaTunnelTest {
 
     @Test
     fun tls13MtlsProtectedMediaStreamsLau1AusAndBufferedReverseIdrRequests() {
-        val hubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
-        val wrongHubId = Ed25519Identity.generate()
+        val wrongHubId = Ed25519Identity.generateEd25519()
 
         val immediateIdrReq = Lau1KeyRequest(tileId = 5L, streamId = 88L, lastSeq = 0L, reason = 1L, attempt = 1L)
         val midStreamIdrReq = Lau1KeyRequest(tileId = 5L, streamId = 88L, lastSeq = 2L, reason = 2L, attempt = 2L)
@@ -395,7 +395,7 @@ class ProtectedMediaTunnelTest {
 
     @Test
     fun controllerDelaysDialUntilAttachEnforcesHiddenZeroBpsBackoffs404ThenStreamsIdr() {
-        val hubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
 
         val serverAttempts = AtomicInteger(0)
@@ -542,8 +542,8 @@ class ProtectedMediaTunnelTest {
 
     @Test
     fun controllerStopsImmediatelyWithoutRetryLoopOn401And403AndUntrustedPin() {
-        val hubId = Ed25519Identity.generate()
-        val wrongHubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
+        val wrongHubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
 
         // 1. HTTP 401 (revoked) and HTTP 403 (tile ownership denied) -> exactly 1 attempt, 0 retries.

@@ -380,7 +380,7 @@ class SingleAppCaptureResizeTest {
 
     @Test
     fun endToEndControlClientSplitScreenResizePreservesTileIdAndSuppressesPartialTouchWithoutDisconnect() {
-        val hubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
 
         val attachedObj = AtomicReference<JSONObject?>(null)

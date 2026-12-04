@@ -12,23 +12,34 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.lumeworkspace.cast.net.Ed25519Identity
+import org.lumeworkspace.cast.net.Ed25519Verifier
 import org.lumeworkspace.cast.net.MediaTransportKind
 import org.lumeworkspace.cast.net.PairedHubStore
 import org.lumeworkspace.cast.net.PairingClient
 import org.lumeworkspace.cast.net.PairingTarget
 import org.lumeworkspace.cast.net.PinnedTlsFactory
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.math.BigInteger
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
@@ -167,21 +178,40 @@ class PairingAndTlsTest {
 
     @Test
     fun ed25519IdentitySelfSignedCertAndPersistenceRoundTrip() {
+        // Default client identity is NIST P-256 (compatible with Android Conscrypt TLS 1.3 + lumehub).
         val id = Ed25519Identity.generate()
-        assertEquals(32, id.rawPublicKey.size)
+        assertEquals(65, id.rawPublicKey.size)
+        assertEquals(0x04.toByte(), id.rawPublicKey[0])
         assertEquals(64, id.deviceId.length)
         id.certificate.verify(id.publicKey)
         assertEquals(id.deviceId, Ed25519Identity.keyId(id.certificate))
 
-        val reloaded = Ed25519Identity.fromPrivateBundle(id.exportPrivateBundle())
+        val bundle = id.exportPrivateBundle()
+        assertEquals(Ed25519Identity.P256_PRIVATE_BUNDLE_BYTES, bundle.size)
+        val reloaded = Ed25519Identity.fromPrivateBundle(bundle)
         assertEquals(id.deviceId, reloaded.deviceId)
         assertTrue(id.rawPublicKey.contentEquals(reloaded.rawPublicKey))
 
-        // Corrupted bundle must fail self-consistency check.
+        // Corrupted P-256 scalar must fail self-consistency check.
         val corrupted = id.exportPrivateBundle()
-        corrupted[0] = (corrupted[0].toInt() xor 0xFF).toByte()
+        corrupted[4] = (corrupted[4].toInt() xor 0xFF).toByte()
         try {
             Ed25519Identity.fromPrivateBundle(corrupted)
+            fail("Expected corrupted P-256 private bundle to fail")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        // Legacy 64-byte Ed25519 bundle still round-trips on JCA runtimes that support Ed25519.
+        val legacyEd = Ed25519Identity.generateEd25519()
+        assertEquals(32, legacyEd.rawPublicKey.size)
+        legacyEd.certificate.verify(legacyEd.publicKey)
+        assertEquals(legacyEd.deviceId, Ed25519Identity.keyId(legacyEd.certificate))
+        val reloadedEd = Ed25519Identity.fromPrivateBundle(legacyEd.exportPrivateBundle())
+        assertEquals(legacyEd.deviceId, reloadedEd.deviceId)
+        val corruptedEd = legacyEd.exportPrivateBundle()
+        corruptedEd[0] = (corruptedEd[0].toInt() xor 0xFF).toByte()
+        try {
+            Ed25519Identity.fromPrivateBundle(corruptedEd)
             fail("Expected corrupted Ed25519 private bundle to fail")
         } catch (_: IllegalArgumentException) {
         }
@@ -196,9 +226,168 @@ class PairingAndTlsTest {
     }
 
     @Test
+    fun ed25519VerifierMatchesRfc8032VectorsAndRejectsInvalidInputs() {
+        // RFC 8032 Section 7.1 TEST 1 (empty message).
+        val pk1 = hexBytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        val sig1 = hexBytes(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        )
+        assertTrue(Ed25519Verifier.verify(pk1, ByteArray(0), sig1))
+
+        // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72).
+        val pk2 = hexBytes("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+        val sig2 = hexBytes(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da" +
+                "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        )
+        assertTrue(Ed25519Verifier.verify(pk2, byteArrayOf(0x72), sig2))
+
+        // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82).
+        val pk3 = hexBytes("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+        val sig3 = hexBytes(
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac" +
+                "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+        )
+        assertTrue(Ed25519Verifier.verify(pk3, byteArrayOf(0xAF.toByte(), 0x82.toByte()), sig3))
+
+        // Negative cases: tampered message, signature, public key, all-zero key, non-canonical S >= L, non-canonical y >= p.
+        assertFalse(Ed25519Verifier.verify(pk2, byteArrayOf(0x73), sig2))
+        val badSig = sig1.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+        assertFalse(Ed25519Verifier.verify(pk1, ByteArray(0), badSig))
+        assertFalse(Ed25519Verifier.verify(pk2, ByteArray(0), sig1))
+        assertFalse(Ed25519Verifier.verify(ByteArray(32), ByteArray(0), sig1))
+
+        val malleableSig = sig1.copyOf().also { it[63] = (it[63].toInt() or 0xF0).toByte() }
+        assertFalse(Ed25519Verifier.verify(pk1, ByteArray(0), malleableSig))
+
+        val nonCanonicalY = ByteArray(32) { 0xFF.toByte() }.also { it[31] = 0x7F }
+        assertFalse(Ed25519Verifier.verify(nonCanonicalY, ByteArray(0), sig1))
+
+        // Small-order identity point (01 00..00) with R=identity, S=0 MUST be rejected.
+        val identityPoint = ByteArray(32).also { it[0] = 0x01 }
+        val trivialSig = ByteArray(64).also { it[0] = 0x01 }
+        assertFalse(Ed25519Verifier.verify(identityPoint, ByteArray(0), trivialSig))
+    }
+
+    @Test
+    fun pinnedTlsFactoryVerifiesBoundP256HubCertAndRejectsTamperedOrUnboundCerts() {
+        val hubEdRoot = Ed25519Identity.generateEd25519()
+        val wrongEdRoot = Ed25519Identity.generateEd25519()
+        val hubP256 = Ed25519Identity.generate()
+        val otherP256 = Ed25519Identity.generate()
+        val expectedPin = Ed25519Identity.decodeHexPin(hubEdRoot.deviceId)
+
+        // 1. Valid bound NIST P-256 Hub cert passes pinning against Hub's Ed25519 pin.
+        val boundCert = buildBoundP256HubCert(hubP256, hubEdRoot)
+        PinnedTlsFactory.verifyPinnedEd25519Cert(boundCert, expectedPin)
+
+        // 2. Unbound P-256 cert MUST be rejected (even against its own SHA-256 or Hub Ed25519 pin).
+        for (pin in listOf(expectedPin, Ed25519Identity.decodeHexPin(hubP256.deviceId))) {
+            try {
+                PinnedTlsFactory.verifyPinnedEd25519Cert(hubP256.certificate, pin)
+                fail("Expected unbound P-256 server cert to be rejected")
+            } catch (_: CertificateException) {
+            }
+        }
+
+        // 3. Wrong Hub Ed25519 pin MUST be rejected.
+        try {
+            PinnedTlsFactory.verifyPinnedEd25519Cert(boundCert, Ed25519Identity.decodeHexPin(wrongEdRoot.deviceId))
+            fail("Expected bound P-256 cert with mismatched Ed25519 pin to be rejected")
+        } catch (_: CertificateException) {
+        }
+
+        // 4. Tampered binding Ed25519 signature MUST be rejected.
+        val tamperedSigCert = buildBoundP256HubCert(hubP256, hubEdRoot, tamperSig = true)
+        try {
+            PinnedTlsFactory.verifyPinnedEd25519Cert(tamperedSigCert, expectedPin)
+            fail("Expected tampered binding signature to be rejected")
+        } catch (_: CertificateException) {
+        }
+
+        // 5. SPKI key-substitution attack (binding signed for otherP256 placed on hubP256 cert) MUST be rejected.
+        val substitutedCert = buildBoundP256HubCert(hubP256, hubEdRoot, signedSpkiOverride = otherP256.publicKey.encoded)
+        try {
+            PinnedTlsFactory.verifyPinnedEd25519Cert(substitutedCert, expectedPin)
+            fail("Expected SPKI key-substitution bound cert to be rejected")
+        } catch (_: CertificateException) {
+        }
+
+        // 5b. Duplicate HubP256BindingOID extension MUST be rejected by our strict DER parser
+        // (even if a runtime X.509 provider accepts duplicate OIDs in a certificate).
+        val dupExtDer = buildBoundP256HubCertDer(hubP256, hubEdRoot, duplicateBindingExt = true)
+        val dupExtCert = delegateCertWithEncoded(boundCert, dupExtDer)
+        try {
+            PinnedTlsFactory.verifyPinnedEd25519Cert(dupExtCert, expectedPin)
+            fail("Expected duplicate HubP256BindingOID extension to be rejected")
+        } catch (_: CertificateException) {
+        }
+
+        // 5c. Crafted 4-byte DER lengths (signed 32-bit overflow vectors) MUST fail closed with
+        // CertificateException (never unchecked IllegalArgumentException).
+        val overflowVectors = listOf(
+            byteArrayOf(0x30, 0x84.toByte(), 0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFA.toByte()),
+            byteArrayOf(0x30, 0x84.toByte(), 0x80.toByte(), 0x00, 0x00, 0x00),
+        )
+        for (badDer in overflowVectors) {
+            val badCert = delegateCertWithEncoded(boundCert, badDer)
+            try {
+                PinnedTlsFactory.verifyPinnedEd25519Cert(badCert, expectedPin)
+                fail("Expected crafted 4-byte DER length to throw CertificateException")
+            } catch (_: CertificateException) {
+            }
+        }
+
+        // 6. Expired self-signed bound P-256 and direct Ed25519 certs remain valid for offline-clock resilience.
+        val expiredBoundCert = buildBoundP256HubCert(
+            hubP256,
+            hubEdRoot,
+            notBefore = Date(System.currentTimeMillis() - 86_400_000L * 10),
+            notAfter = Date(System.currentTimeMillis() - 86_400_000L),
+        )
+        PinnedTlsFactory.verifyPinnedEd25519Cert(expiredBoundCert, expectedPin)
+
+        val expiredDirectEd = Ed25519Identity.generateEd25519(
+            nowMillis = System.currentTimeMillis() - 6L * 365L * 24L * 3_600_000L,
+        )
+        PinnedTlsFactory.verifyPinnedEd25519Cert(
+            expiredDirectEd.certificate,
+            Ed25519Identity.decodeHexPin(expiredDirectEd.deviceId),
+        )
+
+        // 7. Full live TLS 1.3 mTLS handshake with Hub serving bound P-256 cert + P-256 client identity.
+        val clientId = Ed25519Identity.generate()
+        val observedClientId = AtomicReference<String?>(null)
+        val server = startMockHubTlsServer(boundCert, hubP256.privateKey) { sock, clientCert ->
+            observedClientId.set(Ed25519Identity.keyId(clientCert))
+            val input = BufferedInputStream(sock.inputStream)
+            while (readAsciiLine(input).isNotEmpty()) {
+                // drain GET /v1/ready headers
+            }
+            sock.outputStream.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+            sock.outputStream.flush()
+        }
+        try {
+            val paired = org.lumeworkspace.cast.net.PairedHubRecord(
+                hubHost = "127.0.0.1",
+                hubPort = server.localPort,
+                hubPin = hubEdRoot.deviceId,
+                deviceId = clientId.deviceId,
+                tileId = 1L,
+                label = "Bound P256 Test",
+            )
+            assertTrue(PairingClient(connectTimeoutMs = 1500, readTimeoutMs = 2000).checkReady(paired, clientId))
+            assertEquals(clientId.deviceId, observedClientId.get())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
     fun pinnedTls13MtlsEnrollsWithMultiAddressFailoverAndRejectsUntrustedCert() {
-        val hubId = Ed25519Identity.generate()
-        val wrongHubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
+        val wrongHubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
 
         val observedClientId = AtomicReference<String?>(null)
@@ -325,6 +514,12 @@ class PairingAndTlsTest {
         fun startMockHubTlsServer(
             hubIdentity: Ed25519Identity,
             handler: (SSLSocket, X509Certificate) -> Unit,
+        ): SSLServerSocket = startMockHubTlsServer(hubIdentity.certificate, hubIdentity.privateKey, handler)
+
+        fun startMockHubTlsServer(
+            serverCert: X509Certificate,
+            serverPrivateKey: PrivateKey,
+            handler: (SSLSocket, X509Certificate) -> Unit,
         ): SSLServerSocket {
             val ctx = SSLContext.getInstance(PinnedTlsFactory.TLS_1_3)
             val km = arrayOf<KeyManager>(
@@ -335,8 +530,8 @@ class PairingAndTlsTest {
                     override fun getServerAliases(k: String?, i: Array<out Principal>?) = arrayOf(alias)
                     override fun chooseServerAlias(k: String?, i: Array<out Principal>?, s: Socket?) = alias
                     override fun chooseEngineServerAlias(k: String?, i: Array<out Principal>?, e: SSLEngine?) = alias
-                    override fun getCertificateChain(a: String?) = if (a == alias) arrayOf(hubIdentity.certificate) else null
-                    override fun getPrivateKey(a: String?): PrivateKey? = if (a == alias) hubIdentity.privateKey else null
+                    override fun getCertificateChain(a: String?) = if (a == alias) arrayOf(serverCert) else null
+                    override fun getPrivateKey(a: String?): PrivateKey? = if (a == alias) serverPrivateKey else null
                 },
             )
             val tm = arrayOf<TrustManager>(
@@ -384,6 +579,145 @@ class PairingAndTlsTest {
                 start()
             }
             return serverSocket
+        }
+
+        private fun delegateCertWithEncoded(base: X509Certificate, encodedDer: ByteArray): X509Certificate =
+            object : X509Certificate() {
+                override fun getEncoded(): ByteArray = encodedDer.copyOf()
+                override fun checkValidity() = base.checkValidity()
+                override fun checkValidity(date: Date?) = base.checkValidity(date)
+                override fun getVersion(): Int = base.version
+                override fun getSerialNumber(): BigInteger = base.serialNumber
+                override fun getIssuerDN(): Principal = base.issuerDN
+                override fun getSubjectDN(): Principal = base.subjectDN
+                override fun getNotBefore(): Date = base.notBefore
+                override fun getNotAfter(): Date = base.notAfter
+                override fun getTBSCertificate(): ByteArray = base.tbsCertificate
+                override fun getSignature(): ByteArray = base.signature
+                override fun getSigAlgName(): String = base.sigAlgName
+                override fun getSigAlgOID(): String = base.sigAlgOID
+                override fun getSigAlgParams(): ByteArray? = base.sigAlgParams
+                override fun getIssuerUniqueID(): BooleanArray? = base.issuerUniqueID
+                override fun getSubjectUniqueID(): BooleanArray? = base.subjectUniqueID
+                override fun getKeyUsage(): BooleanArray? = base.keyUsage
+                override fun getBasicConstraints(): Int = base.basicConstraints
+                override fun verify(key: java.security.PublicKey?) = base.verify(key)
+                override fun verify(key: java.security.PublicKey?, sigProvider: String?) = base.verify(key, sigProvider)
+                override fun toString(): String = base.toString()
+                override fun getPublicKey(): java.security.PublicKey = base.publicKey
+                override fun hasUnsupportedCriticalExtension(): Boolean = base.hasUnsupportedCriticalExtension()
+                override fun getCriticalExtensionOIDs(): MutableSet<String>? = base.criticalExtensionOIDs
+                override fun getNonCriticalExtensionOIDs(): MutableSet<String>? = base.nonCriticalExtensionOIDs
+                override fun getExtensionValue(oid: String?): ByteArray? = base.getExtensionValue(oid)
+            }
+
+        private fun hexBytes(hex: String): ByteArray {
+            val out = ByteArray(hex.length / 2)
+            for (i in out.indices) {
+                val hi = Character.digit(hex[i * 2], 16)
+                val lo = Character.digit(hex[i * 2 + 1], 16)
+                out[i] = ((hi shl 4) or lo).toByte()
+            }
+            return out
+        }
+
+        private fun buildBoundP256HubCert(
+            hubP256: Ed25519Identity,
+            hubEdRoot: Ed25519Identity,
+            tamperSig: Boolean = false,
+            signedSpkiOverride: ByteArray? = null,
+            notBefore: Date = Date(System.currentTimeMillis() - 3_600_000L),
+            notAfter: Date = Date(System.currentTimeMillis() + 5L * 365L * 24L * 3_600_000L),
+        ): X509Certificate {
+            val der = buildBoundP256HubCertDer(
+                hubP256 = hubP256,
+                hubEdRoot = hubEdRoot,
+                tamperSig = tamperSig,
+                signedSpkiOverride = signedSpkiOverride,
+                duplicateBindingExt = false,
+                notBefore = notBefore,
+                notAfter = notAfter,
+            )
+            return CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(der)) as X509Certificate
+        }
+
+        private fun buildBoundP256HubCertDer(
+            hubP256: Ed25519Identity,
+            hubEdRoot: Ed25519Identity,
+            tamperSig: Boolean = false,
+            signedSpkiOverride: ByteArray? = null,
+            duplicateBindingExt: Boolean = false,
+            notBefore: Date = Date(System.currentTimeMillis() - 3_600_000L),
+            notAfter: Date = Date(System.currentTimeMillis() + 5L * 365L * 24L * 3_600_000L),
+        ): ByteArray {
+            val spki = hubP256.publicKey.encoded
+            val spkiHash = MessageDigest.getInstance("SHA-256").digest(signedSpkiOverride ?: spki)
+            val msg = ByteArray(PinnedTlsFactory.HUB_P256_BINDING_DOMAIN.size + spkiHash.size)
+            System.arraycopy(PinnedTlsFactory.HUB_P256_BINDING_DOMAIN, 0, msg, 0, PinnedTlsFactory.HUB_P256_BINDING_DOMAIN.size)
+            System.arraycopy(spkiHash, 0, msg, PinnedTlsFactory.HUB_P256_BINDING_DOMAIN.size, spkiHash.size)
+            val edSig = Signature.getInstance("Ed25519").run {
+                initSign(hubEdRoot.privateKey)
+                update(msg)
+                sign()
+            }
+            if (tamperSig) {
+                edSig[0] = (edSig[0].toInt() xor 0x01).toByte()
+            }
+            val bindingVal = ByteArray(32 + 64)
+            System.arraycopy(hubEdRoot.rawPublicKey, 0, bindingVal, 0, 32)
+            System.arraycopy(edSig, 0, bindingVal, 32, 64)
+
+            val ecdsaSha256Alg = byteArrayOf(
+                0x30, 0x0A,
+                0x06, 0x08, 0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02,
+            )
+            val dn = Ed25519Identity.derSequence(
+                Ed25519Identity.derTlv(
+                    0x31,
+                    Ed25519Identity.derSequence(
+                        byteArrayOf(0x06, 0x03, 0x55, 0x04, 0x03),
+                        Ed25519Identity.derTlv(0x0C, "lumehub".toByteArray(StandardCharsets.UTF_8)),
+                    ),
+                ),
+            )
+            val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val validity = Ed25519Identity.derSequence(
+                Ed25519Identity.derTlv(0x17, fmt.format(notBefore).toByteArray(StandardCharsets.US_ASCII)),
+                Ed25519Identity.derTlv(0x17, fmt.format(notAfter).toByteArray(StandardCharsets.US_ASCII)),
+            )
+            val kuExt = Ed25519Identity.derSequence(
+                byteArrayOf(0x06, 0x03, 0x55, 0x1D, 0x0F),
+                byteArrayOf(0x01, 0x01, 0xFF.toByte()),
+                Ed25519Identity.derTlv(0x04, byteArrayOf(0x03, 0x02, 0x07, 0x80.toByte())),
+            )
+            val bindingExt = Ed25519Identity.derSequence(
+                Ed25519Identity.derTlv(0x06, PinnedTlsFactory.HUB_P256_BINDING_OID_BYTES),
+                Ed25519Identity.derTlv(0x04, bindingVal),
+            )
+            val extSeq = if (duplicateBindingExt) {
+                Ed25519Identity.derSequence(kuExt, bindingExt, bindingExt)
+            } else {
+                Ed25519Identity.derSequence(kuExt, bindingExt)
+            }
+            val tbs = Ed25519Identity.derSequence(
+                Ed25519Identity.derExplicitTag(0, Ed25519Identity.derInteger(BigInteger.valueOf(2))),
+                Ed25519Identity.derInteger(BigInteger.valueOf(42)),
+                ecdsaSha256Alg,
+                dn,
+                validity,
+                dn,
+                spki,
+                Ed25519Identity.derExplicitTag(3, extSeq),
+            )
+            val certSig = Signature.getInstance("SHA256withECDSA").run {
+                initSign(hubP256.privateKey)
+                update(tbs)
+                sign()
+            }
+            return Ed25519Identity.derSequence(tbs, ecdsaSha256Alg, Ed25519Identity.derBitString(certSig))
         }
 
         fun readAsciiLine(input: BufferedInputStream): String {

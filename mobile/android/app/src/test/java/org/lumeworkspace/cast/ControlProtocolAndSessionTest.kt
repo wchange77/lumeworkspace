@@ -34,7 +34,7 @@ class ControlProtocolAndSessionTest {
 
     @Test
     fun endToEndTls13ControlSessionQoSRotationTouchClipboardAndCancel() {
-        val hubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
 
         val attachedObj = AtomicReference<JSONObject?>(null)
@@ -225,7 +225,7 @@ class ControlProtocolAndSessionTest {
 
     @Test
     fun closeMidDragEmitsCancelOnceAndPostCloseGeometryUpdateDoesNotThrow() {
-        val hubId = Ed25519Identity.generate()
+        val hubId = Ed25519Identity.generateEd25519()
         val clientId = Ed25519Identity.generate()
         val dragActive = CountDownLatch(1)
         val releaseServer = CountDownLatch(1)

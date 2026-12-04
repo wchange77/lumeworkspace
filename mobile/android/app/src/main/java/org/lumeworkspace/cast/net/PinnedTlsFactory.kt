@@ -3,6 +3,7 @@ package org.lumeworkspace.cast.net
 
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.Principal
 import java.security.PrivateKey
@@ -20,9 +21,10 @@ import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509ExtendedTrustManager
 
 /**
- * Zero-trust TLS 1.3 mTLS socket factory pinning the Hub's raw 32-byte Ed25519 public-key
- * SHA-256 fingerprint. Rejects untrusted certificates, non-Ed25519 keys, TLS < 1.3, and
- * has zero plaintext fallback.
+ * Zero-trust TLS 1.3 mTLS socket factory pinning the Hub's raw 32-byte Ed25519 root public-key
+ * SHA-256 fingerprint (accepting either a direct Ed25519 Hub certificate or an Ed25519-bound
+ * NIST P-256 compatibility certificate via `HubP256BindingOID`). Rejects untrusted or unbound
+ * certificates, TLS < 1.3, and has zero plaintext fallback.
  */
 class PinnedTlsFactory(
     private val identity: Ed25519Identity,
@@ -89,7 +91,7 @@ class PinnedTlsFactory(
     private class ClientIdentityKeyManager(
         private val identity: Ed25519Identity,
     ) : X509ExtendedKeyManager() {
-        private val alias = "lume-client-ed25519"
+        private val alias = "lume-client-identity"
         private val chain = arrayOf(identity.certificate)
 
         override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
@@ -160,32 +162,217 @@ class PinnedTlsFactory(
         const val DEFAULT_CONNECT_TIMEOUT_MS = 3_000
         const val DEFAULT_READ_TIMEOUT_MS = 5_000
 
+        // DER OID content for HubP256BindingOID (1.3.6.1.4.1.59999.1.1).
+        internal val HUB_P256_BINDING_OID_BYTES = byteArrayOf(
+            0x2B, 0x06, 0x01, 0x04, 0x01, 0x83.toByte(), 0xD4.toByte(), 0x5F, 0x01, 0x01,
+        )
+        internal val HUB_P256_BINDING_DOMAIN = "lume-hub-p256-binding-v1\u0000"
+            .toByteArray(StandardCharsets.US_ASCII)
+        private const val HUB_P256_BINDING_BYTES = 32 + 64
+        private const val ED25519_SIG_ALG_OID = "1.3.101.112"
+
         /**
-         * Verifies that [cert] carries an Ed25519 public key whose SHA-256 equals [expectedPinBytes]
-         * in constant time. Matches hub/internal/pairing/identity.go offline-clock resilience:
-         * if wall clock is outside validity bounds, verifies self-signature explicitly.
+         * Verifies that [cert] proves possession of the Hub's pinned Ed25519 root key whose
+         * SHA-256 equals [expectedPinBytes] in constant time. Accepts either:
+         * 1. A direct RFC 8410 Ed25519 Hub certificate, or
+         * 2. A bound NIST P-256 compatibility certificate carrying extension
+         *    `1.3.6.1.4.1.59999.1.1` with
+         *    `ed25519_pubkey (32B) || ed25519_sig("lume-hub-p256-binding-v1\0" || SHA-256(p256_spki)) (64B)`,
+         *    matching `hub/internal/pairing/identity.go` (`VerifyHubCertificateBinding`).
+         *
+         * Matches offline-clock resilience: if wall clock is outside validity bounds, verifies
+         * self-signature explicitly.
          */
         @Throws(CertificateException::class)
         fun verifyPinnedEd25519Cert(cert: X509Certificate, expectedPinBytes: ByteArray) {
-            val rawPub = try {
-                Ed25519Identity.extractRawPublicKey(cert.publicKey)
-            } catch (e: Exception) {
-                throw CertificateException("Server certificate does not contain a valid Ed25519 public key", e)
+            val parsed = parseHubCertSpkiAndBinding(cert.encoded)
+            val directEdPub = Ed25519Identity.extractRawEd25519FromSpki(parsed.rawSpki)
+            if (directEdPub != null) {
+                val actualDigest = MessageDigest.getInstance("SHA-256").digest(directEdPub)
+                if (!MessageDigest.isEqual(actualDigest, expectedPinBytes)) {
+                    throw CertificateException("Hub Ed25519 certificate pin mismatch")
+                }
+                verifyOfflineClockIfNeeded(cert, directEdPub)
+                return
             }
-            val actualDigest = MessageDigest.getInstance("SHA-256").digest(rawPub)
+
+            // Path 2: Bound NIST P-256 compatibility certificate (served to Android Conscrypt / Apple TLS).
+            val rawP256 = Ed25519Identity.extractRawP256FromSpki(parsed.rawSpki)
+                ?: throw CertificateException("Server certificate is neither Ed25519 nor valid NIST P-256")
+            // rawP256 was validated on-curve by extractRawP256FromSpki; verify HubP256BindingOID proof.
+            if (rawP256.size != Ed25519Identity.P256_PUBLIC_KEY_BYTES) {
+                throw CertificateException("Invalid P-256 server public key")
+            }
+            val binding = parsed.hubP256Binding
+                ?: throw CertificateException("Hub P-256 certificate missing Ed25519 binding extension")
+            if (binding.size != HUB_P256_BINDING_BYTES) {
+                throw CertificateException("Hub P-256 binding extension has invalid length")
+            }
+            val edPub = binding.copyOfRange(0, 32)
+            val edSig = binding.copyOfRange(32, HUB_P256_BINDING_BYTES)
+            if (!Ed25519Identity.isNonZeroKey(edPub)) {
+                throw CertificateException("Hub P-256 binding carries invalid Ed25519 public key")
+            }
+            val actualDigest = MessageDigest.getInstance("SHA-256").digest(edPub)
             if (!MessageDigest.isEqual(actualDigest, expectedPinBytes)) {
-                throw CertificateException("Hub Ed25519 certificate pin mismatch")
+                throw CertificateException("Hub P-256 bound Ed25519 pin mismatch")
             }
+            val spkiHash = MessageDigest.getInstance("SHA-256").digest(parsed.rawSpki)
+            val bindingMsg = ByteArray(HUB_P256_BINDING_DOMAIN.size + spkiHash.size)
+            System.arraycopy(HUB_P256_BINDING_DOMAIN, 0, bindingMsg, 0, HUB_P256_BINDING_DOMAIN.size)
+            System.arraycopy(spkiHash, 0, bindingMsg, HUB_P256_BINDING_DOMAIN.size, spkiHash.size)
+            if (!Ed25519Verifier.verify(edPub, bindingMsg, edSig)) {
+                throw CertificateException("Hub P-256 binding Ed25519 signature invalid")
+            }
+            verifyOfflineClockIfNeeded(cert, directEdPub = null)
+        }
+
+        @Throws(CertificateException::class)
+        private fun verifyOfflineClockIfNeeded(cert: X509Certificate, directEdPub: ByteArray?) {
             val now = Date()
-            if (now.before(cert.notBefore) || now.after(cert.notAfter)) {
-                if (cert.issuerX500Principal != cert.subjectX500Principal) {
-                    throw CertificateException("Expired non-self-signed certificate")
+            if (!now.before(cert.notBefore) && !now.after(cert.notAfter)) return
+            if (cert.issuerX500Principal != cert.subjectX500Principal) {
+                throw CertificateException("Expired non-self-signed certificate")
+            }
+            if (directEdPub != null) {
+                if (cert.sigAlgOID != ED25519_SIG_ALG_OID ||
+                    !Ed25519Verifier.verify(directEdPub, cert.tbsCertificate, cert.signature)
+                ) {
+                    throw CertificateException("Self-signed Ed25519 Hub certificate signature invalid")
                 }
-                try {
-                    cert.verify(cert.publicKey)
-                } catch (e: Exception) {
-                    throw CertificateException("Self-signed Hub certificate signature invalid", e)
+                return
+            }
+            try {
+                cert.verify(cert.publicKey)
+            } catch (e: Exception) {
+                throw CertificateException("Self-signed Hub certificate signature invalid", e)
+            }
+        }
+
+        private data class ParsedHubCert(
+            val rawSpki: ByteArray,
+            val hubP256Binding: ByteArray?,
+        )
+
+        @Throws(CertificateException::class)
+        private fun parseHubCertSpkiAndBinding(certDer: ByteArray): ParsedHubCert {
+            val top = DerReader(certDer)
+            val certSeq = top.readTlvContent(0x30)
+            if (!top.isAtEnd) throw CertificateException("Trailing bytes after X.509 certificate")
+
+            val certReader = DerReader(certSeq)
+            val tbsBytes = certReader.readTlvContent(0x30)
+            certReader.readTlvContent(0x30) // signatureAlgorithm
+            certReader.readTlvContent(0x03) // signatureValue
+            if (!certReader.isAtEnd) throw CertificateException("Malformed X.509 certificate structure")
+
+            val tbs = DerReader(tbsBytes)
+            if (tbs.peekTag() == 0xA0) {
+                tbs.readTlvContent(0xA0) // [0] EXPLICIT version
+            }
+            tbs.readTlvContent(0x02) // serialNumber
+            tbs.readTlvContent(0x30) // signature algorithm
+            tbs.readTlvContent(0x30) // issuer
+            tbs.readTlvContent(0x30) // validity
+            tbs.readTlvContent(0x30) // subject
+            val rawSpki = tbs.readRawTlv(0x30)
+
+            if (tbs.peekTag() == 0x81) {
+                tbs.readTlvContent(0x81) // optional issuerUniqueID [1]
+            }
+            if (tbs.peekTag() == 0x82) {
+                tbs.readTlvContent(0x82) // optional subjectUniqueID [2]
+            }
+
+            var foundBinding: ByteArray? = null
+            if (tbs.peekTag() == 0xA3) {
+                val extWrapper = tbs.readTlvContent(0xA3)
+                if (!tbs.isAtEnd) throw CertificateException("Trailing fields after X.509 extensions")
+                val wrapperReader = DerReader(extWrapper)
+                val extSeqBytes = wrapperReader.readTlvContent(0x30)
+                if (!wrapperReader.isAtEnd) throw CertificateException("Malformed X.509 extensions wrapper")
+
+                val exts = DerReader(extSeqBytes)
+                while (!exts.isAtEnd) {
+                    val extBytes = exts.readTlvContent(0x30)
+                    val ext = DerReader(extBytes)
+                    val oidBytes = ext.readTlvContent(0x06)
+                    if (ext.peekTag() == 0x01) {
+                        val crit = ext.readTlvContent(0x01) // optional critical BOOLEAN
+                        if (crit.size != 1 || (crit[0] != 0x00.toByte() && crit[0] != 0xFF.toByte())) {
+                            throw CertificateException("Non-canonical DER BOOLEAN in X.509 extension")
+                        }
+                    }
+                    val valBytes = ext.readTlvContent(0x04) // extnValue OCTET STRING
+                    if (!ext.isAtEnd) throw CertificateException("Malformed X.509 extension entry")
+                    if (oidBytes.contentEquals(HUB_P256_BINDING_OID_BYTES)) {
+                        if (foundBinding != null) {
+                            throw CertificateException("Duplicate Hub P-256 binding extension")
+                        }
+                        foundBinding = valBytes
+                    }
                 }
+            } else if (!tbs.isAtEnd) {
+                throw CertificateException("Unexpected trailing TBS certificate fields")
+            }
+            return ParsedHubCert(rawSpki = rawSpki, hubP256Binding = foundBinding)
+        }
+
+        private class DerReader(private val data: ByteArray) {
+            private var pos = 0
+
+            val isAtEnd: Boolean get() = pos == data.size
+
+            fun peekTag(): Int = if (pos < data.size) data[pos].toInt() and 0xFF else -1
+
+            fun readTlvContent(expectedTag: Int): ByteArray {
+                val (contentStart, contentLen, nextPos) = parseHeader(expectedTag)
+                pos = nextPos
+                return data.copyOfRange(contentStart, contentStart + contentLen)
+            }
+
+            fun readRawTlv(expectedTag: Int): ByteArray {
+                val start = pos
+                val (_, _, nextPos) = parseHeader(expectedTag)
+                pos = nextPos
+                return data.copyOfRange(start, nextPos)
+            }
+
+            private fun parseHeader(expectedTag: Int): Triple<Int, Int, Int> {
+                if (data.size - pos < 2) throw CertificateException("Truncated DER TLV")
+                val tag = data[pos].toInt() and 0xFF
+                if (tag != expectedTag) {
+                    throw CertificateException("Unexpected DER tag 0x${tag.toString(16)} (expected 0x${expectedTag.toString(16)})")
+                }
+                val lenByte = data[pos + 1].toInt() and 0xFF
+                val contentStart: Int
+                val contentLen: Int
+                if ((lenByte and 0x80) == 0) {
+                    contentLen = lenByte
+                    contentStart = pos + 2
+                } else {
+                    val count = lenByte and 0x7F
+                    if (count == 0 || count > 4 || data.size - pos < 2 + count) {
+                        throw CertificateException("Invalid DER length encoding")
+                    }
+                    if (data[pos + 2].toInt() == 0) {
+                        throw CertificateException("Non-minimal DER length encoding")
+                    }
+                    if (count == 4 && (data[pos + 2].toInt() and 0x80) != 0) {
+                        throw CertificateException("DER length exceeds 31-bit limit")
+                    }
+                    var len = 0
+                    for (i in 0 until count) {
+                        len = (len shl 8) or (data[pos + 2 + i].toInt() and 0xFF)
+                    }
+                    if (len < 128) throw CertificateException("Non-minimal DER length encoding")
+                    contentLen = len
+                    contentStart = pos + 2 + count
+                }
+                if (contentLen < 0 || contentLen > data.size - contentStart) {
+                    throw CertificateException("DER TLV exceeds buffer")
+                }
+                return Triple(contentStart, contentLen, contentStart + contentLen)
             }
         }
     }

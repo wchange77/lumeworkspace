@@ -21,6 +21,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -694,6 +695,7 @@ class MainActivity : Activity() {
                     renderPairedHub(record)
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "Pairing failed: ${e.javaClass.simpleName}")
                 runOnUiThread {
                     pairingInFlight = false
                     if (isDestroyed || isFinishing) return@runOnUiThread
@@ -822,6 +824,7 @@ class MainActivity : Activity() {
                 val bridge = getString(if (MobileTouchBridge.isNativeLoaded()) R.string.bridge_ready else R.string.bridge_fallback)
                 getString(R.string.device_id, id.deviceId.take(16), bridge)
             } catch (e: Exception) {
+                Log.e(TAG, "Failed to load or create device identity: ${e.javaClass.simpleName}")
                 failure = withDetail(getString(R.string.identity_unavailable), e)
                 failure
             }
@@ -1203,6 +1206,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val TAG = "LumeCastMain"
         private const val REQ_MEDIA_PROJECTION = 1001
         private const val REQ_NOTIFICATIONS = 1002
         private const val STATE_PAIRING_EXPANDED = "pairing_expanded"

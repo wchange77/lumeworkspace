@@ -66,6 +66,10 @@
     <string name="layout_arc">布局：弧形影院</string>
     <string name="layout_rows">布局：上下两排</string>
     <string name="recenter">回正视角</string>
+    <string name="usb_imu_active">眼镜 3DoF 头部追踪已启用</string>
+    <string name="usb_imu_permission_needed">已检测到眼镜传感器，请允许 USB 权限以启用转头。</string>
+    <string name="usb_imu_failed">眼镜传感器启动失败，请重试或重新插拔眼镜。</string>
+    <string name="usb_imu_enable">开启眼镜转头</string>
 
     <string name="render_preparing">正在准备显示…</string>
     <string name="render_preview">正在显示预览工作区</string>

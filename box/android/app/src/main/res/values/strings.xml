@@ -69,6 +69,10 @@
     <string name="layout_arc">Layout: theater arc</string>
     <string name="layout_rows">Layout: two rows</string>
     <string name="recenter">Recenter</string>
+    <string name="usb_imu_active">Glasses 3DoF head tracking active</string>
+    <string name="usb_imu_permission_needed">Glasses sensor detected. Allow USB access for head tracking.</string>
+    <string name="usb_imu_failed">Glasses head tracking could not start. Reconnect or retry.</string>
+    <string name="usb_imu_enable">Enable glasses head tracking</string>
 
     <string name="render_preparing">Preparing the display…</string>
     <string name="render_preview">Showing the preview workspace</string>

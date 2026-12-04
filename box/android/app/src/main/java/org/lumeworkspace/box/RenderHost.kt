@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package org.lumeworkspace.box
 
+import android.content.Context
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
@@ -10,9 +11,11 @@ import java.util.concurrent.FutureTask
 import kotlin.math.roundToLong
 
 internal class RenderHost(
+    context: Context,
     sensors: SensorManager,
     private val hub: HubSession,
     private var profile: String? = null,
+    onUsbImuState: (UsbImuState) -> Unit = {},
     private val report: (RenderReport) -> Unit,
 ) {
     private val thread = HandlerThread("LumeBox render").apply { start() }
@@ -33,7 +36,7 @@ internal class RenderHost(
         }
     }
     private var surface: Surface? = null
-    private var active = false
+    @Volatile private var active = false
     private var drawing = false
     private var framePeriod = 16_666_667L
     private var vsync = 0L
@@ -60,8 +63,14 @@ internal class RenderHost(
     private var extWriteIndex = 0
     private var extCount = 0
     private var extDrainScheduled = false
+    @Volatile private var lastUsbHidSampleNs = 0L
     private val drainExternalImu = Runnable { drainExternalSamples() }
-    private val externalPose = ExternalPoseBridge(onSample = ::enqueueExternalSample)
+    private val usbHidImu = UsbHidImuReader(
+        context = context,
+        onStateChange = onUsbImuState,
+        onSample = ::enqueueUsbHidSample,
+    )
+    private val externalPose = ExternalPoseBridge(onSample = ::enqueueLoopbackPoseSample)
     private val imu = ImuFeed(
         manager = sensors,
         handler = handler,
@@ -88,6 +97,7 @@ internal class RenderHost(
             active = true
             imu.start()
             externalPose.start()
+            usbHidImu.start()
             startSurface()
         }
     }
@@ -103,7 +113,9 @@ internal class RenderHost(
     private fun pauseOnRenderThread() {
         if (active) {
             active = false
+            usbHidImu.stop()
             externalPose.stop()
+            lastUsbHidSampleNs = 0L
             clearExternalQueue()
             handler.removeCallbacks(drainExternalImu)
             imu.stop()
@@ -180,6 +192,15 @@ internal class RenderHost(
             imu.recenterTilt()
         }
         safely { box?.recenter() }
+    }
+
+    val usbImuState: UsbImuState
+        get() = usbHidImu.currentState
+
+    fun retryUsbImu() = handler.post {
+        if (active) {
+            usbHidImu.retry()
+        }
     }
 
     fun setTiles(tiles: List<HubTile>) = handler.post {
@@ -291,6 +312,29 @@ internal class RenderHost(
             null
         }
         report(RenderReport(state, ports, counts))
+    }
+
+    private fun enqueueUsbHidSample(
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        sampleNs: Long, recvNs: Long, flags: Int,
+    ) {
+        if (!active) return
+        lastUsbHidSampleNs = recvNs
+        enqueueExternalSample(gx, gy, gz, ax, ay, az, sampleNs, recvNs, flags)
+    }
+
+    private fun enqueueLoopbackPoseSample(
+        gx: Float, gy: Float, gz: Float,
+        ax: Float, ay: Float, az: Float,
+        sampleNs: Long, recvNs: Long, flags: Int,
+    ) {
+        if (!active) return
+        val lastUsb = lastUsbHidSampleNs
+        if (lastUsb != 0L && (recvNs < lastUsb || (recvNs - lastUsb) <= EXTERNAL_POSE_TIMEOUT_NS)) {
+            return
+        }
+        enqueueExternalSample(gx, gy, gz, ax, ay, az, sampleNs, recvNs, flags)
     }
 
     private fun enqueueExternalSample(

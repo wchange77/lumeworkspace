@@ -68,6 +68,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var displayModeButton: Button
     private lateinit var displayModeHelp: TextView
     private lateinit var canvasFillButton: Button
+    private lateinit var usbImuText: TextView
+    private lateinit var usbImuButton: Button
     private lateinit var advancedButton: Button
     private lateinit var advancedContent: LinearLayout
     private lateinit var diagnosticsText: TextView
@@ -175,7 +177,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (visible && !isDestroyed) updateAirPlay(update)
             }
         }
-        renderer = RenderHost(getSystemService(SensorManager::class.java), hub) { report ->
+        renderer = RenderHost(
+            context = this,
+            sensors = getSystemService(SensorManager::class.java),
+            hub = hub,
+            onUsbImuState = { _ ->
+                runOnUiThread {
+                    if (visible && !isDestroyed) updateUsbImuStatus(renderer.usbImuState)
+                }
+            },
+        ) { report ->
             runOnUiThread {
                 if (visible && !isDestroyed) {
                     render = report
@@ -214,6 +225,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         hubRetryInFlight = false
         lastInteractionMs = SystemClock.uptimeMillis()
         updateHub(HubStatus(HubPhase.STARTING))
+        updateUsbImuStatus(renderer.usbImuState)
         renderer.resume()
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
@@ -490,6 +502,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             layoutButton.text = getString(if (dualRow) R.string.layout_rows else R.string.layout_arc)
         }
         content.addView(buttonRow(layoutButton, button(getString(R.string.recenter)) { renderer.recenter() }))
+        usbImuText = label("", size = 13, color = Palette.TEXT_SECONDARY).apply {
+            visibility = View.GONE
+        }
+        content.addView(usbImuText)
+        usbImuButton = button(getString(R.string.usb_imu_enable), emphasized = true) {
+            renderer.retryUsbImu()
+        }.apply {
+            visibility = View.GONE
+        }
+        content.addView(usbImuButton, fullWidth(top = 4, bottom = 2))
 
         content.addView(sectionHeader(getString(R.string.section_airplay)))
         airplaySwitch = switch(getString(R.string.airplay_switch)) { checked ->
@@ -922,6 +944,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             text + "\n" + getString(R.string.render_counts, counts.scenes, counts.presents, counts.skipped)
         }
         diagnosticsText.setTextColor(if (state.isError) Palette.TEXT_ERROR else Palette.TEXT_SECONDARY)
+    }
+
+    private fun updateUsbImuStatus(state: UsbImuState) {
+        when (state) {
+            UsbImuState.NO_DEVICE -> {
+                usbImuText.visibility = View.GONE
+                usbImuButton.visibility = View.GONE
+            }
+            UsbImuState.ACTIVE -> {
+                usbImuText.text = getString(R.string.usb_imu_active)
+                usbImuText.setTextColor(Palette.TEXT_SUCCESS)
+                usbImuText.visibility = View.VISIBLE
+                usbImuButton.visibility = View.GONE
+            }
+            UsbImuState.PERMISSION_NEEDED -> {
+                usbImuText.text = getString(R.string.usb_imu_permission_needed)
+                usbImuText.setTextColor(Palette.TEXT_WARNING)
+                usbImuText.visibility = View.VISIBLE
+                usbImuButton.visibility = View.VISIBLE
+            }
+            UsbImuState.FAILED -> {
+                usbImuText.text = getString(R.string.usb_imu_failed)
+                usbImuText.setTextColor(Palette.TEXT_ERROR)
+                usbImuText.visibility = View.VISIBLE
+                usbImuButton.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun streamingCount(): Int =

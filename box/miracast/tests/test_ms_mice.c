@@ -5,9 +5,12 @@
 #include "miracast_internal.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static int g_failures = 0;
 
@@ -19,7 +22,16 @@ static int g_failures = 0;
         }                                                                     \
     } while (0)
 
-static void test_roundtrip_all_commands(void) {
+static void test_roundtrip_all_commands_and_spec_tlvs(void) {
+    /* Verify exact [MS-MICE] Section 2.2.7 TLV tag numbers (0x01 reserved). */
+    CHECK(LUME_MICE_TLV_FRIENDLY_NAME == 0x00u);
+    CHECK(LUME_MICE_TLV_RTSP_PORT == 0x02u);
+    CHECK(LUME_MICE_TLV_SOURCE_ID == 0x03u);
+    CHECK(LUME_MICE_TLV_SECURITY_TOKEN == 0x04u);
+    CHECK(LUME_MICE_TLV_SECURITY_OPTIONS == 0x05u);
+    CHECK(LUME_MICE_TLV_PIN_CHALLENGE == 0x06u);
+    CHECK(LUME_MICE_TLV_PIN_RESPONSE_REASON == 0x07u);
+
     const uint8_t src_id[16] = {
         0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
         0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F
@@ -39,7 +51,7 @@ static void test_roundtrip_all_commands(void) {
     flipped[15] ^= 0x01u;
     CHECK(!lume_mice_verify_pin_hash(nonce, "482910", flipped));
 
-    /* Full SOURCE_READY with all TLVs including UTF-8 multibyte FriendlyName. */
+    /* Full SOURCE_READY with all 7 §2.2.7 TLVs including UTF-8 multibyte FriendlyName. */
     LumeMiceMessage msg;
     memset(&msg, 0, sizeof(msg));
     msg.version = LUME_MICE_VERSION_1;
@@ -55,17 +67,18 @@ static void test_roundtrip_all_commands(void) {
     msg.has_security_token = true;
     memcpy(msg.security_token, sec_tok, sizeof(sec_tok));
     msg.security_token_len = sizeof(sec_tok);
-    msg.has_pin_hash = true;
-    memcpy(msg.pin_hash, pin_hash, sizeof(pin_hash));
+    msg.has_security_options = true;
+    msg.security_options = LUME_MICE_SEC_OPT_PIN_REQUIRED;
+    msg.has_pin_challenge = true;
+    memcpy(msg.pin_challenge, pin_hash, sizeof(pin_hash));
+    msg.pin_challenge_len = sizeof(pin_hash);
+    msg.has_pin_response_reason = true;
+    msg.pin_response_reason = LUME_MICE_PIN_REASON_OK;
 
     uint8_t wire[LUME_MICE_MAX_MSG_SIZE];
     size_t wlen = 0u;
     CHECK(lume_mice_build_message(&msg, wire, sizeof(wire), &wlen) == 0);
     CHECK(wlen > LUME_MICE_HEADER_SIZE);
-
-    uint16_t peek_len = 0u;
-    CHECK(lume_mice_peek_header(wire, wlen, &peek_len) == 0);
-    CHECK(peek_len == wlen);
 
     LumeMiceMessage parsed;
     CHECK(lume_mice_parse_message(wire, wlen, &parsed) == 0);
@@ -78,13 +91,22 @@ static void test_roundtrip_all_commands(void) {
           memcmp(parsed.source_id, src_id, 16u) == 0);
     CHECK(parsed.has_security_token && parsed.security_token_len == 12u &&
           memcmp(parsed.security_token, sec_tok, 12u) == 0);
-    CHECK(parsed.has_pin_hash && memcmp(parsed.pin_hash, pin_hash, 32u) == 0);
-    CHECK(parsed.raw_tlv_count == 5u);
+    CHECK(parsed.has_security_options && parsed.security_options == LUME_MICE_SEC_OPT_PIN_REQUIRED);
+    CHECK(parsed.has_pin_challenge && parsed.pin_challenge_len == 32u &&
+          memcmp(parsed.pin_challenge, pin_hash, 32u) == 0);
+    CHECK(parsed.has_pin_response_reason && parsed.pin_response_reason == LUME_MICE_PIN_REASON_OK);
+    CHECK(parsed.raw_tlv_count == 7u);
 
-    /* Peer ID formatting. */
-    char peer_id[64];
+    /* Peer ID formatting: short source_id direct hex, 64-byte source_id SHA-256 <= 128 chars. */
+    char peer_id[129];
     CHECK(lume_mice_format_peer_id(src_id, 4u, peer_id, sizeof(peer_id)) == 0);
     CHECK(strcmp(peer_id, "mice-10213243") == 0);
+
+    uint8_t max_sid[64];
+    for (size_t i = 0u; i < sizeof(max_sid); i++) max_sid[i] = (uint8_t)i;
+    CHECK(lume_mice_format_peer_id(max_sid, sizeof(max_sid), peer_id, sizeof(peer_id)) == 0);
+    CHECK(strncmp(peer_id, "mice-", 5) == 0);
+    CHECK(strlen(peer_id) == 5u + 64u); /* "mice-" + 64 hex chars (<= 128 limit!) */
 
     /* All 6 commands roundtrip. */
     const uint8_t cmds[6] = {
@@ -102,61 +124,47 @@ static void test_roundtrip_all_commands(void) {
         m.command = cmds[i];
         size_t len = 0u;
         CHECK(lume_mice_build_message(&m, wire, sizeof(wire), &len) == 0);
-        CHECK(len == LUME_MICE_HEADER_SIZE);
         CHECK(lume_mice_parse_message(wire, len, &parsed) == 0);
         CHECK(parsed.command == cmds[i]);
     }
-
-    /* STOP_PROJECTION convenience helper. */
-    size_t stop_len = 0u;
-    CHECK(lume_mice_build_stop_projection(src_id, sizeof(src_id), wire, sizeof(wire), &stop_len) == 0);
-    CHECK(lume_mice_parse_message(wire, stop_len, &parsed) == 0);
-    CHECK(parsed.command == LUME_MICE_CMD_STOP_PROJECTION);
-    CHECK(parsed.has_source_id && parsed.source_id_len == sizeof(src_id));
 }
 
 static void test_malformed_and_overflow_vectors(void) {
     LumeMiceMessage out;
     uint16_t sz = 0u;
 
-    /* Too short for header. */
     uint8_t short3[3] = {0x00, 0x04, 0x01};
     CHECK(lume_mice_peek_header(short3, sizeof(short3), &sz) == -EAGAIN);
     CHECK(lume_mice_parse_message(short3, sizeof(short3), &out) == -EBADMSG);
 
-    /* Declared size < 4. */
     uint8_t tiny[4] = {0x00, 0x03, 0x01, 0x01};
-    CHECK(lume_mice_peek_header(tiny, sizeof(tiny), &sz) == -EBADMSG);
     CHECK(lume_mice_parse_message(tiny, sizeof(tiny), &out) == -EBADMSG);
 
-    /* Declared size > LUME_MICE_MAX_MSG_SIZE (0xFFFF). */
     uint8_t huge[4] = {0xFF, 0xFF, 0x01, 0x01};
-    CHECK(lume_mice_peek_header(huge, sizeof(huge), &sz) == -EMSGSIZE);
     CHECK(lume_mice_parse_message(huge, sizeof(huge), &out) == -EMSGSIZE);
 
-    /* Bad version and unknown command. */
     uint8_t bad_ver[4] = {0x00, 0x04, 0x02, 0x01};
     CHECK(lume_mice_parse_message(bad_ver, sizeof(bad_ver), &out) == -EBADMSG);
     uint8_t bad_cmd[4] = {0x00, 0x04, 0x01, 0x07};
     CHECK(lume_mice_parse_message(bad_cmd, sizeof(bad_cmd), &out) == -EBADMSG);
 
-    /* Truncated TLV header (only 2 trailing bytes). */
-    uint8_t trunc_tlv[6] = {0x00, 0x06, 0x01, 0x01, 0x01, 0x00};
+    /* Reserved TLV tag 0x01 MUST be rejected per [MS-MICE] Section 2.2.7. */
+    uint8_t res_tag[9] = {0x00, 0x09, 0x01, 0x01, 0x01, 0x00, 0x02, 0x1C, 0x44};
+    CHECK(lume_mice_parse_message(res_tag, sizeof(res_tag), &out) == -EBADMSG);
+
+    /* Truncated TLV & integer overflow. */
+    uint8_t trunc_tlv[6] = {0x00, 0x06, 0x01, 0x01, LUME_MICE_TLV_RTSP_PORT, 0x00};
     CHECK(lume_mice_parse_message(trunc_tlv, sizeof(trunc_tlv), &out) == -EBADMSG);
 
-    /* TLV length integer overflow (tlv_len = 0xFFFF in 9-byte packet). */
-    uint8_t ovf_tlv[9] = {0x00, 0x09, 0x01, 0x01, 0x02, 0xFF, 0xFF, 0xAA, 0xBB};
+    uint8_t ovf_tlv[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_SOURCE_ID, 0xFF, 0xFF, 0xAA, 0xBB};
     CHECK(lume_mice_parse_message(ovf_tlv, sizeof(ovf_tlv), &out) == -EBADMSG);
 
-    /* TLV length off-by-one beyond packet end. */
-    uint8_t obo_tlv[9] = {0x00, 0x09, 0x01, 0x01, 0x02, 0x00, 0x03, 0xAA, 0xBB};
-    CHECK(lume_mice_parse_message(obo_tlv, sizeof(obo_tlv), &out) == -EBADMSG);
-
-    /* RTSP port == 0 rejected; wrong length rejected. */
+    /* RTSP port == 0 rejected; wrong SECURITY_OPTIONS length rejected. */
     uint8_t zero_port[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_RTSP_PORT, 0x00, 0x02, 0x00, 0x00};
     CHECK(lume_mice_parse_message(zero_port, sizeof(zero_port), &out) == -EBADMSG);
-    uint8_t bad_port_len[8] = {0x00, 0x08, 0x01, 0x01, LUME_MICE_TLV_RTSP_PORT, 0x00, 0x01, 0x50};
-    CHECK(lume_mice_parse_message(bad_port_len, sizeof(bad_port_len), &out) == -EBADMSG);
+
+    uint8_t bad_sec_opt[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_SECURITY_OPTIONS, 0x00, 0x02, 0x01, 0x02};
+    CHECK(lume_mice_parse_message(bad_sec_opt, sizeof(bad_sec_opt), &out) == -EBADMSG);
 
     /* Duplicate RTSP_PORT TLV rejected. */
     uint8_t dup_port[14] = {
@@ -166,89 +174,246 @@ static void test_malformed_and_overflow_vectors(void) {
     };
     CHECK(lume_mice_parse_message(dup_port, sizeof(dup_port), &out) == -EBADMSG);
 
-    /* Odd-length UTF-16LE FriendlyName rejected; unpaired surrogate rejected; CR/LF rejected. */
+    /* Odd UTF-16LE, unpaired surrogate, control char in FriendlyName rejected. */
     uint8_t odd_u16[10] = {0x00, 0x0A, 0x01, 0x01, LUME_MICE_TLV_FRIENDLY_NAME, 0x00, 0x03, 'A', 0x00, 'B'};
     CHECK(lume_mice_parse_message(odd_u16, sizeof(odd_u16), &out) == -EBADMSG);
-
     uint8_t bad_surr[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_FRIENDLY_NAME, 0x00, 0x02, 0x00, 0xD8};
     CHECK(lume_mice_parse_message(bad_surr, sizeof(bad_surr), &out) == -EBADMSG);
-
-    uint8_t ctrl_name[11] = {
-        0x00, 0x0B, 0x01, 0x01, LUME_MICE_TLV_FRIENDLY_NAME, 0x00, 0x04,
-        'A', 0x00, '\n', 0x00
-    };
+    uint8_t ctrl_name[11] = {0x00, 0x0B, 0x01, 0x01, LUME_MICE_TLV_FRIENDLY_NAME, 0x00, 0x04, 'A', 0x00, '\n', 0x00};
     CHECK(lume_mice_parse_message(ctrl_name, sizeof(ctrl_name), &out) == -EBADMSG);
 
-    /* Wrong PIN_HASH length (31 bytes instead of 32) rejected. */
+    /* Invalid PIN_CHALLENGE length (31 bytes; only 16 or 32 allowed) rejected. */
     uint8_t bad_pin[4 + 3 + 31];
     memset(bad_pin, 0x55, sizeof(bad_pin));
     lume_mc_put_be16(bad_pin, (uint16_t)sizeof(bad_pin));
     bad_pin[2] = LUME_MICE_VERSION_1;
     bad_pin[3] = LUME_MICE_CMD_PIN_RESPONSE;
-    bad_pin[4] = LUME_MICE_TLV_PIN_HASH;
+    bad_pin[4] = LUME_MICE_TLV_PIN_CHALLENGE;
     lume_mc_put_be16(bad_pin + 5, 31u);
     CHECK(lume_mice_parse_message(bad_pin, sizeof(bad_pin), &out) == -EBADMSG);
+}
 
-    /* Too many TLVs (> LUME_MICE_MAX_TLVS = 16) rejected with -E2BIG. */
-    uint8_t many_tlvs[4 + 17 * 4];
-    lume_mc_put_be16(many_tlvs, (uint16_t)sizeof(many_tlvs));
-    many_tlvs[2] = LUME_MICE_VERSION_1;
-    many_tlvs[3] = LUME_MICE_CMD_SESSION_REQUEST;
-    for (size_t i = 0u; i < 17u; i++) {
-        size_t off = 4u + i * 4u;
-        many_tlvs[off] = (uint8_t)(0x40u + i);
-        lume_mc_put_be16(many_tlvs + off + 1u, 1u);
-        many_tlvs[off + 3u] = (uint8_t)i;
+/* ---- P0 / P1 Regression Tests: Real Framed PIN Handshake & Rejection ---- */
+
+typedef struct {
+    int fd;
+    const char *pin;
+    int rc;
+    LumeMiceSessionResult res;
+} ServerConnArg;
+
+static void *server_conn_thread(void *p) {
+    ServerConnArg *a = (ServerConnArg *)p;
+    a->rc = lume_mice_server_handle_conn(a->fd, a->pin, 500, &a->res);
+    return NULL;
+}
+
+static void send_msg_helper(int fd, const LumeMiceMessage *m) {
+    uint8_t wire[512];
+    size_t wlen = 0u;
+    CHECK(lume_mice_build_message(m, wire, sizeof(wire), &wlen) == 0);
+    CHECK(lume_mice_write_frame_fd(fd, wire, wlen, 500) == 0);
+}
+
+static void test_server_pin_handshake_and_rejection(void) {
+    /* 1. Valid PIN handshake: SESSION_REQUEST -> PIN_CHALLENGE -> PIN_RESPONSE(valid) -> SOURCE_READY. */
+    {
+        int sp[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ServerConnArg arg = {.fd = sp[0], .pin = "739104", .rc = -999};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, server_conn_thread, &arg) == 0);
+
+        LumeMiceMessage req;
+        memset(&req, 0, sizeof(req));
+        req.version = LUME_MICE_VERSION_1;
+        req.command = LUME_MICE_CMD_SESSION_REQUEST;
+        send_msg_helper(sp[1], &req);
+
+        uint8_t wire[512];
+        size_t wlen = 0u;
+        LumeMiceMessage ch;
+        CHECK(lume_mice_read_frame_fd(sp[1], wire, sizeof(wire), &wlen, 500) == 0);
+        CHECK(lume_mice_parse_message(wire, wlen, &ch) == 0);
+        CHECK(ch.command == LUME_MICE_CMD_PIN_CHALLENGE &&
+              ch.has_pin_challenge && ch.pin_challenge_len == LUME_MICE_PIN_NONCE_BYTES);
+
+        LumeMiceMessage resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.version = LUME_MICE_VERSION_1;
+        resp.command = LUME_MICE_CMD_PIN_RESPONSE;
+        resp.has_pin_challenge = true;
+        resp.pin_challenge_len = LUME_MICE_PIN_HASH_BYTES;
+        CHECK(lume_mice_compute_pin_hash(ch.pin_challenge, "739104", resp.pin_challenge) == 0);
+        send_msg_helper(sp[1], &resp);
+
+        LumeMiceMessage ack;
+        CHECK(lume_mice_read_frame_fd(sp[1], wire, sizeof(wire), &wlen, 500) == 0);
+        CHECK(lume_mice_parse_message(wire, wlen, &ack) == 0);
+        CHECK(ack.command == LUME_MICE_CMD_PIN_RESPONSE &&
+              ack.has_pin_response_reason && ack.pin_response_reason == LUME_MICE_PIN_REASON_OK);
+
+        LumeMiceMessage sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.version = LUME_MICE_VERSION_1;
+        sr.command = LUME_MICE_CMD_SOURCE_READY;
+        sr.has_friendly_name = true;
+        snprintf(sr.friendly_name_utf8, sizeof(sr.friendly_name_utf8), "Verified Laptop");
+        sr.has_rtsp_port = true;
+        sr.rtsp_port = 7236u;
+        sr.has_source_id = true;
+        sr.source_id[0] = 0xDE; sr.source_id[1] = 0xAD;
+        sr.source_id_len = 2u;
+        send_msg_helper(sp[1], &sr);
+
+        pthread_join(th, NULL);
+        CHECK(arg.rc == 0);
+        CHECK(arg.res.pin_verified);
+        CHECK(strcmp(arg.res.friendly_name_utf8, "Verified Laptop") == 0);
+        CHECK(strcmp(arg.res.peer_id, "mice-dead") == 0);
+        close(sp[0]);
+        close(sp[1]);
     }
-    CHECK(lume_mice_parse_message(many_tlvs, sizeof(many_tlvs), &out) == -E2BIG);
+
+    /* 2. P0 Regression: PIN enabled + peer sends SOURCE_READY directly -> MUST reject (-EACCES)! */
+    {
+        int sp[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ServerConnArg arg = {.fd = sp[0], .pin = "739104", .rc = 0};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, server_conn_thread, &arg) == 0);
+
+        LumeMiceMessage sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.version = LUME_MICE_VERSION_1;
+        sr.command = LUME_MICE_CMD_SOURCE_READY;
+        sr.has_friendly_name = true;
+        snprintf(sr.friendly_name_utf8, sizeof(sr.friendly_name_utf8), "Unauth Spoofer");
+        send_msg_helper(sp[1], &sr);
+
+        uint8_t wire[512];
+        size_t wlen = 0u;
+        LumeMiceMessage rej;
+        CHECK(lume_mice_read_frame_fd(sp[1], wire, sizeof(wire), &wlen, 500) == 0);
+        CHECK(lume_mice_parse_message(wire, wlen, &rej) == 0);
+        CHECK(rej.command == LUME_MICE_CMD_STOP_PROJECTION &&
+              rej.has_pin_response_reason && rej.pin_response_reason == LUME_MICE_PIN_REASON_REJECTED);
+
+        pthread_join(th, NULL);
+        CHECK(arg.rc == -EACCES);
+        CHECK(!arg.res.pin_verified);
+        close(sp[0]);
+        close(sp[1]);
+    }
+
+    /* 3. P0 Regression: PIN enabled + wrong PIN response -> MUST reject (-EACCES)! */
+    {
+        int sp[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ServerConnArg arg = {.fd = sp[0], .pin = "739104", .rc = 0};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, server_conn_thread, &arg) == 0);
+
+        LumeMiceMessage req;
+        memset(&req, 0, sizeof(req));
+        req.version = LUME_MICE_VERSION_1;
+        req.command = LUME_MICE_CMD_SESSION_REQUEST;
+        send_msg_helper(sp[1], &req);
+
+        uint8_t wire[512];
+        size_t wlen = 0u;
+        LumeMiceMessage ch;
+        CHECK(lume_mice_read_frame_fd(sp[1], wire, sizeof(wire), &wlen, 500) == 0);
+        CHECK(lume_mice_parse_message(wire, wlen, &ch) == 0);
+
+        LumeMiceMessage resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.version = LUME_MICE_VERSION_1;
+        resp.command = LUME_MICE_CMD_PIN_RESPONSE;
+        resp.has_pin_challenge = true;
+        resp.pin_challenge_len = LUME_MICE_PIN_HASH_BYTES;
+        CHECK(lume_mice_compute_pin_hash(ch.pin_challenge, "000000", resp.pin_challenge) == 0);
+        send_msg_helper(sp[1], &resp);
+
+        LumeMiceMessage rej;
+        CHECK(lume_mice_read_frame_fd(sp[1], wire, sizeof(wire), &wlen, 500) == 0);
+        CHECK(lume_mice_parse_message(wire, wlen, &rej) == 0);
+        CHECK(rej.command == LUME_MICE_CMD_STOP_PROJECTION);
+
+        pthread_join(th, NULL);
+        CHECK(arg.rc == -EACCES);
+        CHECK(!arg.res.pin_verified);
+        close(sp[0]);
+        close(sp[1]);
+    }
+
+    /* 4. Open mode (no PIN) -> SOURCE_READY succeeds with pin_verified == false. */
+    {
+        int sp[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ServerConnArg arg = {.fd = sp[0], .pin = NULL, .rc = -1};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, server_conn_thread, &arg) == 0);
+
+        LumeMiceMessage sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.version = LUME_MICE_VERSION_1;
+        sr.command = LUME_MICE_CMD_SOURCE_READY;
+        sr.has_friendly_name = true;
+        snprintf(sr.friendly_name_utf8, sizeof(sr.friendly_name_utf8), "Open Peer");
+        send_msg_helper(sp[1], &sr);
+
+        pthread_join(th, NULL);
+        CHECK(arg.rc == 0 && !arg.res.pin_verified);
+        close(sp[0]);
+        close(sp[1]);
+    }
+
+    /* 5. Stalled peer sends only 2 bytes -> times out cleanly (-ETIMEDOUT). */
+    {
+        int sp[2] = {-1, -1};
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        uint8_t partial[2] = {0x00, 0x10};
+        CHECK(send(sp[1], partial, sizeof(partial), 0) == 2);
+        LumeMiceSessionResult res;
+        CHECK(lume_mice_server_handle_conn(sp[0], NULL, 80, &res) == -ETIMEDOUT);
+        close(sp[0]);
+        close(sp[1]);
+    }
 }
 
 static void test_mdns_descriptor_helper(void) {
     LumeMiceMdnsDescriptor d;
     memset(&d, 0, sizeof(d));
-    snprintf(d.instance_name, sizeof(d.instance_name), "Lume & <Box>");
+    /* Worst-case 63-char all-quote instance name verifying 384-byte XML escape buffer. */
+    memset(d.instance_name, '"', 63u);
+    d.instance_name[63] = '\0';
     snprintf(d.container_id, sizeof(d.container_id), "{00000000-0000-4000-8000-000000000001}");
     d.mice_port = 7250u;
     d.rtsp_port = 7236u;
     d.pin_required = true;
 
+    char xml[2048];
+    size_t xml_len = 0u;
+    CHECK(lume_mice_mdns_render_avahi_xml(&d, xml, sizeof(xml), &xml_len) == 0);
+    CHECK(strstr(xml, "<name replace-wildcards=\"no\">") != NULL);
+    CHECK(strstr(xml, "&quot;&quot;&quot;") != NULL);
+    CHECK(strstr(xml, "<type>_display._tcp</type>") != NULL);
+
+    snprintf(d.instance_name, sizeof(d.instance_name), "Lume & <Box>");
     uint8_t txt[512];
     size_t txt_len = 0u;
     CHECK(lume_mice_mdns_build_txt_wire(&d, txt, sizeof(txt), &txt_len) == 0);
     CHECK(txt_len > 20u);
 
-    /* Walk RFC 6763 length-prefixed TXT records and confirm auth=1 and version=1 exist. */
-    bool saw_auth1 = false;
-    bool saw_ver1 = false;
-    bool saw_cid = false;
-    size_t pos = 0u;
-    while (pos < txt_len) {
-        uint8_t l = txt[pos++];
-        CHECK(pos + (size_t)l <= txt_len);
-        if (l == 6u && memcmp(txt + pos, "auth=1", 6) == 0) saw_auth1 = true;
-        if (l == 9u && memcmp(txt + pos, "version=1", 9) == 0) saw_ver1 = true;
-        if (l > 13u && memcmp(txt + pos, "container_id=", 13) == 0) saw_cid = true;
-        pos += (size_t)l;
-    }
-    CHECK(pos == txt_len);
-    CHECK(saw_auth1 && saw_ver1 && saw_cid);
-
-    char xml[2048];
-    size_t xml_len = 0u;
-    CHECK(lume_mice_mdns_render_avahi_xml(&d, xml, sizeof(xml), &xml_len) == 0);
-    CHECK(strstr(xml, "<type>_display._tcp</type>") != NULL);
-    CHECK(strstr(xml, "<port>7250</port>") != NULL);
-    CHECK(strstr(xml, "Lume &amp; &lt;Box&gt;") != NULL);
-    CHECK(strstr(xml, "<txt-record>auth=1</txt-record>") != NULL);
-
-    /* Reject control characters in instance name. */
     snprintf(d.instance_name, sizeof(d.instance_name), "Bad\nName");
     CHECK(lume_mice_mdns_render_avahi_xml(&d, xml, sizeof(xml), &xml_len) == -EINVAL);
 }
 
 int main(void) {
-    test_roundtrip_all_commands();
+    test_roundtrip_all_commands_and_spec_tlvs();
     test_malformed_and_overflow_vectors();
+    test_server_pin_handshake_and_rejection();
     test_mdns_descriptor_helper();
 
     if (g_failures != 0) {

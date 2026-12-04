@@ -230,6 +230,77 @@ static void test_dual_nic_concurrency_and_usb_unplug_yield(void) {
     CHECK(lume_netmode_parse_status_json(unplug_json, strlen(unplug_json), &after) == 0);
     CHECK(lume_miraclecast_bridge_on_netmode_update(&br, &after, &yielded) == 0);
     CHECK(yielded && !br.running && br.yield_stops == 1u);
+
+    /* P1 Regression: Dual-NIC box in wired_only OR offline_ap (without miracast active) MUST
+     * refuse WFD_P2P with -EBUSY (consistent with on_netmode_update), while LAN MS-MICE stays allowed! */
+    const char *dual_wired =
+        "{"
+        "  \"radios\": ["
+        "    {\"name\":\"wlan0\",\"phy\":\"phy0\",\"supports_p2p_go\":true},"
+        "    {\"name\":\"wlan1\",\"phy\":\"phy1\",\"supports_p2p_go\":true,\"is_usb\":true}"
+        "  ],"
+        "  \"active_modes\": [\"wired_only\"],"
+        "  \"assignments\": {},"
+        "  \"concurrent_supported\": true"
+        "}";
+    CHECK(lume_netmode_parse_status_json(dual_wired, strlen(dual_wired), &st) == 0);
+    CHECK(lume_netmode_evaluate_transport(&st, LUME_MIRACAST_TRANSPORT_WFD_P2P, &dec) == -EBUSY);
+    CHECK(!dec.allowed);
+    CHECK(lume_netmode_evaluate_transport(&st, LUME_MIRACAST_TRANSPORT_MS_MICE_LAN, &dec) == 0);
+    CHECK(dec.allowed);
+
+    const char *dual_ap_only =
+        "{"
+        "  \"radios\": ["
+        "    {\"name\":\"wlan0\",\"phy\":\"phy0\",\"supports_5ghz\":true,\"supports_ap\":true,\"supports_p2p_go\":true},"
+        "    {\"name\":\"wlan1\",\"phy\":\"phy1\",\"supports_p2p_go\":true,\"is_usb\":true}"
+        "  ],"
+        "  \"active_modes\": [\"offline_ap\"],"
+        "  \"assignments\": {\"offline_ap\": \"wlan0\"},"
+        "  \"concurrent_supported\": true"
+        "}";
+    CHECK(lume_netmode_parse_status_json(dual_ap_only, strlen(dual_ap_only), &st) == 0);
+    CHECK(lume_netmode_evaluate_transport(&st, LUME_MIRACAST_TRANSPORT_WFD_P2P, &dec) == -EBUSY);
+    CHECK(!dec.allowed);
+
+    /* P2 Regression: switching P2P interface stops previous iface BEFORE starting new iface,
+     * and \uXXXX JSON Unicode escapes (Go encoding/json) decode cleanly. */
+    const char *switch_from =
+        "{"
+        "  \"radios\": ["
+        "    {\"name\":\"\\u0077lan0\",\"phy\":\"phy0\",\"supports_p2p_go\":true},"
+        "    {\"name\":\"wlan1\",\"phy\":\"phy1\",\"supports_p2p_go\":true,\"is_usb\":true}"
+        "  ],"
+        "  \"active_modes\": [\"miracast\"],"
+        "  \"assignments\": {\"miracast\": \"wlan0\"},"
+        "  \"concurrent_supported\": true"
+        "}";
+    const char *switch_to =
+        "{"
+        "  \"radios\": ["
+        "    {\"name\":\"wlan0\",\"phy\":\"phy0\",\"supports_p2p_go\":true},"
+        "    {\"name\":\"wlan1\",\"phy\":\"phy1\",\"supports_p2p_go\":true,\"is_usb\":true}"
+        "  ],"
+        "  \"active_modes\": [\"miracast\"],"
+        "  \"assignments\": {\"miracast\": \"wlan1\"},"
+        "  \"concurrent_supported\": true"
+        "}";
+    MockExecLog sw_log;
+    memset(&sw_log, 0, sizeof(sw_log));
+    LumeMiracleCastBridge sw_br;
+    lume_miraclecast_bridge_init(&sw_br, mock_exec, &sw_log);
+
+    CHECK(lume_netmode_parse_status_json(switch_from, strlen(switch_from), &st) == 0);
+    CHECK(strcmp(st.radios[0].name, "wlan0") == 0);
+    CHECK(lume_miraclecast_bridge_start(&sw_br, &st, 7236u, &dec) == 0);
+    CHECK(sw_log.call_count == 2 && strcmp(sw_br.active_iface, "wlan0") == 0);
+
+    CHECK(lume_netmode_parse_status_json(switch_to, strlen(switch_to), &st) == 0);
+    CHECK(lume_miraclecast_bridge_start(&sw_br, &st, 7236u, &dec) == 0);
+    CHECK(sw_log.call_count == 6 && strcmp(sw_br.active_iface, "wlan1") == 0);
+    CHECK(strstr(sw_log.cmds[2], "miracle-sinkctl stop wlan0") != NULL);
+    CHECK(strstr(sw_log.cmds[3], "miracle-wifid --stop --interface wlan0") != NULL);
+    CHECK(strstr(sw_log.cmds[4], "miracle-wifid --interface wlan1") != NULL);
 }
 
 static void test_unsafe_iface_and_phy_rejected(void) {

@@ -96,11 +96,18 @@ struct LumeMiracastEgress {
     LumeWfdAudioFrameFn audio_direct_cb;
     void *audio_direct_ctx;
 
-    /* Fail-closed consent gate & visibility pause. */
-    bool consent_approved;
-    bool hidden_paused;
+    /* Fail-closed consent gate & visibility pause (atomic for cross-thread safety). */
+    _Atomic bool consent_approved;
+    _Atomic bool hidden_paused;
 
-    LumeMiracastEgressStats stats;
+    _Atomic uint64_t video_aus_sent;
+    _Atomic uint64_t video_gated_drops;
+    _Atomic uint64_t video_hidden_drops;
+    _Atomic uint64_t video_send_errors;
+    _Atomic uint64_t audio_frames_sent;
+    _Atomic uint64_t audio_gated_drops;
+    _Atomic uint64_t audio_send_errors;
+    bool audio_socket_connected;
 };
 
 static size_t align16(size_t n) {
@@ -501,8 +508,21 @@ static ssize_t d2_recv_msg(int fd, LumeLocalMediaMsg *out, bool nonblock) {
         } while (n < 0 && errno == EINTR);
         if (n < 0) {
             int err = errno;
-            if ((err == EAGAIN || err == EWOULDBLOCK) && got == 0u && nonblock) {
-                return -EAGAIN;
+            if ((err == EAGAIN || err == EWOULDBLOCK) && nonblock) {
+                if (got == 0u) {
+                    return -EAGAIN;
+                }
+                /* Once partial bytes of a SOCK_STREAM header were read, finish cleanly or fail
+                 * with -EPROTO so the caller closes the desynchronized stream. */
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr = poll_retry(&pfd, 1, 200);
+                if (pr > 0) {
+                    continue;
+                }
+                return -EPROTO;
             }
             return -err;
         }
@@ -714,7 +734,15 @@ int lume_miracast_egress_open(const LumeMiracastEgressConfig *cfg,
     eg->audio_fd = -1;
     eg->audio_direct_cb = cfg->audio_direct_cb;
     eg->audio_direct_ctx = cfg->audio_direct_ctx;
-    eg->consent_approved = false; /* Always fail-closed on open! */
+    atomic_init(&eg->consent_approved, false); /* Always fail-closed on open! */
+    atomic_init(&eg->hidden_paused, false);
+    atomic_init(&eg->video_aus_sent, 0u);
+    atomic_init(&eg->video_gated_drops, 0u);
+    atomic_init(&eg->video_hidden_drops, 0u);
+    atomic_init(&eg->video_send_errors, 0u);
+    atomic_init(&eg->audio_frames_sent, 0u);
+    atomic_init(&eg->audio_gated_drops, 0u);
+    atomic_init(&eg->audio_send_errors, 0u);
 
     /* Primary: D2 same-host SOCK_SEQPACKET + memfd; fallback: LAU1 TCP. */
     int vrc = -ENOENT;
@@ -738,10 +766,9 @@ int lume_miracast_egress_open(const LumeMiracastEgressConfig *cfg,
             return afd;
         }
         eg->audio_fd = afd;
-        eg->stats.audio_socket_connected = true;
+        eg->audio_socket_connected = true;
     }
 
-    eg->stats.active_video_transport = eg->video_kind;
     *out = eg;
     return 0;
 }
@@ -772,36 +799,38 @@ void lume_miracast_egress_set_consent(LumeMiracastEgress *eg, bool approved) {
     if (!eg) {
         return;
     }
-    eg->consent_approved = approved;
-    eg->stats.consent_approved = approved;
+    atomic_store_explicit(&eg->consent_approved, approved, memory_order_release);
 }
 
 bool lume_miracast_egress_is_consented(const LumeMiracastEgress *eg) {
-    return eg ? eg->consent_approved : false;
+    return eg ? atomic_load_explicit(&eg->consent_approved, memory_order_acquire) : false;
 }
 
 void lume_miracast_egress_set_hidden(LumeMiracastEgress *eg, bool hidden) {
     if (!eg) {
         return;
     }
-    eg->hidden_paused = hidden;
-    eg->stats.hidden_paused = hidden;
+    atomic_store_explicit(&eg->hidden_paused, hidden, memory_order_release);
 }
 
 int lume_miracast_egress_push_video(LumeMiracastEgress *eg, const LumeWfdVideoAu *au) {
     if (!eg || !au || !au->data || au->len == 0u) {
         return -EINVAL;
     }
-    if (!eg->consent_approved) {
-        eg->stats.video_gated_drops++;
+    if (au->codec != eg->codec) {
+        atomic_fetch_add_explicit(&eg->video_send_errors, 1u, memory_order_relaxed);
+        return -EINVAL;
+    }
+    if (!atomic_load_explicit(&eg->consent_approved, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&eg->video_gated_drops, 1u, memory_order_relaxed);
         return -EACCES;
     }
-    if (eg->hidden_paused) {
-        eg->stats.video_hidden_drops++;
+    if (atomic_load_explicit(&eg->hidden_paused, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&eg->video_hidden_drops, 1u, memory_order_relaxed);
         return 0;
     }
     if (au->len > LUME_WFD_MAX_VIDEO_AU_BYTES) {
-        eg->stats.video_send_errors++;
+        atomic_fetch_add_explicit(&eg->video_send_errors, 1u, memory_order_relaxed);
         return -EMSGSIZE;
     }
 
@@ -810,7 +839,7 @@ int lume_miracast_egress_push_video(LumeMiracastEgress *eg, const LumeWfdVideoAu
 
     if (eg->video_kind == LUME_MIRACAST_VIDEO_D2_LOCAL) {
         if (au->len > eg->d2_slot_bytes) {
-            eg->stats.video_send_errors++;
+            atomic_fetch_add_explicit(&eg->video_send_errors, 1u, memory_order_relaxed);
             return -EMSGSIZE;
         }
         uint32_t slot = eg->d2_next_slot;
@@ -865,11 +894,11 @@ int lume_miracast_egress_push_video(LumeMiracastEgress *eg, const LumeWfdVideoAu
     }
 
     if (rc != 0) {
-        eg->stats.video_send_errors++;
+        atomic_fetch_add_explicit(&eg->video_send_errors, 1u, memory_order_relaxed);
         return rc;
     }
     eg->next_seq++;
-    eg->stats.video_aus_sent++;
+    atomic_fetch_add_explicit(&eg->video_aus_sent, 1u, memory_order_relaxed);
     return 0;
 }
 
@@ -877,27 +906,30 @@ int lume_miracast_egress_push_audio(LumeMiracastEgress *eg, const LumeAudioFrame
     if (!eg || !frame) {
         return -EINVAL;
     }
-    if (!eg->consent_approved) {
-        eg->stats.audio_gated_drops++;
+    if (!atomic_load_explicit(&eg->consent_approved, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&eg->audio_gated_drops, 1u, memory_order_relaxed);
         return -EACCES;
+    }
+    if (eg->audio_fd < 0 && !eg->audio_direct_cb) {
+        return -ENOTCONN;
     }
     int rc = validate_audio_frame(frame);
     if (rc != 0) {
-        eg->stats.audio_send_errors++;
+        atomic_fetch_add_explicit(&eg->audio_send_errors, 1u, memory_order_relaxed);
         return rc;
     }
 
     if (eg->audio_fd >= 0) {
         rc = lume_laf1_send_frame(eg->audio_fd, frame);
         if (rc != 0) {
-            eg->stats.audio_send_errors++;
+            atomic_fetch_add_explicit(&eg->audio_send_errors, 1u, memory_order_relaxed);
             return rc;
         }
     }
     if (eg->audio_direct_cb) {
         eg->audio_direct_cb(eg->audio_direct_ctx, frame);
     }
-    eg->stats.audio_frames_sent++;
+    atomic_fetch_add_explicit(&eg->audio_frames_sent, 1u, memory_order_relaxed);
     return 0;
 }
 
@@ -923,14 +955,20 @@ int lume_miracast_egress_poll_key_request(LumeMiracastEgress *eg,
     if (n == -EAGAIN) {
         return 0;
     }
-    if (n == 0) {
-        return -EPIPE;
+    if (n == 0 || n == -EPROTO || n == -EBADMSG) {
+        close(eg->d2_fd);
+        eg->d2_fd = -1;
+        eg->video_kind = LUME_MIRACAST_VIDEO_NONE;
+        return (n == 0) ? -EPIPE : (int)n;
     }
     if (n < 0) {
         return (int)n;
     }
     if (m.magic != LUME_LOCAL_MEDIA_MAGIC || m.version != LUME_LOCAL_MEDIA_VERSION ||
         m.type != LUME_LOCAL_MSG_KEY_REQUEST) {
+        close(eg->d2_fd);
+        eg->d2_fd = -1;
+        eg->video_kind = LUME_MIRACAST_VIDEO_NONE;
         return -EBADMSG;
     }
     out->tile_id = m.tile_id;
@@ -944,5 +982,16 @@ void lume_miracast_egress_get_stats(const LumeMiracastEgress *eg,
     if (!eg || !out) {
         return;
     }
-    *out = eg->stats;
+    memset(out, 0, sizeof(*out));
+    out->active_video_transport = eg->video_kind;
+    out->audio_socket_connected = eg->audio_socket_connected;
+    out->consent_approved = atomic_load_explicit(&eg->consent_approved, memory_order_acquire);
+    out->hidden_paused = atomic_load_explicit(&eg->hidden_paused, memory_order_acquire);
+    out->video_aus_sent = atomic_load_explicit(&eg->video_aus_sent, memory_order_relaxed);
+    out->video_gated_drops = atomic_load_explicit(&eg->video_gated_drops, memory_order_relaxed);
+    out->video_hidden_drops = atomic_load_explicit(&eg->video_hidden_drops, memory_order_relaxed);
+    out->video_send_errors = atomic_load_explicit(&eg->video_send_errors, memory_order_relaxed);
+    out->audio_frames_sent = atomic_load_explicit(&eg->audio_frames_sent, memory_order_relaxed);
+    out->audio_gated_drops = atomic_load_explicit(&eg->audio_gated_drops, memory_order_relaxed);
+    out->audio_send_errors = atomic_load_explicit(&eg->audio_send_errors, memory_order_relaxed);
 }

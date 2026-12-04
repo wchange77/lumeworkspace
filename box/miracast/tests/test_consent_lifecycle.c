@@ -202,6 +202,13 @@ static void test_contract6_lifecycle_and_idle_zero_exit(void) {
     LumeMiracastTileQos qos;
     CHECK(lume_miracast_parse_tile_qos(qos_json, strlen(qos_json), &qos) == 0);
     CHECK(qos.tile_id == 2u && qos.visibility == LUME_VISIBILITY_HIDDEN && qos.base_rev == 5u);
+
+    /* \uXXXX Unicode escape parsing regression (matches Go encoding/json escaping). */
+    const char *dec_u =
+        "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req\\u002d1\",\"action\":\"\\u0061llow\"}";
+    LumeMiracastSourceDecision dec_parsed;
+    CHECK(lume_miracast_parse_source_decision(dec_u, strlen(dec_u), &dec_parsed) == 0);
+    CHECK(strcmp(dec_parsed.req_id, "req-1") == 0 && dec_parsed.action == LUME_CONSENT_ACTION_ALLOW);
 }
 
 int main(void) {

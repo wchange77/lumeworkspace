@@ -71,6 +71,7 @@ typedef struct LumeWfdMpegTsStats {
     uint64_t video_aus_emitted;
     uint64_t video_iraps_emitted;
     uint64_t audio_frames_emitted;
+    uint64_t unsupported_audio_pes_dropped;
     uint64_t oversize_pes_dropped;
     uint64_t malformed_pes_dropped;
 } LumeWfdMpegTsStats;

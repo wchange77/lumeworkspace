@@ -2,12 +2,16 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "lume_miracast_netmode.h"
+#include "miracast_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- Interface / Phy Validation (matches hub/netmode/types.go) ---- */
@@ -102,48 +106,7 @@ static void j_skip_ws(JsonCur *c) {
 
 static int j_parse_string(JsonCur *c, char *out, size_t out_cap) {
     j_skip_ws(c);
-    if (c->p >= c->end || *c->p != '"') {
-        return -EBADMSG;
-    }
-    c->p++;
-    size_t w = 0u;
-    while (c->p < c->end && *c->p != '"') {
-        unsigned char ch = (unsigned char)*c->p++;
-        if (ch < 0x20u) {
-            return -EBADMSG;
-        }
-        if (ch == '\\') {
-            if (c->p >= c->end) {
-                return -EBADMSG;
-            }
-            char esc = *c->p++;
-            switch (esc) {
-                case '"':  ch = '"';  break;
-                case '\\': ch = '\\'; break;
-                case '/':  ch = '/';  break;
-                case 'b':  ch = '\b'; break;
-                case 'f':  ch = '\f'; break;
-                case 'n':  ch = '\n'; break;
-                case 'r':  ch = '\r'; break;
-                case 't':  ch = '\t'; break;
-                default:   return -EBADMSG;
-            }
-        }
-        if (out && out_cap > 0u) {
-            if (w + 1u >= out_cap) {
-                return -EMSGSIZE;
-            }
-            out[w++] = (char)ch;
-        }
-    }
-    if (c->p >= c->end || *c->p != '"') {
-        return -EBADMSG;
-    }
-    c->p++;
-    if (out && out_cap > 0u) {
-        out[w] = '\0';
-    }
-    return 0;
+    return lume_mc_json_parse_string(&c->p, c->end, out, out_cap);
 }
 
 static int j_parse_bool(JsonCur *c, bool *out) {
@@ -559,10 +522,21 @@ int lume_netmode_evaluate_transport(const LumeNetModeStatus *status,
 
     size_t distinct_phys = lume_netmode_count_distinct_radios(status);
     bool real_concurrent = status->concurrent_supported && (distinct_phys >= 2u);
+    bool has_wired = status_has_mode(status, LUME_NETMODE_WIRED_ONLY);
     bool has_ap = status_has_mode(status, LUME_NETMODE_OFFLINE_AP);
     bool has_ext = status_has_mode(status, LUME_NETMODE_EXTERNAL_WIFI);
     bool has_miracast = status_has_mode(status, LUME_NETMODE_MIRACAST);
 
+    /* Unconditional hub/netmode policy consistency (single-radio AND dual-NIC):
+     * Wi-Fi Direct P2P is strictly disallowed in wired_only mode or whenever hub/netmode
+     * has not activated `miracast`. (LAN [MS-MICE] remains allowed in all modes.) */
+    if (has_wired) {
+        out->allowed = false;
+        out->err_code = -EBUSY;
+        snprintf(out->reason, sizeof(out->reason),
+                 "netmode_wired_only: Wi-Fi Direct P2P disallowed in wired_only mode");
+        return -EBUSY;
+    }
     if (!real_concurrent) {
         /* Single-radio hard mutual exclusion guard. */
         if (has_ap) {
@@ -586,11 +560,11 @@ int lume_netmode_evaluate_transport(const LumeNetModeStatus *status,
                      "single_radio_conflict: hub/netmode is not in miracast mode");
             return -EBUSY;
         }
-    } else if (!has_miracast && (has_ap && has_ext) && distinct_phys < 3u) {
+    } else if (!has_miracast) {
         out->allowed = false;
         out->err_code = -EBUSY;
         snprintf(out->reason, sizeof(out->reason),
-                 "radio_exhausted: all physical radios are held by offline_ap and external_wifi");
+                 "netmode_not_miracast: hub/netmode has not activated miracast mode");
         return -EBUSY;
     }
 
@@ -656,19 +630,55 @@ static int default_external_exec(void *ctx, const char *const *argv) {
         return -errno;
     }
     if (pid == 0) {
+        /* Detach child stdio cleanly to /dev/null and close inherited descriptors > 2. */
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 1024) {
+            max_fd = 1024;
+        }
+        for (int fd = 3; fd < (int)max_fd; fd++) {
+            close(fd);
+        }
         execv(argv[0], (char *const *)(uintptr_t)argv);
         _exit(127);
     }
+
+    /* Bounded wait (5 s ceiling) so an external helper command never blocks indefinitely. */
+    uint64_t deadline = lume_mc_mono_ms() + 5000u;
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                return 0;
+            }
+            return -EIO;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
             return -errno;
         }
+        if (lume_mc_mono_ms() >= deadline) {
+            (void)kill(pid, SIGTERM);
+            struct timespec grace = {0, 100 * 1000 * 1000L};
+            nanosleep(&grace, NULL);
+            if (waitpid(pid, &status, WNOHANG) == 0) {
+                (void)kill(pid, SIGKILL);
+                (void)waitpid(pid, &status, 0);
+            }
+            return -ETIMEDOUT;
+        }
+        struct timespec ts = {0, 10 * 1000 * 1000L};
+        nanosleep(&ts, NULL);
     }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return 0;
-    }
-    return -EIO;
 #else
     /* MiracleCast Wi-Fi Direct daemon is Linux-only (NUC / RK3588); LAN [MS-MICE] works everywhere. */
     return -ENOTSUP;
@@ -710,8 +720,15 @@ int lume_miraclecast_bridge_start(LumeMiracleCastBridge *b,
     if (!lume_netmode_valid_iface_name(dec.selected_iface)) {
         return -EINVAL;
     }
-    if (b->running && strcmp(b->active_iface, dec.selected_iface) == 0) {
-        return 0;
+    if (b->running) {
+        if (strcmp(b->active_iface, dec.selected_iface) == 0) {
+            return 0;
+        }
+        /* Always tear down previous interface daemon cleanly before starting on a new interface. */
+        int stop_rc = lume_miraclecast_bridge_stop(b, "switching_p2p_interface");
+        if (stop_rc != 0) {
+            return stop_rc;
+        }
     }
 
     LumeMiracleCastExecFn runner = b->exec_fn ? b->exec_fn : default_external_exec;

@@ -52,10 +52,23 @@ static inline void lume_mc_put_be64(uint8_t *p, uint64_t v) {
     p[7] = (uint8_t)(v & 0xFFu);
 }
 
+/* Volatile zeroization immune to dead-store elimination. */
+static inline void lume_mc_secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *vp = (volatile uint8_t *)ptr;
+    while (len-- > 0u) {
+        *vp++ = 0u;
+    }
+}
+
 /* Shared helpers implemented in control_lifecycle.c. */
 bool lume_mc_is_valid_utf8_seq(const unsigned char *s, size_t rem, size_t *out_len);
 bool lume_mc_is_valid_utf8(const char *s, size_t len);
 size_t lume_mc_json_escape(char *dst, size_t dst_cap, const char *src, size_t src_len);
+
+/* Parses a JSON string token starting at *pp ('"'), supporting full \uXXXX (including
+ * UTF-16 surrogate pairs) into UTF-8. If out == NULL, validates and skips without storing. */
+int lume_mc_json_parse_string(const char **pp, const char *end, char *out, size_t out_cap);
+
 uint64_t lume_mc_mono_us(void);
 uint64_t lume_mc_mono_ms(void);
 

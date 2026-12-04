@@ -33,14 +33,16 @@ struct LumeWfdMpegTsDemux {
     uint16_t audio_pid;
     uint8_t audio_stream_type;
 
-    LumeWfdPtsMapper video_pts;
-    LumeWfdPtsMapper audio_pts;
+    /* Single shared program 90 kHz -> CLOCK_MONOTONIC PTS anchor across video & audio. */
+    LumeWfdPtsMapper program_pts;
 
     /* Video PES assembly state. */
     uint8_t *video_buf;
     size_t video_len;
     bool video_active;
     bool video_overflow;
+    bool video_has_expected_len;
+    size_t video_expected_len;
     bool video_has_pts;
     uint64_t video_raw_pts90;
     uint64_t video_mono_pts_us;
@@ -54,6 +56,8 @@ struct LumeWfdMpegTsDemux {
     size_t audio_len;
     bool audio_active;
     bool audio_overflow;
+    bool audio_has_expected_len;
+    size_t audio_expected_len;
     bool audio_has_pts;
     uint64_t audio_mono_pts_us;
 
@@ -225,11 +229,26 @@ static void cache_param_sets(LumeWfdMpegTsDemux *d, uint8_t codec, const uint8_t
 
 /* ---- PES flushing ---- */
 
+static void abort_open_pes(LumeWfdMpegTsDemux *d) {
+    d->video_active = false;
+    d->video_len = 0u;
+    d->video_overflow = false;
+    d->video_has_expected_len = false;
+    d->video_expected_len = 0u;
+    d->audio_active = false;
+    d->audio_len = 0u;
+    d->audio_overflow = false;
+    d->audio_has_expected_len = false;
+    d->audio_expected_len = 0u;
+}
+
 static void flush_video_pes(LumeWfdMpegTsDemux *d, uint64_t now_mono_us) {
     if (!d->video_active) {
         return;
     }
     d->video_active = false;
+    d->video_has_expected_len = false;
+    d->video_expected_len = 0u;
     if (d->video_overflow || d->video_len == 0u) {
         d->video_len = 0u;
         d->video_overflow = false;
@@ -285,24 +304,14 @@ static void flush_audio_pes(LumeWfdMpegTsDemux *d) {
         return;
     }
     d->audio_active = false;
+    d->audio_has_expected_len = false;
+    d->audio_expected_len = 0u;
     if (d->audio_overflow || d->audio_len == 0u) {
         d->audio_len = 0u;
         d->audio_overflow = false;
         return;
     }
 
-    /*
-     * Public Wi-Fi Display Specification Section 4.7.2 LPCM Private Audio Header (4 bytes):
-     *   byte 0: sub_stream_id (0xA0)
-     *   byte 1: number_of_frame_headers (>= 1)
-     *   bytes 2..3 (big-endian 16-bit flags):
-     *     bit 15:    audio_emphasis_flag
-     *     bits 14..13: bits_per_sample (00 = 16-bit)
-     *     bits 12..10: sampling_frequency (010 = 48 kHz)
-     *     bits 9..7:   number_of_channels (001 = 2 channels stereo)
-     *     bits 6..0:   reserved (0)
-     * Followed by big-endian 16-bit interleaved stereo LPCM samples (4 bytes per stereo frame).
-     */
     if (d->audio_stream_type == LUME_WFD_STREAM_TYPE_WFD_LPCM) {
         if (d->audio_len < 8u) {
             d->stats.malformed_pes_dropped++;
@@ -351,6 +360,9 @@ static void flush_audio_pes(LumeWfdMpegTsDemux *d) {
             af.frames = (uint32_t)frames;
             d->audio_cb(d->cb_ctx, &af);
         }
+    } else {
+        /* AAC or other audio elementary stream without an in-process decoder: count explicitly. */
+        d->stats.unsupported_audio_pes_dropped++;
     }
 
     d->audio_len = 0u;
@@ -420,6 +432,11 @@ static void parse_pmt(LumeWfdMpegTsDemux *d, const uint8_t *payload, size_t len,
         return;
     }
 
+    uint16_t prev_vpid = d->video_pid;
+    uint8_t prev_vcodec = d->video_codec;
+    uint16_t prev_apid = d->audio_pid;
+    uint8_t prev_atype = d->audio_stream_type;
+
     while (pos + 5u <= end) {
         uint8_t stream_type = sec[pos];
         uint16_t es_pid = (uint16_t)(lume_mc_get_be16(sec + pos + 1u) & 0x1FFFu);
@@ -443,15 +460,30 @@ static void parse_pmt(LumeWfdMpegTsDemux *d, const uint8_t *payload, size_t len,
         }
         pos += 5u + (size_t)es_info_len;
     }
+
+    /* Clear cached parameter sets and stale partial PES when video/audio stream changes. */
+    if (d->video_pid != prev_vpid || d->video_codec != prev_vcodec) {
+        d->param_sets_len = 0u;
+        d->video_active = false;
+        d->video_len = 0u;
+        d->video_has_expected_len = false;
+    }
+    if (d->audio_pid != prev_apid || d->audio_stream_type != prev_atype) {
+        d->audio_active = false;
+        d->audio_len = 0u;
+        d->audio_has_expected_len = false;
+    }
     d->stats.pmt_updates++;
 }
 
-/* ---- PES header parser ---- */
+/* ---- Strict ISO/IEC 13818-1 PES header parser ---- */
 
 static int parse_pes_header(const uint8_t *payload,
                             size_t len,
                             bool *out_has_pts,
                             uint64_t *out_pts90,
+                            bool *out_has_expected_len,
+                            size_t *out_expected_es_len,
                             size_t *out_data_off) {
     if (len < 9u || payload[0] != 0x00u || payload[1] != 0x00u || payload[2] != 0x01u) {
         return -EBADMSG;
@@ -459,21 +491,57 @@ static int parse_pes_header(const uint8_t *payload,
     if ((payload[6] & 0xC0u) != 0x80u) {
         return -EBADMSG;
     }
+
+    uint16_t pes_len = lume_mc_get_be16(payload + 4u);
     uint8_t pts_dts_flags = (uint8_t)((payload[7] >> 6) & 0x03u);
     uint8_t hdr_data_len = payload[8];
+
+    /* Forbidden PTS_DTS_flags value 0b01 per ISO/IEC 13818-1 Table 2-17. */
+    if (pts_dts_flags == 0x01u) {
+        return -EBADMSG;
+    }
     if (9u + (size_t)hdr_data_len > len) {
         return -EBADMSG;
     }
 
+    if (pes_len != 0u) {
+        if ((size_t)pes_len < 3u + (size_t)hdr_data_len) {
+            return -EBADMSG;
+        }
+        *out_has_expected_len = true;
+        *out_expected_es_len = (size_t)pes_len - 3u - (size_t)hdr_data_len;
+    } else {
+        *out_has_expected_len = false;
+        *out_expected_es_len = 0u;
+    }
+
     *out_has_pts = false;
     *out_pts90 = 0u;
-    if (pts_dts_flags == 0x02u || pts_dts_flags == 0x03u) {
+    if (pts_dts_flags == 0x02u) {
         if (hdr_data_len < 5u) {
             return -EBADMSG;
         }
         const uint8_t *p = payload + 9u;
-        /* Verify ISO/IEC 13818-1 PTS marker bits. */
-        if ((p[0] & 0x01u) == 0u || (p[2] & 0x01u) == 0u || (p[4] & 0x01u) == 0u) {
+        if ((p[0] & 0xF0u) != 0x20u ||
+            (p[0] & 0x01u) == 0u || (p[2] & 0x01u) == 0u || (p[4] & 0x01u) == 0u) {
+            return -EBADMSG;
+        }
+        *out_pts90 =
+            (((uint64_t)(p[0] & 0x0Eu)) << 29) |
+            (((uint64_t)p[1]) << 22) |
+            (((uint64_t)(p[2] & 0xFEu)) << 14) |
+            (((uint64_t)p[3]) << 7) |
+            (((uint64_t)p[4]) >> 1);
+        *out_has_pts = true;
+    } else if (pts_dts_flags == 0x03u) {
+        if (hdr_data_len < 10u) {
+            return -EBADMSG;
+        }
+        const uint8_t *p = payload + 9u;
+        if ((p[0] & 0xF0u) != 0x30u ||
+            (p[0] & 0x01u) == 0u || (p[2] & 0x01u) == 0u || (p[4] & 0x01u) == 0u ||
+            (p[5] & 0xF0u) != 0x10u ||
+            (p[5] & 0x01u) == 0u || (p[7] & 0x01u) == 0u || (p[9] & 0x01u) == 0u) {
             return -EBADMSG;
         }
         *out_pts90 =
@@ -484,6 +552,7 @@ static int parse_pes_header(const uint8_t *payload,
             (((uint64_t)p[4]) >> 1);
         *out_has_pts = true;
     }
+
     *out_data_off = 9u + (size_t)hdr_data_len;
     return 0;
 }
@@ -497,30 +566,48 @@ static void handle_video_ts_payload(LumeWfdMpegTsDemux *d,
         flush_video_pes(d, now_mono_us);
         bool has_pts = false;
         uint64_t pts90 = 0u;
+        bool has_exp = false;
+        size_t exp_len = 0u;
         size_t off = 0u;
-        if (parse_pes_header(payload, len, &has_pts, &pts90, &off) != 0) {
+        if (parse_pes_header(payload, len, &has_pts, &pts90, &has_exp, &exp_len, &off) != 0) {
             d->stats.malformed_pes_dropped++;
             return;
         }
         d->video_active = true;
         d->video_overflow = false;
         d->video_len = 0u;
+        d->video_has_expected_len = has_exp;
+        d->video_expected_len = exp_len;
         d->video_has_pts = has_pts;
         d->video_raw_pts90 = pts90;
-        d->video_mono_pts_us = has_pts ? lume_wfd_pts_mapper_map(&d->video_pts, pts90, now_mono_us) : 0u;
+        d->video_mono_pts_us = has_pts ? lume_wfd_pts_mapper_map(&d->program_pts, pts90, now_mono_us) : 0u;
         payload += off;
         len -= off;
     }
-    if (!d->video_active || d->video_overflow || len == 0u) {
+    if (!d->video_active || d->video_overflow) {
         return;
     }
-    if (len > LUME_WFD_MAX_VIDEO_AU_BYTES - d->video_len) {
-        d->video_overflow = true;
-        d->stats.oversize_pes_dropped++;
-        return;
+    size_t to_copy = len;
+    if (d->video_has_expected_len) {
+        size_t rem_exp = (d->video_expected_len > d->video_len)
+                             ? (d->video_expected_len - d->video_len)
+                             : 0u;
+        if (to_copy > rem_exp) {
+            to_copy = rem_exp;
+        }
     }
-    memcpy(d->video_buf + d->video_len, payload, len);
-    d->video_len += len;
+    if (to_copy > 0u) {
+        if (to_copy > LUME_WFD_MAX_VIDEO_AU_BYTES - d->video_len) {
+            d->video_overflow = true;
+            d->stats.oversize_pes_dropped++;
+            return;
+        }
+        memcpy(d->video_buf + d->video_len, payload, to_copy);
+        d->video_len += to_copy;
+    }
+    if (d->video_has_expected_len && d->video_len >= d->video_expected_len) {
+        flush_video_pes(d, now_mono_us);
+    }
 }
 
 static void handle_audio_ts_payload(LumeWfdMpegTsDemux *d,
@@ -532,29 +619,47 @@ static void handle_audio_ts_payload(LumeWfdMpegTsDemux *d,
         flush_audio_pes(d);
         bool has_pts = false;
         uint64_t pts90 = 0u;
+        bool has_exp = false;
+        size_t exp_len = 0u;
         size_t off = 0u;
-        if (parse_pes_header(payload, len, &has_pts, &pts90, &off) != 0) {
+        if (parse_pes_header(payload, len, &has_pts, &pts90, &has_exp, &exp_len, &off) != 0) {
             d->stats.malformed_pes_dropped++;
             return;
         }
         d->audio_active = true;
         d->audio_overflow = false;
         d->audio_len = 0u;
+        d->audio_has_expected_len = has_exp;
+        d->audio_expected_len = exp_len;
         d->audio_has_pts = has_pts;
-        d->audio_mono_pts_us = has_pts ? lume_wfd_pts_mapper_map(&d->audio_pts, pts90, now_mono_us) : 0u;
+        d->audio_mono_pts_us = has_pts ? lume_wfd_pts_mapper_map(&d->program_pts, pts90, now_mono_us) : 0u;
         payload += off;
         len -= off;
     }
-    if (!d->audio_active || d->audio_overflow || len == 0u) {
+    if (!d->audio_active || d->audio_overflow) {
         return;
     }
-    if (len > LUME_WFD_MAX_AUDIO_PES_BYTES - d->audio_len) {
-        d->audio_overflow = true;
-        d->stats.oversize_pes_dropped++;
-        return;
+    size_t to_copy = len;
+    if (d->audio_has_expected_len) {
+        size_t rem_exp = (d->audio_expected_len > d->audio_len)
+                             ? (d->audio_expected_len - d->audio_len)
+                             : 0u;
+        if (to_copy > rem_exp) {
+            to_copy = rem_exp;
+        }
     }
-    memcpy(d->audio_buf + d->audio_len, payload, len);
-    d->audio_len += len;
+    if (to_copy > 0u) {
+        if (to_copy > LUME_WFD_MAX_AUDIO_PES_BYTES - d->audio_len) {
+            d->audio_overflow = true;
+            d->stats.oversize_pes_dropped++;
+            return;
+        }
+        memcpy(d->audio_buf + d->audio_len, payload, to_copy);
+        d->audio_len += to_copy;
+    }
+    if (d->audio_has_expected_len && d->audio_len >= d->audio_expected_len) {
+        flush_audio_pes(d);
+    }
 }
 
 static int process_one_ts_packet(LumeWfdMpegTsDemux *d,
@@ -576,7 +681,6 @@ static int process_one_ts_packet(LumeWfdMpegTsDemux *d,
 
     size_t offset = 4u;
     if (afc == 0u || afc == 2u) {
-        /* Reserved or adaptation-field only (no payload). */
         if (afc == 2u && (5u + (size_t)pkt[4] > LUME_WFD_TS_PACKET_SIZE)) {
             d->stats.ts_packets_malformed++;
             return -EBADMSG;
@@ -664,15 +768,9 @@ void lume_wfd_mpegts_reset(LumeWfdMpegTsDemux *d) {
     d->video_codec = 0u;
     d->audio_pid = LUME_TS_PID_INVALID;
     d->audio_stream_type = 0u;
-    d->video_len = 0u;
-    d->video_active = false;
-    d->video_overflow = false;
     d->param_sets_len = 0u;
-    d->audio_len = 0u;
-    d->audio_active = false;
-    d->audio_overflow = false;
-    lume_wfd_pts_mapper_reset(&d->video_pts);
-    lume_wfd_pts_mapper_reset(&d->audio_pts);
+    abort_open_pes(d);
+    lume_wfd_pts_mapper_reset(&d->program_pts);
     memset(&d->stats, 0, sizeof(d->stats));
 }
 
@@ -761,6 +859,8 @@ int lume_wfd_mpegts_push_rtp(LumeWfdMpegTsDemux *d,
         uint16_t expected = (uint16_t)(d->last_rtp_seq + 1u);
         if (seq != expected) {
             d->stats.rtp_seq_gaps++;
+            /* Abort any open partial PES so lost packets never emit truncated/corrupt AUs. */
+            abort_open_pes(d);
         }
     }
     d->have_rtp_seq = true;

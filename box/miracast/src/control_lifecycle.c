@@ -277,34 +277,126 @@ static void sc_skip_ws(StrictCur *c) {
     }
 }
 
-static int sc_parse_str(StrictCur *c, char *out, size_t out_cap) {
-    sc_skip_ws(c);
-    if (c->p >= c->end || *c->p != '"') return -EBADMSG;
-    c->p++;
+static int hex_nibble(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static int parse_u16_hex4(const char *p, const char *end, uint32_t *out) {
+    if ((size_t)(end - p) < 4u) return -EBADMSG;
+    uint32_t v = 0u;
+    for (size_t i = 0u; i < 4u; i++) {
+        int nib = hex_nibble((unsigned char)p[i]);
+        if (nib < 0) return -EBADMSG;
+        v = (v << 4) | (uint32_t)nib;
+    }
+    *out = v;
+    return 0;
+}
+
+static int append_utf8_codepoint(uint32_t cp, char *out, size_t out_cap, size_t *w) {
+    if (!out || out_cap == 0u) {
+        return 0;
+    }
+    uint8_t tmp[4];
+    size_t n = 0u;
+    if (cp < 0x80u) {
+        tmp[0] = (uint8_t)cp;
+        n = 1u;
+    } else if (cp < 0x800u) {
+        tmp[0] = (uint8_t)(0xC0u | (cp >> 6));
+        tmp[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 2u;
+    } else if (cp < 0x10000u) {
+        tmp[0] = (uint8_t)(0xE0u | (cp >> 12));
+        tmp[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 3u;
+    } else if (cp <= 0x10FFFFu) {
+        tmp[0] = (uint8_t)(0xF0u | (cp >> 18));
+        tmp[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        tmp[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 4u;
+    } else {
+        return -EBADMSG;
+    }
+    if (*w + n >= out_cap) {
+        return -EMSGSIZE;
+    }
+    memcpy(out + *w, tmp, n);
+    *w += n;
+    return 0;
+}
+
+int lume_mc_json_parse_string(const char **pp, const char *end, char *out, size_t out_cap) {
+    if (!pp || !*pp || *pp >= end || **pp != '"') {
+        return -EBADMSG;
+    }
+    const char *p = *pp + 1;
     size_t w = 0u;
-    while (c->p < c->end && *c->p != '"') {
-        unsigned char ch = (unsigned char)*c->p++;
-        if (ch < 0x20u) return -EBADMSG;
+    while (p < end && *p != '"') {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch < 0x20u) {
+            return -EBADMSG;
+        }
         if (ch == '\\') {
-            if (c->p >= c->end) return -EBADMSG;
-            char esc = *c->p++;
+            if (p >= end) return -EBADMSG;
+            char esc = *p++;
+            if (esc == 'u') {
+                uint32_t u1 = 0u;
+                if (parse_u16_hex4(p, end, &u1) != 0) return -EBADMSG;
+                p += 4;
+                uint32_t cp = u1;
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    if ((size_t)(end - p) < 6u || p[0] != '\\' || p[1] != 'u') return -EBADMSG;
+                    p += 2;
+                    uint32_t u2 = 0u;
+                    if (parse_u16_hex4(p, end, &u2) != 0) return -EBADMSG;
+                    p += 4;
+                    if (u2 < 0xDC00u || u2 > 0xDFFFu) return -EBADMSG;
+                    cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    return -EBADMSG;
+                }
+                if (cp == 0u) return -EBADMSG;
+                int rc = append_utf8_codepoint(cp, out, out_cap, &w);
+                if (rc != 0) return rc;
+                continue;
+            }
             switch (esc) {
                 case '"':  ch = '"';  break;
                 case '\\': ch = '\\'; break;
                 case '/':  ch = '/';  break;
+                case 'b':  ch = '\b'; break;
+                case 'f':  ch = '\f'; break;
                 case 'n':  ch = '\n'; break;
                 case 'r':  ch = '\r'; break;
                 case 't':  ch = '\t'; break;
                 default:   return -EBADMSG;
             }
         }
-        if (w + 1u >= out_cap) return -EMSGSIZE;
-        out[w++] = (char)ch;
+        if (out && out_cap > 0u) {
+            if (w + 1u >= out_cap) return -EMSGSIZE;
+            out[w++] = (char)ch;
+        }
     }
-    if (c->p >= c->end || *c->p != '"') return -EBADMSG;
-    c->p++;
-    out[w] = '\0';
+    if (p >= end || *p != '"') {
+        return -EBADMSG;
+    }
+    p++;
+    if (out && out_cap > 0u) {
+        out[w] = '\0';
+    }
+    *pp = p;
     return 0;
+}
+
+static int sc_parse_str(StrictCur *c, char *out, size_t out_cap) {
+    sc_skip_ws(c);
+    return lume_mc_json_parse_string(&c->p, c->end, out, out_cap);
 }
 
 static int sc_parse_u64(StrictCur *c, uint64_t *out) {

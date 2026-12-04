@@ -53,7 +53,6 @@ typedef struct LumeWfdRtspSession {
     LumeWfdNegotiatedVideo negotiated_video;
     bool has_negotiated_video;
     bool audio_lpcm_selected;
-    bool audio_aac_selected;
     uint64_t keepalive_count;
     uint64_t last_keepalive_us;
 } LumeWfdRtspSession;

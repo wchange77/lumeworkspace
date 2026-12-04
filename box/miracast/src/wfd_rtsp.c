@@ -480,13 +480,12 @@ static int handle_m4_set_parameter(LumeWfdRtspSession *s,
     }
 
     char audio_val[128];
-    s->audio_lpcm_selected = false;
-    s->audio_aac_selected = false;
+    bool lpcm_selected = false;
     if (body_extract_param(p->body, p->body_len, "wfd_audio_codecs", audio_val, sizeof(audio_val))) {
-        if (strncmp(audio_val, "LPCM ", 5) == 0) {
-            s->audio_lpcm_selected = true;
-        } else if (strncmp(audio_val, "AAC ", 4) == 0) {
-            s->audio_aac_selected = true;
+        rc = lume_wfd_validate_negotiated_audio(audio_val, &lpcm_selected);
+        if (rc != 0) {
+            (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
+            return rc;
         }
     }
 
@@ -494,6 +493,7 @@ static int handle_m4_set_parameter(LumeWfdRtspSession *s,
     s->presentation_url[ulen] = '\0';
     s->negotiated_video = neg;
     s->has_negotiated_video = true;
+    s->audio_lpcm_selected = lpcm_selected;
     s->state = LUME_WFD_RTSP_M4_DONE;
     return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p->cseq, NULL, NULL);
 }
@@ -573,13 +573,13 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
             return handle_m3_get_parameter(s, &p, reply_buf, reply_cap, reply_len);
         }
         if (s->state == LUME_WFD_RTSP_PLAYING) {
-            /* M16 Keep-Alive GET_PARAMETER (empty body). */
+            /* M16 Keep-Alive GET_PARAMETER (empty body + mandatory matching Session). */
             if (p.body_len != 0u) {
                 (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request",
                                       p.cseq, NULL, NULL);
                 return -EBADMSG;
             }
-            if (p.has_session && strcmp(p.session_id, s->session_id) != 0) {
+            if (!p.has_session || strcmp(p.session_id, s->session_id) != 0) {
                 (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 454, "Session Not Found",
                                       p.cseq, NULL, NULL);
                 return -ENOENT;
@@ -606,6 +606,11 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
                 return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p.cseq, NULL, NULL);
             }
             if (strcmp(trig, "TEARDOWN") == 0 && s->state == LUME_WFD_RTSP_PLAYING) {
+                if (!p.has_session || strcmp(p.session_id, s->session_id) != 0) {
+                    (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 454, "Session Not Found",
+                                          p.cseq, NULL, NULL);
+                    return -ENOENT;
+                }
                 s->state = LUME_WFD_RTSP_CLOSED;
                 return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p.cseq, NULL, NULL);
             }
@@ -616,6 +621,12 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
     }
 
     if (strcmp(p.method, "TEARDOWN") == 0) {
+        if (s->session_id[0] != '\0' &&
+            (!p.has_session || strcmp(p.session_id, s->session_id) != 0)) {
+            (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 454, "Session Not Found",
+                                  p.cseq, NULL, NULL);
+            return -ENOENT;
+        }
         s->state = LUME_WFD_RTSP_CLOSED;
         return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p.cseq, NULL, NULL);
     }

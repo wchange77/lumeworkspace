@@ -14,12 +14,12 @@
 Every wire structure and capability profile in `box/miracast/` is written clean-room from public specifications — ZERO decompiled/closed-source vendor code and ZERO opaque proprietary hex tables:
 
 1. **Microsoft `[MS-MICE]` (Miracast over Infrastructure Connection Establishment Protocol)** (`src/ms_mice.c`):
-   - Default TCP port `7250`, 4-byte big-endian header (`size`, `version`, `command`), TLV framing (`FRIENDLY_NAME` UTF-16LE, `RTSP_PORT`, `SOURCE_ID`, `SECURITY_TOKEN`, `PIN_HASH`) with strict overflow/truncation/bounds validation and self-contained FIPS 180-4 SHA-256 PIN challenge-response.
+   - Default TCP port `7250`, 4-byte big-endian header (`size`, `version`, `command`), and exact Section 2.2.7 TLV framing (`0x00 FRIENDLY_NAME` UTF-16LE, `0x02 RTSP_PORT`, `0x03 SOURCE_ID`, `0x04 SECURITY_TOKEN`, `0x05 SECURITY_OPTIONS`, `0x06 PIN_CHALLENGE`, `0x07 PIN_RESPONSE_REASON`; reserved `0x01` explicitly rejected) with strict overflow/truncation/bounds validation and self-contained FIPS 180-4 SHA-256 PIN challenge-response with volatile secret zeroization.
    - Works across **all 3 boxes** (RK3566 / NUC / RK3588) over existing `external_wifi`, `offline_ap`, or `wired_only` networks without touching the Wi-Fi P2P radio.
 2. **Wi-Fi Display Technical Specification Table 6-1 (CEA Resolution/Refresh Rate Bitmap)** (`src/wfd_caps.c`):
-   - `LUME_WFD_PROFILE_720P30` (default on RK3566 multi-tile single-VPU budget): CEA bit 4 (`0x00000010` = `1280x720p30`).
-   - `LUME_WFD_PROFILE_1080P` (NUC / RK3588 or single-screen zoom): CEA bits 7 (`0x00000080` = `1920x1080p60`) | 5 (`0x00000020` = `1920x1080p30`) | 4 (`0x00000010` = `1280x720p30`).
-   - VESA and HH bitmaps remain `0x00000000`.
+   - `LUME_WFD_PROFILE_720P30` (default on RK3566 multi-tile single-VPU budget): CEA bit 5 (`0x00000020` = `1280x720p30`, native `0x28`).
+   - `LUME_WFD_PROFILE_1080P` (NUC / RK3588 or single-screen zoom): CEA bits 8 (`0x00000100` = `1920x1080p60`) | 7 (`0x00000080` = `1920x1080p30`) | 6 (`0x00000040` = `1280x720p60`) | 5 (`0x00000020` = `1280x720p30`), native `0x40`.
+   - VESA and HH bitmaps remain `0x00000000`; `wfd_audio_codecs` advertises strictly decoded 48 kHz 16-bit 2ch `LPCM 00000002 00`.
 3. **WFD RTSP M1–M7 + M8 TEARDOWN + M16 Keepalive** (`src/wfd_rtsp.c`) and **RTP/MPEG-TS Depacketizer** (`src/wfd_mpegts.c`):
    - Strips RFC 3550 RTP headers, discovers PAT/PMT PIDs, reassembles H.264/H.265 Annex-B access units with SPS/PPS/VPS caching and 33-bit 90 kHz → `CLOCK_MONOTONIC` microsecond PTS mapping.
    - Pushes video into the **D2 same-host `SOCK_SEQPACKET + memfd` (Linux) / `SOCK_STREAM + shm` (macOS)** backplane (`rtc/include/lume_local_media_transport.h`) with automatic **`LAU1` TCP fallback** (`rtc/include/lume_au_receiver.h`).
@@ -36,10 +36,10 @@ Every wire structure and capability profile in `box/miracast/` is written clean-
 
 ## 4. Build & Test
 
-Verify the default OFF Tier 2 feature gate (zero targets built):
+Verify the default OFF Tier 2 feature gate (zero targets built without passing any flag):
 
 ```bash
-cmake -S box/miracast -B box/miracast/build-off -DLUME_ENABLE_MIRACAST=OFF
+cmake -S box/miracast -B box/miracast/build-off
 cmake --build box/miracast/build-off
 ```
 

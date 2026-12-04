@@ -261,7 +261,7 @@ jobs:
         working-directory: box/miracast
         run: |
           set -euo pipefail
-          cmake -S . -B build-off -DLUME_ENABLE_MIRACAST=OFF
+          cmake -S . -B build-off
           cmake --build build-off
           test ! -e build-off/lume-miracast
           test ! -e build-off/liblume_miracast.a

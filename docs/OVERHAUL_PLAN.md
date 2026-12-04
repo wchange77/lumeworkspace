@@ -160,7 +160,25 @@ Additive, v0.1-compatible NDJSON extensions in [CONTRACTS.md](./CONTRACTS.md):
 - **Never** statically link Apple `mDNSResponder` source (`APSL-2.0` is GPL-incompatible): use OS Bonjour / Android `NsdManager` / Linux `Avahi` (`LGPL`) / Rust `mdns-sd` (`MIT/Apache-2.0`).
 - **Never** bundle legacy unmaintained stacks (`shairplay`, `Platinum`, `ijkplayer`, `ACE`, monolithic `Kodi`, Qt/Electron shells).
 - **Commercial shipping gate**: remove closed-source `usbmmidd_v2` in Phase 5 and keep [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) accurate.
-- **Platform honesty**: encrypted Google Cast requires hardware attestation certs (unsupported in pure OSS receivers); iOS sandbox disallows arbitrary background virtual-display app casting (video apps use AirPlay/DLNA URL cast, general UI uses mirroring).
+- **Platform honesty**: encrypted Google Cast requires hardware attestation certs (unsupported in pure OSS receivers); iOS sandbox disallows arbitrary background virtual-display app casting (video apps use AirPlay/DLNA URL cast, general UI uses mirroring); non-root Android apps are limited to OS `LocalOnlyHotspot` and first-time USB Host permission prompts, whereas Linux boxes (`hostapd`/`hidraw`) and provisioned dev/root Android boxes support fixed-SSID 5 GHz SoftAP and unattended USB policies.
+- **Clean-room protocol hygiene**: never copy proprietary/decompiled vendor code or opaque capability blobs; implement Miracast capability negotiation strictly from the public Wi-Fi Display specification (Table 6-1 standard resolution/FPS bitmaps) and Microsoft's public `[MS-MICE]` specification.
+
+### 4.4 Architectural Hardening Guardrails (Phase 1–4 Mandatory)
+
+To prevent multi-protocol sprawl, RK3566 single-VPU overload, local TCP head-of-line delay, A/V lip-sync drift, and control-plane split-brain across Waves 2–4, every subsystem MUST enforce four guardrails:
+
+1. **Unified `CLOCK_MONOTONIC` Audio PTS & Latency-Compensated A/V Sync (`box/audio/`)**:
+   - Android backend targets low-latency `AAudio` MMAP (`google/oboe`-style lock-free SPSC ring buffer + `CLOCK_MONOTONIC` output timestamping); Linux backend targets `PipeWire`'s unified media clock graph.
+   - Define a lightweight `AudioFrame` PTS contract in `CLOCK_MONOTONIC` microseconds alongside per-tile renderer presentation latency (`decode_to_present_us`) reported to the mixer, using subtle drift-free resampling to keep lip-sync aligned across AirPlay, `scrcpy`, DLNA, and RTSP.
+2. **`hub/` Single Source of Truth, On-Demand Adapters & Dual-Fence Reclamation**:
+   - `hub/` is the **sole authoritative state machine** for surround slot assignments, active focus, remembered zero-install peers, and audio routing; `box/crates/scene` and Android/Linux HUDs act strictly as declarative projections and intent emitters (converging Phase 0's local AirPlay consent path into the unified `hub` `source.request`/`source.decision` flow).
+   - Non-core ingress adapters (`box/miracast`, `box/stream` MediaMTX/DLNA, `box/moonlight`, optional `rdp`/`vnc`) MUST run **on-demand** (started when enabled/discovered and shut down when idle) to keep zero idle memory/port footprint on 4 GB RK3566 devices.
+   - Tile and decoder slot reclamation MUST enforce a **dual-condition fence** (`BUS_EVICTED` **and** `RENDER_FRAMES_RELEASED`) before destroying native handles (`AHardwareBuffer`/`DMA-BUF`), preventing dangling-handle races during FIFO preemption or teardown.
+3. **Receiver-Side Local QoS Shedding & Bounded Latest-GOP Video IPC (`rtc/`)**:
+   - Because zero-install protocols (AirPlay, DLNA, RTSP, Miracast, capture) ignore `tile.qos`, `rtc/` MUST perform receiver-side NALU-level shedding: `hidden` tiles pause hardware decoder feed (retaining SPS/PPS/VPS and resuming cleanly on the next IDR); `peripheral` tiles drop non-reference frames and cap Vulkan submission cadence (e.g., 15 fps). On RK3566 single-VPU multi-tile sessions, capability negotiation defaults to 720p30 per peripheral/multi-screen tile and steps up to 1080p60 on single-screen focus zoom.
+   - Replace unbounded loopback TCP buffering on same-host `LAU1` video paths with **bounded non-blocking latest-GOP delivery** (Unix `SOCK_SEQPACKET` or bounded lock-free ring buffer retaining only the latest unconsumed GOP; overflow drops stale frames and jumps to the next IDR keyframe so transient decode stalls never accumulate multi-hundred-millisecond latency).
+4. **Clean-Room Standards-First Miracast (`box/miracast/`)**:
+   - Prioritize LAN `Win+K` via Microsoft's public `[MS-MICE]` specification (referencing `GNOME/gnome-network-displays` v0.91+ and `zitlem/AirShow`) instead of treating fragile P2P `MiracleCast` as the sole path; expose clean-room WFD Table 6-1 `1080p` / `720p` capability profiles to protect RK3566 VPU budgets.
 
 ---
 
@@ -174,23 +192,24 @@ Additive, v0.1-compatible NDJSON extensions in [CONTRACTS.md](./CONTRACTS.md):
 
 ### Phase 1: Linux Box Parity (NUC & RK3588) + Offline 5 GHz SoftAP
 - Deliver `box/linux` runtime: Vulkan `DRM/KMS` direct scanout, `hidapi`/`hidraw` 3DoF, `VA-API` (NUC) and `RKMPP` (RK3588) `DMA-BUF` zero-copy decode.
-- Match RK3566's two-layer button HUD + on-screen keyboard, wired to BT remote / air-mouse / GPIO keys + LAN web-remote fallback.
-- Implement `hub/netmode` (`External Wi-Fi` / `Offline 5 GHz SoftAP` via `hostapd`+`dnsmasq`+`Avahi` / `Miracast` / `Wired Only`) with single-radio mutual exclusion and dual-NIC auto-concurrency.
+- Match RK3566's two-layer button HUD + on-screen keyboard, wired to BT remote / air-mouse / GPIO keys + LAN web-remote fallback; keep `hub/` as the single source of truth for slots, focus, remembered peers, and audio routing (declarative HUD projection only).
+- Implement `hub/netmode` (`External Wi-Fi` / `Offline 5 GHz SoftAP` via `hostapd`+`dnsmasq`+`Avahi` / `Miracast` / `Wired Only`) with single-radio mutual exclusion, dual-NIC auto-concurrency, and on-demand adapter lifecycle hooks.
 - **Exit Gate**: Identical 3-screen surround + button-only HUD + offline 5 GHz AP working on RK3566, NUC, and RK3588.
 
 ### Phase 2: `box/scrcpy` Android Single-App Virtual Display & UHID
-- Build thin C/Rust `box/scrcpy/` client wrapping pinned upstream `scrcpy-server` (`Apache-2.0`) for both Linux (`x86_64`/`aarch64`) and Android ARM64 PIE.
-- Implement ADB USB + wireless discovery, installed app list fetch, `--new-display --start-app` launch into free/FIFO tile, UHID mouse/keyboard control (no Android Accessibility required), and `LAU1` video forwarding.
+- Build thin C/Rust `box/scrcpy/` client wrapping pinned upstream `scrcpy-server` (`Apache-2.0`) for both Linux (`x86_64`/`aarch64`) and Android ARM64 PIE, launched on-demand and governed strictly by `hub/` slot/focus authority.
+- Implement ADB USB + wireless discovery, installed app list fetch, `--new-display --start-app` launch into free/FIFO tile, UHID mouse/keyboard control (no Android Accessibility required), and bounded latest-GOP `LAU1` video forwarding.
 - **Exit Gate**: Launch an Android app off-screen into a glasses tile via box buttons alone while the phone screen stays locked or runs another app.
 
 ### Phase 3: `box/stream` Universal Protocol Ingestion, DLNA, AirPlay Upgrade & Multi-Screen Audio
-- Build `box/stream/`: bundled `MediaMTX` (`MIT`) push gateway (RTSP/RTMP/SRT/WHIP/WHEP/HLS/MPEG-TS) + FFmpeg hardware demux/pull -> `LAU1` + lightweight DLNA DMR receiver.
-- Upgrade `box/airplay/` (`UxPlay`) to forward AirPlay Video URLs to `box/stream/` and decode AAC/ALAC audio; route incoming sessions through `source.request` consent.
-- Build `box/audio/` (`AAudio` on RK3566, `PipeWire`/`ALSA` on Linux) supporting `focus` (default, 30 ms crossfade), `mix_all`, and `lock`.
-- **Exit Gate**: Button-only RTSP favorite + video-app DLNA push + iPhone AirPlay simultaneously in 3 tiles with glitch-free focus-following audio.
+- Build on-demand `box/stream/`: bundled `MediaMTX` (`MIT`) push gateway (RTSP/RTMP/SRT/WHIP/WHEP/HLS/MPEG-TS) + FFmpeg hardware demux/pull -> bounded latest-GOP `LAU1` + lightweight DLNA DMR receiver.
+- Upgrade `box/airplay/` (`UxPlay`) to forward AirPlay Video URLs to `box/stream/`, decode AAC/ALAC audio, and converge consent into unified `hub/` `source.request`/`source.decision` authority.
+- Harden `rtc/` with receiver-side NALU QoS shedding (`hidden` pause / `peripheral` non-ref drop), bounded latest-GOP local IPC (zero TCP HOL accumulation), and dual-fence (`BUS_EVICTED` + `RENDER_FRAMES_RELEASED`) tile reclamation.
+- Build `box/audio/` (`AAudio`/`google/oboe`-style lock-free ring on RK3566, `PipeWire`/`ALSA` on Linux) supporting `focus` (default, 30 ms crossfade), `mix_all`, and `lock`, with unified `CLOCK_MONOTONIC` Audio PTS and per-tile renderer latency compensation.
+- **Exit Gate**: Button-only RTSP favorite + video-app DLNA push + iPhone AirPlay simultaneously in 3 tiles with glitch-free lip-synced focus-following audio and zero RK3566 VPU overload.
 
 ### Phase 4: Zero-Install Coverage & 4-Path Physical Offline Fallback
-- Build `box/miracast/`: `MiracleCast` (`LGPL`) Wi-Fi Direct Sink on NUC/RK3588 + LAN `MS-MICE` across all 3 boxes.
+- Build on-demand `box/miracast/`: standards-first LAN `MS-MICE` (public `[MS-MICE]` spec, referencing `gnome-network-displays` v0.91+ / `AirShow`) across all 3 boxes + optional `MiracleCast` (`LGPL`) Wi-Fi Direct Sink on NUC/RK3588, using clean-room WFD Table 6-1 `1080p`/`720p` capability profiles.
 - Build `box/capture/`: Linux `V4L2` UVC dongle + RK3588 native HDMI-RX zero-copy `DMA-BUF` ingress with automatic ESP32-S3 (`hw/esp-hid`) physical keyboard/mouse binding.
 - Complete zero-router wired helpers: iPhone `ipheth`/`usbmuxd` auto-detect, PC Ethernet IPv4LL (`169.254.0.0/16`) + mDNS, RK3566 offline hotspot guidance.
 - **Exit Gate**: With router powered off, verify all 4 offline paths (5 GHz AP, USB phone, Ethernet direct PC, UVC/HDMI-RX + ESP32-S3 HID).
@@ -211,4 +230,5 @@ Additive, v0.1-compatible NDJSON extensions in [CONTRACTS.md](./CONTRACTS.md):
 - [ ] **Zero-install native casting** (AirPlay, Miracast WFD/MS-MICE, DLNA) gated by in-glasses Accept/Reject card.
 - [ ] **Direct protocol streaming** (RTSP, RTMP, SRT, WHIP, HLS) hardware-decoded into any tile with focus-following/mix/lock audio.
 - [ ] **4-path offline casting** verified with router powered off.
+- [ ] **Architectural hardening verified**: `hub/` single source of truth, on-demand idle-zero adapters, dual-fence tile reclamation, receiver-side NALU QoS shedding, bounded latest-GOP `LAU1` IPC, and `CLOCK_MONOTONIC` latency-compensated A/V sync.
 - [ ] **GPL-3.0-only hygiene** clean (`./tools/audit-public.sh` pass, `usbmmidd_v2` removed, zero `APSL-2.0` linking, accurate `THIRD_PARTY_NOTICES.md`).

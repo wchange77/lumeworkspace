@@ -116,6 +116,8 @@ def _translucent(alpha: str) -> bool:
 def token_for(colour: str, role: str) -> str | None:
     """Token name for a literal colour in a role, or None to keep the colour."""
     r, g, b, alpha = _parse(colour)
+    if alpha and int(alpha, 16) == 0:
+        return None  # fully transparent colours must stay transparent
     translucent = _translucent(alpha)
     family, light, sat = _family(r, g, b)
     if translucent and role == "fill" and family in ("neutral", "blue") and 0.02 <= light < 0.3:
@@ -185,6 +187,15 @@ def _globals(code: str) -> list[tuple[int, int, str]]:
 
 def _owner(code: str, index: int) -> str:
     start = max(code.rfind(";", 0, index), code.rfind("{", 0, index), code.rfind("}", 0, index)) + 1
+    paren_depth = 0
+    for pos in range(start, index):
+        ch = code[pos]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "," and paren_depth == 0:
+            start = pos + 1
     match = _PROPERTY.search(code, start, index)
     return match.group(1) if match else ""
 
@@ -222,8 +233,10 @@ def recolour(text: str, file: str, theme: dict) -> tuple[str, list[Change], int]
         if token is None:
             kept += 1
             continue
-        _, _, _, alpha = _parse(old)
-        new = tokens[token] + ("" if role == "ink" and _translucent(alpha) else alpha)
+        r, g, b, alpha = _parse(old)
+        family, light, _ = _family(r, g, b)
+        drop_alpha = role == "ink" and family == "neutral" and light < 0.5 and _translucent(alpha)
+        new = tokens[token] + ("" if drop_alpha else alpha)
         pieces += [text[last:match.start()], new]
         last = match.end()
         changes.append(Change(file, owner, old, new, role))

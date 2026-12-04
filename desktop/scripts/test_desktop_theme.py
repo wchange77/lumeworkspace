@@ -43,6 +43,8 @@ class DesktopThemeTest(unittest.TestCase):
         self.assertEqual(token_for("#d92d20", "fill"), "error_fill")
         self.assertEqual(token_for("#b42318", "ink"), "error")
         self.assertEqual(token_for("#00000080", "ink"), "text_secondary")
+        self.assertIsNone(token_for("#00000000", "ink"))
+        self.assertIsNone(token_for("#ffffff00", "ink"))
 
     def test_scrims_video_black_and_other_hues_are_kept(self):
         self.assertIsNone(token_for("#00000042", "fill"))
@@ -101,6 +103,21 @@ class DesktopThemeTest(unittest.TestCase):
                              MARKER + "export component P { Rectangle { background: #141a22; } }\n")
             self.assertEqual((root / UI_DIR / "remote_cursor.slint").read_text(encoding="utf-8"),
                              "Path { fill: #202020; }\n")
+
+    def test_recolour_preserves_zero_and_coloured_ink_alpha_and_struct_fields(self):
+        text = (
+            'export component C {\n'
+            '    property <brush> grad: @linear-gradient(90deg, #ffffff 0%, #f8fafc 100%);\n'
+            '    property <S> item: { background: #ffffff, border-color: #d7dfe9, color: #24272d };\n'
+            '    Text { color: root.hidden ? #00000000 : root.err ? #b4231840 : #ffffff80; }\n'
+            '}\n'
+        )
+        new, changes, kept = recolour(text, "c.slint", self.theme)
+        self.assertIn("@linear-gradient(90deg, #141a22 0%, #10151c 100%);", new)
+        self.assertIn("{ background: #141a22, border-color: #283342, color: #f2f5f9 }", new)
+        self.assertIn("root.hidden ? #00000000 : root.err ? #f08a8a40 : #ffffff80;", new)
+        self.assertEqual([c.role for c in changes], ["fill", "fill", "fill", "line", "ink", "ink", "ink"])
+        self.assertEqual(kept, 1)
 
 
 if __name__ == "__main__":

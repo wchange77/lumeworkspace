@@ -267,7 +267,7 @@ class ScreenCastService : Service() {
         val identity = try {
             store.loadOrCreateIdentity()
         } catch (_: Exception) {
-            finishWithError("Ed25519 identity unavailable on this device")
+            finishWithError("Device identity unavailable on this device")
             return
         }
 

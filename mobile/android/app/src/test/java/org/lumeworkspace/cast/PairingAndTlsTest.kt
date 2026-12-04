@@ -4,6 +4,7 @@ package org.lumeworkspace.cast
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -14,10 +15,12 @@ import org.junit.rules.TemporaryFolder
 import org.lumeworkspace.cast.net.Ed25519Identity
 import org.lumeworkspace.cast.net.Ed25519Verifier
 import org.lumeworkspace.cast.net.MediaTransportKind
+import org.lumeworkspace.cast.net.PairedHubRecord
 import org.lumeworkspace.cast.net.PairedHubStore
 import org.lumeworkspace.cast.net.PairingClient
 import org.lumeworkspace.cast.net.PairingTarget
 import org.lumeworkspace.cast.net.PinnedTlsFactory
+import org.lumeworkspace.cast.net.PrivateStorageEnvelope
 import org.lumeworkspace.cast.net.Spake2P256
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -731,6 +734,147 @@ class PairingAndTlsTest {
                 fail("Expected IOException for malformed HTTP response: ${raw.take(80)}")
             } catch (_: IOException) {
             }
+        }
+    }
+
+    @Test
+    fun forgetAndRePairRotatesIdentityWithoutDisturbingExistingHubOnFailure() {
+        val storeDir = tempFolder.newFolder("rotate_store")
+        var failSeal = false
+        val xorEnvelope = object : PrivateStorageEnvelope {
+            override fun seal(plaintext: ByteArray): ByteArray {
+                if (failSeal) throw IOException("simulated keystore failure")
+                return ByteArray(plaintext.size) { i -> (plaintext[i].toInt() xor 0x5A).toByte() }
+            }
+
+            override fun unseal(sealed: ByteArray): ByteArray =
+                ByteArray(sealed.size) { i -> (sealed[i].toInt() xor 0x5A).toByte() }
+        }
+        val store = PairedHubStore(storeDir, xorEnvelope)
+        val hubPin = "a".repeat(64)
+
+        // 0. Unpaired loadPairedHubWithIdentity returns null without creating an orphan identity.key.
+        assertNull(store.loadPairedHubWithIdentity())
+        assertFalse(java.io.File(storeDir, "identity.key").exists())
+
+        // 1. Initial enrollment commits both fresh identity and paired Hub record through non-passthrough envelope.
+        val firstPrepared = store.prepareEnrollmentIdentity()
+        val preparedStr = firstPrepared.toString()
+        assertTrue(preparedStr.contains(firstPrepared.identity.deviceId.take(12)))
+        assertFalse(preparedStr.contains("LP25"))
+        val firstRecord = PairedHubRecord(
+            hubHost = "127.0.0.1",
+            hubPort = 8443,
+            hubPin = hubPin,
+            deviceId = firstPrepared.identity.deviceId,
+            tileId = 1L,
+            label = "Phone-1",
+        )
+        store.commitPairedEnrollment(firstPrepared, firstRecord)
+        val loadedFirst = store.loadPairedHubWithIdentity()
+        assertNotNull(loadedFirst)
+        assertEquals(firstRecord, loadedFirst!!.first)
+        assertEquals(firstPrepared.identity.deviceId, loadedFirst.second.deviceId)
+
+        // 2. Failing seal() in prepareEnrollmentIdentity() fails before touching persisted state.
+        failSeal = true
+        try {
+            store.prepareEnrollmentIdentity()
+            fail("Expected failing envelope.seal() to throw")
+        } catch (_: IOException) {
+        } finally {
+            failSeal = false
+        }
+        assertEquals(firstPrepared.identity.deviceId, store.loadOrCreateIdentity().deviceId)
+        assertEquals(firstRecord, store.loadPairedHub())
+
+        // 3. Preparing a new enrollment that fails before commit MUST leave existing identity + record intact.
+        val aborted = store.prepareEnrollmentIdentity()
+        assertNotEquals(firstPrepared.identity.deviceId, aborted.identity.deviceId)
+        assertEquals(firstPrepared.identity.deviceId, store.loadOrCreateIdentity().deviceId)
+        assertEquals(firstRecord, store.loadPairedHub())
+
+        // 4. Mismatched deviceId is rejected without overwriting persisted identity or paired record.
+        val mismatchedRecord = firstRecord.copy(deviceId = firstPrepared.identity.deviceId)
+        try {
+            store.commitPairedEnrollment(aborted, mismatchedRecord)
+            fail("Expected commitPairedEnrollment to reject mismatched deviceId")
+        } catch (_: IllegalArgumentException) {
+        }
+        assertEquals(firstPrepared.identity.deviceId, store.loadOrCreateIdentity().deviceId)
+        assertEquals(firstRecord, store.loadPairedHub())
+
+        // 5. Commit rollback restores prior identity.key when paired_hub.json cannot be replaced.
+        val hubFile = java.io.File(storeDir, "paired_hub.json")
+        assertTrue(hubFile.delete())
+        assertTrue(hubFile.mkdir())
+        assertTrue(java.io.File(hubFile, "blocker").createNewFile())
+        try {
+            val blockedPrepared = store.prepareEnrollmentIdentity()
+            val blockedRecord = firstRecord.copy(deviceId = blockedPrepared.identity.deviceId)
+            try {
+                store.commitPairedEnrollment(blockedPrepared, blockedRecord)
+                fail("Expected commitPairedEnrollment to fail when paired_hub.json is a non-empty directory")
+            } catch (_: IOException) {
+            }
+            // Prior identity.key MUST be rolled back intact.
+            assertEquals(firstPrepared.identity.deviceId, store.loadOrCreateIdentity().deviceId)
+        } finally {
+            java.io.File(hubFile, "blocker").delete()
+            hubFile.delete()
+        }
+        // Restore firstRecord so we can test forget cleanly.
+        store.savePairedHub(firstRecord)
+
+        // 6. Forgetting the box clears both paired_hub.json and identity.key so a subsequent
+        //    re-pair generates a fresh deviceId instead of colliding with Hub TrustStore ErrDeviceExists.
+        store.clearPairedHub()
+        assertNull(store.loadPairedHub())
+        assertNull(store.loadPairedHubWithIdentity())
+        assertFalse(java.io.File(storeDir, "identity.key").exists())
+
+        // 7. Commit rollback when unpaired removes newly written identity.key on hub write failure.
+        assertTrue(hubFile.mkdir())
+        assertTrue(java.io.File(hubFile, "blocker").createNewFile())
+        try {
+            val unpairedBlocked = store.prepareEnrollmentIdentity()
+            val blockedRecord = firstRecord.copy(deviceId = unpairedBlocked.identity.deviceId)
+            try {
+                store.commitPairedEnrollment(unpairedBlocked, blockedRecord)
+                fail("Expected commitPairedEnrollment to fail on directory obstacle")
+            } catch (_: IOException) {
+            }
+            assertFalse(java.io.File(storeDir, "identity.key").exists())
+        } finally {
+            java.io.File(hubFile, "blocker").delete()
+            hubFile.delete()
+        }
+
+        // 8. Re-pairing after forget (even if an older APK left identity.key behind) commits a fresh identity.
+        val legacyStale = store.loadOrCreateIdentity()
+        assertNotEquals(firstPrepared.identity.deviceId, legacyStale.deviceId)
+        val secondPrepared = store.prepareEnrollmentIdentity()
+        assertNotEquals(legacyStale.deviceId, secondPrepared.identity.deviceId)
+        val secondRecord = PairedHubRecord(
+            hubHost = "127.0.0.1",
+            hubPort = 8443,
+            hubPin = hubPin,
+            deviceId = secondPrepared.identity.deviceId,
+            tileId = 1L,
+            label = "Phone-2",
+        )
+        store.commitPairedEnrollment(secondPrepared, secondRecord)
+        val loadedSecond = store.loadPairedHubWithIdentity()
+        assertNotNull(loadedSecond)
+        assertEquals(secondRecord, loadedSecond!!.first)
+        assertEquals(secondPrepared.identity.deviceId, loadedSecond.second.deviceId)
+
+        // 9. Missing identity.key with existing paired_hub.json fails closed in loadPairedHubWithIdentity().
+        assertTrue(java.io.File(storeDir, "identity.key").delete())
+        try {
+            store.loadPairedHubWithIdentity()
+            fail("Expected missing identity.key to fail closed")
+        } catch (_: IOException) {
         }
     }
 

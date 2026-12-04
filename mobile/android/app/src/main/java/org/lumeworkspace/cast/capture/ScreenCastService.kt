@@ -30,7 +30,6 @@ import org.lumeworkspace.cast.TouchAction
 import org.lumeworkspace.cast.input.LumeAccessibilityService
 import org.lumeworkspace.cast.net.AndroidKeyStoreEnvelope
 import org.lumeworkspace.cast.net.ClipboardGuard
-import org.lumeworkspace.cast.net.PairedHubRecord
 import org.lumeworkspace.cast.net.PairedHubStore
 import org.lumeworkspace.cast.net.PinnedTlsFactory
 import org.lumeworkspace.cast.net.TileControlCallbacks
@@ -255,19 +254,13 @@ class ScreenCastService : Service() {
         }
 
         val store = PairedHubStore(File(filesDir, "lume_cast"), AndroidKeyStoreEnvelope())
-        val hub: PairedHubRecord = try {
-            store.loadPairedHub()
+        val (hub, identity) = try {
+            store.loadPairedHubWithIdentity()
         } catch (_: Exception) {
-            finishWithError("Paired Hub store error")
+            finishWithError("Paired Hub store or device identity unavailable")
             return
         } ?: run {
             finishWithError("Pair with a Hub before casting", CastPhase.NOT_PAIRED)
-            return
-        }
-        val identity = try {
-            store.loadOrCreateIdentity()
-        } catch (_: Exception) {
-            finishWithError("Device identity unavailable on this device")
             return
         }
 

@@ -1091,7 +1091,9 @@ jobs:
         run: |
           set -euo pipefail
           if grep -q '^mac80211_hwsim ' /proc/modules; then
-            sudo -E env "PATH=$PATH" bash tools/virt/virt_netmode_offline.sh --work-dir "$RUNNER_TEMP/virt-net-root"
+            ROOT_WORK="$(sudo mktemp -d /tmp/lume-virt-net-root.XXXXXX)"
+            trap 'sudo rm -rf "$ROOT_WORK"' EXIT
+            sudo -E env "PATH=$PATH" bash tools/virt/virt_netmode_offline.sh --work-dir "$ROOT_WORK"
           else
             echo "[SKIP] live hostapd AP-ENABLED — mac80211_hwsim not loaded on $(uname -r)"
           fi

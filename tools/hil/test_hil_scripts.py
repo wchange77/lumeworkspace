@@ -366,9 +366,11 @@ class HilScriptsTest(unittest.TestCase):
         parsed = json.loads(json_lines[0])
         self.assertEqual(parsed["self_test"], "PASS")
         self.assertTrue(parsed["bad_lau1_rejected"])
+        self.assertTrue(parsed["pin_without_keyguard_rejected"])
         self.assertTrue(parsed["negative_dump_rejected"])
         self.assertTrue(parsed["positive_dump_check"]["ok"])
         self.assertTrue(parsed["positive_dump_check"]["app_on_virtual_display"])
+        self.assertTrue(parsed["positive_dump_check"]["main_display_signals"]["d0_state_off"])
 
         with tempfile.TemporaryDirectory() as td:
             fake_bin = Path(td) / "lume-scrcpy"

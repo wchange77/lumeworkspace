@@ -171,7 +171,14 @@ def parse_lau1_header(raw: bytes) -> dict:
     }
 
 
-def analyze_dumps(display_txt: str, activities_txt: str, policy_txt: str, power_txt: str, target_pkg: str) -> dict:
+def analyze_dumps(
+    display_txt: str,
+    activities_txt: str,
+    policy_txt: str,
+    power_txt: str,
+    target_pkg: str,
+    lock_mode: str = "sleep",
+) -> dict:
     # 1. Confirm a scrcpy virtual display with displayId > 0 is active
     virt_ids = []
     for m in re.finditer(
@@ -184,21 +191,28 @@ def analyze_dumps(display_txt: str, activities_txt: str, policy_txt: str, power_
             virt_ids.append(int(m.group(1)))
     virtual_display_id = virt_ids[0] if virt_ids else None
 
-    # 2. Confirm Display 0 main screen is OFF / asleep / keyguard-locked
+    # 2. Confirm Display 0 main screen is OFF / asleep / keyguard-locked.
+    # Match single-line DisplayInfo across nested braces (modes [...], HdrCapabilities{...})
+    # and handle both Android 12 (`displayId 0",`) and Android 13+ (`displayId 0,`) formatting.
     d0_viewport_inactive = bool(
         re.search(r"DisplayViewport\{[^}]*type=INTERNAL[^}]*isActive=false[^}]*displayId=0\b", display_txt)
     )
     d0_state_off = bool(
-        re.search(r'DisplayInfo\{"Built-in Screen",\s*displayId\s+0"[^}]*state\s+OFF', display_txt)
+        re.search(r'DisplayInfo\{"Built-in Screen",\s*displayId\s+0"?\b[^\n]*\bstate\s+OFF\b', display_txt)
     )
     screen_off_policy = bool(re.search(r"\bscreenState=SCREEN_STATE_OFF\b", policy_txt))
     wake_asleep = bool(re.search(r"\bmWakefulness=Asleep\b", power_txt))
     keyguard_showing = bool(
         re.search(r"\b(?:showing=true|isKeyguardShowing=true|mShowingLockscreen=true)\b", policy_txt + "\n" + activities_txt)
     )
-    main_display_locked_or_off = (
-        screen_off_policy or wake_asleep or d0_state_off or d0_viewport_inactive or keyguard_showing
-    )
+    if lock_mode == "pin":
+        main_display_locked_or_off = keyguard_showing and (
+            screen_off_policy or wake_asleep or d0_state_off or d0_viewport_inactive
+        )
+    else:
+        main_display_locked_or_off = (
+            screen_off_policy or wake_asleep or d0_state_off or d0_viewport_inactive or keyguard_showing
+        )
 
     # 3. Check whether target_pkg is present on the virtual display section of dumpsys activity activities
     app_on_virtual_display = False
@@ -212,6 +226,7 @@ def analyze_dumps(display_txt: str, activities_txt: str, policy_txt: str, power_
             app_on_virtual_display = True
 
     return {
+        "lock_mode": lock_mode,
         "virtual_display_id": virtual_display_id,
         "virtual_display_active": virtual_display_id is not None,
         "main_display_locked_or_off": main_display_locked_or_off,
@@ -337,11 +352,16 @@ if mode == "self-test":
         bad_rejected = True
     assert bad_rejected
 
-    # 2. Virtual display + locked main display parser
+    # 2. Virtual display + locked main display parser (test both Android 13+ clean DisplayInfo and Android 12 nested-brace quote quirk)
     disp_ok = (
         "mViewports=[DisplayViewport{type=INTERNAL, valid=true, isActive=false, displayId=0}, "
         "DisplayViewport{type=VIRTUAL, valid=true, isActive=true, displayId=2, uniqueId='virtual:com.android.shell,2000,scrcpy,0'}]\n"
-        'mBaseDisplayInfo=DisplayInfo{"Built-in Screen", displayId 0", state OFF}\n'
+        'mBaseDisplayInfo=DisplayInfo{"Built-in Screen", displayId 0, modes [{id=1, width=720, height=1280}], hdrCapabilities HdrCapabilities{}, state OFF, type INTERNAL}\n'
+    )
+    disp_api32 = (
+        "mViewports=[DisplayViewport{type=INTERNAL, valid=true, isActive=false, displayId=0}, "
+        "DisplayViewport{type=VIRTUAL, valid=true, isActive=true, displayId=2, uniqueId='virtual:com.android.shell,2000,scrcpy,0'}]\n"
+        'mBaseDisplayInfo=DisplayInfo{"Built-in Screen", displayId 0", modes [{id=1, width=720, height=1280}], state OFF, type INTERNAL}\n'
     )
     act_ok = (
         "Display #0 (activities from top to bottom):\n"
@@ -350,8 +370,11 @@ if mode == "self-test":
     )
     pol_ok = "showing=true\nscreenState=SCREEN_STATE_OFF\n"
     pwr_ok = "mWakefulness=Asleep\n"
-    dres = analyze_dumps(disp_ok, act_ok, pol_ok, pwr_ok, "com.android.settings")
-    assert dres["ok"] and dres["virtual_display_id"] == 2 and dres["app_on_virtual_display"] and dres["main_display_locked_or_off"]
+    dres = analyze_dumps(disp_ok, act_ok, pol_ok, pwr_ok, "com.android.settings", lock_mode="pin")
+    assert dres["ok"] and dres["virtual_display_id"] == 2 and dres["app_on_virtual_display"]
+    assert dres["main_display_locked_or_off"] and dres["main_display_signals"]["d0_state_off"]
+    dres_api32 = analyze_dumps(disp_api32, act_ok, pol_ok, pwr_ok, "com.android.settings", lock_mode="sleep")
+    assert dres_api32["ok"] and dres_api32["main_display_signals"]["d0_state_off"]
 
     # Negative control 1: no virtual display + screen awake/unlocked must fail
     dres_bad = analyze_dumps(
@@ -360,6 +383,7 @@ if mode == "self-test":
         "showing=false\nscreenState=SCREEN_STATE_ON\n",
         "mWakefulness=Awake\n",
         "com.android.settings",
+        lock_mode="sleep",
     )
     assert not dres_bad["ok"] and not dres_bad["virtual_display_active"] and not dres_bad["main_display_locked_or_off"]
 
@@ -370,14 +394,27 @@ if mode == "self-test":
         pol_ok,
         pwr_ok,
         "com.android.settings",
+        lock_mode="sleep",
     )
     assert not dres_no_app["ok"] and not dres_no_app["app_on_virtual_display"]
+
+    # Negative control 3: lock_mode="pin" with screen off/asleep but keyguard_showing=false must fail
+    dres_pin_no_kg = analyze_dumps(
+        disp_ok,
+        act_ok,
+        "showing=false\nscreenState=SCREEN_STATE_OFF\n",
+        pwr_ok,
+        "com.android.settings",
+        lock_mode="pin",
+    )
+    assert not dres_pin_no_kg["ok"] and not dres_pin_no_kg["main_display_locked_or_off"]
 
     print(json.dumps({
         "self_test": "PASS",
         "bad_lau1_rejected": bad_rejected,
         "positive_dump_check": dres,
-        "negative_dump_rejected": (not dres_bad["ok"]) and (not dres_no_app["ok"]),
+        "pin_without_keyguard_rejected": not dres_pin_no_kg["ok"],
+        "negative_dump_rejected": (not dres_bad["ok"]) and (not dres_no_app["ok"]) and (not dres_pin_no_kg["ok"]),
     }, sort_keys=True))
     sys.exit(0)
 
@@ -459,7 +496,8 @@ elif mode == "analyze-dumps":
     pol = Path(sys.argv[4]).read_text(encoding="utf-8", errors="replace")
     pwr = Path(sys.argv[5]).read_text(encoding="utf-8", errors="replace")
     pkg = sys.argv[6]
-    res = analyze_dumps(disp, acts, pol, pwr, pkg)
+    lmode = sys.argv[7] if len(sys.argv) > 7 else "sleep"
+    res = analyze_dumps(disp, acts, pol, pwr, pkg, lock_mode=lmode)
     print(json.dumps(res, sort_keys=True))
     sys.exit(0 if res["ok"] else 1)
 
@@ -784,7 +822,8 @@ printf '[emu_scrcpy_gate] Discovery OK: %s app(s) listed on %s.\n' "$APP_COUNT" 
 
 # Lock the phone's main display before launching the off-screen virtual display app
 if [[ "$LOCK_MODE" == "pin" ]]; then
-  "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell locksettings set-pin 1234 >/dev/null 2>&1 || true
+  "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell locksettings set-pin 1234 >/dev/null || \
+    die "failed to set temporary PIN on ${TARGET_PHONE_SERIAL} for --lock-mode pin"
   PIN_SET="1"
 fi
 "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell input keyevent KEYCODE_SLEEP
@@ -824,8 +863,23 @@ exec 3<>"$BUS_FIFO"
   <&3 >"$BUS_OUT" 2>"$BUS_ERR" &
 SCRCPY_PID=$!
 
-# Wait for virtual display + app draw + frames while session stays alive
-sleep 5
+# Wait for virtual display + cold app draw (non-trivial H.264 bytes) while session stays alive
+MIN_DRAW_BYTES=8192
+for (( _i = 1; _i <= STREAM_TIMEOUT; _i++ )); do
+  if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
+    printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
+    cat "$BUS_ERR" >&2 || true
+    exit 1
+  fi
+  H264_SIZE=0
+  if [[ -f "$H264_FILE" ]]; then
+    H264_SIZE="$(wc -c < "$H264_FILE" | tr -d '[:space:]')"
+  fi
+  if (( _i >= 3 && H264_SIZE >= MIN_DRAW_BYTES )); then
+    break
+  fi
+  sleep 1
+done
 if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
   printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
   cat "$BUS_ERR" >&2 || true
@@ -854,14 +908,24 @@ sleep 0.2
 printf '{"v":1,"type":"source.evict","tile_id":%s,"reason":"operator_close"}\n' "$TILE_ID" >&3
 exec 3>&-
 
-# Wait for lume-scrcpy and LAU1 receiver to finish cleanly
+# Wait for lume-scrcpy and LAU1 receiver to finish cleanly (bounded — never hang on wedged child)
 for (( _i = 0; _i < 30; _i++ )); do
   kill -0 "$SCRCPY_PID" 2>/dev/null || break
   sleep 0.2
 done
+if kill -0 "$SCRCPY_PID" 2>/dev/null; then
+  die "lume-scrcpy did not exit within 6s after source.evict; stderr: $(cat "$BUS_ERR")"
+fi
 touch "$STOP_FILE"
 wait "$SCRCPY_PID" || die "lume-scrcpy exited non-zero; stderr: $(cat "$BUS_ERR")"
 SCRCPY_PID=""
+for (( _i = 0; _i < 25; _i++ )); do
+  kill -0 "$RX_PID" 2>/dev/null || break
+  sleep 0.2
+done
+if kill -0 "$RX_PID" 2>/dev/null; then
+  die "LAU1 verifier did not exit within 5s after stop signal"
+fi
 wait "$RX_PID" || die "LAU1 verifier exited non-zero: $(cat "$META_FILE" 2>/dev/null || true)"
 RX_PID=""
 
@@ -871,7 +935,7 @@ grep -q '"state":"active"' "$BUS_OUT" || die "lume-scrcpy did not emit active he
 grep -q '"state":"stopped"' "$BUS_OUT" || die "lume-scrcpy did not emit stopped heartbeat"
 
 # Verify virtual display + locked Display 0
-DUMPS_JSON="$(run_gate_python_helper analyze-dumps "$DISP_DUMP" "$ACT_DUMP" "$POL_DUMP" "$PWR_DUMP" "$START_APP")" || \
+DUMPS_JSON="$(run_gate_python_helper analyze-dumps "$DISP_DUMP" "$ACT_DUMP" "$POL_DUMP" "$PWR_DUMP" "$START_APP" "$LOCK_MODE")" || \
   die "display/lockscreen check FAILED: ${DUMPS_JSON:-no output}"
 printf '[emu_scrcpy_gate] Display/lockscreen check PASS: %s\n' "$DUMPS_JSON"
 
@@ -891,14 +955,12 @@ if m.get("iraps", 0) < 1:
 PY
 printf '[emu_scrcpy_gate] LAU1 stream check PASS: %s\n' "$LAU1_META"
 
-# Optional ffmpeg decode check of the latest rendered virtual-display frame
+# Optional ffmpeg decode check of the latest rendered virtual-display frame (single-file overwrite keeps temp tiny)
 FRAME_JSON='{"skipped":"ffmpeg not installed"}'
 if command -v ffmpeg >/dev/null 2>&1 && [[ -s "$H264_FILE" ]]; then
-  PNG_DIR="${RUN_TMP}/frames"
-  mkdir -p "$PNG_DIR"
-  ffmpeg -y -f h264 -i "$H264_FILE" "${PNG_DIR}/f%04d.png" >/dev/null 2>&1 || true
-  LAST_PNG="$(find "$PNG_DIR" -maxdepth 1 -name 'f*.png' -type f | sort | tail -n 1 || true)"
-  [[ -n "$LAST_PNG" && -s "$LAST_PNG" ]] || die "ffmpeg failed to decode H.264 stream from LAU1 receiver"
+  LAST_PNG="${RUN_TMP}/last_frame.png"
+  ffmpeg -y -f h264 -i "$H264_FILE" -update 1 "$LAST_PNG" >/dev/null 2>&1 || true
+  [[ -s "$LAST_PNG" ]] || die "ffmpeg failed to decode H.264 stream from LAU1 receiver"
   FRAME_JSON="$(run_gate_python_helper classify-png "$LAST_PNG")" || \
     die "decoded virtual-display frame check FAILED: ${FRAME_JSON:-invalid png}"
   printf '[emu_scrcpy_gate] Decoded virtual-display frame PASS: %s\n' "$FRAME_JSON"

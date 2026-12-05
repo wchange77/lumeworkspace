@@ -1,0 +1,32 @@
+{
+  "spec": "tools/tla/hub_slots/HubSlots.tla",
+  "normalization": "token_aware_strip_comments_preserve_literals_sha256",
+  "functions": {
+    "hub/internal/bus/slots.go:SetSlotLimitWithBaseRev": "fcbfb6c956f9e5e97fac9a6bc23763520726537e727469af5198d66f9c69c80e",
+    "hub/internal/bus/slots.go:SetAudioRoute": "d0d485c963f6f176892afa2e9bae6011ebf66305cac41d67f0f0c6defc161a87",
+    "hub/internal/bus/slots.go:submitSourceRequest": "459e8f3aabc32fa958b6f174911d5b7a29ef595d8b64129a00af0e34444f2a8c",
+    "hub/internal/bus/slots.go:ResolveSourceDecisionFor": "df3cb812826150d0b1bb244862df6a684ee35570a012b5aa07458bfeb06a64a5",
+    "hub/internal/bus/slots.go:ForgetRememberedPeerWithBaseRev": "77c90270ac6bfde5088c1c4d9f8c44bc4e2a256b3094ba93ef1417016e993380",
+    "hub/internal/bus/slots.go:activeRemoteAndOldestLocked": "6f4f049f6ce419f247b520154dfc9f4f35d5cd816be392f479b9198bab3df2be",
+    "hub/internal/bus/slots.go:allocateSlotLocked": "544ddbb6d0dd3c56576c347ad92e45a077c57a3c7729ecf65ad4a6c1451ddedd",
+    "hub/internal/bus/slots.go:compactSlotsLocked": "1844f94b023cd11e7c445f4e15153c360edbb54cf3b974de3ce111a55f27c837",
+    "hub/internal/bus/slots.go:evictForSlotLocked": "843f8c6b72cd13003abfe094d088a8164cd265d0c4b64b815defe1cf80e27694",
+    "hub/internal/bus/slots.go:evictTileLocked": "c0618fffb3f7afa831711797e7b01448cb51eb9beac8891dcc97e1cb3feb7fb9",
+    "hub/internal/bus/slots.go:dispatchEvictions": "f7e8c6b7b866a85d81fb746904cbb6a6127f28356e3409e9f4b3e3e509301562",
+    "hub/internal/bus/server.go:NewServer": "f1615c652c73f12c9beac5ab6f952401058c392ef5593ece4f1f10d4e945fa1e",
+    "hub/internal/bus/server.go:bumpStateRevLocked": "f197085a4c530b53d1e19ec94a8f7c7e2fc81fdd73e263769c405a9a4a48daa7",
+    "hub/internal/bus/server.go:checkBaseRevLocked": "c2cb9d7ae1c19ff413ecb5fb02c2a68d4d374704292dd252e6b07d104d15cc62",
+    "hub/internal/bus/server.go:handleTileUpsert": "cd73e71addd477771df4e49e23f5d2cfba8c0312a312bbc80c91984e05f00152",
+    "hub/internal/bus/gateway.go:attach": "e946057353dd40ac2fe39190d036fbde1a93e1da9f2d22ea5dc934ded1deaf33",
+    "hub/internal/bus/gateway.go:detach": "47dd0d67701402e65e3c514ea052e15ac64b678c3652eeed0c1bbfd2369cfed0",
+    "rtc/src/tile_fence.c:lume_tile_fence_init": "6d80a6acf734f561d01b10b6b476a7ff9f567cd590446b69a0be8392565a09c6",
+    "rtc/src/tile_fence.c:lume_tile_fence_mark_bus_evicted": "5424a9febe9740333e3ea10cc392a27fc3e30834ca5252c6b8e6340550a62338",
+    "rtc/src/tile_fence.c:lume_tile_fence_mark_render_released": "336d47acf15eadcd57dcd0152df682ed5a405ea795143c90c75c96ac9cc57545",
+    "rtc/src/tile_fence.c:lume_tile_fence_claim_destroy": "5c86b9b209cafcf79fdbbb7569d4deb420d42ba450a9b39e79f310a5c48faf34",
+    "rtc/src/tile_fence.c:lume_tile_fence_abort_destroy": "ca195fb2f2842e727f3cd3cebeffbbc3f7dea47165b6ede840613d52df4ba73d",
+    "rtc/src/tile_fence.c:lume_tile_fence_finish_destroy": "d42f778f5cb9fd1a9ec8c55a2b798990b2d28cb3a2fe27cfd65742ac1c93908e",
+    "rtc/src/tile_fence.c:lume_tile_fence_try_destroy": "3c841f9ce75f4c8af6a4f0f266729f322169ba594715cb04a837dc2186f95f62",
+    "rtc/src/rtc_android.c:lume_rtc_tile_mark_bus_evicted": "d1e0d54d876d26b0ee85d70a7d99a116070e410be8c62ffc3696bed421d30464",
+    "rtc/src/rtc_android.c:lume_rtc_tile_destroy_fenced": "9ed151f5d01f913090e8ad1a0d943beb71beb52f4fb2bcca65f6077b2ba9b22e"
+  }
+}

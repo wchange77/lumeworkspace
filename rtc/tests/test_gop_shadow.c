@@ -66,6 +66,8 @@ static const uint8_t k_h264_idr_only[] = {0, 0, 0, 1, 0x65, 0x88, 0x11, 0x22, 0x
 static const uint8_t k_h264_idr[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 1, 0x68, 0xEE,
                                      0, 0, 1, 0x65, 0x88, 0x44, 0x55};
 static const uint8_t k_h264_p[] = {0, 0, 0, 1, 0x41, 0x9A, 0x55, 0x66};
+static const uint8_t k_hevc_idr[] = {0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x5A, 0x5A};
+static const uint8_t k_hevc_p[] = {0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x5A, 0x5A};
 
 static void noop_idr(void* ctx, uint32_t tile_id, uint32_t reason, uint32_t attempt) {
     (void)ctx;
@@ -507,6 +509,226 @@ static void test_aborted_catchup_and_concurrent_hide_focus_race(void) {
           f.images_live == 0 && f.codecs_live == 0 && f.readers_live == 0);
 }
 
+/* RK3566 composition: low-latency configure fallback + HEVC warm grace + 1-GOP fast catch-up. */
+static void test_rk3566_low_latency_fallback_with_shadow_catchup(void) {
+    fake_ndk_reset();
+    fake_ndk_set_reject_low_latency(true);
+    fake_ndk_set_decode_us(1500u);
+
+    LumeFramePool* pool = NULL;
+    CHECK(lume_frame_pool_create(10u, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+
+    LumeDecodeIngressConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.backend = "mediacodec";
+    cfg.tile_id = 10u;
+    cfg.codec = LUME_CODEC_H265;
+    cfg.width = 1920u;
+    cfg.height = 1080u;
+    cfg.initial = LUME_TILE_FOCUS;
+    cfg.request_idr = noop_idr;
+    cfg.enable_gop_shadow = true;
+
+    LumeDecodeIngress* in = NULL;
+    CHECK(lume_decode_ingress_create(&cfg, pool, &in) == 0);
+
+    FakeNdkStats f0;
+    fake_ndk_get_stats(&f0);
+    CHECK(f0.codec_creates == 2 && f0.codecs_live == 1);
+    CHECK(f0.configure_calls == 2 && f0.configure_low_latency_calls == 1);
+
+    CHECK(lume_decode_ingress_push_au_pts(in, 1u, now_us(), 100000u, k_hevc_idr, sizeof k_hevc_idr) == 0);
+    LumeFrameDescriptor d;
+    LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
+    CHECK(wait_pool_frame(pool, &d, &tok));
+    CHECK(d.frame_seq == 1u && d.media_pts_us == 100000u);
+    CHECK(lume_frame_pool_release(pool, tok) == LUME_POOL_OK);
+
+    /* Hide: HEVC decoder parks warm, zero frames/AHBs pinned, shadow buffers incoming GOP with 0 decode. */
+    lume_decode_ingress_set_visibility(in, LUME_TILE_HIDDEN);
+    FakeNdkStats f1;
+    fake_ndk_get_stats(&f1);
+    CHECK(f1.codecs_live == 1 && f1.codec_flushes == 1 && f1.ahb_live == 0 && f1.images_live == 0);
+
+    for (uint64_t seq = 2u; seq <= 7u; ++seq) {
+        const uint8_t* au = (seq == 2u) ? k_hevc_idr : k_hevc_p;
+        size_t len = (seq == 2u) ? sizeof k_hevc_idr : sizeof k_hevc_p;
+        CHECK(lume_decode_ingress_push_au_pts(in, seq, now_us(), seq * 16667u, au, len) == LUME_QOS_AU_HIDDEN);
+    }
+    FakeNdkStats f2;
+    fake_ndk_get_stats(&f2);
+    CHECK(f2.inputs_decoded == f1.inputs_decoded);
+
+    /* Wake within warm grace: reuses warm decoder (no reopen, no second low-latency probe) and catches up. */
+    lume_decode_ingress_set_visibility(in, LUME_TILE_FOCUS);
+    CHECK(wait_pool_frame(pool, &d, &tok));
+    FakeAhbInfo info;
+    CHECK(d.frame_seq == 7u && d.media_pts_us == 7u * 16667u);
+    CHECK(fake_ndk_ahb_info((void*)(uintptr_t)d.native_handle, &info) && !info.corrupt);
+    CHECK(lume_frame_pool_release(pool, tok) == LUME_POOL_OK);
+
+    FakeNdkStats f3;
+    fake_ndk_get_stats(&f3);
+    CHECK(f3.codec_creates == 2 && f3.configure_calls == 2 && f3.configure_low_latency_calls == 1);
+
+    lume_decode_ingress_stop(in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(in) == 0);
+    FakeNdkStats f4;
+    fake_ndk_get_stats(&f4);
+    CHECK(f4.corrupt_rendered == 0 && f4.bad_calls == 0 && f4.ahb_live == 0 &&
+          f4.images_live == 0 && f4.codecs_live == 0 && f4.readers_live == 0);
+}
+
+/* Regression: 1-GOP shadow catch-up hitting -EAGAIN back-pressure (as on RK3566 warm-up)
+ * must quiesce cleanly with concurrent codec recovery (reopen / CODEC_FAILED) and hide. */
+static void* inject_fault_on_eagain(void* arg) {
+    atomic_bool* stop = arg;
+    while (!atomic_load(stop)) {
+        FakeNdkStats st;
+        fake_ndk_get_stats(&st);
+        if (st.dequeue_input_calls >= 5) {
+            fake_ndk_inject(FAKE_FAULT_DEQUEUE_OUTPUT, 1);
+            fake_ndk_inject(FAKE_FAULT_FLUSH, 1);
+            fake_ndk_inject(FAKE_FAULT_CONFIGURE, 8);
+            break;
+        }
+        sleep_us(200u);
+    }
+    return NULL;
+}
+
+static void test_catchup_eagain_vs_recovery_and_hide(void) {
+    /* Part A: output fault arrives after frame 5 hits -EAGAIN back-pressure, driving
+     * recover_codec() -> failed flush -> codec suspend (d->codec = NULL) while
+     * run_shadow_catchup() is retrying -EAGAIN across sleep_us(200). */
+    for (int round = 0; round < 6; ++round) {
+        fake_ndk_reset();
+        fake_ndk_set_reject_low_latency(true);
+        fake_ndk_set_decode_us(40000u);
+
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(11u, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+
+        LumeDecodeIngressConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.backend = "mediacodec";
+        cfg.tile_id = 11u;
+        cfg.codec = LUME_CODEC_H264;
+        cfg.width = 640u;
+        cfg.height = 360u;
+        cfg.initial = LUME_TILE_HIDDEN;
+        cfg.request_idr = noop_idr;
+        cfg.enable_gop_shadow = true;
+
+        LumeDecodeIngress* in = NULL;
+        CHECK(lume_decode_ingress_create(&cfg, pool, &in) == 0);
+
+        for (uint64_t seq = 1u; seq <= 8u; ++seq) {
+            const uint8_t* au = (seq == 1u) ? k_h264_idr : k_h264_p;
+            size_t len = (seq == 1u) ? sizeof k_h264_idr : sizeof k_h264_p;
+            CHECK(lume_decode_ingress_push_au_pts(in, seq, now_us(), seq * 16667u, au, len) == LUME_QOS_AU_HIDDEN);
+        }
+
+        atomic_bool stop_inj = false;
+        pthread_t inj_th;
+        CHECK(pthread_create(&inj_th, NULL, inject_fault_on_eagain, &stop_inj) == 0);
+
+        lume_decode_ingress_set_visibility(in, LUME_TILE_FOCUS);
+        atomic_store(&stop_inj, true);
+        pthread_join(inj_th, NULL);
+        sleep_us(40000u);
+
+        /* Hide + clear faults + wake + push a fresh IDR and confirm clean recovery. */
+        fake_ndk_clear_faults();
+        fake_ndk_set_decode_us(500u);
+        lume_decode_ingress_set_visibility(in, LUME_TILE_HIDDEN);
+        lume_decode_ingress_set_visibility(in, LUME_TILE_FOCUS);
+        CHECK(lume_decode_ingress_push_au_pts(in, 100u, now_us(), 1000000u, k_h264_idr, sizeof k_h264_idr) == 0);
+        LumeFrameDescriptor d;
+        LumeFrameToken tok = LUME_FRAME_TOKEN_INVALID;
+        bool got_live = false;
+        uint64_t end = now_us() + 1000000u;
+        while (now_us() < end) {
+            if (lume_frame_pool_consume_latest(pool, &d, &tok) == LUME_POOL_OK) {
+                uint64_t got_seq = d.frame_seq;
+                uint64_t got_pts = d.media_pts_us;
+                CHECK(lume_frame_pool_release(pool, tok) == LUME_POOL_OK);
+                if (got_seq == 100u) {
+                    CHECK(got_pts == 1000000u);
+                    got_live = true;
+                    break;
+                }
+            }
+            sleep_us(500u);
+        }
+        CHECK(got_live);
+
+        lume_decode_ingress_stop(in);
+        lume_frame_pool_destroy(pool);
+        CHECK(lume_decode_ingress_destroy(in) == 0);
+
+        FakeNdkStats f;
+        fake_ndk_get_stats(&f);
+        CHECK(f.corrupt_rendered == 0 && f.bad_calls == 0 && f.ahb_live == 0 &&
+              f.images_live == 0 && f.codecs_live == 0 && f.readers_live == 0);
+    }
+
+    /* Part B: concurrent HIDDEN during -EAGAIN catch-up stall never decodes after hide starts. */
+    for (int round = 0; round < 8; ++round) {
+        fake_ndk_reset();
+        fake_ndk_set_decode_us(35000u);
+        LumeFramePool* pool = NULL;
+        CHECK(lume_frame_pool_create(12u, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+        LumeDecodeIngressConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.backend = "mediacodec";
+        cfg.tile_id = 12u;
+        cfg.codec = LUME_CODEC_H264;
+        cfg.width = 640u;
+        cfg.height = 360u;
+        cfg.initial = LUME_TILE_HIDDEN;
+        cfg.request_idr = noop_idr;
+        cfg.enable_gop_shadow = true;
+
+        LumeDecodeIngress* in = NULL;
+        CHECK(lume_decode_ingress_create(&cfg, pool, &in) == 0);
+        for (uint64_t seq = 1u; seq <= 8u; ++seq) {
+            const uint8_t* au = (seq == 1u) ? k_h264_idr : k_h264_p;
+            size_t len = (seq == 1u) ? sizeof k_h264_idr : sizeof k_h264_p;
+            CHECK(lume_decode_ingress_push_au_pts(in, seq, now_us(), seq * 16667u, au, len) == LUME_QOS_AU_HIDDEN);
+        }
+
+        AbortRaceCtx wake_ctx = {in, LUME_TILE_FOCUS};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, visibility_worker, &wake_ctx) == 0);
+        uint64_t wait_end = now_us() + 500000u;
+        while (now_us() < wait_end) {
+            FakeNdkStats st;
+            fake_ndk_get_stats(&st);
+            if (st.dequeue_input_calls >= 5) {
+                break;
+            }
+            sleep_us(200u);
+        }
+        lume_decode_ingress_set_visibility(in, LUME_TILE_HIDDEN);
+        FakeNdkStats fh0;
+        fake_ndk_get_stats(&fh0);
+        pthread_join(th, NULL);
+        FakeNdkStats fh1;
+        fake_ndk_get_stats(&fh1);
+        CHECK(fh1.inputs_decoded == fh0.inputs_decoded && fh1.codecs_live == 0);
+
+        lume_decode_ingress_stop(in);
+        lume_frame_pool_destroy(pool);
+        CHECK(lume_decode_ingress_destroy(in) == 0);
+        FakeNdkStats f;
+        fake_ndk_get_stats(&f);
+        CHECK(f.corrupt_rendered == 0 && f.bad_calls == 0 && f.ahb_live == 0 &&
+              f.images_live == 0 && f.codecs_live == 0 && f.readers_live == 0);
+    }
+}
+
 int main(void) {
     test_shadow_buffer_bounds_and_semantics();
     test_split_param_sets_and_mid_gop_params();
@@ -514,6 +736,8 @@ int main(void) {
     run_fast_catchup_scenario("cpu_shm", LUME_HANDLE_CPU_SHM);
     test_concurrent_hide_resume_stress();
     test_aborted_catchup_and_concurrent_hide_focus_race();
+    test_rk3566_low_latency_fallback_with_shadow_catchup();
+    test_catchup_eagain_vs_recovery_and_hide();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_gop_shadow: %d failure(s)\n", g_failures);

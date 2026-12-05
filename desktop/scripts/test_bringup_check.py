@@ -1,18 +1,24 @@
 import copy
 import ctypes
 from ctypes import wintypes
+import io
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config
 from bringup_check import (
-    check_isolation, known_folder, local_query, macos_signing_status, profile_roots,
+    JOURNAL_MAGIC, check_isolation, check_mit_vdd_hardening, check_topology_journal,
+    detect_conflicting_idd_drivers, detect_hdr_capture_state, detect_hybrid_gpu,
+    detect_remote_session, fnv1a_64_hex, format_doctor_text, known_folder, local_query,
+    macos_signing_status, main as bringup_main, profile_roots, run_doctor,
     validate_manifests, windows_service_status,
 )
+import vdd_mit_config
 
 
 class BringupCheckTest(unittest.TestCase):
@@ -130,6 +136,159 @@ class BringupCheckTest(unittest.TestCase):
     def test_unavailable_host_probe_is_reported_without_an_exception(self):
         with patch("bringup_check.subprocess.run", side_effect=FileNotFoundError):
             self.assertIsNone(local_query(["offline-test-probe"]))
+
+    def test_doctor_detects_conflicting_idd_and_duplicate_mttvdd(self):
+        clean = detect_conflicting_idd_drivers([
+            {"name": "Discrete GPU", "hardware_id": r"PCI\VEN_10DE&DEV_0001", "instance_id": r"PCI\VEN_10DE\0001"},
+            {"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0000"},
+        ])
+        self.assertEqual(clean.severity, "pass")
+
+        parsec = detect_conflicting_idd_drivers([
+            {"name": "Parsec Virtual Display Adapter", "hardware_id": r"ROOT\PARSEC_VDD", "instance_id": r"ROOT\DISPLAY\0001"},
+            {"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0000"},
+        ])
+        self.assertEqual(parsec.severity, "warn")
+        self.assertIn("Parsec Virtual Display Adapter", parsec.detail)
+
+        dup = detect_conflicting_idd_drivers([
+            {"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0000"},
+            {"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0001"},
+        ])
+        self.assertEqual(dup.severity, "warn")
+        self.assertIn("2 Root\\MttVDD", dup.detail)
+
+    def test_doctor_detects_rdp_hybrid_gpu_and_hdr(self):
+        rdp = detect_remote_session("win32", is_rdp=True, env={"SESSIONNAME": "RDP-Tcp#0"})
+        self.assertEqual(rdp.severity, "warn")
+        console = detect_remote_session("win32", is_rdp=False, env={"SESSIONNAME": "Console"})
+        self.assertEqual(console.severity, "pass")
+
+        hybrid = detect_hybrid_gpu([
+            {"description": "Discrete RTX", "is_software": False, "is_high_performance": True, "has_active_outputs": False},
+            {"description": "Integrated Graphics", "is_software": False, "is_high_performance": False, "has_active_outputs": True},
+        ])
+        self.assertEqual(hybrid.severity, "warn")
+        single = detect_hybrid_gpu([
+            {"description": "Discrete RTX", "is_software": False, "is_high_performance": True, "has_active_outputs": True},
+            {"description": "Microsoft Basic Render Driver", "is_software": True},
+        ])
+        self.assertEqual(single.severity, "pass")
+
+        hdr = detect_hdr_capture_state([{"name": "DISPLAY1", "hdr_enabled": True, "bits_per_color": 10}])
+        self.assertEqual(hdr.severity, "warn")
+        self.assertIn("BGRA8", hdr.detail)
+        sdr = detect_hdr_capture_state([{"name": "DISPLAY1", "hdr_enabled": False, "bits_per_color": 8}])
+        self.assertEqual(sdr.severity, "pass")
+
+    def test_doctor_topology_journal_detection_and_checksum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            jpath = base / "display-topology.journal"
+
+            self.assertEqual(check_topology_journal(jpath).severity, "pass")
+
+            body = (
+                f"{JOURNAL_MAGIC}\n"
+                "version=1\n"
+                "created_epoch_sec=1733500000\n"
+                "session_pid=1234\n"
+                "target_count=1\n"
+                "target=key=edid:1:2;tech:10;conn:1|active=1\n"
+            ).encode("utf-8")
+            jpath.write_bytes(body + f"checksum={fnv1a_64_hex(body)}\n".encode("ascii"))
+            stale = check_topology_journal(jpath, now_epoch=1733500300)
+            self.assertEqual(stale.severity, "warn")
+            self.assertIn("age_sec=300", stale.detail)
+            self.assertIn("--restore-displays", stale.detail)
+
+            jpath.write_bytes(body + b"checksum=0000000000000000\n")
+            bad = check_topology_journal(jpath)
+            self.assertEqual(bad.severity, "warn")
+            self.assertIn("checksum mismatch", bad.summary)
+
+            link = base / "link.journal"
+            try:
+                link.symlink_to(jpath)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    return
+                raise
+            sym = check_topology_journal(link)
+            self.assertEqual(sym.severity, "fail")
+
+    def test_doctor_mit_vdd_hardening_binding_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            missing = check_mit_vdd_hardening(platform="win32", binding_path=base / "vdd-mit-device.txt")
+            self.assertEqual(missing.severity, "info")
+
+            binding = base / "vdd-mit-device.txt"
+            binding.write_text(vdd_mit_config.render_device_binding(r"ROOT\DISPLAY\0000", require_pipe_dacl=False),
+                               encoding="ascii")
+            legacy = check_mit_vdd_hardening(platform="win32", binding_path=binding)
+            self.assertEqual(legacy.severity, "warn")
+            self.assertIn("require-pipe-dacl", legacy.summary)
+
+            binding.write_text(vdd_mit_config.render_device_binding(r"ROOT\DISPLAY\0000", require_pipe_dacl=True),
+                               encoding="ascii")
+            strict = check_mit_vdd_hardening(platform="win32", binding_path=binding)
+            self.assertEqual(strict.severity, "pass")
+            self.assertIn("require-pipe-dacl=true", strict.detail)
+
+            failed_pipe = check_mit_vdd_hardening(
+                platform="win32", binding_path=binding, pipe_dacl_verified=False
+            )
+            self.assertEqual(failed_pipe.severity, "fail")
+
+    def test_doctor_cli_json_and_exit_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jpath = Path(directory) / "missing.journal"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = bringup_main(["--doctor", "--json", "--journal", str(jpath)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["ok"])
+            check_ids = {c["id"] for c in payload["checks"]}
+            self.assertEqual(check_ids, {
+                "conflicting_idd_drivers",
+                "remote_session",
+                "hybrid_gpu_adapters",
+                "hdr_10bit_capture",
+                "stale_topology_journal",
+                "mit_vdd_hardening",
+            })
+            self.assertIn("LumeWorkspace Host Doctor", format_doctor_text(payload))
+
+            report = run_doctor(
+                platform="win32",
+                brand=self.brand,
+                journal_path=jpath,
+                binding_path=Path(directory) / "vdd-mit-device.txt",
+                drivers=[],
+                adapters=[],
+                displays=[],
+                is_rdp=False,
+                env={"SESSIONNAME": "Console"},
+            )
+            self.assertTrue(report["ok"])
+
+            bad_binding = Path(directory) / "bad-binding.txt"
+            bad_binding.write_text("not-valid-binding\n", encoding="ascii")
+            failed = run_doctor(
+                platform="win32",
+                brand=self.brand,
+                journal_path=jpath,
+                binding_path=bad_binding,
+                drivers=[],
+                adapters=[],
+                displays=[],
+                is_rdp=False,
+                env={"SESSIONNAME": "Console"},
+            )
+            self.assertFalse(failed["ok"])
+            self.assertEqual(failed["summary"]["fail"], 1)
 
 
 if __name__ == "__main__":

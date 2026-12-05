@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "capture_validation.h"
+#include "display_topology_win.h"
+#include "host_doctor_win.h"
+#include "window_rescue_win.h"
 
 #include <dwmapi.h>
 
@@ -7,6 +10,7 @@
 #include <charconv>
 #include <chrono>
 #include <climits>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -72,6 +76,29 @@ void SelfTest() {
   const auto producer = MakeDevice(nullptr);
   const auto consumer = MakeDevice(nullptr).as<ID3D11Device1>();
   TestFrameIngress(producer.get(), consumer.get());
+
+  // Headless in-memory topology, window-rescue, and host-doctor smoke check.
+  lume::display_topology::MockTopologyBackend mock;
+  lume::display_topology::DisplayTarget phys{};
+  phys.stable_key = "selftest:phys:0";
+  phys.target_id = 1;
+  phys.target_available = true;
+  phys.active = false;
+  phys.width = 1920;
+  phys.height = 1080;
+  mock.state.targets = {phys};
+  const auto recovered = lume::display_topology::ensure_primary_physical_active(mock);
+  Require(recovered.ok && recovered.changed, "display topology black-screen self-test failed");
+
+  const auto plan = lume::window_rescue::PlanWindowRescue(
+      {{1, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, true, false, true}},
+      {{10, {3000, 100, 3800, 700}, 0, 96, true, false, false, false, false, true, true}});
+  Require(plan.has_target_work_area && plan.moves.size() == 1 &&
+              lume::window_rescue::ContainsRect(plan.target_work_area, plan.moves[0].to_rect),
+          "window rescue planner self-test failed");
+
+  const auto doctor = lume::host_doctor::EvaluateHostDoctor(lume::host_doctor::HostProbeData{});
+  Require(!lume::host_doctor::FormatDoctorJson(doctor).empty(), "host doctor formatter self-test failed");
   std::cout << "SELF-TEST PASSED (headless D3D11 WARP, DXGI_SHARED=2)\n";
 }
 
@@ -241,10 +268,46 @@ void CaptureWindow(HWND window, unsigned fps, unsigned duration) {
             << " closed=" << (closed ? "true" : "false") << " nt_handles_leaked=0\n";
 }
 
+int RestoreDisplays(const std::filesystem::path& journal_path) {
+  lume::display_topology::Win32TopologyBackend topology_backend;
+  lume::display_topology::VerificationReport verify{};
+  const auto res = lume::display_topology::RestoreFromJournalFile(
+      topology_backend, journal_path, &verify, /*remove_journal_on_success=*/true);
+  if (res.action == "no_journal") {
+    std::cout << "restore_displays=noop action=no_journal journal=\""
+              << lume::display_topology::detail::WideToUtf8(journal_path.wstring()) << "\"\n";
+    return 0;
+  }
+  if (!res.ok) {
+    std::cerr << "restore_displays=failed action=" << res.action
+              << " error=" << res.error << '\n';
+    return 1;
+  }
+  lume::window_rescue::Win32WindowBackend window_backend;
+  const auto rescue = lume::window_rescue::RescueStrandedWindows(window_backend);
+  std::cout << "restore_displays=ok action=" << res.action
+            << " restored_active=" << verify.restored_active
+            << " missing_targets=" << verify.missing_targets
+            << " windows_rescued=" << rescue.moved
+            << " windows_settled=" << rescue.settled_reapplied
+            << " windows_failed=" << rescue.failed << '\n';
+  return 0;
+}
+
+int RunDoctor(bool json_output, const std::filesystem::path& journal_path) {
+  const auto probe = lume::host_doctor::CollectWin32HostProbe(journal_path);
+  const auto report = lume::host_doctor::EvaluateHostDoctor(probe);
+  std::cout << (json_output ? lume::host_doctor::FormatDoctorJson(report)
+                            : lume::host_doctor::FormatDoctorText(report));
+  return report.overall_ok ? 0 : 1;
+}
+
 void Usage(std::ostream& out) {
   out << "Usage: lume-direct-win.exe --self-test\n"
       << "       lume-direct-win.exe --list-displays\n"
       << "       lume-direct-win.exe --list-windows\n"
+      << "       lume-direct-win.exe --restore-displays [--journal <path>]\n"
+      << "       lume-direct-win.exe --doctor [--json] [--journal <path>]\n"
       << "       lume-direct-win.exe --capture-display <index> [--fps 60] [--seconds 3]\n"
       << "       lume-direct-win.exe --capture-window <hwnd> [--fps 60] [--seconds 3]\n";
 }
@@ -273,6 +336,33 @@ int main(int argc, char* argv[]) {
     if (argc == 2 && mode == "--list-windows") {
       ListWindows();
       return 0;
+    }
+    if (mode == "--restore-displays") {
+      std::optional<std::filesystem::path> journal;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view flag{argv[i]};
+        if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+          journal = std::filesystem::path(argv[++i]);
+        } else {
+          throw std::invalid_argument("invalid --restore-displays option");
+        }
+      }
+      return RestoreDisplays(journal ? *journal : lume::display_topology::DefaultJournalPath());
+    }
+    if (mode == "--doctor") {
+      bool json_output = false;
+      std::optional<std::filesystem::path> journal;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view flag{argv[i]};
+        if (flag == "--json" && !json_output) {
+          json_output = true;
+        } else if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+          journal = std::filesystem::path(argv[++i]);
+        } else {
+          throw std::invalid_argument("invalid --doctor option");
+        }
+      }
+      return RunDoctor(json_output, journal ? *journal : lume::display_topology::DefaultJournalPath());
     }
     if (argc < 3 || (mode != "--capture-display" && mode != "--capture-window"))
       throw std::invalid_argument("invalid capture command");

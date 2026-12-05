@@ -1,0 +1,1 @@
+https://cdn.example.com/hls/master.m3u8?token=abc

@@ -1,0 +1,40 @@
+OPTIONS * RTSP/1.0
+CSeq: 1
+Require: org.wfa.wfd1.0
+
+RTSP/1.0 200 OK
+CSeq: 1
+
+GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0
+CSeq: 2
+Content-Length: 80
+
+wfd_video_formats
+wfd_audio_codecs
+wfd_client_rtp_ports
+wfd_uibc_capability
+SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0
+CSeq: 3
+Content-Length: 245
+
+wfd_video_formats: 40 00 02 10 00000100 00000000 00000000 00 0000 0000 00 none none
+wfd_audio_codecs: LPCM 00000002 00
+wfd_presentation_URL: rtsp://127.0.0.1/wfd1.0/streamid=0 none
+wfd_client_rtp_ports: RTP/AVP/UDP;unicast 15550 0 mode=play
+SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0
+CSeq: 4
+Content-Length: 27
+
+wfd_trigger_method: SETUP
+RTSP/1.0 200 OK
+CSeq: 2
+Session: WFD-SESS-42;timeout=60
+
+RTSP/1.0 200 OK
+CSeq: 3
+Session: WFD-SESS-42
+
+GET_PARAMETER rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0
+CSeq: 5
+Session: WFD-SESS-42
+

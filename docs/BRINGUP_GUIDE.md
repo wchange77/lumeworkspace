@@ -18,7 +18,7 @@ Every host-installed suite MUST report `PASS` with `FAIL=0` (covering public hyg
 
 ## 1. `v0.3.0` Five-Platform Installable Package Matrix
 
-The unified workflow [`.github/workflows/release-packages.yml`](../.github/workflows/release-packages.yml) builds, smoke-tests, ban-checks (zero `usbmmidd_v2`, `mttvdd`, `deviceinstaller`, or legacy `crossdesk` payloads), and hashes all platform deliverables into a single sorted LF `SHA256SUMS.txt`.
+The unified workflow [`.github/workflows/release-packages.yml`](../.github/workflows/release-packages.yml) builds, smoke-tests, ban-checks (zero closed-source virtual display drivers, unpinned `mttvdd` binaries, `deviceinstaller`, or legacy `crossdesk` payloads), and hashes all platform deliverables into a single sorted LF `SHA256SUMS.txt`.
 
 | Platform | Release Artifacts (`<ver>` e.g. `0.3.0`) | Local Build Command | Install / Deployment Path |
 | :--- | :--- | :--- | :--- |
@@ -65,21 +65,23 @@ shasum -a 256 -c SHA256SUMS.txt      # macOS
 2. Verify normal launch runs without UAC elevation (`asInvoker`), `--capture-window` isolates single application windows cleanly (and normal launch clears inherited `LUMEWORKSPACE_CAPTURE_WINDOW`), and third-party mouse/keyboard tools coexist without hook drops.
 3. Verify opt-in `lume-hubbridge.exe` (bundled beside `lumeworkspace.exe` when built with `--bundle-hubbridge`) exits idle by default and, when started with an explicit `"enabled": true` config, registers with `hub/` as `kind: "desktop"` and obeys `focus` / `peripheral` / `hidden` QoS directives.
 4. Verify standalone Windows direct capture (`desktop/direct_win/build_msvc.cmd` with Windows SDK `10.0.26100.0+`): run `lume-direct-win.exe --self-test` (zero NT handle leaks), `--list-displays`, and `--capture-display 0 --fps 60 --seconds 3`.
-5. **Commercial Mass-Production Gate**: Confirm shipped desktop packages do NOT bundle Amyuni `usbmmidd_v2`, `MttVDD`, or `deviceinstaller*.exe` (enforced by `smoke_desktop.py` and `.github/workflows/release-packages.yml`). For opt-in MIT virtual displays, use `--mit-vdd` builds with the ACL-checked `MttVDD` device binding and complete the hardened pipe DACL verification checklist in `desktop/ENHANCEMENTS.md` prior to commercial hardware shipment.
+5. **Commercial Mass-Production Gate (MIT VDD)**: Closed-source virtual display drivers have been completely removed (`tools/audit-public.sh` and `vdd_mit_config.py --verify-pin --audit-tree` enforce commercial clearance). Confirm shipped desktop packages do NOT bundle `MttVDD` or `deviceinstaller*.exe` (enforced by `smoke_desktop.py`). Windows virtual displays use MIT `VirtualDrivers/Virtual-Display-Driver` (`MttVDD`, pinned in `desktop/extensions/VDD_MIT_PIN.txt`) by default via an administrator-provisioned `%ProgramFiles%\LumeWorkspace\vdd-mit-device.txt` binding with `require-pipe-dacl` enabled; complete the hardened pipe DACL verification checklist in `desktop/ENHANCEMENTS.md` prior to commercial hardware shipment.
 
 ### 3.2 macOS Bringup (`.dmg`)
 1. Run `python3 ./desktop/scripts/bringup_check.py`. For daily use or upgrade testing, build/sign with a stable local Keychain identity (`desktop/scripts/mac-local-sign.sh`) or `APPLE_DEVELOPER_ID` so Screen Recording & Accessibility permissions persist across rebuilds (CI `-adhoc-test.dmg` images are for load/launch validation only).
-2. Verify `direct/macos/` Swift `ScreenCaptureKit` → `IOSurfaceRef` zero-copy capture (`bash ./direct/macos/build_and_test.sh`, then `lume-direct-macos --list-displays` / `--capture-display 0 --fps 60 --seconds 3`) produces local `LUME_HANDLE_IOSURFACE = 3` frames with 1:1 retain/release accounting and **<= 16 ms** glass-to-glass latency.
+2. Verify `direct/macos/` Swift `ScreenCaptureKit` → `IOSurfaceRef` zero-copy capture (`bash ./direct/macos/build_and_test.sh`, then `lume-direct-macos --list-windows`, `--window-id` / `--window-title`, or `--capture-display 0 --fps 60 --seconds 3`) produces local `LUME_HANDLE_IOSURFACE = 3` frames with 1:1 retain/release accounting and **<= 16 ms** glass-to-glass latency.
 3. Confirm zero `CrossDesk` UI/directory residue and zero default outbound calls to `crossdesk.cn`.
 
 ### 3.3 Linux Bringup (`.deb`)
 1. Install `lumeworkspace-linux-amd64-0.3.0-hubbridge.deb` (built with `--wayland --bundle-hubbridge` on Ubuntu 24.04) and, if needed, `lumeworkspace-virtual-desktop-xfce-linux-amd64-0.3.0-hubbridge.deb`.
 2. Verify `smoke_desktop.py` passes (valid Debian package metadata, `/usr/share/doc/lumeworkspace/copyright` present, `lumeworkspace --version` matches, `lume-hubbridge` exits idle by default, zero banned files).
-3. Verify PipeWire/Wayland portal capture permission prompt and opt-in local HubBridge attachment over the owner-only Unix socket.
+3. Verify Linux `xdg-desktop-portal` ScreenCast + `PipeWire` single-window `DMA-BUF` (`direct/include/lume_direct_portal_linux.h`) and opt-in local HubBridge attachment over the owner-only Unix socket.
 
 ---
 
-## 4. Mobile Cast Clients (Android & iOS)
+## 4. Lightweight Mobile Companion Apps (Android & iOS)
+
+> **Convergence Policy (D4)**: `mobile/android` and `ios/LumeCast` are scoped as the lightweight **Lume Companion App** (QR/6-digit pairing, wireless touchpad/keyboard remote, stream URL / Wi-Fi credential push, and lightweight fallback casting when `box/scrcpy` or `box/airplay` is unavailable). Heavy Android off-screen virtual-display app casting belongs to `box/scrcpy`, and zero-install iOS mirroring/video URL belongs to `box/airplay`.
 
 ### 4.1 Android Mobile Cast (`lumecast-android.apk`)
 1. Install `lumecast-android-0.3.0.apk` via `adb install -r lumecast-android-0.3.0.apk` on an Android 13+ (API 33+) phone (`arm64-v8a` or `armeabi-v7a`). For production distribution, sign `lumecast-android-0.3.0-release-unsigned.apk` with your own keystore using `apksigner` and keep the verified 16 KB page alignment (`zipalign -c -P 16 4`).

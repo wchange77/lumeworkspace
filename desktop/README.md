@@ -52,7 +52,7 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 
 在 Windows 交互会话中，从生成的 `source/` 目录运行 `xmake run lume_wgc_smoke`，测试窗口缩放、最小化、恢复和关闭。
 
-虚拟屏由已安装服务的会话助手处理。由管理员将正规驱动包放在 `%ProgramFiles%\LumeWorkspace\usbmmidd_v2`，保留安装目录的默认权限。用 `--virtual-displays 1..4` 设置数量。命令输出 JSON，发现已有虚拟屏时会保护现有布局。显式执行 `--virtual-displays 0` 可关闭本次添加的显示器，或在会话助手重启后清理遗留的 usbmmidd 显示器。自动显示任务运行期间会拒绝手动切换。模式与位置可在 Windows 显示设置中调整。
+虚拟屏由已安装服务的会话助手处理，唯一且默认采用开源 MIT [`VirtualDrivers/Virtual-Display-Driver`](https://github.com/VirtualDrivers/Virtual-Display-Driver)（`MttVDD`，版本锁定于 `desktop/extensions/VDD_MIT_PIN.txt`）。由管理员单独安装带受保护管道 DACL 的签名 `MttVDD` 驱动，并使用 `python3 desktop/scripts/vdd_mit_config.py --generate-binding "<INSTANCE_ID>"` 生成受管理员 ACL 保护的 `%ProgramFiles%\LumeWorkspace\vdd-mit-device.txt`（默认开启 `require-pipe-dacl`）。用 `--virtual-displays 1..4` 设置数量。命令输出 JSON，发现已有虚拟屏时会保护现有布局。显式执行 `--virtual-displays 0` 可关闭本次添加的显示器，或在会话助手重启后清理遗留的虚拟显示器。自动显示任务运行期间会拒绝手动切换。模式与位置可在 Windows 显示设置中调整。
 
 ## 跟进上游与验收
 

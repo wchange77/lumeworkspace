@@ -7,7 +7,8 @@ from unittest.mock import patch
 from apply_branding import DEFAULT_CONFIG_PATH, load_config, render_branding_header
 from build_desktop import build
 from desktop_extensions import (
-    HUB_PAIR_BRIDGE_HEADER, SRC, Seams, _sponsor_ui, hub_pair_bridge, upstream_sponsors,
+    HUB_PAIR_BRIDGE_HEADER, SRC, WIN, Seams, _sponsor_ui, hub_pair_bridge, upstream_sponsors,
+    virtual_displays,
 )
 from desktop_branding import generated_files, replace_once, transform
 from smoke_desktop import scan_payload
@@ -17,14 +18,16 @@ class DesktopLayersTest(unittest.TestCase):
     def setUp(self):
         self.config = load_config(DEFAULT_CONFIG_PATH)
 
-    def test_windows_build_passes_explicit_mit_provider_option(self):
+    def test_windows_build_enables_mit_vdd_by_default_and_rejects_disable(self):
         with patch("build_desktop.sys.platform", "win32"), \
                 patch("build_desktop.shutil.which", return_value="xmake"), \
                 patch("build_desktop.run") as run:
-            build(Path("source"), "0.1.0", "x64", 4, False, mit_vdd=True)
             build(Path("source"), "0.1.0", "x64", 4, False)
+            build(Path("source"), "0.1.0", "x64", 4, False, mit_vdd=True)
+            with self.assertRaisesRegex(ValueError, "sole supported"):
+                build(Path("source"), "0.1.0", "x64", 4, False, mit_vdd=False)
         self.assertIn("--LUME_ENABLE_MIT_VDD=true", run.call_args_list[0].args)
-        self.assertIn("--LUME_ENABLE_MIT_VDD=false", run.call_args_list[2].args)
+        self.assertIn("--LUME_ENABLE_MIT_VDD=true", run.call_args_list[2].args)
 
     def test_xmake_configure_retries_transient_failure(self):
         err = subprocess.CalledProcessError(255, ["xmake", "f"])
@@ -203,3 +206,85 @@ class DesktopLayersTest(unittest.TestCase):
             self.assertIn('"scan-pair", "--json"', HUB_PAIR_BRIDGE_HEADER)
             self.assertIn('"enroll-code", "--code"', HUB_PAIR_BRIDGE_HEADER)
             self.assertNotIn("system(", HUB_PAIR_BRIDGE_HEADER)
+
+    def test_virtual_displays_seam_uses_mit_vdd_as_sole_provider(self):
+        legacy_driver_rel = SRC + WIN + "virtual_display/" + "usb" + "mmidd" + "_virtual_display.cpp"
+        legacy_hdr = "usb" + "mmidd" + "_virtual_display.h"
+        files = {
+            "apps/desktop/xmake/options.lua": "function setup_options_and_dependencies(enable_dependencies)\nend\n",
+            "apps/desktop/xmake/targets.lua": (
+                '        target("crossdesk_session_helper")\n'
+                '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n'
+            ),
+            SRC + "app/main.cpp": (
+                '#ifdef _WIN32\n#include "lume_ext/window_capture_win.h"\n#endif\n'
+                'int main(int argc, char* argv[]) {\n'
+                '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n'
+                '    return 0;\n  }\n}\n'
+            ),
+            SRC + WIN + "service/session_helper_main.cpp": (
+                f'#include "{legacy_hdr}"\n'
+                'struct VirtualDisplayJobState {\n'
+                '  int plugged_by_helper = 0;\n'
+                '  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n  }\n};\n'
+                'void status() {\n'
+                '  const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();\n'
+                '  Json json;\n'
+                '  json["ok"] = true;\n'
+                '  json["package_available"] = status.package_available;\n'
+                '  json["package_directory"] = status.package_directory;\n'
+                '  json["driver_installed"] = status.driver_installed;\n'
+                '  json["plugged_monitors"] = status.plugged_monitors;\n'
+                '  std::lock_guard<std::mutex> lock(job->mutex);\n'
+                '  json["busy"] = job->busy;\n'
+                '  json["last_action"] = job->last_action;\n'
+                '  json["last_error"] = job->last_error;\n'
+                '}\n'
+                'bool check() {\n'
+                '      std::filesystem::weakly_canonical(client.parent_path(), ignored);\n'
+                '      std::filesystem::path(own).parent_path(), ignored);\n'
+                '  const bool mutating =\n'
+                '    return BuildErrorJson("virtual_display_client_not_allowed",\n'
+                '                          ERROR_ACCESS_DENIED);\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n  }\n'
+                '  if (crossdesk::ParseVirtualDisplayPlugCommand(command, &mode)) {\n  }\n'
+                '}\n'
+            ),
+            legacy_driver_rel: (
+                f'#include "{legacy_hdr}"\n'
+                'bool run() {\n'
+                '  std::wstring command_line =\n'
+                '      L"";\n  return true;\n}\n'
+            ),
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            snapshots = []
+            for _ in range(2):
+                seams = Seams(root)
+                virtual_displays(seams)
+                seams.write()
+                snapshots.append({r: (root / r).read_text(encoding="utf-8") for r in files})
+
+            self.assertEqual(snapshots[0], snapshots[1])
+            self.assertIn("set_default(true)", snapshots[0]["apps/desktop/xmake/options.lua"])
+            self.assertIn('add_defines("LUME_ENABLE_MIT_VDD", "LUME_MIT_VDD_HELPER")',
+                          snapshots[0]["apps/desktop/xmake/targets.lua"])
+            self.assertIn('add_syslinks("Cfgmgr32", "Uuid", "Shell32", "Ole32")',
+                          snapshots[0]["apps/desktop/xmake/targets.lua"])
+            self.assertNotIn("LUME_MIT_VDD_HELPER", snapshots[0][SRC + "app/main.cpp"])
+            vdisplay_hdr = (root / SRC / "lume_ext" / "vdisplay_win.h").read_text(encoding="utf-8")
+            self.assertIn("#ifdef LUME_MIT_VDD_HELPER", vdisplay_hdr)
+            self.assertNotIn("kCrossDeskVirtualDisplayStatusCommand", vdisplay_hdr)
+            helper_out = snapshots[0][SRC + WIN + "service/session_helper_main.cpp"]
+            self.assertIn("lume::VirtualDisplayProviderStatus()", helper_out)
+            self.assertIn("command == lume::kVirtualDisplayStatusCommand", helper_out)
+            self.assertNotIn("UsesLegacyVirtualDisplays", helper_out)
+            self.assertIn("mit_vdd_sole_provider_required", snapshots[0][legacy_driver_rel])
+            self.assertFalse((root / SRC / "lume_ext" / ("usb" + "mmidd_package_win.h")).exists())

@@ -554,6 +554,19 @@ static void test_d2_local_media_and_laf1_audio_loopback(void) {
         .data_bytes = sizeof(pcm_in),
         .frames = 32u
     };
+    /* LAF1 canonical 32-byte little-endian wire layout check (matches box/airplay & box/stream). */
+    uint8_t raw_laf1[LUME_LAF1_WIRE_HEADER_BYTES];
+    CHECK(lume_laf1_encode_header(&af, raw_laf1) == 0);
+    CHECK(raw_laf1[0] == 'L' && raw_laf1[1] == 'A' && raw_laf1[2] == 'F' && raw_laf1[3] == '1');
+    CHECK(lume_mc_get_le16(raw_laf1 + 4u) == 1u);
+    CHECK(raw_laf1[6] == LUME_AUDIO_CODEC_PCM_S16);
+    CHECK(raw_laf1[7] == LUME_AUDIO_CHANNELS);
+    CHECK(lume_mc_get_le32(raw_laf1 + 8u) == LUME_AUDIO_SAMPLE_RATE);
+    CHECK(lume_mc_get_le32(raw_laf1 + 12u) == 2u);
+    CHECK(lume_mc_get_le32(raw_laf1 + 16u) == 32u);
+    CHECK(lume_mc_get_le32(raw_laf1 + 20u) == sizeof(pcm_in));
+    CHECK(lume_mc_get_le64(raw_laf1 + 24u) == 1300000u);
+
     CHECK(lume_laf1_send_frame(afds[0], &af) == 0);
 
     LumeLaf1Header rhdr;

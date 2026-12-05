@@ -46,10 +46,19 @@ static void test_yaml_generation_and_validation(void) {
     CHECK(strstr(yaml, "rtmpAddress: \":1935\"") != NULL);
     CHECK(strstr(yaml, "srtAddress: \":8890\"") != NULL);
     CHECK(strstr(yaml, "webrtcAddress: \":8889\"") != NULL);
+    CHECK(strstr(yaml, "moq: no") != NULL);
     CHECK(strstr(yaml, "hlsAddress: \":8888\"") != NULL);
+    CHECK(strstr(yaml, "hlsAlwaysRemux: yes") != NULL);
     CHECK(strstr(yaml, "\"mpegts_in\":") != NULL);
     CHECK(strstr(yaml, "\"studio/cam1\":") != NULL);
     CHECK(strstr(yaml, "all_others:") != NULL);
+
+    /* Scoped bind_host restricts RTSP to TCP so global UDP :8000/:8001 never collide. */
+    LumeMediaMtxConfig scoped = cfg;
+    snprintf(scoped.bind_host, sizeof(scoped.bind_host), "127.0.0.1");
+    CHECK(lume_mediamtx_generate_yaml(&scoped, yaml, sizeof(yaml), &ylen) == 0);
+    CHECK(strstr(yaml, "rtspTransports: [tcp]") != NULL);
+    CHECK(strstr(yaml, "moq: no") != NULL);
 
     /* Reject port collisions. */
     LumeMediaMtxConfig bad = cfg;
@@ -113,6 +122,34 @@ static void test_paths_json_parser(void) {
     CHECK(strcmp(items[1].name, "obs/desk") == 0);
     CHECK(strcmp(items[1].source_type, "rtmpConn") == 0);
     CHECK(strcmp(items[1].pull_url, "rtsp://127.0.0.1:8554/obs/desk") == 0);
+
+    /* Real MediaMTX v1.22.1 /v3/paths/list payload with tracks2 nested codecProps & null timestamps. */
+    const char *v122_json =
+        "{\"itemCount\":2,\"pageCount\":1,\"items\":["
+        "{\"name\":\"live/opus_cam\",\"confName\":\"all_others\",\"available\":true,"
+        "\"availableTime\":\"2026-12-06T04:50:37.677208978+08:00\",\"online\":true,"
+        "\"onlineTime\":\"2026-12-06T04:50:37.677211477+08:00\",\"recording\":false,"
+        "\"source\":{\"type\":\"rtspSession\",\"id\":\"1724cb24-25f1-4939-8032-1b138505a67e\"},"
+        "\"tracks2\":[{\"codec\":\"H264\",\"codecProps\":{\"width\":320,\"height\":240,\"profile\":\"Baseline\"}},"
+        "{\"codec\":\"Opus\",\"codecProps\":{\"channelCount\":2}}],"
+        "\"readerCount\":0,\"inboundBytes\":111189,\"outboundBytes\":0,\"inboundFramesInError\":0,"
+        "\"forwardDestCount\":0,\"ready\":true,\"readyTime\":\"2026-12-06T04:50:37.677208978+08:00\","
+        "\"bytesReceived\":111189,\"bytesSent\":0,\"tracks\":[\"H264\",\"Opus\"],\"readers\":[]},"
+        "{\"name\":\"mpegts_in\",\"confName\":\"mpegts_in\",\"available\":false,\"availableTime\":null,"
+        "\"online\":true,\"onlineTime\":\"0001-01-01T00:00:00Z\",\"recording\":false,"
+        "\"source\":{\"type\":\"mpegtsSource\",\"id\":\"\"},\"tracks2\":[],\"readerCount\":0,"
+        "\"inboundBytes\":0,\"outboundBytes\":0,\"inboundFramesInError\":0,\"forwardDestCount\":0,"
+        "\"ready\":false,\"readyTime\":null,\"bytesReceived\":0,\"bytesSent\":0,\"tracks\":[],\"readers\":[]}"
+        "]}";
+    CHECK(lume_mediamtx_parse_paths_json(v122_json, strlen(v122_json), "198.51.100.1", 18554u,
+                                         items, 8u, &count) == 0);
+    CHECK(count == 2u);
+    CHECK(strcmp(items[0].name, "live/opus_cam") == 0);
+    CHECK(items[0].ready == true);
+    CHECK(strcmp(items[0].tracks_summary, "H264, Opus") == 0);
+    CHECK(strcmp(items[0].pull_url, "rtsp://198.51.100.1:18554/live/opus_cam") == 0);
+    CHECK(strcmp(items[1].name, "mpegts_in") == 0);
+    CHECK(items[1].ready == false);
 }
 
 typedef struct MockHttpServer {
@@ -210,6 +247,60 @@ static void test_subprocess_lifecycle(void) {
     CHECK(lume_mediamtx_is_running(&proc) == true);
     CHECK(lume_mediamtx_stop(&proc, 500u) == 0);
     CHECK(lume_mediamtx_is_running(&proc) == false);
+
+    /* Regression: child stdout (MediaMTX logs) must route to stderr, never polluting parent stdout. */
+    const char *echo_bin = (access("/bin/echo", X_OK) == 0) ? "/bin/echo" : "/usr/bin/echo";
+    if (access(echo_bin, X_OK) != 0) {
+        fprintf(stderr, "[SKIP] test_mediamtx stdout-redirect check — echo binary not found\n");
+        return;
+    }
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    int p1 = pipe(out_pipe);
+    int p2 = pipe(err_pipe);
+    int saved_out = (p1 == 0 && p2 == 0) ? dup(STDOUT_FILENO) : -1;
+    int saved_err = (p1 == 0 && p2 == 0) ? dup(STDERR_FILENO) : -1;
+    CHECK(p1 == 0 && p2 == 0 && saved_out >= 0 && saved_err >= 0);
+    if (p1 == 0 && p2 == 0 && saved_out >= 0 && saved_err >= 0) {
+        fflush(stdout);
+        fflush(stderr);
+        CHECK(dup2(out_pipe[1], STDOUT_FILENO) >= 0);
+        CHECK(dup2(err_pipe[1], STDERR_FILENO) >= 0);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        out_pipe[1] = -1;
+        err_pipe[1] = -1;
+
+        LumeMediaMtxProc eproc;
+        memset(&eproc, 0, sizeof(eproc));
+        eproc.pid = -1;
+        int start_rc = lume_mediamtx_start(&eproc, echo_bin, "mediamtx_log_probe");
+        if (start_rc == 0) {
+            for (int iter = 0; iter < 100 && lume_mediamtx_is_running(&eproc); iter++) {
+                lume_stream_sleep_ms(10u);
+            }
+        }
+        int stop_rc = (start_rc == 0) ? lume_mediamtx_stop(&eproc, 500u) : start_rc;
+
+        (void)dup2(saved_out, STDOUT_FILENO);
+        (void)dup2(saved_err, STDERR_FILENO);
+
+        char out_buf[128] = {0};
+        char err_buf[128] = {0};
+        ssize_t n_out = read(out_pipe[0], out_buf, sizeof(out_buf) - 1u);
+        ssize_t n_err = read(err_pipe[0], err_buf, sizeof(err_buf) - 1u);
+
+        CHECK(start_rc == 0);
+        CHECK(stop_rc == 0);
+        CHECK(n_out == 0);
+        CHECK(n_err > 0 && strstr(err_buf, "mediamtx_log_probe") != NULL);
+    }
+    if (saved_out >= 0) close(saved_out);
+    if (saved_err >= 0) close(saved_err);
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
+    if (out_pipe[1] >= 0) close(out_pipe[1]);
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
 }
 
 int main(void) {

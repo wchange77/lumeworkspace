@@ -169,6 +169,9 @@ void lume_handoff_receiver_init(LumeHandoffReceiver *rx,
     if (!rx) return;
     memset(rx, 0, sizeof(*rx));
     rx->listen_fd = -1;
+    for (size_t i = 0u; i < LUME_HANDOFF_MAX_CLIENTS; i++) {
+        rx->client_fds[i] = -1;
+    }
     rx->url_flags = url_flags;
     rx->dispatch_cb = cb;
     rx->dispatch_ctx = cb_ctx;
@@ -376,45 +379,9 @@ int lume_handoff_receiver_bind(LumeHandoffReceiver *rx, const char *socket_path)
     return 0;
 }
 
-int lume_handoff_receiver_poll_once(LumeHandoffReceiver *rx, int timeout_ms) {
-    if (!rx || rx->listen_fd < 0) return -EINVAL;
-
-    struct pollfd pfd;
-    pfd.fd = rx->listen_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int pr;
-    do {
-        pr = poll(&pfd, 1, timeout_ms);
-    } while (pr < 0 && errno == EINTR);
-    if (pr < 0) return -errno;
-    if (pr == 0) return 0;
-
-    int cfd = accept(rx->listen_fd, NULL, NULL);
-    if (cfd < 0) return -errno;
-    lume_stream_set_cloexec(cfd);
-#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
-    int one = 1;
-    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-
-    if (lume_stream_check_peer_uid(cfd) != 0) {
-        const char *deny = "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"unauthorized\"}\n";
-        (void)lume_stream_write_all(cfd, deny, strlen(deny));
-        close(cfd);
-        rx->rejected_cmds++;
-        return 1;
-    }
-
-    char line[LUME_HANDOFF_MAX_LINE_BYTES + 2u];
-    ssize_t n = lume_stream_bus_recv_line(cfd, line, sizeof(line), 1000);
-    if (n <= 0) {
-        close(cfd);
-        return 1;
-    }
-
+static int handle_handoff_line(LumeHandoffReceiver *rx, int cfd, const char *line, size_t len) {
     LumeHandoffCommand cmd;
-    int rc = lume_handoff_parse_json(line, (size_t)n, rx->url_flags, &cmd);
+    int rc = lume_handoff_parse_json(line, len, rx->url_flags, &cmd);
     if (rc == 0) {
         rc = lume_handoff_receiver_apply(rx, &cmd, NULL);
     } else {
@@ -431,13 +398,125 @@ int lume_handoff_receiver_poll_once(LumeHandoffReceiver *rx, int timeout_ms) {
     } else {
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"invalid_payload\"}\n");
     }
-    (void)lume_stream_write_all(cfd, ack, strlen(ack));
-    close(cfd);
-    return 1;
+    return lume_stream_write_all(cfd, ack, strlen(ack));
+}
+
+int lume_handoff_receiver_poll_once(LumeHandoffReceiver *rx, int timeout_ms) {
+    if (!rx || rx->listen_fd < 0) return -EINVAL;
+
+    bool have_deadline = (timeout_ms > 0);
+    uint64_t deadline = have_deadline ? (lume_stream_mono_ms() + (uint64_t)timeout_ms) : 0u;
+
+    for (;;) {
+        struct pollfd pfds[1u + LUME_HANDOFF_MAX_CLIENTS];
+        size_t slot_map[1u + LUME_HANDOFF_MAX_CLIENTS];
+        nfds_t nfds = 0u;
+
+        /* Poll already-connected persistent clients first (e.g. box/airplay video URL socket). */
+        for (size_t i = 0u; i < LUME_HANDOFF_MAX_CLIENTS; i++) {
+            if (rx->client_fds[i] >= 0) {
+                pfds[nfds].fd = rx->client_fds[i];
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                slot_map[nfds] = i;
+                nfds++;
+            }
+        }
+        nfds_t listen_idx = nfds;
+        pfds[nfds].fd = rx->listen_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        slot_map[nfds] = LUME_HANDOFF_MAX_CLIENTS;
+        nfds++;
+
+        int rem = timeout_ms;
+        if (have_deadline) {
+            uint64_t now = lume_stream_mono_ms();
+            rem = (now < deadline) ? (int)(deadline - now) : 0;
+        }
+
+        int pr;
+        do {
+            pr = poll(pfds, nfds, rem);
+        } while (pr < 0 && errno == EINTR);
+        if (pr < 0) return -errno;
+        if (pr == 0) return 0;
+
+        bool reaped_eof = false;
+        for (nfds_t k = 0u; k < listen_idx; k++) {
+            if ((pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
+                continue;
+            }
+            size_t slot = slot_map[k];
+            int cfd = rx->client_fds[slot];
+            char line[LUME_HANDOFF_MAX_LINE_BYTES + 2u];
+            ssize_t n = lume_stream_bus_recv_line(cfd, line, sizeof(line), 200);
+            if (n > 0) {
+                /* Best-effort ACK: a fire-and-forget peer (like box/airplay) may
+                 * send a burst of commands and close(fd) before we write the ACK,
+                 * leaving subsequent NDJSON lines queued in cfd's recv buffer.
+                 * Keep cfd until recv_line observes EOF so no queued commands drop. */
+                (void)handle_handoff_line(rx, cfd, line, (size_t)n);
+                return 1;
+            }
+            /* Peer closed cleanly (EOF) or errored: reap fd without consuming a poll_once turn. */
+            close(cfd);
+            rx->client_fds[slot] = -1;
+            reaped_eof = true;
+        }
+
+        if ((pfds[listen_idx].revents & POLLIN) != 0) {
+            int cfd = accept(rx->listen_fd, NULL, NULL);
+            if (cfd < 0) return -errno;
+            lume_stream_set_cloexec(cfd);
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+            int one = 1;
+            (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            if (lume_stream_check_peer_uid(cfd) != 0) {
+                const char *deny = "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"unauthorized\"}\n";
+                (void)lume_stream_write_all(cfd, deny, strlen(deny));
+                close(cfd);
+                rx->rejected_cmds++;
+                return 1;
+            }
+
+            char line[LUME_HANDOFF_MAX_LINE_BYTES + 2u];
+            ssize_t n = lume_stream_bus_recv_line(cfd, line, sizeof(line), 1000);
+            if (n <= 0) {
+                close(cfd);
+                return 1;
+            }
+
+            (void)handle_handoff_line(rx, cfd, line, (size_t)n);
+            bool kept = false;
+            for (size_t i = 0u; i < LUME_HANDOFF_MAX_CLIENTS; i++) {
+                if (rx->client_fds[i] < 0) {
+                    rx->client_fds[i] = cfd;
+                    kept = true;
+                    break;
+                }
+            }
+            if (!kept) {
+                close(cfd);
+            }
+            return 1;
+        }
+
+        if (!reaped_eof || timeout_ms == 0) {
+            return 0;
+        }
+    }
 }
 
 void lume_handoff_receiver_close(LumeHandoffReceiver *rx) {
     if (!rx) return;
+    for (size_t i = 0u; i < LUME_HANDOFF_MAX_CLIENTS; i++) {
+        if (rx->client_fds[i] >= 0) {
+            close(rx->client_fds[i]);
+            rx->client_fds[i] = -1;
+        }
+    }
     if (rx->listen_fd >= 0) {
         close(rx->listen_fd);
         rx->listen_fd = -1;

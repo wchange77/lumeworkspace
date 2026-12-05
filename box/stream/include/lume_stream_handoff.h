@@ -21,6 +21,7 @@ extern "C" {
 
 #define LUME_HANDOFF_MAX_LINE_BYTES 4096u
 #define LUME_HANDOFF_MAX_TILES      8u
+#define LUME_HANDOFF_MAX_CLIENTS    8u
 
 typedef enum LumeHandoffAction {
     LUME_HANDOFF_ACTION_UNKNOWN = 0,
@@ -69,6 +70,7 @@ typedef int (*LumeHandoffDispatchFn)(void *ctx,
 
 typedef struct LumeHandoffReceiver {
     int listen_fd;
+    int client_fds[LUME_HANDOFF_MAX_CLIENTS];
     char socket_path[108];
     uint32_t url_flags;
     LumeHandoffTileState tiles[LUME_HANDOFF_MAX_TILES];

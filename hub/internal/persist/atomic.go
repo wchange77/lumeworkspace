@@ -56,9 +56,11 @@ type WriteOptions struct {
 	// DirPerm sets the mode for newly created parent directories (defaults to 0o700 when zero).
 	DirPerm os.FileMode
 	// RestrictPrivate applies localperm.RestrictCreated to the written file (0600 on Unix,
-	// owner-only DACL on Windows). Parent directory owner-only enforcement applies when
-	// RestrictPrivate is true and DirPerm has no group/other permission bits (dirPerm&0o077 == 0).
+	// owner-only DACL on Windows) and refuses foreign-owned or group/world-writable parent dirs.
 	RestrictPrivate bool
+	// RestrictPrivateDir additionally enforces strict localperm.Dir (0700 on Unix, protected
+	// owner-only DACL on Windows) on pre-existing parent directories (rejecting 0755 dirs).
+	RestrictPrivateDir bool
 	// TempPrefix overrides the sibling temp-file prefix (defaults to ".tmp-<base>-").
 	TempPrefix string
 	// Exclusive publishes via hard-link without overwriting an existing file (returns os.ErrExist).
@@ -114,8 +116,14 @@ func RefuseDirSymlinks(dir string) error {
 // EnsureDir verifies that dir (and existing ancestor segments) are real directories,
 // creating missing segments with dirPerm and syncing the parent directory for newly
 // created segments. When restrictPrivate is true and dirPerm&0o077 == 0, owner-only
-// permissions are enforced via localperm.Dir / localperm.RestrictCreated.
+// directory permissions (0700 / Windows owner DACL) are enforced via localperm.Dir;
+// when restrictPrivate is true with looser dirPerm (e.g. 0755), pre-existing dirs
+// are still verified owner-owned and not group/world-writable.
 func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
+	return ensureDir(dir, dirPerm, restrictPrivate, restrictPrivate && dirPerm&0o077 == 0)
+}
+
+func ensureDir(dir string, dirPerm os.FileMode, restrictPrivate, restrictPrivateDir bool) error {
 	clean := filepath.Clean(dir)
 	if clean == "" || clean == "." {
 		return nil
@@ -123,7 +131,7 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 	if dirPerm == 0 {
 		dirPerm = 0o700
 	}
-	enforcePrivateDir := restrictPrivate && dirPerm&0o077 == 0
+	enforceStrictDir := restrictPrivateDir && dirPerm&0o077 == 0
 
 	if err := RefuseDirSymlinks(clean); err != nil {
 		return err
@@ -134,9 +142,13 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("%w: %s", ErrSymlink, clean)
 		}
-		if enforcePrivateDir {
+		if enforceStrictDir {
 			if err := localperm.Dir(clean); err != nil {
 				return fmt.Errorf("%w: %w", ErrPermission, err)
+			}
+		} else if restrictPrivate {
+			if err := checkDirSafeForPrivateFile(clean); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -183,7 +195,7 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 			return fmt.Errorf("%w: %s", ErrSymlink, seg)
 		}
-		if enforcePrivateDir {
+		if enforceStrictDir || (restrictPrivate && dirPerm&0o077 == 0) {
 			if err := localperm.RestrictCreated(seg, true); err != nil {
 				return fmt.Errorf("%w: %w", ErrPermission, err)
 			}
@@ -215,7 +227,7 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 		dirPerm = 0o700
 	}
 
-	if err := EnsureDir(dir, dirPerm, opts.RestrictPrivate); err != nil {
+	if err := ensureDir(dir, dirPerm, opts.RestrictPrivate, opts.RestrictPrivateDir); err != nil {
 		return err
 	}
 	if err := RefuseSymlink(clean); err != nil {

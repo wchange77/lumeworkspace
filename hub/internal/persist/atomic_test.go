@@ -163,8 +163,9 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 		t.Fatalf("SyncDir on symlink err = %v, want ErrSymlink", err)
 	}
 
-	// Pre-existing 0755 dir must be refused with ErrPermission when private dir is enforced,
-	// while a caller explicitly requesting DirPerm 0755 (e.g. netmode hostapd.conf) succeeds.
+	// Pre-existing 0755 dir must be refused with ErrPermission when RestrictPrivateDir is enabled,
+	// while a 0777 (world-writable) dir is refused even for RestrictPrivate-only callers,
+	// and a 0755 owner-writable dir succeeds for callers with RestrictPrivateDir=false (e.g. client keys, netmode).
 	looseDir := filepath.Join(dir, "loose-0755")
 	if err := os.Mkdir(looseDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -172,11 +173,21 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 	if err := os.Chmod(looseDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteFileAtomic(filepath.Join(looseDir, "secret.json"), []byte("x"), WriteOptions{RestrictPrivate: true}); !errors.Is(err, ErrPermission) {
-		t.Fatalf("WriteFileAtomic in 0755 dir with RestrictPrivate err = %v, want ErrPermission", err)
+	if err := WriteFileAtomic(filepath.Join(looseDir, "secret.json"), []byte("x"), WriteOptions{RestrictPrivate: true, RestrictPrivateDir: true}); !errors.Is(err, ErrPermission) {
+		t.Fatalf("WriteFileAtomic in 0755 dir with RestrictPrivateDir err = %v, want ErrPermission", err)
 	}
 	if err := WriteFileAtomic(filepath.Join(looseDir, "hostapd.conf"), []byte("x"), WriteOptions{Perm: 0o600, DirPerm: 0o755, RestrictPrivate: true}); err != nil {
-		t.Fatalf("WriteFileAtomic in 0755 dir with explicit DirPerm=0755 failed: %v", err)
+		t.Fatalf("WriteFileAtomic in 0755 dir with RestrictPrivateDir=false failed: %v", err)
+	}
+	worldWritableDir := filepath.Join(dir, "world-0777")
+	if err := os.Mkdir(worldWritableDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(worldWritableDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(worldWritableDir, "key"), []byte("x"), WriteOptions{RestrictPrivate: true}); !errors.Is(err, ErrPermission) {
+		t.Fatalf("WriteFileAtomic in 0777 dir with RestrictPrivate err = %v, want ErrPermission", err)
 	}
 }
 

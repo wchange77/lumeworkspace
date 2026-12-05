@@ -26,6 +26,21 @@ func isSystemMountSymlink(path string, info os.FileInfo) bool {
 	}
 }
 
+func checkDirSafeForPrivateFile(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: %s", ErrSymlink, dir)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%w: directory %s must be owned by this account and not group/world-writable", ErrPermission, dir)
+	}
+	return nil
+}
+
 // ReadRegularNoFollow opens path atomically without following symlinks
 // (O_NOFOLLOW | O_NONBLOCK), verifies via fstat that the opened descriptor is
 // a regular file bounded by maxBytes, and returns its contents.

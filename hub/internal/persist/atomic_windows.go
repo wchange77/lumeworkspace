@@ -19,6 +19,17 @@ func isSystemMountSymlink(_ string, _ os.FileInfo) bool {
 	return false
 }
 
+func checkDirSafeForPrivateFile(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: %s", ErrSymlink, dir)
+	}
+	return nil
+}
+
 // ReadRegularNoFollow opens path with FILE_FLAG_OPEN_REPARSE_POINT and full share
 // flags (FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE) so concurrent atomic
 // MoveFileEx replacements succeed and reparse points/symlinks are refused atomically.

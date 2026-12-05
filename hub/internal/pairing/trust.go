@@ -709,9 +709,10 @@ func persistTrustPair(path string, v *trustView) error {
 		return err
 	}
 	writeOpts := persist.WriteOptions{
-		Perm:            0o600,
-		DirPerm:         0o700,
-		RestrictPrivate: true,
+		Perm:               0o600,
+		DirPerm:            0o700,
+		RestrictPrivate:    true,
+		RestrictPrivateDir: true,
 	}
 	if err := persist.WriteFileAtomic(cleanPath, encoded, writeOpts); err != nil {
 		return fmt.Errorf("pairing: persist trust store: %w", err)
@@ -746,10 +747,11 @@ func persistTrustFile(path string, v *trustView, exclusive bool) error {
 		return err
 	}
 	opts := persist.WriteOptions{
-		Perm:            0o600,
-		DirPerm:         0o700,
-		RestrictPrivate: true,
-		Exclusive:       exclusive,
+		Perm:               0o600,
+		DirPerm:            0o700,
+		RestrictPrivate:    true,
+		RestrictPrivateDir: true,
+		Exclusive:          exclusive,
 	}
 	if err := persist.WriteFileAtomic(path, encoded, opts); err != nil {
 		if exclusive {

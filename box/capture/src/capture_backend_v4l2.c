@@ -211,7 +211,7 @@ static int v4l2_qbuf_locked(LumeCaptureSession* s, uint32_t index) {
     return 0;
 }
 
-static void v4l2_release_buffers_locked(LumeCaptureSession* s) {
+static void v4l2_release_buffers_locked(LumeCaptureSession* s, bool call_reqbufs_zero) {
     if (s->video_fd >= 0) {
         uint32_t btype = v4l2_buf_type(s);
         (void)xioctl(s->video_fd, VIDIOC_STREAMOFF, &btype);
@@ -247,7 +247,10 @@ static void v4l2_release_buffers_locked(LumeCaptureSession* s) {
         b->state = LUME_CAP_BUF_UNUSED;
         b->in_flight_seq = 0u;
     }
-    if (s->video_fd >= 0) {
+    /* Only issue VIDIOC_REQBUFS(count=0) when keeping video_fd open across hotplug
+     * renegotiation; on final close, closing video_fd frees MMAP buffers without
+     * clobbering active producer rings in v4l2loopback. */
+    if (call_reqbufs_zero && s->video_fd >= 0) {
         struct v4l2_requestbuffers req;
         memset(&req, 0, sizeof(req));
         req.count = 0u;
@@ -403,8 +406,11 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
     if (xioctl(s->video_fd, VIDIOC_REQBUFS, &req) != 0) {
         return -errno;
     }
-    if (req.count < LUME_FRAME_POOL_MAX_IN_FLIGHT) {
-        v4l2_release_buffers_locked(s);
+    /* Require at least double-buffering (2 buffers) so one frame can remain in flight
+     * while the driver captures the next; drivers like v4l2loopback or compact UVC
+     * dongles may legitimately clamp VIDIOC_REQBUFS below LUME_FRAME_POOL_MAX_IN_FLIGHT (3). */
+    if (req.count < 2u) {
+        v4l2_release_buffers_locked(s, false);
         return -ENOMEM;
     }
     if (req.count < s->buffer_count) {
@@ -429,7 +435,7 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
         }
         if (xioctl(s->video_fd, VIDIOC_QUERYBUF, &buf) != 0) {
             int err = -errno;
-            v4l2_release_buffers_locked(s);
+            v4l2_release_buffers_locked(s, false);
             return err;
         }
 
@@ -447,7 +453,7 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
             exp.flags = O_CLOEXEC | O_RDONLY;
             if (xioctl(s->video_fd, VIDIOC_EXPBUF, &exp) != 0) {
                 int err = -errno;
-                v4l2_release_buffers_locked(s);
+                v4l2_release_buffers_locked(s, false);
                 return err;
             }
             cb->dmabuf_fd = exp.fd;
@@ -463,13 +469,13 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
             size_t mlen = s->is_mplane ? (size_t)planes[0].length : (size_t)buf.length;
             off_t moff = s->is_mplane ? (off_t)planes[0].m.mem_offset : (off_t)buf.m.offset;
             if (mlen == 0u || (need_conv && mlen < (size_t)s->height * (size_t)stride0)) {
-                v4l2_release_buffers_locked(s);
+                v4l2_release_buffers_locked(s, false);
                 return -EINVAL;
             }
             void* ptr = mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, s->video_fd, moff);
             if (ptr == MAP_FAILED) {
                 int err = -errno;
-                v4l2_release_buffers_locked(s);
+                v4l2_release_buffers_locked(s, false);
                 return err;
             }
             cb->mmap_ptr = ptr;
@@ -485,7 +491,7 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
             void* cptr = NULL;
             int crc = lume_capture_create_anon_shm(nv12_sz, &cfd, &cptr);
             if (crc != 0) {
-                v4l2_release_buffers_locked(s);
+                v4l2_release_buffers_locked(s, false);
                 return crc;
             }
             cb->conv_fd = cfd;
@@ -500,7 +506,7 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
 
         int qrc = v4l2_qbuf_locked(s, i);
         if (qrc != 0) {
-            v4l2_release_buffers_locked(s);
+            v4l2_release_buffers_locked(s, false);
             return qrc;
         }
         cb->state = LUME_CAP_BUF_QUEUED;
@@ -509,7 +515,7 @@ static int v4l2_configure_and_stream_locked(LumeCaptureSession* s, uint32_t* out
     uint32_t btype = v4l2_buf_type(s);
     if (xioctl(s->video_fd, VIDIOC_STREAMON, &btype) != 0) {
         int err = -errno;
-        v4l2_release_buffers_locked(s);
+        v4l2_release_buffers_locked(s, false);
         return err;
     }
     s->signal_present = true;
@@ -650,7 +656,7 @@ static int v4l2_handle_source_change(LumeCaptureSession* s, bool from_pending) {
     }
 
     s->pending_source_change = false;
-    v4l2_release_buffers_locked(s);
+    v4l2_release_buffers_locked(s, true);
     s->generation++;
     s->source_changes++;
 
@@ -868,7 +874,7 @@ static void v4l2_stop(LumeCaptureSession* s) {
 }
 
 static void v4l2_close_handles(LumeCaptureSession* s) {
-    v4l2_release_buffers_locked(s);
+    v4l2_release_buffers_locked(s, false);
     if (s->video_fd >= 0) {
         close(s->video_fd);
         s->video_fd = -1;

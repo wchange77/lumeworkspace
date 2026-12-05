@@ -206,12 +206,17 @@ int lume_ffmpeg_build_pull_argv(const LumeFfmpegPullSpec *spec,
     char effective_url[LUME_STREAM_URL_MAX + 1u];
     if (parsed.scheme == LUME_STREAM_SCHEME_MPEGTS) {
         /* Normalize mpegts://host:port to FFmpeg -f mpegts -i udp://host:port */
-        if (push_arg(out, "-f") != 0 || push_arg(out, "mpegts") != 0) {
+        if (push_arg(out, "-probesize") != 0 || push_arg(out, "65536") != 0 ||
+            push_arg(out, "-analyzeduration") != 0 || push_arg(out, "500000") != 0 ||
+            push_arg(out, "-f") != 0 || push_arg(out, "mpegts") != 0) {
             return -ENOBUFS;
         }
         snprintf(effective_url, sizeof(effective_url), "udp://%s", parsed.normalized + 9);
-    } else if (parsed.scheme == LUME_STREAM_SCHEME_UDP) {
-        if (push_arg(out, "-f") != 0 || push_arg(out, "mpegts") != 0) {
+    } else if (parsed.scheme == LUME_STREAM_SCHEME_UDP || parsed.scheme == LUME_STREAM_SCHEME_SRT) {
+        /* MediaMTX / OBS SRT & UDP carry MPEG-TS; bounding probe/analyze avoids a 5s startup stall. */
+        if (push_arg(out, "-probesize") != 0 || push_arg(out, "65536") != 0 ||
+            push_arg(out, "-analyzeduration") != 0 || push_arg(out, "500000") != 0 ||
+            push_arg(out, "-f") != 0 || push_arg(out, "mpegts") != 0) {
             return -ENOBUFS;
         }
         snprintf(effective_url, sizeof(effective_url), "%s", parsed.normalized);

@@ -6,7 +6,7 @@
  *   - Fallback video path: LAU1 TCP 44-byte big-endian framing, wire-compatible
  *     with rtc/include/lume_au_receiver.h
  *   - Audio path: Contract 5 LumeAudioFrame (48 kHz stereo PCM) + "LAF1"
- *     32-byte big-endian local audio wire framing
+ *     32-byte little-endian local audio wire framing (shared with box/airplay and box/stream)
  *   - Fail-closed consent gate: ZERO video or audio frames leave until approved!
  */
 
@@ -31,8 +31,8 @@ extern "C" {
 #define LUME_LAU1_WIRE_HEADER_BYTES  44u
 #define LUME_LAU1_WIRE_FLAG_KEY      0x01u
 
-/* Contract 5 local audio wire framing ("LAF1", 32-byte big-endian header + PCM/Opus payload). */
-#define LUME_LAF1_WIRE_MAGIC         0x4C414631u /* "LAF1" */
+/* Contract 5 local audio wire framing ("LAF1", canonical 32-byte little-endian header + payload). */
+#define LUME_LAF1_WIRE_MAGIC         0x3146414Cu /* "LAF1" in little-endian ('L','A','F','1') */
 #define LUME_LAF1_WIRE_VERSION       1u
 #define LUME_LAF1_WIRE_HEADER_BYTES  32u
 #define LUME_LAF1_MAX_PAYLOAD_BYTES  (256u * 1024u)
@@ -93,7 +93,7 @@ int lume_miracast_build_lau1_header(uint8_t out[LUME_LAU1_WIRE_HEADER_BYTES],
                                     uint8_t flags,
                                     uint32_t au_len);
 
-/* Encodes / decodes a 32-byte big-endian LAF1 Contract 5 local audio wire header. */
+/* Encodes / decodes a canonical 32-byte little-endian LAF1 Contract 5 local audio wire header. */
 int lume_laf1_encode_header(const LumeAudioFrame *frame,
                             uint8_t out[LUME_LAF1_WIRE_HEADER_BYTES]);
 int lume_laf1_decode_header(const uint8_t buf[LUME_LAF1_WIRE_HEADER_BYTES],

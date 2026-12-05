@@ -211,8 +211,24 @@ static void test_hwaccel_and_ffmpeg_argv(void) {
     spec.copy_video_bitstream = true;
     CHECK(lume_ffmpeg_build_pull_argv(&spec, &p_sw, &cmd) == 0);
     CHECK(argv_has_pair(&cmd, "-protocol_whitelist", "udp,mpegts"));
+    CHECK(argv_has_pair(&cmd, "-probesize", "65536"));
+    CHECK(argv_has_pair(&cmd, "-analyzeduration", "500000"));
     CHECK(argv_has_pair(&cmd, "-f", "mpegts"));
     CHECK(argv_has_pair(&cmd, "-i", "udp://239.255.1.1:5004"));
+
+    /* SRT pull carries MPEG-TS and bounds probe/analyze to prevent 5s FFmpeg startup stall. */
+    memset(&spec, 0, sizeof(spec));
+    spec.url = "srt://198.51.100.10:8890?streamid=read:live/srt_cam";
+    spec.codec = LUME_STREAM_CODEC_H264;
+    spec.copy_video_bitstream = true;
+    spec.enable_audio_pcm = true;
+    spec.audio_pipe_fd = 3;
+    CHECK(lume_ffmpeg_build_pull_argv(&spec, &p_sw, &cmd) == 0);
+    CHECK(argv_has_pair(&cmd, "-protocol_whitelist", "srt,udp"));
+    CHECK(argv_has_pair(&cmd, "-probesize", "65536"));
+    CHECK(argv_has_pair(&cmd, "-analyzeduration", "500000"));
+    CHECK(argv_has_pair(&cmd, "-f", "mpegts"));
+    CHECK(argv_has_pair(&cmd, "-i", "srt://198.51.100.10:8890?streamid=read:live/srt_cam"));
 
     /* Injection URL & extreme seek offset rejected before argv build */
     spec.url = "file:///etc/passwd";

@@ -227,7 +227,7 @@ int lume_miracast_build_lau1_header(uint8_t out[LUME_LAU1_WIRE_HEADER_BYTES],
     return 0;
 }
 
-/* ---- LAF1 32-byte big-endian Contract 5 local audio framing ---- */
+/* ---- LAF1 canonical 32-byte little-endian Contract 5 local audio framing ---- */
 
 static int validate_audio_frame(const LumeAudioFrame *frame) {
     if (!frame || !frame->data || frame->tile_id == 0u) {
@@ -272,15 +272,15 @@ int lume_laf1_encode_header(const LumeAudioFrame *frame,
     if (rc != 0) {
         return rc;
     }
-    lume_mc_put_be32(out + 0u, LUME_LAF1_WIRE_MAGIC);
-    out[4] = LUME_LAF1_WIRE_VERSION;
-    out[5] = (uint8_t)frame->codec;
-    lume_mc_put_be16(out + 6u, frame->channels);
-    lume_mc_put_be32(out + 8u, frame->tile_id);
-    lume_mc_put_be32(out + 12u, frame->sample_rate_hz);
-    lume_mc_put_be64(out + 16u, frame->pts_us);
-    lume_mc_put_be32(out + 24u, frame->frames);
-    lume_mc_put_be32(out + 28u, (uint32_t)frame->data_bytes);
+    lume_mc_put_le32(out + 0u, LUME_LAF1_WIRE_MAGIC);
+    lume_mc_put_le16(out + 4u, (uint16_t)LUME_LAF1_WIRE_VERSION);
+    out[6] = (uint8_t)frame->codec;
+    out[7] = (uint8_t)frame->channels;
+    lume_mc_put_le32(out + 8u, frame->sample_rate_hz);
+    lume_mc_put_le32(out + 12u, frame->tile_id);
+    lume_mc_put_le32(out + 16u, frame->frames);
+    lume_mc_put_le32(out + 20u, (uint32_t)frame->data_bytes);
+    lume_mc_put_le64(out + 24u, frame->pts_us);
     return 0;
 }
 
@@ -290,17 +290,17 @@ int lume_laf1_decode_header(const uint8_t buf[LUME_LAF1_WIRE_HEADER_BYTES],
         return -EINVAL;
     }
     memset(out, 0, sizeof(*out));
-    if (lume_mc_get_be32(buf + 0u) != LUME_LAF1_WIRE_MAGIC ||
-        buf[4] != LUME_LAF1_WIRE_VERSION) {
+    if (lume_mc_get_le32(buf + 0u) != LUME_LAF1_WIRE_MAGIC ||
+        lume_mc_get_le16(buf + 4u) != LUME_LAF1_WIRE_VERSION) {
         return -EBADMSG;
     }
-    uint8_t codec = buf[5];
-    uint16_t channels = lume_mc_get_be16(buf + 6u);
-    uint32_t tile_id = lume_mc_get_be32(buf + 8u);
-    uint32_t sample_rate = lume_mc_get_be32(buf + 12u);
-    uint64_t pts_us = lume_mc_get_be64(buf + 16u);
-    uint32_t frames = lume_mc_get_be32(buf + 24u);
-    uint32_t data_bytes = lume_mc_get_be32(buf + 28u);
+    uint8_t codec = buf[6];
+    uint16_t channels = (uint16_t)buf[7];
+    uint32_t sample_rate = lume_mc_get_le32(buf + 8u);
+    uint32_t tile_id = lume_mc_get_le32(buf + 12u);
+    uint32_t frames = lume_mc_get_le32(buf + 16u);
+    uint32_t data_bytes = lume_mc_get_le32(buf + 20u);
+    uint64_t pts_us = lume_mc_get_le64(buf + 24u);
 
     if (tile_id == 0u || channels != LUME_AUDIO_CHANNELS ||
         sample_rate != LUME_AUDIO_SAMPLE_RATE ||

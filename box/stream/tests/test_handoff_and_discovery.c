@@ -140,6 +140,90 @@ static void test_airplay_handoff_unix_socket(void) {
         "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"rate\","
         "\"rate\":0.1,\"tile_id\":9001,\"epoch\":7}";
     CHECK(lume_handoff_parse_json(tiny_rate, strlen(tiny_rate), 0u, &bad_rate) == -EINVAL);
+
+    /* Persistent multi-command AF_UNIX client (matches box/airplay airplay_video_url.c):
+     * PLAY + SCRUB + RATE + STOP sent back-to-back over ONE socket must all arrive in order! */
+    char psock_path[96];
+    snprintf(psock_path, sizeof(psock_path), "%s/lume_ho_p_%u.sock", tmp, (unsigned)(getpid() & 0xFFFFu));
+    HandoffLog plog;
+    memset(&plog, 0, sizeof(plog));
+    LumeHandoffReceiver prx;
+    lume_handoff_receiver_init(&prx, LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                               on_handoff_dispatch, &plog);
+    CHECK(lume_handoff_receiver_bind(&prx, psock_path) == 0);
+
+    HandoffServerArg psarg = { &prx, 4 };
+    pthread_t pth;
+    CHECK(pthread_create(&pth, NULL, handoff_server_thread, &psarg) == 0);
+
+    int pfd = lume_stream_bus_connect_unix(psock_path);
+    CHECK(pfd >= 0);
+    if (pfd >= 0) {
+        const char *batch =
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+            "\"url\":\"http://198.51.100.1:18888/live/cam1/index.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":9002,\"epoch\":1}\n"
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"scrub\","
+            "\"url\":\"\",\"pos\":18.5,\"rate\":1.0,\"tile_id\":9002,\"epoch\":1}\n"
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"rate\","
+            "\"url\":\"\",\"pos\":18.5,\"rate\":0.0,\"tile_id\":9002,\"epoch\":1}\n"
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"stop\","
+            "\"url\":\"\",\"pos\":0.0,\"rate\":0.0,\"tile_id\":9002,\"epoch\":1}\n";
+        CHECK(lume_stream_write_all(pfd, batch, strlen(batch)) == 0);
+        for (int i = 0; i < 4; i++) {
+            char pack[256];
+            ssize_t an = lume_stream_bus_recv_line(pfd, pack, sizeof(pack), 2000);
+            CHECK(an > 0 && strstr(pack, "\"ok\":true") != NULL);
+        }
+        close(pfd);
+    }
+    pthread_join(pth, NULL);
+    lume_handoff_receiver_close(&prx);
+
+    CHECK(plog.count == 4u);
+    CHECK(plog.ops[0] == LUME_HANDOFF_OP_START_PULL);
+    CHECK(plog.ops[1] == LUME_HANDOFF_OP_SEEK_PULL);
+    CHECK(fabs(plog.pos[1] - 18.5) < 0.01);
+    CHECK(plog.ops[2] == LUME_HANDOFF_OP_PAUSE);
+    CHECK(plog.ops[3] == LUME_HANDOFF_OP_STOP);
+    CHECK(prx.accepted_cmds == 4u && prx.rejected_cmds == 0u);
+
+    /* Fire-and-forget burst + immediate close(fd) BEFORE receiver polls (exact box/airplay teardown):
+     * ACK write returns EPIPE, yet receiver MUST drain all 4 queued NDJSON commands from kernel buffer! */
+    char fsock_path[96];
+    snprintf(fsock_path, sizeof(fsock_path), "%s/lume_ho_f_%u.sock", tmp, (unsigned)(getpid() & 0xFFFFu));
+    HandoffLog flog;
+    memset(&flog, 0, sizeof(flog));
+    LumeHandoffReceiver frx;
+    lume_handoff_receiver_init(&frx, LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
+                               on_handoff_dispatch, &flog);
+    CHECK(lume_handoff_receiver_bind(&frx, fsock_path) == 0);
+    int ffd = lume_stream_bus_connect_unix(fsock_path);
+    CHECK(ffd >= 0);
+    if (ffd >= 0) {
+        const char *fbatch =
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+            "\"url\":\"http://198.51.100.1:18888/live/cam2/index.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":9003,\"epoch\":1}\n"
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"scrub\","
+            "\"url\":\"\",\"pos\":12.5,\"rate\":1.0,\"tile_id\":9003,\"epoch\":1}\n"
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"rate\","
+            "\"url\":\"\",\"pos\":12.5,\"rate\":0.0,\"tile_id\":9003,\"epoch\":1}\n"
+            "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"stop\","
+            "\"url\":\"\",\"pos\":0.0,\"rate\":0.0,\"tile_id\":9003,\"epoch\":1}\n";
+        CHECK(lume_stream_write_all(ffd, fbatch, strlen(fbatch)) == 0);
+        close(ffd); /* Peer closes immediately without reading ACKs! */
+    }
+    for (int i = 0; i < 4; i++) {
+        CHECK(lume_handoff_receiver_poll_once(&frx, 1000) == 1);
+    }
+    /* Next poll cleanly reaps the closed client fd without error. */
+    CHECK(lume_handoff_receiver_poll_once(&frx, 20) == 0);
+    lume_handoff_receiver_close(&frx);
+    CHECK(flog.count == 4u);
+    CHECK(flog.ops[0] == LUME_HANDOFF_OP_START_PULL);
+    CHECK(flog.ops[1] == LUME_HANDOFF_OP_SEEK_PULL);
+    CHECK(flog.ops[2] == LUME_HANDOFF_OP_PAUSE);
+    CHECK(flog.ops[3] == LUME_HANDOFF_OP_STOP);
+    CHECK(frx.accepted_cmds == 4u && frx.rejected_cmds == 0u);
 }
 
 static int failing_dispatch(void *ctx, LumeHandoffPipelineOp op, const LumeHandoffTileState *st) {

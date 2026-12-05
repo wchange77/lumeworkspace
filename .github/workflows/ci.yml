@@ -899,7 +899,7 @@ jobs:
             sudo usermod -aG "$KVM_GROUP" "$(id -un)"
           fi
           echo "KVM_GROUP=$KVM_GROUP" >> "$GITHUB_ENV"
-          /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail -s' <<'EOF'
+          cat <<'EOF' > "$RUNNER_TEMP/prove-kvm.sh"
           ls -l /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
           python3 - <<'PY'
@@ -914,6 +914,8 @@ jobs:
           assert ver == 12, f"unexpected KVM API version: {ver}"
           PY
           EOF
+          PROVE_KVM_SCRIPT="$RUNNER_TEMP/prove-kvm.sh" \
+            /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$PROVE_KVM_SCRIPT" </dev/null'
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -1001,7 +1003,7 @@ jobs:
           ANDROID_AVD_HOME: ${{ runner.temp }}/avd
         run: |
           set -euo pipefail
-          /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail -s' <<'EOF'
+          cat <<'EOF' > "$RUNNER_TEMP/run-emu-hil.sh"
           tools/hil/emu_smoke.sh \
             --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
             --avd ci-box-api32 --create-avd \
@@ -1016,6 +1018,8 @@ jobs:
             --start-app com.android.settings --new-display 1280x720/240 \
             --lock-mode sleep --cores 2
           EOF
+          EMU_HIL_SCRIPT="$RUNNER_TEMP/run-emu-hil.sh" \
+            /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$EMU_HIL_SCRIPT" </dev/null'
 
   linux-virt-hw:
     name: Linux Virtual Hardware Suite (lavapipe + netns/hwsim + V4L2/ffmpeg)

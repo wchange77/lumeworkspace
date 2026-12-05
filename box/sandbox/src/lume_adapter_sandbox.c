@@ -84,8 +84,14 @@
 #ifndef SECCOMP_RET_KILL_PROCESS
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
 #endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER 1
+#endif
 #ifndef SECCOMP_GET_ACTION_AVAIL
 #define SECCOMP_GET_ACTION_AVAIL 2
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC
+#define SECCOMP_FILTER_FLAG_TSYNC (1UL << 0)
 #endif
 
 /* Self-contained Landlock UAPI ABI v1–v4 definitions (zero header dep). */
@@ -110,8 +116,10 @@
 
 struct lume_ll_ruleset_attr {
     uint64_t handled_access_fs;
-    uint64_t handled_access_net;
 };
+
+_Static_assert(sizeof(struct lume_ll_ruleset_attr) == 8u,
+               "landlock_ruleset_attr (FS-only) must be 8 bytes");
 
 struct lume_ll_path_beneath_attr {
     uint64_t allowed_access;
@@ -193,6 +201,9 @@ static int validate_config(const LumeSandboxConfig *cfg) {
     if (rc != 0) {
         return rc;
     }
+    if (cfg->max_open_fds > 0u && cfg->max_open_fds < 8u) {
+        return -EINVAL;
+    }
     if (cfg->keep_fd_count > LUME_SANDBOX_MAX_KEEP_FDS) {
         return -EINVAL;
     }
@@ -201,6 +212,9 @@ static int validate_config(const LumeSandboxConfig *cfg) {
     }
     for (size_t i = 0u; i < cfg->keep_fd_count; ++i) {
         if (cfg->keep_fds[i] < 0) {
+            return -EINVAL;
+        }
+        if (cfg->max_open_fds > 0u && (uint32_t)cfg->keep_fds[i] >= cfg->max_open_fds) {
             return -EINVAL;
         }
     }
@@ -362,7 +376,10 @@ static bool close_unlisted_via_fd_dir(const char *fd_dir,
     for (unsigned pass = 0u; pass < 128u; ++pass) {
         DIR *d = opendir(fd_dir);
         if (!d) {
-            return (pass > 0u);
+            if (out_closed) {
+                *out_closed = closed_total;
+            }
+            return false;
         }
         int dfd = dirfd(d);
         int batch[256];
@@ -396,7 +413,8 @@ static bool close_unlisted_via_fd_dir(const char *fd_dir,
     if (out_closed) {
         *out_closed = closed_total;
     }
-    return true;
+    /* Exhausted pass cap with open FDs still present: trigger fallback sweep. */
+    return false;
 }
 
 static void close_unlisted_bounded_fallback(const int *sorted,
@@ -491,6 +509,30 @@ int lume_sandbox_close_unlisted_fds(const int *keep_fds,
 }
 
 #if defined(__linux__)
+static int count_linux_threads(uint32_t *out_threads) {
+    if (!out_threads) {
+        return -EINVAL;
+    }
+    DIR *d = opendir("/proc/self/task");
+    if (!d) {
+        return -errno;
+    }
+    uint32_t count = 0u;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        int tid = -1;
+        if (parse_nonneg_fd(ent->d_name, &tid) && tid > 0) {
+            count++;
+        }
+    }
+    closedir(d);
+    if (count == 0u) {
+        return -EIO;
+    }
+    *out_threads = count;
+    return 0;
+}
+
 static int probe_landlock_abi(void) {
     long abi = syscall(LUME_SYS_LL_CREATE_RULESET, NULL, 0u, LUME_LL_CREATE_RULESET_VERSION);
     if (abi < 0) {
@@ -544,11 +586,18 @@ static uint64_t landlock_handled_fs_for_abi(int abi) {
     return fs;
 }
 
+typedef enum LumeLandlockRuleKind {
+    LUME_LL_RULE_KIND_RO_EXEC   = 0, /* Exec-capable system dirs (/usr, /lib, /bin, ...) */
+    LUME_LL_RULE_KIND_RO_DATA   = 1, /* Read-only data paths (no FS_EXECUTE) */
+    LUME_LL_RULE_KIND_CALLER_RO = 2, /* Caller --ro: exec only on executable regular files */
+    LUME_LL_RULE_KIND_DEV_NULL  = 3, /* /dev/null RW sink (no FS_EXECUTE) */
+    LUME_LL_RULE_KIND_RW        = 4  /* Writable dirs/files/sockets (W^X: no FS_EXECUTE) */
+} LumeLandlockRuleKind;
+
 static int landlock_add_path_rule(int ruleset_fd,
                                   const char *path,
                                   uint64_t handled_fs,
-                                  bool is_rw,
-                                  bool is_dev_null_sink,
+                                  LumeLandlockRuleKind kind,
                                   bool optional_missing,
                                   const struct stat *root_st) {
     int fd = open(path, O_PATH | O_CLOEXEC);
@@ -575,37 +624,59 @@ static int landlock_add_path_rule(int ruleset_fd,
     }
 
     uint64_t allowed = 0u;
-    if (is_dev_null_sink) {
-        /* /dev/null accepts writes/truncates safely (kernel discards data),
-         * never execute. */
-        allowed = (LUME_LL_FS_READ_FILE | LUME_LL_FS_WRITE_FILE | LUME_LL_FS_TRUNCATE) & handled_fs;
-    } else if (is_rw) {
-        if (S_ISDIR(st.st_mode)) {
-            /* Writable directories enforce W^X (no FS_EXECUTE) and deny mknod. */
-            allowed = (LUME_LL_FS_READ_FILE |
-                       LUME_LL_FS_WRITE_FILE |
-                       LUME_LL_FS_READ_DIR |
-                       LUME_LL_FS_REMOVE_DIR |
-                       LUME_LL_FS_REMOVE_FILE |
-                       LUME_LL_FS_MAKE_DIR |
-                       LUME_LL_FS_MAKE_REG |
-                       LUME_LL_FS_MAKE_SOCK |
-                       LUME_LL_FS_MAKE_FIFO |
-                       LUME_LL_FS_MAKE_SYM |
-                       LUME_LL_FS_REFER |
-                       LUME_LL_FS_TRUNCATE) &
-                      handled_fs;
-        } else {
+    switch (kind) {
+        case LUME_LL_RULE_KIND_DEV_NULL:
+            /* /dev/null accepts writes/truncates safely (kernel discards data),
+             * never execute. */
             allowed = (LUME_LL_FS_READ_FILE | LUME_LL_FS_WRITE_FILE | LUME_LL_FS_TRUNCATE) &
                       handled_fs;
-        }
-    } else {
-        if (S_ISDIR(st.st_mode)) {
-            allowed = (LUME_LL_FS_EXECUTE | LUME_LL_FS_READ_FILE | LUME_LL_FS_READ_DIR) &
-                      handled_fs;
-        } else {
-            allowed = (LUME_LL_FS_EXECUTE | LUME_LL_FS_READ_FILE) & handled_fs;
-        }
+            break;
+        case LUME_LL_RULE_KIND_RW:
+            if (S_ISDIR(st.st_mode)) {
+                /* Writable directories enforce W^X (no FS_EXECUTE) and deny mknod. */
+                allowed = (LUME_LL_FS_READ_FILE |
+                           LUME_LL_FS_WRITE_FILE |
+                           LUME_LL_FS_READ_DIR |
+                           LUME_LL_FS_REMOVE_DIR |
+                           LUME_LL_FS_REMOVE_FILE |
+                           LUME_LL_FS_MAKE_DIR |
+                           LUME_LL_FS_MAKE_REG |
+                           LUME_LL_FS_MAKE_SOCK |
+                           LUME_LL_FS_MAKE_FIFO |
+                           LUME_LL_FS_MAKE_SYM |
+                           LUME_LL_FS_REFER |
+                           LUME_LL_FS_TRUNCATE) &
+                          handled_fs;
+            } else {
+                allowed = (LUME_LL_FS_READ_FILE | LUME_LL_FS_WRITE_FILE | LUME_LL_FS_TRUNCATE) &
+                          handled_fs;
+            }
+            break;
+        case LUME_LL_RULE_KIND_RO_EXEC:
+            if (S_ISDIR(st.st_mode)) {
+                allowed = (LUME_LL_FS_EXECUTE | LUME_LL_FS_READ_FILE | LUME_LL_FS_READ_DIR) &
+                          handled_fs;
+            } else {
+                allowed = (LUME_LL_FS_EXECUTE | LUME_LL_FS_READ_FILE) & handled_fs;
+            }
+            break;
+        case LUME_LL_RULE_KIND_RO_DATA:
+            if (S_ISDIR(st.st_mode)) {
+                allowed = (LUME_LL_FS_READ_FILE | LUME_LL_FS_READ_DIR) & handled_fs;
+            } else {
+                allowed = LUME_LL_FS_READ_FILE & handled_fs;
+            }
+            break;
+        case LUME_LL_RULE_KIND_CALLER_RO:
+            if (S_ISDIR(st.st_mode)) {
+                /* Caller RO directories are data-only (no blanket FS_EXECUTE). */
+                allowed = (LUME_LL_FS_READ_FILE | LUME_LL_FS_READ_DIR) & handled_fs;
+            } else if (S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0) {
+                allowed = (LUME_LL_FS_EXECUTE | LUME_LL_FS_READ_FILE) & handled_fs;
+            } else {
+                allowed = LUME_LL_FS_READ_FILE & handled_fs;
+            }
+            break;
     }
 
     struct lume_ll_path_beneath_attr attr;
@@ -640,10 +711,8 @@ static int apply_landlock(const LumeSandboxConfig *cfg, int *out_abi) {
     struct lume_ll_ruleset_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.handled_access_fs = handled_fs;
-    attr.handled_access_net = 0u; /* Leave TCP/UDP network unaffected for adapters. */
 
-    size_t attr_size = sizeof(attr.handled_access_fs);
-    long ruleset_fd = syscall(LUME_SYS_LL_CREATE_RULESET, &attr, attr_size, 0U);
+    long ruleset_fd = syscall(LUME_SYS_LL_CREATE_RULESET, &attr, sizeof(attr), 0U);
     if (ruleset_fd < 0) {
         int err = errno;
         if (err == ENOSYS || err == EOPNOTSUPP) {
@@ -654,26 +723,38 @@ static int apply_landlock(const LumeSandboxConfig *cfg, int *out_abi) {
 
     int rc = 0;
     if (cfg->include_default_system_ro) {
-        static const char *const k_default_ro[] = {
+        static const char *const k_default_ro_exec[] = {
             "/usr",
             "/lib",
             "/lib64",
             "/bin",
-            "/sbin",
+            "/sbin"
+        };
+        for (size_t i = 0u; i < (sizeof(k_default_ro_exec) / sizeof(k_default_ro_exec[0])); ++i) {
+            rc = landlock_add_path_rule((int)ruleset_fd, k_default_ro_exec[i], handled_fs,
+                                        LUME_LL_RULE_KIND_RO_EXEC, true, &root_st);
+            if (rc != 0) {
+                goto out_close;
+            }
+        }
+        static const char *const k_default_ro_data[] = {
             "/etc/ld.so.cache",
             "/etc/ssl/certs",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/resolv.conf",
             "/dev/urandom",
             "/proc/self"
         };
-        for (size_t i = 0u; i < (sizeof(k_default_ro) / sizeof(k_default_ro[0])); ++i) {
-            rc = landlock_add_path_rule((int)ruleset_fd, k_default_ro[i], handled_fs,
-                                        false, false, true, &root_st);
+        for (size_t i = 0u; i < (sizeof(k_default_ro_data) / sizeof(k_default_ro_data[0])); ++i) {
+            rc = landlock_add_path_rule((int)ruleset_fd, k_default_ro_data[i], handled_fs,
+                                        LUME_LL_RULE_KIND_RO_DATA, true, &root_st);
             if (rc != 0) {
                 goto out_close;
             }
         }
         rc = landlock_add_path_rule((int)ruleset_fd, "/dev/null", handled_fs,
-                                    false, true, true, &root_st);
+                                    LUME_LL_RULE_KIND_DEV_NULL, true, &root_st);
         if (rc != 0) {
             goto out_close;
         }
@@ -681,7 +762,7 @@ static int apply_landlock(const LumeSandboxConfig *cfg, int *out_abi) {
 
     for (size_t i = 0u; i < cfg->ro_path_count; ++i) {
         rc = landlock_add_path_rule((int)ruleset_fd, cfg->ro_paths[i], handled_fs,
-                                    false, false, false, &root_st);
+                                    LUME_LL_RULE_KIND_CALLER_RO, false, &root_st);
         if (rc != 0) {
             goto out_close;
         }
@@ -689,7 +770,7 @@ static int apply_landlock(const LumeSandboxConfig *cfg, int *out_abi) {
 
     for (size_t i = 0u; i < cfg->rw_path_count; ++i) {
         rc = landlock_add_path_rule((int)ruleset_fd, cfg->rw_paths[i], handled_fs,
-                                    true, false, false, &root_st);
+                                    LUME_LL_RULE_KIND_RW, false, &root_st);
         if (rc != 0) {
             goto out_close;
         }
@@ -712,6 +793,18 @@ static int apply_seccomp_denylist(void) {
     static const uint32_t k_denied_syscalls[] = {
 #ifdef __NR_ptrace
         (uint32_t)__NR_ptrace,
+#endif
+#ifdef __NR_process_vm_readv
+        (uint32_t)__NR_process_vm_readv,
+#endif
+#ifdef __NR_process_vm_writev
+        (uint32_t)__NR_process_vm_writev,
+#endif
+#ifdef __NR_open_by_handle_at
+        (uint32_t)__NR_open_by_handle_at,
+#endif
+#ifdef __NR_io_uring_setup
+        (uint32_t)__NR_io_uring_setup,
 #endif
 #ifdef __NR_kexec_load
         (uint32_t)__NR_kexec_load,
@@ -816,6 +909,26 @@ static int apply_seccomp_denylist(void) {
     prog.len = (unsigned short)idx;
     prog.filter = filter;
 
+#ifdef SYS_seccomp
+    errno = 0;
+    long sr = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog);
+    if (sr == 0) {
+        return 0;
+    }
+    if (sr > 0) {
+        /* A sibling thread prevented atomic TSYNC across the thread group. */
+        return -EBUSY;
+    }
+    int serr = errno;
+    if (serr != ENOSYS) {
+        if (serr == EINVAL) {
+            return -ENOTSUP;
+        }
+        return -serr;
+    }
+#endif
+
+    errno = 0;
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) != 0) {
         int err = errno;
         if (err == EINVAL || err == ENOSYS) {
@@ -834,17 +947,18 @@ static int set_clamped_rlimit(int resource, uint64_t requested) {
     if (getrlimit(resource, &cur) != 0) {
         return -errno;
     }
-    rlim_t target;
-    if (cur.rlim_max != RLIM_INFINITY && requested > (uint64_t)cur.rlim_max) {
-        target = cur.rlim_max;
-    } else if (requested >= (uint64_t)RLIM_INFINITY) {
-        target = cur.rlim_max;
-    } else {
-        target = (rlim_t)requested;
+    rlim_t new_max = cur.rlim_max;
+    if (requested < (uint64_t)RLIM_INFINITY &&
+        (cur.rlim_max == RLIM_INFINITY || (rlim_t)requested < cur.rlim_max)) {
+        new_max = (rlim_t)requested;
+    }
+    rlim_t new_cur = new_max;
+    if (cur.rlim_cur != RLIM_INFINITY && cur.rlim_cur < new_cur) {
+        new_cur = cur.rlim_cur;
     }
     struct rlimit next;
-    next.rlim_cur = target;
-    next.rlim_max = target;
+    next.rlim_cur = new_cur;
+    next.rlim_max = new_max;
     if (setrlimit(resource, &next) != 0) {
         return -errno;
     }
@@ -1004,6 +1118,24 @@ int lume_sandbox_apply(const LumeSandboxConfig *cfg,
 #else /* __linux__ */
     const bool strict = (cfg->mode == LUME_SANDBOX_MODE_STRICT);
 
+    /* Enforce single-threaded invariant before mutating state: Linux Landlock
+     * (and PR_SET_NO_NEW_PRIVS) confine only the calling thread and future
+     * descendants, so pre-existing sibling threads would remain unconfined. */
+    if (cfg->enable_landlock || cfg->enable_seccomp) {
+        uint32_t thread_count = 0u;
+        int trc = count_linux_threads(&thread_count);
+        if (trc == 0 && thread_count > 1u) {
+            rep->last_errno = EBUSY;
+            set_detail(rep, "lume_sandbox_apply requires a single-threaded process (EBUSY)");
+            return -EBUSY;
+        }
+        if (trc != 0 && strict) {
+            rep->last_errno = -trc;
+            set_detail(rep, "strict sandbox failed verifying single-threadedness via /proc/self/task");
+            return trc;
+        }
+    }
+
     /* Fail closed before mutating state if strict mode requires unsupported kernel features. */
     if (strict) {
         uint32_t required = LUME_SANDBOX_FEAT_DUMPABLE | LUME_SANDBOX_FEAT_NO_NEW_PRIVS;
@@ -1116,9 +1248,10 @@ int lume_sandbox_apply(const LumeSandboxConfig *cfg,
         rep->applied_features |= LUME_SANDBOX_FEAT_AMBIENT_CAPS;
     }
 
+    errno = 0;
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
         prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
-        int err = errno ? errno : EPERM;
+        int err = (errno != 0) ? errno : EPERM;
         rep->last_errno = err;
         rep->skipped_features |= LUME_SANDBOX_FEAT_NO_NEW_PRIVS;
         if (strict) {
@@ -1207,13 +1340,13 @@ int lume_sandbox_apply(const LumeSandboxConfig *cfg,
 #endif
 }
 
-static int json_escape_str(const char *src, char *dst, size_t dst_cap) {
+static int json_escape_str(const char *src, size_t max_src_len, char *dst, size_t dst_cap) {
     if (!src || !dst || dst_cap == 0u) {
         return -EINVAL;
     }
     size_t w = 0u;
-    for (const unsigned char *p = (const unsigned char *)src; *p != '\0'; ++p) {
-        unsigned char c = *p;
+    for (size_t i = 0u; i < max_src_len && src[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)src[i];
         if (c == '"' || c == '\\') {
             if (w + 2u >= dst_cap) {
                 return -ENOSPC;
@@ -1246,8 +1379,9 @@ int lume_sandbox_format_report_json(const LumeSandboxReport *report,
     if (!report || !buf || buf_cap == 0u) {
         return -EINVAL;
     }
-    char esc_detail[LUME_SANDBOX_DETAIL_CAP * 2u];
-    int erc = json_escape_str(report->detail, esc_detail, sizeof(esc_detail));
+    char esc_detail[LUME_SANDBOX_DETAIL_CAP * 6u + 1u];
+    int erc = json_escape_str(report->detail, sizeof(report->detail) - 1u,
+                              esc_detail, sizeof(esc_detail));
     if (erc != 0) {
         return erc;
     }

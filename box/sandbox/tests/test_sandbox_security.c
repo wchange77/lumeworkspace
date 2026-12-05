@@ -15,6 +15,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -125,7 +126,7 @@ static int test_config_validation_and_json(void) {
     cfg.rw_paths = NULL;
     cfg.rw_path_count = 0u;
 
-    /* Reject negative keep_fd and excessive counts. */
+    /* Reject negative keep_fd, excessive counts, max_open_fds < 8, and keep_fd >= max_open_fds. */
     int bad_fd[1] = {-1};
     cfg.keep_fds = bad_fd;
     cfg.keep_fd_count = 1u;
@@ -134,15 +135,24 @@ static int test_config_validation_and_json(void) {
     cfg.keep_fd_count = LUME_SANDBOX_MAX_KEEP_FDS + 1u;
     CHECK(lume_sandbox_apply(&cfg, &rep) == -EINVAL);
 
+    lume_sandbox_default_config(&cfg);
+    cfg.max_open_fds = 4u;
+    CHECK(lume_sandbox_apply(&cfg, &rep) == -EINVAL);
+    cfg.max_open_fds = 16u;
+    int conflict_fd[1] = {16};
+    cfg.keep_fds = conflict_fd;
+    cfg.keep_fd_count = 1u;
+    CHECK(lume_sandbox_apply(&cfg, &rep) == -EINVAL);
+
     /* OFF mode succeeds as a no-op. */
     lume_sandbox_default_config(&cfg);
     cfg.mode = LUME_SANDBOX_MODE_OFF;
     CHECK(lume_sandbox_apply(&cfg, &rep) == 0);
     CHECK(rep.applied_features == 0u);
 
-    /* Probe and JSON serialization including escaping and -ENOSPC handling. */
+    /* Probe and JSON serialization including worst-case 6x control-char escaping. */
     CHECK(lume_sandbox_probe_support(&rep) == 0);
-    char json[1024];
+    char json[2048];
     CHECK(lume_sandbox_format_report_json(&rep, json, sizeof(json)) == 0);
     CHECK(strstr(json, "\"landlock_abi\":") != NULL);
     CHECK(lume_sandbox_format_report_json(&rep, json, 8u) == -ENOSPC);
@@ -153,6 +163,46 @@ static int test_config_validation_and_json(void) {
     CHECK(strstr(json, "\\\\") != NULL);
     CHECK(strstr(json, "\\u000a") != NULL);
 
+    /* Worst-case 255 control chars expand to 1530 bytes: must fit 2048B and fail 512B. */
+    memset(rep.detail, 0x01, sizeof(rep.detail) - 1u);
+    rep.detail[sizeof(rep.detail) - 1u] = '\0';
+    CHECK(lume_sandbox_format_report_json(&rep, json, 512u) == -ENOSPC);
+    CHECK(lume_sandbox_format_report_json(&rep, json, sizeof(json)) == 0);
+    CHECK(strlen(json) > 1530u);
+    CHECK(strstr(json, "\\u0001") != NULL);
+
+    return 0;
+}
+
+static int test_monotonic_rlimit_forked(void) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        struct rlimit pre;
+        CHILD_CHECK(getrlimit(RLIMIT_NOFILE, &pre) == 0, 10);
+        if (pre.rlim_max == RLIM_INFINITY || pre.rlim_max >= 256) {
+            struct rlimit tighter = {32, 256};
+            CHILD_CHECK(setrlimit(RLIMIT_NOFILE, &tighter) == 0, 11);
+
+            LumeSandboxConfig cfg;
+            lume_sandbox_default_config(&cfg);
+            cfg.mode = LUME_SANDBOX_MODE_BEST_EFFORT;
+            cfg.enable_landlock = false;
+            cfg.enable_seccomp = false;
+            cfg.max_open_fds = 128u;
+            LumeSandboxReport rep;
+            CHILD_CHECK(lume_sandbox_apply(&cfg, &rep) == 0, 12);
+
+            struct rlimit post;
+            CHILD_CHECK(getrlimit(RLIMIT_NOFILE, &post) == 0, 13);
+            /* Soft limit must stay at 32 (never raised); hard limit tightened to 128. */
+            CHILD_CHECK(post.rlim_cur == 32, 14);
+            CHILD_CHECK(post.rlim_max == 128, 15);
+        }
+        _exit(0);
+    }
+    int exit_code = -1;
+    CHECK(wait_child_status(pid, &exit_code) == 0 && exit_code == 0);
     return 0;
 }
 
@@ -260,6 +310,26 @@ static void child_verify_seccomp_denylist(void) {
 #ifdef __NR_ptrace
     errno = 0;
     CHILD_CHECK(syscall(__NR_ptrace, 0x7fffffffL, 0L, 0L, 0L) == -1 && errno == EPERM, 40);
+#endif
+#ifdef __NR_process_vm_readv
+    errno = 0;
+    CHILD_CHECK(syscall(__NR_process_vm_readv, 0L, 0L, 0L, 0L, 0L, 0x7fffffffL) == -1 &&
+                    errno == EPERM,
+                58);
+#endif
+#ifdef __NR_process_vm_writev
+    errno = 0;
+    CHILD_CHECK(syscall(__NR_process_vm_writev, 0L, 0L, 0L, 0L, 0L, 0x7fffffffL) == -1 &&
+                    errno == EPERM,
+                59);
+#endif
+#ifdef __NR_open_by_handle_at
+    errno = 0;
+    CHILD_CHECK(syscall(__NR_open_by_handle_at, -1L, 0L, 0L) == -1 && errno == EPERM, 73);
+#endif
+#ifdef __NR_io_uring_setup
+    errno = 0;
+    CHILD_CHECK(syscall(__NR_io_uring_setup, 0L, 0L) == -1 && errno == EPERM, 74);
 #endif
 #ifdef __NR_kexec_load
     errno = 0;
@@ -440,7 +510,7 @@ static void child_verify_confined_invariants(const char *ssh_secret,
     close(mfd);
 #endif
 
-    /* Standard runtime devices and /proc/self. */
+    /* Standard runtime devices, /proc/self, and DNS data RO (/etc/hosts). */
     fd = open("/dev/null", O_WRONLY | O_TRUNC);
     CHILD_CHECK(fd >= 0, 69);
     close(fd);
@@ -450,8 +520,14 @@ static void child_verify_confined_invariants(const char *ssh_secret,
     fd = open("/proc/self/statm", O_RDONLY);
     CHILD_CHECK(fd >= 0, 71);
     close(fd);
+    fd = open("/etc/hosts", O_RDONLY);
+    if (fd >= 0) {
+        close(fd);
+    } else {
+        CHILD_CHECK(errno == ENOENT, 75);
+    }
 
-    /* 5. Seccomp-BPF denylist across all 18 dangerous syscalls. */
+    /* 5. Seccomp-BPF denylist across all 22 dangerous syscalls. */
     child_verify_seccomp_denylist();
 
     /* 6. Write verification marker through keep_fd back to parent. */
@@ -475,7 +551,68 @@ static int run_exec_probe_mode(int argc, char **argv) {
     _exit(0);
 }
 
+typedef struct SiblingThreadSync {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool started;
+    bool stop;
+} SiblingThreadSync;
+
+static void *sibling_thread_fn(void *arg) {
+    SiblingThreadSync *sync = (SiblingThreadSync *)arg;
+    pthread_mutex_lock(&sync->mu);
+    sync->started = true;
+    pthread_cond_broadcast(&sync->cv);
+    while (!sync->stop) {
+        pthread_cond_wait(&sync->cv, &sync->mu);
+    }
+    pthread_mutex_unlock(&sync->mu);
+    return NULL;
+}
+
+static int test_linux_multithreaded_rejected(void) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        SiblingThreadSync sync;
+        memset(&sync, 0, sizeof(sync));
+        CHILD_CHECK(pthread_mutex_init(&sync.mu, NULL) == 0, 10);
+        CHILD_CHECK(pthread_cond_init(&sync.cv, NULL) == 0, 11);
+
+        pthread_t th;
+        CHILD_CHECK(pthread_create(&th, NULL, sibling_thread_fn, &sync) == 0, 12);
+        pthread_mutex_lock(&sync.mu);
+        while (!sync.started) {
+            pthread_cond_wait(&sync.cv, &sync.mu);
+        }
+        pthread_mutex_unlock(&sync.mu);
+
+        LumeSandboxConfig cfg;
+        lume_sandbox_default_config(&cfg);
+        cfg.mode = LUME_SANDBOX_MODE_STRICT;
+        LumeSandboxReport rep;
+        int rc = lume_sandbox_apply(&cfg, &rep);
+
+        pthread_mutex_lock(&sync.mu);
+        sync.stop = true;
+        pthread_cond_broadcast(&sync.cv);
+        pthread_mutex_unlock(&sync.mu);
+        (void)pthread_join(th, NULL);
+        pthread_cond_destroy(&sync.cv);
+        pthread_mutex_destroy(&sync.mu);
+
+        CHILD_CHECK(rc == -EBUSY, 13);
+        CHILD_CHECK(rep.last_errno == EBUSY, 14);
+        _exit(0);
+    }
+    int exit_code = -1;
+    CHECK(wait_child_status(pid, &exit_code) == 0 && exit_code == 0);
+    return 0;
+}
+
 static int test_linux_sandbox_and_exec(const char *self_exe) {
+    CHECK(test_linux_multithreaded_rejected() == 0);
+
     LumeSandboxReport probe;
     CHECK(lume_sandbox_probe_support(&probe) == 0);
     CHECK((probe.supported_features & LUME_SANDBOX_FEAT_LANDLOCK) != 0u);
@@ -483,7 +620,7 @@ static int test_linux_sandbox_and_exec(const char *self_exe) {
     CHECK(probe.landlock_abi >= 1);
 
     /* Confirm unsandboxed kernel returns EINVAL/EOPNOTSUPP (not EPERM) on invalid
-     * userfaultfd/keyctl args, proving our seccomp test cannot false-positive. */
+     * userfaultfd/keyctl/process_vm_readv args, proving our seccomp test cannot false-positive. */
 #ifdef __NR_userfaultfd
     errno = 0;
     CHECK(syscall(__NR_userfaultfd, 0x7fffffffL) == -1 && errno == EINVAL);
@@ -491,6 +628,10 @@ static int test_linux_sandbox_and_exec(const char *self_exe) {
 #ifdef __NR_keyctl
     errno = 0;
     CHECK(syscall(__NR_keyctl, 0x7fffffffL, 0L, 0L, 0L, 0L) == -1 && errno == EOPNOTSUPP);
+#endif
+#ifdef __NR_process_vm_readv
+    errno = 0;
+    CHECK(syscall(__NR_process_vm_readv, 0L, 0L, 0L, 0L, 0L, 0x7fffffffL) == -1 && errno == EINVAL);
 #endif
 
     char tmp[128];
@@ -631,7 +772,56 @@ static int test_linux_sandbox_and_exec(const char *self_exe) {
     CHECK(wait_child_status(pid, &exit_code) == 0 && exit_code == 0);
     CHECK(mn == 4 && memcmp(marker, "PASS", 4u) == 0);
 
-    /* Part C: lume-sandbox-exec --probe --json exits 0. */
+    /* Part C: lume-sandbox-exec refuses executing a binary located inside --rw (W^X). */
+    char rw_bin[512];
+    snprintf(rw_bin, sizeof(rw_bin), "%s/inside_rw.sh", rw_dir);
+    CHECK(write_text_file(rw_bin, "#!/bin/sh\nexit 0\n", 0700) == 0);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *const wx_argv[] = {
+            (char *)LUME_SANDBOX_EXEC_BIN,
+            (char *)"--mode", (char *)"strict",
+            (char *)"--rw", rw_dir,
+            (char *)"--",
+            rw_bin,
+            NULL
+        };
+        execv(LUME_SANDBOX_EXEC_BIN, wx_argv);
+        _exit(127);
+    }
+    exit_code = -1;
+    CHECK(wait_child_status(pid, &exit_code) == 0 && exit_code == 126);
+    CHECK(unlink(rw_bin) == 0);
+
+    /* Part D: Caller --ro directory is data-only (no blanket FS_EXECUTE). */
+    char ro_script[512];
+    snprintf(ro_script, sizeof(ro_script), "%s/ro_data_script.sh", ro_dir);
+    CHECK(write_text_file(ro_script, "#!/bin/sh\nexit 0\n", 0700) == 0);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        LumeSandboxConfig cfg;
+        lume_sandbox_default_config(&cfg);
+        cfg.mode = LUME_SANDBOX_MODE_STRICT;
+        const char *ro_list[1] = {ro_dir};
+        cfg.ro_paths = ro_list;
+        cfg.ro_path_count = 1u;
+        CHILD_CHECK(lume_sandbox_apply(&cfg, NULL) == 0, 10);
+        char *argv_s[2] = {ro_script, NULL};
+        execv(ro_script, argv_s);
+        _exit(errno);
+    }
+    exit_code = -1;
+    CHECK(wait_child_status(pid, &exit_code) == 0 && exit_code == EACCES);
+    CHECK(unlink(ro_script) == 0);
+
+    /* Part E: lume-sandbox-exec --probe --json exits 0. */
     pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
@@ -761,6 +951,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (test_fd_hygiene_forked() != 0) {
+        return 1;
+    }
+    if (test_monotonic_rlimit_forked() != 0) {
         return 1;
     }
 #if defined(__linux__)

@@ -11,19 +11,27 @@
  *   3. Privilege lock: PR_CAP_AMBIENT_CLEAR_ALL and PR_SET_NO_NEW_PRIVS = 1.
  *   4. Resource caps: optional RLIMIT_NOFILE and RLIMIT_AS.
  *   5. Linux Landlock LSM (ABI v1–v4 auto-negotiated via direct syscalls):
- *      deny-by-default filesystem confinement; allow RO/exec only on standard
- *      runtime paths + caller ro_paths[], and RW (without execute) only on
- *      caller rw_paths[]. Persists across execve().
- *   6. Linux Seccomp-BPF denylist (strict AUDIT_ARCH validation + x32 reject):
- *      returns EPERM on kernel/exfil/debug syscalls (ptrace, kexec_load,
+ *      deny-by-default filesystem confinement; allow read/exec only on
+ *      exec-capable system library/bin dirs (/usr, /lib, /lib64, /bin, /sbin)
+ *      and executable caller ro_paths[] files, read-only data (no execute) on
+ *      /etc/ld.so.cache, /etc/ssl/certs, /etc/hosts, /etc/nsswitch.conf,
+ *      /etc/resolv.conf, /dev/urandom, /proc/self (single-PID scope across
+ *      execve(), not forked child PIDs), and caller ro_paths[] dirs/data
+ *      files, plus RW (no execute) on /dev/null sink and caller rw_paths[].
+ *      Persists across execve().
+ *   6. Linux Seccomp-BPF denylist (strict AUDIT_ARCH validation + x32 reject,
+ *      installed with SECCOMP_FILTER_FLAG_TSYNC when supported): returns EPERM
+ *      on 22 dangerous kernel/exfil/debug syscalls (ptrace, process_vm_readv,
+ *      process_vm_writev, open_by_handle_at, io_uring_setup, kexec_load,
  *      kexec_file_load, bpf, perf_event_open, mount, umount2, pivot_root,
  *      swapon, swapoff, init_module, finit_module, delete_module, acct,
  *      keyctl, add_key, request_key, userfaultfd). Persists across execve().
  *
  * Threading requirement:
  *   lume_sandbox_apply() MUST be called while the process is single-threaded
- *   (before spawning worker threads) because Linux Landlock and seccomp
- *   filters apply to the calling thread and future descendants.
+ *   (before spawning worker threads) because Linux Landlock confines only the
+ *   calling thread and future descendants. On Linux, /proc/self/task is
+ *   checked at runtime and multi-threaded callers fail closed with -EBUSY.
  */
 
 #ifndef LUME_ADAPTER_SANDBOX_H
@@ -62,8 +70,10 @@ typedef enum LumeSandboxFeatureBits {
 typedef struct LumeSandboxConfig {
     LumeSandboxMode mode;
 
-    /* Additional read-only (and execute-capable) filesystem paths.
-     * Paths must already exist and must not resolve to "/". */
+    /* Additional read-only filesystem paths. Directories and non-executable
+     * files receive read-only access (no FS_EXECUTE); executable regular files
+     * ((st_mode & 0111) != 0) receive read + execute. Paths must already exist
+     * and must not resolve to "/". */
     const char *const *ro_paths;
     size_t ro_path_count;
 
@@ -74,20 +84,25 @@ typedef struct LumeSandboxConfig {
     size_t rw_path_count;
 
     /* Inherited file descriptors (> 2) to preserve across FD hygiene sweep.
-     * FDs 0, 1, 2 are always preserved. */
+     * FDs 0, 1, 2 are always preserved. When max_open_fds > 0, every entry
+     * must satisfy keep_fds[i] < max_open_fds. */
     const int *keep_fds;
     size_t keep_fd_count;
 
-    /* Optional RLIMIT_NOFILE cap (0 = unchanged). Clamped to current rlim_max. */
+    /* Optional RLIMIT_NOFILE cap (0 = unchanged; when non-zero, must be >= 8
+     * and > max(keep_fds)). Monotonically clamped so inherited limits are
+     * never raised. */
     uint32_t max_open_fds;
 
-    /* Optional RLIMIT_AS cap in bytes (0 = unchanged). Do not set a tight cap
-     * when running under AddressSanitizer (ASan maps multi-TB shadow memory). */
+    /* Optional RLIMIT_AS cap in bytes (0 = unchanged). Monotonically clamped
+     * so inherited limits are never raised. Do not set a tight cap when
+     * running under AddressSanitizer (ASan maps multi-TB shadow memory). */
     uint64_t max_address_space_bytes;
 
-    /* Include standard Linux runtime RO paths (/usr, /lib, /lib64, /bin,
-     * /sbin, /etc/ld.so.cache, /etc/ssl/certs, /dev/null, /dev/urandom,
-     * /proc/self). Default: true. */
+    /* Include standard Linux runtime paths: exec-capable system dirs (/usr,
+     * /lib, /lib64, /bin, /sbin), read-only data (/etc/ld.so.cache,
+     * /etc/ssl/certs, /etc/hosts, /etc/nsswitch.conf, /etc/resolv.conf,
+     * /dev/urandom, /proc/self), and /dev/null RW sink. Default: true. */
     bool include_default_system_ro;
 
     /* Enable Landlock LSM filesystem confinement. Default: true. */

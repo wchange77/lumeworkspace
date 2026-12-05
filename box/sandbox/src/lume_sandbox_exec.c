@@ -13,6 +13,9 @@
 #if !defined(__linux__) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "lume_adapter_sandbox.h"
 
@@ -25,8 +28,13 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+extern char **environ;
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
 #endif
 
 static void print_usage(FILE *out) {
@@ -74,9 +82,27 @@ static bool is_exec_regular_file(const char *path) {
         return false;
     }
     if (!S_ISREG(st.st_mode)) {
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EACCES;
         return false;
     }
     return access(path, X_OK) == 0;
+}
+
+static bool path_is_same_or_under(const char *path, const char *dir) {
+    if (!path || !dir) {
+        return false;
+    }
+    size_t dlen = strlen(dir);
+    if (dlen == 0u) {
+        return false;
+    }
+    if (dlen == 1u && dir[0] == '/') {
+        return path[0] == '/';
+    }
+    if (strncmp(path, dir, dlen) != 0) {
+        return false;
+    }
+    return path[dlen] == '\0' || path[dlen] == '/';
 }
 
 static int resolve_executable(const char *cmd, char *out, size_t out_cap) {
@@ -87,6 +113,7 @@ static int resolve_executable(const char *cmd, char *out, size_t out_cap) {
         if (strlen(cmd) >= out_cap) {
             return -ENAMETOOLONG;
         }
+        errno = 0;
         if (!is_exec_regular_file(cmd)) {
             return (errno != 0) ? -errno : -EACCES;
         }
@@ -260,7 +287,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "lume-sandbox-exec: execve sandboxing is not supported on Windows (ENOTSUP)\n");
     return 126;
 #else
-    char resolved_exe[4096];
+    char resolved_exe[PATH_MAX];
     int rrc = resolve_executable(argv[cmd_idx], resolved_exe, sizeof(resolved_exe));
     if (rrc != 0) {
         fprintf(stderr, "lume-sandbox-exec: cannot execute '%s': %s\n",
@@ -268,23 +295,84 @@ int main(int argc, char **argv) {
         return 127;
     }
 
+    char canon_exe[PATH_MAX];
+    if (!realpath(resolved_exe, canon_exe)) {
+        fprintf(stderr, "lume-sandbox-exec: cannot canonicalize '%s': %s\n",
+                resolved_exe, strerror(errno));
+        return 126;
+    }
+
+    /* Enforce W^X: refuse executing a target binary located inside any --rw
+     * path (even via symlinks), since Landlock unions rights across rules. */
+    if (cfg.mode != LUME_SANDBOX_MODE_OFF) {
+        for (size_t i = 0u; i < rw_count; ++i) {
+            char canon_rw[PATH_MAX];
+            if (!realpath(rw_paths[i], canon_rw)) {
+                fprintf(stderr, "lume-sandbox-exec: invalid --rw path '%s': %s\n",
+                        rw_paths[i], strerror(errno));
+                return 126;
+            }
+            if (path_is_same_or_under(canon_exe, canon_rw)) {
+                fprintf(stderr,
+                        "lume-sandbox-exec: refusing to execute '%s' inside --rw '%s' (W^X violation)\n",
+                        canon_exe, canon_rw);
+                return 126;
+            }
+        }
+    }
+
+    /* Pin target executable fd pre-sandbox on Linux for TOCTOU-free execveat()
+     * on ELF binaries (keeping #! scripts on canonical path execv). */
+    int pinned_exec_fd = -1;
+#if defined(__linux__) && defined(SYS_execveat) && defined(AT_EMPTY_PATH)
+    if (cfg.mode != LUME_SANDBOX_MODE_OFF) {
+        int efd = open(canon_exe, O_RDONLY | O_CLOEXEC);
+        if (efd < 0) {
+            fprintf(stderr, "lume-sandbox-exec: cannot open '%s': %s\n",
+                    canon_exe, strerror(errno));
+            return 126;
+        }
+        struct stat est;
+        unsigned char magic[2] = {0u, 0u};
+        ssize_t mn = pread(efd, magic, sizeof(magic), 0);
+        if (fstat(efd, &est) != 0 || !S_ISREG(est.st_mode) || (est.st_mode & 0111) == 0) {
+            close(efd);
+            fprintf(stderr, "lume-sandbox-exec: target '%s' is not an executable regular file\n",
+                    canon_exe);
+            return 126;
+        }
+        bool is_script = (mn == 2 && magic[0] == '#' && magic[1] == '!');
+        if (!is_script &&
+            keep_count < LUME_SANDBOX_MAX_KEEP_FDS &&
+            (cfg.max_open_fds == 0u || (uint32_t)efd < cfg.max_open_fds)) {
+            pinned_exec_fd = efd;
+            keep_fds[keep_count++] = pinned_exec_fd;
+        } else {
+            close(efd);
+        }
+    }
+#endif
+
     /* Allow executing the resolved single binary file itself under Landlock even
      * when it resides outside /usr (e.g. a local build directory), without opening
      * its parent directory or granting execute on --rw directories. */
     if (cfg.mode != LUME_SANDBOX_MODE_OFF && cfg.enable_landlock) {
         bool already_listed = false;
         for (size_t i = 0u; i < ro_count; ++i) {
-            if (strcmp(ro_paths[i], resolved_exe) == 0) {
+            if (strcmp(ro_paths[i], canon_exe) == 0) {
                 already_listed = true;
                 break;
             }
         }
         if (!already_listed) {
             if (ro_count >= LUME_SANDBOX_MAX_PATHS) {
+                if (pinned_exec_fd >= 0) {
+                    close(pinned_exec_fd);
+                }
                 fprintf(stderr, "lume-sandbox-exec: no room for target binary in --ro list\n");
                 return 2;
             }
-            ro_paths[ro_count++] = resolved_exe;
+            ro_paths[ro_count++] = canon_exe;
         }
     }
 
@@ -298,6 +386,9 @@ int main(int argc, char **argv) {
     LumeSandboxReport rep;
     int arc = lume_sandbox_apply(&cfg, &rep);
     if (arc != 0) {
+        if (pinned_exec_fd >= 0) {
+            close(pinned_exec_fd);
+        }
         char json[1024];
         if (lume_sandbox_format_report_json(&rep, json, sizeof(json)) == 0) {
             fprintf(stderr, "lume-sandbox-exec: sandbox failed (%d: %s): %s\n",
@@ -316,10 +407,24 @@ int main(int argc, char **argv) {
         }
     }
 
-    execv(resolved_exe, &argv[cmd_idx]);
+#if defined(__linux__) && defined(SYS_execveat) && defined(AT_EMPTY_PATH)
+    if (pinned_exec_fd >= 0) {
+        (void)syscall(SYS_execveat, pinned_exec_fd, "", &argv[cmd_idx], environ, AT_EMPTY_PATH);
+        if (errno != ENOSYS) {
+            int err = errno;
+            close(pinned_exec_fd);
+            fprintf(stderr, "lume-sandbox-exec: execveat('%s') failed: %s\n",
+                    canon_exe, strerror(err));
+            return (err == ENOENT) ? 127 : 126;
+        }
+        close(pinned_exec_fd);
+    }
+#endif
+
+    execv(canon_exe, &argv[cmd_idx]);
     int err = errno;
     fprintf(stderr, "lume-sandbox-exec: execv('%s') failed: %s\n",
-            resolved_exe, strerror(err));
+            canon_exe, strerror(err));
     return (err == ENOENT) ? 127 : 126;
 #endif
 }

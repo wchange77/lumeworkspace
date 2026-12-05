@@ -448,9 +448,11 @@ int main(int argc, char **argv) {
     } else {
         const char *req = getenv("LUME_SANDBOX_REQUIRE_FFMPEG");
         CHECK(!(req && strcmp(req, "1") == 0));
+        printf("[SKIP] real sandboxed ffmpeg test — ffmpeg not in PATH (using synthetic H.264 fallback)\n");
         CHECK(write_synthetic_h264_fallback(h264_file) == 0);
     }
 #else
+    printf("[SKIP] real sandboxed ffmpeg test — non-Linux host (using synthetic H.264 fallback)\n");
     CHECK(write_synthetic_h264_fallback(h264_file) == 0);
 #endif
 
@@ -545,6 +547,8 @@ int main(int argc, char **argv) {
             (char *)LUME_CAPTURE_BIN,
             (char *)"--run",
             (char *)"--backend", (char *)"virtual",
+            (char *)"--pixfmt", (char *)"h264",
+            (char *)"--device", (char *)"/nonexistent_ignored_under_virtual",
             (char *)"--tile-id", (char *)"5",
             (char *)"--esp-hid", (char *)"none",
             (char *)"--local-unix", cli_sock,
@@ -557,6 +561,13 @@ int main(int argc, char **argv) {
     }
     close(in_pipe[0]);
     close(out_pipe[1]);
+
+    /* Wait until sandboxed lume-capture actually streams >= 1 real H.264 AU
+     * over AF_UNIX + memfd before sending source.evict. */
+    for (unsigned i = 0u; i < 120u && atomic_load(&cli_sink.aus) < 1u; ++i) {
+        sleep_ms(25u);
+    }
+    CHECK(atomic_load(&cli_sink.aus) >= 1u);
 
     const char *evict = "{\"v\":1,\"type\":\"source.evict\",\"tile_id\":5,\"reason\":\"fifo\"}\n";
     CHECK(write(in_pipe[1], evict, strlen(evict)) == (ssize_t)strlen(evict));
@@ -589,31 +600,64 @@ int main(int argc, char **argv) {
     lume_local_media_receiver_destroy(rx);
     CHECK(rstats.connections_accepted >= 1u);
     CHECK(rstats.auth_rejected == 0u);
+    CHECK(atomic_load(&cli_sink.aus) >= 1u);
+    CHECK(atomic_load(&cli_sink.idrs) >= 1u);
 
-    /* Fail-closed: lume-capture --local-unix /bad.sock --sandbox strict must fail. */
-    pid_t bad_pid = fork();
-    CHECK(bad_pid >= 0);
-    if (bad_pid == 0) {
+    /* Fail-closed controls: refuse root, relative, and ambient /tmp --local-unix,
+     * and refuse --backend v4l2 without valid --device before sandboxing. */
+    const char *bad_unix_cases[3] = {
+        "/bad.sock",
+        "relative.sock",
+        "/tmp/lume-nonexistent-ambient-test.sock"
+    };
+    for (size_t c = 0u; c < 3u; ++c) {
+        pid_t bad_pid = fork();
+        CHECK(bad_pid >= 0);
+        if (bad_pid == 0) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            char *const bad_argv[] = {
+                (char *)LUME_CAPTURE_BIN,
+                (char *)"--run",
+                (char *)"--backend", (char *)"virtual",
+                (char *)"--esp-hid", (char *)"none",
+                (char *)"--local-unix", (char *)bad_unix_cases[c],
+                (char *)"--sandbox", (char *)sb_mode,
+                NULL
+            };
+            execv(bad_argv[0], bad_argv);
+            _exit(127);
+        }
+        int bad_rc = -1;
+        CHECK(wait_child_exit(bad_pid, &bad_rc) == 0 && bad_rc != 0);
+    }
+
+    pid_t bad_v4l2_pid = fork();
+    CHECK(bad_v4l2_pid >= 0);
+    if (bad_v4l2_pid == 0) {
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
             dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
-        char *const bad_argv[] = {
+        char *const bad_v4l2_argv[] = {
             (char *)LUME_CAPTURE_BIN,
             (char *)"--run",
-            (char *)"--backend", (char *)"virtual",
+            (char *)"--backend", (char *)"v4l2",
             (char *)"--esp-hid", (char *)"none",
-            (char *)"--local-unix", (char *)"/bad.sock",
-            (char *)"--sandbox", (char *)"strict",
+            (char *)"--sandbox", (char *)sb_mode,
             NULL
         };
-        execv(bad_argv[0], bad_argv);
+        execv(bad_v4l2_argv[0], bad_v4l2_argv);
         _exit(127);
     }
-    int bad_rc = -1;
-    CHECK(wait_child_exit(bad_pid, &bad_rc) == 0 && bad_rc != 0);
+    int bad_v4l2_rc = -1;
+    CHECK(wait_child_exit(bad_v4l2_pid, &bad_v4l2_rc) == 0 && bad_v4l2_rc != 0);
 
     /* Clean up ephemeral temp files. */
     (void)unlink(cli_sock);

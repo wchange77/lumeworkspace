@@ -126,7 +126,7 @@ if(LUME_CAPTURE_BUILD_TESTS AND NOT ANDROID)
     add_executable(test_sandbox_security
         ${LUME_REPO_ROOT}/box/sandbox/tests/test_sandbox_security.c
     )
-    target_link_libraries(test_sandbox_security PRIVATE lume_adapter_sandbox)
+    target_link_libraries(test_sandbox_security PRIVATE lume_adapter_sandbox Threads::Threads)
     target_compile_options(test_sandbox_security PRIVATE ${LUME_CAPTURE_WARNINGS})
     target_compile_definitions(test_sandbox_security PRIVATE
         LUME_SANDBOX_EXEC_BIN="$<TARGET_FILE:lume-sandbox-exec>"

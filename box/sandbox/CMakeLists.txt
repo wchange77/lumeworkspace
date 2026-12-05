@@ -33,12 +33,13 @@ target_link_libraries(lume-sandbox-exec PRIVATE lume_adapter_sandbox)
 target_compile_options(lume-sandbox-exec PRIVATE ${LUME_SANDBOX_WARNINGS})
 
 if(LUME_SANDBOX_BUILD_TESTS AND NOT ANDROID)
+    find_package(Threads REQUIRED)
     enable_testing()
 
     add_executable(test_sandbox_security
         tests/test_sandbox_security.c
     )
-    target_link_libraries(test_sandbox_security PRIVATE lume_adapter_sandbox)
+    target_link_libraries(test_sandbox_security PRIVATE lume_adapter_sandbox Threads::Threads)
     target_compile_options(test_sandbox_security PRIVATE ${LUME_SANDBOX_WARNINGS})
     target_compile_definitions(test_sandbox_security PRIVATE
         LUME_SANDBOX_EXEC_BIN="$<TARGET_FILE:lume-sandbox-exec>"

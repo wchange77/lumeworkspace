@@ -292,6 +292,60 @@ jobs:
           ctest --test-dir build-on --output-on-failure -V
           ./build-on/lume-miracast --self-test
 
+  box-moonlight:
+    name: Box Moonlight Adapter (C11 ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test box/moonlight with ASan/UBSan
+        working-directory: box/moonlight
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DLUME_MOONLIGHT_ENABLE_SANITIZERS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure -V
+          ./build/lume-moonlight --self-test
+          ./build/lume-moonlight --manifest adapter-manifest.json
+
+      - name: Verify moonlight-common-c pin, scripts, and Contract 6 manifest
+        run: |
+          set -euo pipefail
+          bash -n box/moonlight/fetch_moonlight_common_c.sh box/moonlight/build_android_arm64.sh
+          bash box/moonlight/fetch_moonlight_common_c.sh --dry-run
+          python3 -c 'import json; m=json.load(open("box/moonlight/adapter-manifest.json")); assert m=={"adapter":"moonlight","activation":"on_demand","isolation":"separate_process","idle_timeout_ms":30000,"heartbeat_interval_ms":2000,"max_rss_mb":128,"max_fds":128,"auth_strength":"cryptographic"}'
+
+  box-remote-experimental:
+    name: Box Remote Tier 2 Plugins (C11 Gate OFF + ASan/UBSan ON)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Tier 2 feature gate default OFF builds zero targets
+        working-directory: box/remote
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-off
+          cmake --build build-off
+          test ! -e build-off/lume-remote-experimental
+          test ! -e build-off/liblume_remote_experimental.a
+
+      - name: Build and test box/remote with ASan/UBSan (LUME_ENABLE_EXPERIMENTAL_REMOTE=ON)
+        working-directory: box/remote
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-on -DLUME_ENABLE_EXPERIMENTAL_REMOTE=ON -DLUME_REMOTE_ENABLE_SANITIZERS=ON
+          cmake --build build-on
+          ctest --test-dir build-on --output-on-failure -V
+          ./build-on/lume-remote-experimental --self-test
+
+      - name: Verify Tier 2 remote Contract 6 manifests
+        run: |
+          set -euo pipefail
+          python3 -c 'import json; m1=json.load(open("box/remote/manifests/freerdp-manifest.json")); m2=json.load(open("box/remote/manifests/vnc-manifest.json")); m3=json.load(open("box/remote/manifests/deskflow-manifest.json")); assert m1["adapter"]=="rdp" and m1["isolation"]=="separate_process" and m1["activation"]=="on_demand" and m1["auth_strength"]=="cryptographic"; assert m2["adapter"]=="vnc" and m2["isolation"]=="separate_process" and m2["activation"]=="on_demand" and m2["auth_strength"]=="token"; assert m3["adapter"]=="deskflow" and m3["isolation"]=="separate_process" and m3["activation"]=="on_demand" and m3["auth_strength"]=="cryptographic"'
+
   cross-abi-interop:
     name: Cross-Subsystem C11/C++17 ABI Interop
     runs-on: ubuntu-latest

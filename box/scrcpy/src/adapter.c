@@ -985,6 +985,19 @@ int lume_scrcpy_adapter_set_display_power(LumeScrcpyAdapter *adapter, bool on) {
     return emit_ctrl_bytes(adapter, msg, len);
 }
 
+int lume_scrcpy_adapter_start_app(LumeScrcpyAdapter *adapter, const char *package_name) {
+    if (!adapter || !package_name || package_name[0] == '\0') {
+        return -EINVAL;
+    }
+    uint8_t msg[260];
+    size_t len = 0u;
+    int rc = lume_scrcpy_ctrl_encode_start_app(package_name, msg, sizeof(msg), &len);
+    if (rc != 0) {
+        return rc;
+    }
+    return emit_ctrl_bytes(adapter, msg, len);
+}
+
 int lume_scrcpy_adapter_reset_video(LumeScrcpyAdapter *adapter) {
     if (!adapter) {
         return -EINVAL;

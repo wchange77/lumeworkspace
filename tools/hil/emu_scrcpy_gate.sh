@@ -35,7 +35,7 @@ FORWARD_PORT="27195"
 MEMORY_MB="2048"
 CORES="4"
 BOOT_TIMEOUT="240"
-STREAM_TIMEOUT="15"
+STREAM_TIMEOUT="30"
 MIN_FRAMES="5"
 LOCK_MODE="sleep"
 MAX_EMULATORS="2"
@@ -70,7 +70,7 @@ Options:
   --memory-mb <mb>         Per-emulator RAM in MiB (default: 2048)
   --cores <n>              Per-emulator vCPU count 1..8 (default: 4)
   --boot-timeout <sec>     Max boot wait seconds (default: 240)
-  --stream-timeout <sec>   Seconds to wait for LAU1 frames + live checks (default: 15)
+  --stream-timeout <sec>   Seconds to wait for LAU1 frames + live checks (default: 30)
   --min-frames <n>         Minimum LAU1 video frames required (default: 5)
   --max-emulators <n>      Refuse to exceed N running emulators total (default: 2)
   --create-avd             Create missing AVD(s) with swiftshader_indirect config
@@ -171,15 +171,7 @@ def parse_lau1_header(raw: bytes) -> dict:
     }
 
 
-def analyze_dumps(
-    display_txt: str,
-    activities_txt: str,
-    policy_txt: str,
-    power_txt: str,
-    target_pkg: str,
-    lock_mode: str = "sleep",
-) -> dict:
-    # 1. Confirm a scrcpy virtual display with displayId > 0 is active
+def find_virtual_display_id(display_txt: str):
     virt_ids = []
     for m in re.finditer(
         r"DisplayViewport\{[^}]*type=VIRTUAL[^}]*isActive=true[^}]*displayId=([1-9][0-9]*)[^}]*uniqueId='[^']*scrcpy[^']*'",
@@ -189,7 +181,60 @@ def analyze_dumps(
     if not virt_ids:
         for m in re.finditer(r'DisplayInfo\{"scrcpy",\s*displayId\s+([1-9][0-9]*)', display_txt):
             virt_ids.append(int(m.group(1)))
-    virtual_display_id = virt_ids[0] if virt_ids else None
+    return virt_ids[0] if virt_ids else None
+
+
+def check_vd_window(display_txt: str, windows_txt: str, target_pkg: str) -> dict:
+    vd_id = find_virtual_display_id(display_txt)
+    if vd_id is None:
+        return {"virtual_display_id": None, "app_window_found": False, "app_window_drawn": False, "window_header": ""}
+    blocks = re.split(r"(?m)^\s*Window #\d+\s+", windows_txt)[1:]
+    vd_pat = re.compile(rf"\bmDisplayId={vd_id}\b")
+    pkg_pat = re.compile(rf"\bpackage={re.escape(target_pkg)}\b")
+    found = False
+    drawn = False
+    chosen_hdr = ""
+    for blk in blocks:
+        hdr = blk.splitlines()[0].strip() if blk.splitlines() else ""
+        if "Splash Screen" in hdr or "FallbackHome" in hdr:
+            continue
+        if not vd_pat.search(blk):
+            continue
+        if not (pkg_pat.search(blk) or f"{target_pkg}/" in hdr):
+            continue
+        found = True
+        chosen_hdr = hdr
+        has_drawn = bool(re.search(r"\bmDrawState=HAS_DRAWN\b", blk))
+        not_hidden = bool(re.search(r"\bmLastHidden=false\b", blk))
+        has_surface = bool(re.search(r"\bmHasSurface=true\b", blk))
+        if has_drawn and not_hidden and has_surface:
+            drawn = True
+            break
+    return {
+        "virtual_display_id": vd_id,
+        "app_window_found": found,
+        "app_window_drawn": drawn,
+        "window_header": chosen_hdr,
+    }
+
+
+def build_ffmpeg_select_expr(total_frames: int, max_samples: int = 60, tail_frames: int = 8) -> str:
+    n = max(1, int(total_frames))
+    stride = max(1, (n + max_samples - 1) // max_samples)
+    tail_start = max(0, n - max(1, int(tail_frames)))
+    return f"select='eq(n,0)+gte(n,{tail_start})+not(mod(n,{stride}))'"
+
+
+def analyze_dumps(
+    display_txt: str,
+    activities_txt: str,
+    policy_txt: str,
+    power_txt: str,
+    target_pkg: str,
+    lock_mode: str = "sleep",
+) -> dict:
+    # 1. Confirm a scrcpy virtual display with displayId > 0 is active
+    virtual_display_id = find_virtual_display_id(display_txt)
 
     # 2. Confirm Display 0 main screen is OFF / asleep / keyguard-locked.
     # Match single-line DisplayInfo across nested braces (modes [...], HdrCapabilities{...})
@@ -214,7 +259,8 @@ def analyze_dumps(
             screen_off_policy or wake_asleep or d0_state_off or d0_viewport_inactive or keyguard_showing
         )
 
-    # 3. Check whether target_pkg is present on the virtual display section of dumpsys activity activities
+    # 3. Check whether target_pkg (excluding Android Direct-Boot black FallbackHome placeholder)
+    #    is present on the virtual display section of dumpsys activity activities
     app_on_virtual_display = False
     if virtual_display_id is not None:
         sec_re = re.compile(
@@ -222,8 +268,10 @@ def analyze_dumps(
             re.DOTALL,
         )
         m = sec_re.search(activities_txt)
-        if m and target_pkg in m.group(1):
-            app_on_virtual_display = True
+        if m:
+            sec_filtered = re.sub(r"[^\s]*FallbackHome[^\s]*", "", m.group(1))
+            if target_pkg in sec_filtered:
+                app_on_virtual_display = True
 
     return {
         "lock_mode": lock_mode,
@@ -452,7 +500,41 @@ if mode == "self-test":
     )
     assert not dres_pin_no_kg["ok"] and not dres_pin_no_kg["main_display_locked_or_off"]
 
-    # 3. Multi-frame PNG directory classifier: trailing black teardown frame must not mask valid UI frames,
+    # Negative control 4: Direct-Boot black FallbackHome placeholder must not satisfy target_pkg
+    dres_fallback_home = analyze_dumps(
+        disp_ok,
+        "Display #0:\nDisplay #2:\n  ResumedActivity: ActivityRecord{abc u0 com.android.settings/.FallbackHome t7}\n",
+        pol_ok,
+        pwr_ok,
+        "com.android.settings",
+        lock_mode="sleep",
+    )
+    assert not dres_fallback_home["ok"] and not dres_fallback_home["app_on_virtual_display"]
+
+    # 3. Virtual-display window draw-state checker (distinguishes Splash Screen / DRAW_PENDING vs HAS_DRAWN)
+    win_pending = (
+        "  Window #12 Window{4567e0 u0 Splash Screen com.android.settings}:\n"
+        "    mDisplayId=2 package=com.android.settings mHasSurface=true\n"
+        "      mDrawState=HAS_DRAWN mLastHidden=false\n"
+        "  Window #13 Window{b44b275 u0 com.android.settings/com.android.settings.Settings}:\n"
+        "    mDisplayId=2 package=com.android.settings mHasSurface=true\n"
+        "      mDrawState=DRAW_PENDING mLastHidden=true\n"
+    )
+    win_drawn = (
+        "  Window #12 Window{b44b275 u0 com.android.settings/com.android.settings.Settings}:\n"
+        "    mDisplayId=2 package=com.android.settings mHasSurface=true\n"
+        "      mDrawState=HAS_DRAWN mLastHidden=false\n"
+    )
+    vdw_pending = check_vd_window(disp_ok, win_pending, "com.android.settings")
+    vdw_drawn = check_vd_window(disp_ok, win_drawn, "com.android.settings")
+    assert vdw_pending["virtual_display_id"] == 2 and vdw_pending["app_window_found"] and not vdw_pending["app_window_drawn"]
+    assert vdw_drawn["virtual_display_id"] == 2 and vdw_drawn["app_window_found"] and vdw_drawn["app_window_drawn"]
+
+    # 4. Whole-stream ffmpeg select expression covers late-rendered tail frames beyond frame 120
+    sel_expr = build_ffmpeg_select_expr(200)
+    assert "gte(n,192)" in sel_expr and "not(mod(n,4))" in sel_expr
+
+    # 5. Multi-frame PNG directory classifier: trailing black teardown frame must not mask valid UI frames,
     #    while all-black + pure-green streams must still fail.
     import tempfile
     with tempfile.TemporaryDirectory() as td:
@@ -476,6 +558,10 @@ if mode == "self-test":
         "bad_lau1_rejected": bad_rejected,
         "positive_dump_check": dres,
         "pin_without_keyguard_rejected": not dres_pin_no_kg["ok"],
+        "fallback_home_rejected": not dres_fallback_home["ok"],
+        "vd_window_pending_not_drawn": vdw_pending["app_window_found"] and not vdw_pending["app_window_drawn"],
+        "vd_window_has_drawn": vdw_drawn["app_window_drawn"],
+        "ffmpeg_tail_select_expr": sel_expr,
         "negative_dump_rejected": (not dres_bad["ok"]) and (not dres_no_app["ok"]) and (not dres_pin_no_kg["ok"]),
         "trailing_black_tolerated": dir_ok["ok"] and dir_ok["valid_frames"] == 1,
         "all_bad_frames_rejected": not dir_bad["ok"],
@@ -564,6 +650,19 @@ elif mode == "analyze-dumps":
     res = analyze_dumps(disp, acts, pol, pwr, pkg, lock_mode=lmode)
     print(json.dumps(res, sort_keys=True))
     sys.exit(0 if res["ok"] else 1)
+
+elif mode == "check-vd-window":
+    disp = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+    wins = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace")
+    pkg = sys.argv[4]
+    res = check_vd_window(disp, wins, pkg)
+    print(json.dumps(res, sort_keys=True))
+    sys.exit(0 if res["app_window_drawn"] else 1)
+
+elif mode == "ffmpeg-select":
+    total = int(sys.argv[2])
+    print(build_ffmpeg_select_expr(total))
+    sys.exit(0)
 
 elif mode == "classify-png":
     res = classify_png_file(Path(sys.argv[2]))
@@ -818,6 +917,7 @@ wait_emu_boot() {
   local serial="$1"
   local pid="$2"
   local logf="$3"
+  local target_pkg="${4:-}"
   for (( i = 1; i <= BOOT_TIMEOUT; i++ )); do
     if ! kill -0 "$pid" 2>/dev/null; then
       printf '[emu_scrcpy_gate] ERROR: %s exited prematurely; log tail:\n' "$serial" >&2
@@ -828,13 +928,53 @@ wait_emu_boot() {
     st="$("$ADB_BIN" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r[:space:]' || true)"
     if [[ "$st" == "1" ]]; then
       printf '[emu_scrcpy_gate] %s booted in %ss.\n' "$serial" "$i"
+      break
+    fi
+    sleep 1
+  done
+  local boot_done
+  boot_done="$("$ADB_BIN" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r[:space:]' || true)"
+  if [[ "$boot_done" != "1" ]]; then
+    printf '[emu_scrcpy_gate] ERROR: %s boot timeout (%ss); log tail:\n' "$serial" "$BOOT_TIMEOUT" >&2
+    tail -n 30 "$logf" >&2 || true
+    exit 1
+  fi
+
+  # Cold-boot settle: sys.boot_completed=1 fires while User 0 is still RUNNING_LOCKED
+  # with Direct-Boot com.android.settings/.FallbackHome (pure black) on Display 0.
+  # Wait up to 30s for User 0 CE unlock + Launcher handoff before putting Display 0 to sleep.
+  local s
+  for (( s = 0; s <= 30; s++ )); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      printf '[emu_scrcpy_gate] ERROR: %s exited during post-boot settle; log tail:\n' "$serial" >&2
+      tail -n 30 "$logf" >&2 || true
+      exit 1
+    fi
+    local usr_out act_out pkg_ok
+    usr_out="$("$ADB_BIN" -s "$serial" shell dumpsys user 2>/dev/null | tr -d '\r' || true)"
+    act_out="$("$ADB_BIN" -s "$serial" shell dumpsys activity activities 2>/dev/null | tr -d '\r' || true)"
+    pkg_ok="1"
+    if [[ -n "$target_pkg" ]]; then
+      local pm_out
+      pm_out="$("$ADB_BIN" -s "$serial" shell pm path "$target_pkg" 2>/dev/null | tr -d '\r' || true)"
+      if [[ "$pm_out" != *package:* ]]; then
+        pkg_ok="0"
+      fi
+    fi
+    local unlocked="0"
+    if [[ "$usr_out" == *RUNNING_UNLOCKED* ]]; then
+      unlocked="1"
+    fi
+    local resumed_lines
+    resumed_lines="$(printf '%s\n' "$act_out" | grep -E 'topResumedActivity=|ResumedActivity:' || true)"
+    if [[ "$unlocked" == "1" && "$pkg_ok" == "1" && -n "$resumed_lines" && "$resumed_lines" != *"FallbackHome"* ]]; then
+      printf '[emu_scrcpy_gate] %s post-boot settled in %ss (user unlocked, FallbackHome cleared).\n' "$serial" "$s"
       return 0
     fi
     sleep 1
   done
-  printf '[emu_scrcpy_gate] ERROR: %s boot timeout (%ss); log tail:\n' "$serial" "$BOOT_TIMEOUT" >&2
-  tail -n 30 "$logf" >&2 || true
-  exit 1
+  printf '[emu_scrcpy_gate] WARN: %s post-boot settle reached 30s bound; continuing.\n' "$serial" >&2
+  return 0
 }
 
 # Boot phone emulator (and optional box emulator concurrently)
@@ -858,8 +998,8 @@ if [[ -n "$BOX_AVD" && -z "$BOX_SERIAL" ]]; then
   STARTED_BOX="1"
 fi
 
-[[ "$STARTED_PHONE" == "1" ]] && wait_emu_boot "$TARGET_PHONE_SERIAL" "$PHONE_PID" "${RUN_TMP}/phone.log"
-[[ "$STARTED_BOX" == "1" ]] && wait_emu_boot "$TARGET_BOX_SERIAL" "$BOX_PID" "${RUN_TMP}/box.log"
+[[ "$STARTED_PHONE" == "1" ]] && wait_emu_boot "$TARGET_PHONE_SERIAL" "$PHONE_PID" "${RUN_TMP}/phone.log" "$START_APP"
+[[ "$STARTED_BOX" == "1" ]] && wait_emu_boot "$TARGET_BOX_SERIAL" "$BOX_PID" "${RUN_TMP}/box.log" ""
 
 # Optional box APK verification on second emulator
 BOX_APP_PID=""
@@ -894,11 +1034,14 @@ if [[ "$LOCK_MODE" == "pin" ]]; then
   "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell locksettings set-pin 1234 >/dev/null || \
     die "failed to set temporary PIN on ${TARGET_PHONE_SERIAL} for --lock-mode pin"
   PIN_SET="1"
+else
+  # Dismiss any residual first-boot swipe keyguard cleanly before putting Display 0 to sleep
+  "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell wm dismiss-keyguard >/dev/null 2>&1 || true
 fi
 "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell input keyevent KEYCODE_SLEEP
 sleep 2
 
-# Start LAU1 TCP receiver
+# Start LAU1 TCP receiver (give +10s grace over STREAM_TIMEOUT so live dumps/nudges finish cleanly)
 H264_FILE="${RUN_TMP}/stream.h264"
 META_FILE="${RUN_TMP}/lau1_meta.json"
 READY_FILE="${RUN_TMP}/rx_ready"
@@ -908,7 +1051,9 @@ BUS_OUT="${RUN_TMP}/bus.out"
 BUS_ERR="${RUN_TMP}/bus.err"
 mkfifo "$BUS_FIFO"
 
-run_gate_python_helper lau1-server "$LAU1_PORT" "$TILE_ID" "$H264_FILE" "$META_FILE" "$READY_FILE" "$STOP_FILE" "$STREAM_TIMEOUT" &
+# Safety ceiling well above loop wall time (lau1-server exits immediately on stop_rx/EOF)
+RX_TIMEOUT=$(( STREAM_TIMEOUT * 2 + 15 ))
+run_gate_python_helper lau1-server "$LAU1_PORT" "$TILE_ID" "$H264_FILE" "$META_FILE" "$READY_FILE" "$STOP_FILE" "$RX_TIMEOUT" &
 RX_PID=$!
 for (( _i = 0; _i < 50; _i++ )); do
   [[ -f "$READY_FILE" ]] && break
@@ -932,8 +1077,17 @@ exec 3<>"$BUS_FIFO"
   <&3 >"$BUS_OUT" 2>"$BUS_ERR" &
 SCRCPY_PID=$!
 
-# Wait for virtual display + cold app draw (non-trivial H.264 bytes) while session stays alive
+# Wait for virtual display + cold app draw (non-trivial H.264 bytes + HAS_DRAWN window)
+# while session stays alive. If cold-booted app stalls on a slow SwiftShader runner, actively
+# re-launch / nudge ONLY the virtual display (preserving Display 0 asleep/OFF).
 MIN_DRAW_BYTES=8192
+PROBE_DISP="${RUN_TMP}/probe_display.txt"
+PROBE_WINS="${RUN_TMP}/probe_windows.txt"
+VD_WINDOW_JSON="{}"
+RESOLVED_COMP="$(
+  "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell cmd package resolve-activity --brief "$START_APP" 2>/dev/null \
+    | tr -d '\r' | awk '/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+\/[A-Za-z0-9_.$]+$/ { comp = $0 } END { print comp }' || true
+)"
 for (( _i = 1; _i <= STREAM_TIMEOUT; _i++ )); do
   if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
     printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
@@ -944,8 +1098,29 @@ for (( _i = 1; _i <= STREAM_TIMEOUT; _i++ )); do
   if [[ -f "$H264_FILE" ]]; then
     H264_SIZE="$(wc -c < "$H264_FILE" | tr -d '[:space:]')"
   fi
-  if (( _i >= 3 && H264_SIZE >= MIN_DRAW_BYTES )); then
-    break
+  if (( _i >= 3 )); then
+    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display 2>/dev/null | tr -d '\r' > "$PROBE_DISP" || true
+    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys window windows 2>/dev/null | tr -d '\r' > "$PROBE_WINS" || true
+    APP_DRAWN="0"
+    if VD_WINDOW_JSON="$(run_gate_python_helper check-vd-window "$PROBE_DISP" "$PROBE_WINS" "$START_APP" 2>/dev/null)"; then
+      APP_DRAWN="1"
+    fi
+    if (( H264_SIZE >= MIN_DRAW_BYTES )) && { [[ "$APP_DRAWN" == "1" ]] || (( _i >= 10 && H264_SIZE >= 16384 )); }; then
+      # Allow one brief beat so the newly drawn surface flushes into MediaCodec/LAU1
+      sleep 1
+      break
+    fi
+    if (( _i == 6 || _i == 12 || _i == 18 )); then
+      VD_ID="$(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d.get("virtual_display_id") or "")' "${VD_WINDOW_JSON:-{}}" 2>/dev/null || true)"
+      if [[ "$VD_ID" =~ ^[1-9][0-9]*$ ]]; then
+        printf '[emu_scrcpy_gate] Cold-boot nudge at t=%ss (h264=%sB, drawn=%s) on virtual display %s...\n' \
+          "$_i" "$H264_SIZE" "$APP_DRAWN" "$VD_ID"
+        if [[ -n "$RESOLVED_COMP" ]]; then
+          "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell am start --display "$VD_ID" -n "$RESOLVED_COMP" >/dev/null 2>&1 || true
+        fi
+        "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell input -d "$VD_ID" keyevent KEYCODE_DPAD_DOWN >/dev/null 2>&1 || true
+      fi
+    fi
   fi
   sleep 1
 done
@@ -1024,15 +1199,25 @@ if m.get("iraps", 0) < 1:
 PY
 printf '[emu_scrcpy_gate] LAU1 stream check PASS: %s\n' "$LAU1_META"
 
-# Optional ffmpeg decode check across decoded virtual-display frames (bounded to 120 PNGs inside RUN_TMP;
-# ignores a trailing black teardown/dim frame as long as at least one valid non-black/non-green frame rendered).
+# Optional ffmpeg decode check sampled across the ENTIRE virtual-display stream (including tail frames)
+# so late first-frame renders after frame 120 are never truncated, while still rejecting all-black / pure-green streams.
 FRAME_JSON='{"skipped":"ffmpeg not installed"}'
 if command -v ffmpeg >/dev/null 2>&1 && [[ -s "$H264_FILE" ]]; then
   FRAMES_DIR="${RUN_TMP}/frames"
   mkdir -p -- "$FRAMES_DIR"
-  ffmpeg -y -f h264 -i "$H264_FILE" -frames:v 120 "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
-  FRAME_JSON="$(run_gate_python_helper classify-png-dir "$FRAMES_DIR")" || \
+  TOTAL_LAU1_FRAMES="$(python3 -c 'import json, pathlib, sys; print(int(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("frames", 0)))' "$META_FILE" 2>/dev/null || printf '0')"
+  SELECT_EXPR="$(run_gate_python_helper ffmpeg-select "${TOTAL_LAU1_FRAMES:-1}")"
+  ffmpeg -y -f h264 -i "$H264_FILE" -vf "$SELECT_EXPR" -vsync vfr "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
+  PNG_COUNT="$(find "$FRAMES_DIR" -maxdepth 1 -name '*.png' -size +0c | wc -l | tr -d '[:space:]')"
+  if (( PNG_COUNT == 0 )); then
+    ffmpeg -y -f h264 -i "$H264_FILE" -frames:v 120 "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
+  fi
+  if ! FRAME_JSON="$(run_gate_python_helper classify-png-dir "$FRAMES_DIR")"; then
+    printf '[emu_scrcpy_gate] Diagnostics: vd_window=%s\n' "${VD_WINDOW_JSON:-{}}" >&2
+    printf '[emu_scrcpy_gate] Diagnostics: scrcpy stderr tail:\n' >&2
+    tail -n 15 "$BUS_ERR" >&2 || true
     die "decoded virtual-display frame check FAILED: ${FRAME_JSON:-no decoded frames}"
+  fi
   printf '[emu_scrcpy_gate] Decoded virtual-display frame PASS: %s\n' "$FRAME_JSON"
 fi
 

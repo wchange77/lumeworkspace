@@ -1,0 +1,7 @@
+{
+  "hidVid": "0x0000",
+  "hidPid": "0x0000",
+  "hidInterface": "mi_00",
+  "displayIds": ["ABC0001"],
+  "displayNames": { "ABC0001": "AR Glasses" }
+}

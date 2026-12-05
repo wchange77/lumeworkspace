@@ -63,11 +63,12 @@ find_lavapipe_icd() {
 }
 
 detect_vkms_card() {
-  local uevent card
-  for uevent in /sys/class/drm/card*/device/uevent; do
-    [[ -f "$uevent" ]] || continue
-    if grep -q '^DRIVER=vkms$' "$uevent" 2>/dev/null; then
-      card="$(basename "$(dirname "$(dirname "$uevent")")")"
+  local card_dir card dev_path
+  for card_dir in /sys/class/drm/card[0-9]*; do
+    [[ -d "$card_dir" && "$card_dir" != *-* ]] || continue
+    card="$(basename "$card_dir")"
+    dev_path="$(readlink -f "$card_dir/device" 2>/dev/null || true)"
+    if grep -q '^DRIVER=vkms$' "$card_dir/device/uevent" 2>/dev/null || [[ "$(basename "$dev_path")" == vkms* ]]; then
       printf '/dev/dri/%s\n' "$card"
       return 0
     fi

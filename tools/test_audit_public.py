@@ -120,6 +120,52 @@ class AuditPublicTest(unittest.TestCase):
             res = _run_audit(root)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+    def test_invokes_supply_chain_verifier_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_fixture(root)
+            shutil.copy2(REPO_ROOT / "tools/verify_supply_chain.py", root / "tools/verify_supply_chain.py")
+            for rel in (
+                "THIRD_PARTY_NOTICES.md",
+                "box/stream/MEDIAMTX_PIN.txt",
+                "box/moonlight/MOONLIGHT_COMMON_C_PIN.txt",
+                "box/scrcpy/SCRCPY_SERVER_PIN.txt",
+                "desktop/extensions/VDD_MIT_PIN.txt",
+                "box/Cargo.toml",
+                "box/Cargo.lock",
+                "box/crates/glasses/Cargo.toml",
+                "box/crates/hud/Cargo.toml",
+                "box/crates/pose/Cargo.toml",
+                "box/crates/render/Cargo.toml",
+                "box/crates/runtime/Cargo.toml",
+                "box/crates/scene/Cargo.toml",
+                "box/linux/Cargo.toml",
+                "tools/e2e/box-runtime/Cargo.toml",
+                "tools/e2e/box-runtime/Cargo.lock",
+                "tools/virt/lavapipe-box/Cargo.toml",
+                "tools/virt/lavapipe-box/Cargo.lock",
+                "hub/go.mod",
+                "hub/go.sum",
+                "desktop/hubbridge/go.mod",
+                "desktop/hubbridge/go.sum",
+                "tools/e2e/adapter/go.mod",
+                "tools/virt/netmode-harness/go.mod",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            ok_res = _run_audit(root)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+            self.assertIn("[supply-chain] OK", ok_res.stdout)
+
+            # Drift a pinned version in MEDIAMTX_PIN.txt without updating THIRD_PARTY_NOTICES.md.
+            pin = root / "box/stream/MEDIAMTX_PIN.txt"
+            pin.write_text(pin.read_text(encoding="utf-8").replace("1.22.1", "1.22.2"), encoding="utf-8")
+            fail_res = _run_audit(root)
+            self.assertNotEqual(fail_res.returncode, 0, fail_res.stdout)
+            self.assertIn("FAIL: supply-chain pin/lockfile/notice verification failed", fail_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

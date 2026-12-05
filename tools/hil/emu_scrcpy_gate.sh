@@ -329,6 +329,49 @@ def classify_png_file(path: Path) -> dict:
     }
 
 
+def classify_png_dir(dir_path: Path):
+    pngs = sorted(p for p in dir_path.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+    if not pngs:
+        return {"ok": False, "verdict": "no_decoded_frames", "decoded_frames": 0, "valid_frames": 0}
+    valid_frames = 0
+    best = None
+    best_name = ""
+    fallback = None
+    fallback_name = ""
+    for p in pngs:
+        res = classify_png_file(p)
+        if res["ok"]:
+            valid_frames += 1
+            if best is None or res["mean_luma"] > best["mean_luma"]:
+                best = res
+                best_name = p.name
+        elif fallback is None or res["mean_luma"] > fallback["mean_luma"]:
+            fallback = res
+            fallback_name = p.name
+    chosen = dict(best if best is not None else fallback)
+    chosen["decoded_frames"] = len(pngs)
+    chosen["valid_frames"] = valid_frames
+    chosen["selected_frame"] = best_name if best is not None else fallback_name
+    chosen["ok"] = valid_frames > 0
+    return chosen
+
+
+def _make_test_png(w: int, h: int, rgb):
+    raw = bytearray()
+    r, g, b = rgb
+    for _ in range(h):
+        raw.append(0)
+        for _ in range(w):
+            raw.extend((r, g, b))
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b"")
+
+
 def recv_exact(sock: socket.socket, n: int):
     buf = bytearray()
     while len(buf) < n:
@@ -409,12 +452,33 @@ if mode == "self-test":
     )
     assert not dres_pin_no_kg["ok"] and not dres_pin_no_kg["main_display_locked_or_off"]
 
+    # 3. Multi-frame PNG directory classifier: trailing black teardown frame must not mask valid UI frames,
+    #    while all-black + pure-green streams must still fail.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d_ok = Path(td) / "ok_frames"
+        d_ok.mkdir()
+        (d_ok / "frame_0001.png").write_bytes(_make_test_png(16, 16, (140, 140, 150)))
+        (d_ok / "frame_0002.png").write_bytes(_make_test_png(16, 16, (0, 0, 0)))
+        dir_ok = classify_png_dir(d_ok)
+        assert dir_ok["ok"] and dir_ok["decoded_frames"] == 2 and dir_ok["valid_frames"] == 1
+        assert dir_ok["selected_frame"] == "frame_0001.png"
+
+        d_bad = Path(td) / "bad_frames"
+        d_bad.mkdir()
+        (d_bad / "frame_0001.png").write_bytes(_make_test_png(16, 16, (0, 0, 0)))
+        (d_bad / "frame_0002.png").write_bytes(_make_test_png(16, 16, (0, 180, 0)))
+        dir_bad = classify_png_dir(d_bad)
+        assert (not dir_bad["ok"]) and dir_bad["decoded_frames"] == 2 and dir_bad["valid_frames"] == 0
+
     print(json.dumps({
         "self_test": "PASS",
         "bad_lau1_rejected": bad_rejected,
         "positive_dump_check": dres,
         "pin_without_keyguard_rejected": not dres_pin_no_kg["ok"],
         "negative_dump_rejected": (not dres_bad["ok"]) and (not dres_no_app["ok"]) and (not dres_pin_no_kg["ok"]),
+        "trailing_black_tolerated": dir_ok["ok"] and dir_ok["valid_frames"] == 1,
+        "all_bad_frames_rejected": not dir_bad["ok"],
     }, sort_keys=True))
     sys.exit(0)
 
@@ -503,6 +567,11 @@ elif mode == "analyze-dumps":
 
 elif mode == "classify-png":
     res = classify_png_file(Path(sys.argv[2]))
+    print(json.dumps(res, sort_keys=True))
+    sys.exit(0 if res["ok"] else 1)
+
+elif mode == "classify-png-dir":
+    res = classify_png_dir(Path(sys.argv[2]))
     print(json.dumps(res, sort_keys=True))
     sys.exit(0 if res["ok"] else 1)
 
@@ -955,14 +1024,15 @@ if m.get("iraps", 0) < 1:
 PY
 printf '[emu_scrcpy_gate] LAU1 stream check PASS: %s\n' "$LAU1_META"
 
-# Optional ffmpeg decode check of the latest rendered virtual-display frame (single-file overwrite keeps temp tiny)
+# Optional ffmpeg decode check across decoded virtual-display frames (bounded to 120 PNGs inside RUN_TMP;
+# ignores a trailing black teardown/dim frame as long as at least one valid non-black/non-green frame rendered).
 FRAME_JSON='{"skipped":"ffmpeg not installed"}'
 if command -v ffmpeg >/dev/null 2>&1 && [[ -s "$H264_FILE" ]]; then
-  LAST_PNG="${RUN_TMP}/last_frame.png"
-  ffmpeg -y -f h264 -i "$H264_FILE" -update 1 "$LAST_PNG" >/dev/null 2>&1 || true
-  [[ -s "$LAST_PNG" ]] || die "ffmpeg failed to decode H.264 stream from LAU1 receiver"
-  FRAME_JSON="$(run_gate_python_helper classify-png "$LAST_PNG")" || \
-    die "decoded virtual-display frame check FAILED: ${FRAME_JSON:-invalid png}"
+  FRAMES_DIR="${RUN_TMP}/frames"
+  mkdir -p -- "$FRAMES_DIR"
+  ffmpeg -y -f h264 -i "$H264_FILE" -frames:v 120 "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
+  FRAME_JSON="$(run_gate_python_helper classify-png-dir "$FRAMES_DIR")" || \
+    die "decoded virtual-display frame check FAILED: ${FRAME_JSON:-no decoded frames}"
   printf '[emu_scrcpy_gate] Decoded virtual-display frame PASS: %s\n' "$FRAME_JSON"
 fi
 

@@ -463,6 +463,8 @@ esac
         self.assertTrue(parsed["bad_lau1_rejected"])
         self.assertTrue(parsed["pin_without_keyguard_rejected"])
         self.assertTrue(parsed["negative_dump_rejected"])
+        self.assertTrue(parsed["trailing_black_tolerated"])
+        self.assertTrue(parsed["all_bad_frames_rejected"])
         self.assertTrue(parsed["positive_dump_check"]["ok"])
         self.assertTrue(parsed["positive_dump_check"]["app_on_virtual_display"])
         self.assertTrue(parsed["positive_dump_check"]["main_display_signals"]["d0_state_off"])

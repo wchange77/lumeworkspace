@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "devices": [
+    {
+      "id": "a6e056f3b93e4495b1c00ff9ccf5f1dd3d1f2dc18d392cae656f814b98268bf2",
+      "label": "Pixel 9 v0.5",
+      "public_key": "BBmQfG5v9pa8qTkAMz8qmtSjM7O3RZ/vTGyJkpE228IN6F6zB251J58nO0l0jJKwgFwwTgWkckLIHf244A7RxT8=",
+      "kind": "android",
+      "added_at": "2026-04-16T10:00:00Z"
+    },
+    {
+      "id": "d66149cfd28772d83f5421c22934419c66b91e8885014f8295539e3fc76d4230",
+      "label": "Workstation v0.4",
+      "public_key": "Y9Px7LI9/LtmnUzdoj1e/eO8LksAL/tSvSYdqgfP5fg=",
+      "kind": "desktop",
+      "added_at": "2026-04-15T10:00:00Z",
+      "alias": "Studio Desktop",
+      "slot": 2
+    },
+    {
+      "id": "0532735eebf80cbc6edc1af7d8b90ce35c4e04ea61b400daaf156e601945b525",
+      "label": "iPhone v0.5",
+      "public_key": "BJ5D7z8ACGufnh+ilLv7xxC5waewcP2VIL1p1np771jhBaZ41j4BhqCI2xclXIx8tJF5PhLB8qiaKjt3Ojya0ME=",
+      "kind": "ios",
+      "added_at": "2026-04-17T10:00:00Z",
+      "alias": "Pocket Cast",
+      "slot": 3
+    },
+    {
+      "id": "3a1fb54ae05c94b7efc393e948056c6a510704190ffd38cdcb4bac9ee77237a4",
+      "label": "Old iPad v0.4.7",
+      "public_key": "BGJ8izExRUttJirGhpbDZqKMgvAT0tptuNhIydp7aXAZSp0W7T1kXdAnh24waGuKuKzIPqcMAgMMkUTSSAngSmM=",
+      "kind": "ios",
+      "added_at": "2026-04-15T22:00:00Z",
+      "revoked": true,
+      "revoked_at": "2026-04-20T12:30:00Z"
+    }
+  ]
+}

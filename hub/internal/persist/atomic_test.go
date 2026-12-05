@@ -310,3 +310,53 @@ func TestWriteFileAtomicConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWriteFileAtomicConcurrentCleanupStaleTempsRace(t *testing.T) {
+	dir := privateTempDir(t)
+	stale := filepath.Join(dir, ".tmp-trust.json-orphaned")
+	if err := os.WriteFile(stale, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent atomic writers creating and replacing .tmp-trust.json-* files continuously
+	// (distinct per-worker destination files keep Windows MoveFileEx contention-free while
+	// maximizing concurrent CreateTemp vs CleanupStaleTemps pressure on the shared prefix).
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			dst := filepath.Join(dir, fmt.Sprintf("store-%d.json", id))
+			for i := 0; i < 40; i++ {
+				payload := []byte(fmt.Sprintf("{\"w\":%d,\"i\":%d}\n", id, i))
+				opts := WriteOptions{
+					RestrictPrivate:    true,
+					RestrictPrivateDir: true,
+					TempPrefix:         ".tmp-trust.json-",
+				}
+				if err := WriteFileAtomic(dst, payload, opts); err != nil {
+					t.Errorf("writer %d iter %d failed under concurrent CleanupStaleTemps: %v", id, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+	// Concurrent CleanupStaleTemps sweepers hammering the same directory.
+	for c := 0; c < 4; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				if _, err := CleanupStaleTemps(dir, ".tmp-trust.json-"); err != nil {
+					t.Errorf("CleanupStaleTemps failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if _, err := os.Lstat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphaned stale temp file was not cleaned: %v", err)
+	}
+}

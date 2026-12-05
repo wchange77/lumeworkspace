@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vdd_mit_win.h"
 
+#define LUME_DISPLAY_TOPOLOGY_TEST_EMBEDDED
+#define LUME_DISABLE_WIN32_LIVE_BACKENDS
+#include "display_topology_test.cpp"
+
 #include <cstdlib>
 #include <iostream>
 #include <vector>
@@ -251,4 +255,5 @@ int main() {
           error == "mit_vdd_rollback_disable_failed" && owned == 0,
           "failed disable rollback was not reported");
   std::cout << "MIT VDD provider tests passed (pipe deadlines, message limits, and rollback)\n";
+  lume::display_topology_tests::RunAll();
 }

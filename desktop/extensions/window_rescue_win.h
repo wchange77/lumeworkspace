@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32) && !defined(LUME_DISABLE_WIN32_LIVE_BACKENDS)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+#endif
+
+namespace lume::window_rescue {
+
+struct Rect {
+  int32_t left = 0;
+  int32_t top = 0;
+  int32_t right = 0;
+  int32_t bottom = 0;
+
+  int32_t width() const noexcept { return right > left ? (right - left) : 0; }
+  int32_t height() const noexcept { return bottom > top ? (bottom - top) : 0; }
+  bool empty() const noexcept { return width() <= 0 || height() <= 0; }
+
+  bool operator==(const Rect& other) const noexcept {
+    return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
+  }
+  bool operator!=(const Rect& other) const noexcept { return !(*this == other); }
+};
+
+inline Rect RectIntersection(const Rect& a, const Rect& b) noexcept {
+  const int32_t l = (std::max)(a.left, b.left);
+  const int32_t t = (std::max)(a.top, b.top);
+  const int32_t r = (std::min)(a.right, b.right);
+  const int32_t bt = (std::min)(a.bottom, b.bottom);
+  if (r <= l || bt <= t) return {};
+  return {l, t, r, bt};
+}
+
+inline int64_t Area(const Rect& r) noexcept {
+  return static_cast<int64_t>(r.width()) * static_cast<int64_t>(r.height());
+}
+
+inline bool ContainsRect(const Rect& outer, const Rect& inner) noexcept {
+  return !outer.empty() && !inner.empty() &&
+         inner.left >= outer.left && inner.top >= outer.top &&
+         inner.right <= outer.right && inner.bottom <= outer.bottom;
+}
+
+struct MonitorInfo {
+  uint64_t id = 0;
+  Rect monitor_rect{};
+  Rect work_area{};
+  uint32_t dpi = 96;
+  bool primary = false;
+  bool is_virtual_vdd = false;
+  bool active = true;
+};
+
+struct WindowInfo {
+  uint64_t handle = 0;
+  Rect rect{};
+  uint64_t monitor_id = 0;
+  uint32_t dpi = 96;
+  bool visible = true;
+  bool minimized = false;
+  bool maximized = false;
+  bool tool_window = false;
+  bool cloaked = false;
+  bool is_root_window = true;
+  bool has_title = true;
+};
+
+struct RescueOptions {
+  bool evacuate_virtual_displays = true;
+  int32_t min_visible_width = 64;
+  int32_t min_visible_height = 32;
+  int32_t cascade_step_px = 28;
+  bool verify_dpi_settle = true;
+};
+
+struct RescueMove {
+  uint64_t handle = 0;
+  Rect from_rect{};
+  Rect to_rect{};
+  bool restore_from_maximized = false;
+  std::string reason;
+};
+
+struct RescuePlan {
+  bool has_target_work_area = false;
+  uint64_t target_monitor_id = 0;
+  Rect target_work_area{};
+  uint32_t target_dpi = 96;
+  std::vector<RescueMove> moves;
+  size_t skipped_non_eligible = 0;
+  size_t already_safe = 0;
+};
+
+struct RescueReport {
+  bool ok = false;
+  size_t planned = 0;
+  size_t moved = 0;
+  size_t settled_reapplied = 0;
+  size_t failed = 0;
+  size_t already_safe = 0;
+  size_t skipped_non_eligible = 0;
+  std::string error;
+};
+
+class IWindowBackend {
+ public:
+  virtual ~IWindowBackend() = default;
+  virtual bool EnumerateMonitors(std::vector<MonitorInfo>* out) = 0;
+  virtual bool EnumerateWindows(std::vector<WindowInfo>* out) = 0;
+  virtual bool MoveWindowTo(const RescueMove& move) = 0;
+  virtual bool GetWindowBounds(uint64_t handle, Rect* out) = 0;
+};
+
+namespace detail {
+
+inline bool IsEligibleWindow(const WindowInfo& w) noexcept {
+  return w.handle != 0 && w.is_root_window && w.visible && !w.minimized &&
+         !w.tool_window && !w.cloaked && w.has_title && !w.rect.empty();
+}
+
+inline const MonitorInfo* FindMonitor(const std::vector<MonitorInfo>& monitors, uint64_t id) noexcept {
+  if (id == 0) return nullptr;
+  for (const auto& m : monitors) {
+    if (m.id == id) return &m;
+  }
+  return nullptr;
+}
+
+inline const MonitorInfo* SelectPrimaryPhysicalTarget(const std::vector<MonitorInfo>& monitors) noexcept {
+  const MonitorInfo* fallback = nullptr;
+  for (const auto& m : monitors) {
+    if (!m.active || m.is_virtual_vdd || m.work_area.empty()) continue;
+    if (m.primary) return &m;
+    if (!fallback) fallback = &m;
+  }
+  return fallback;
+}
+
+inline int32_t ScaleDimension(int32_t value, uint32_t src_dpi, uint32_t dst_dpi) noexcept {
+  if (value <= 0) return 0;
+  if (src_dpi < 48 || dst_dpi < 48 || src_dpi == dst_dpi) return value;
+  const int64_t scaled = (static_cast<int64_t>(value) * static_cast<int64_t>(dst_dpi) +
+                          static_cast<int64_t>(src_dpi) / 2) /
+                         static_cast<int64_t>(src_dpi);
+  if (scaled < 1) return 1;
+  if (scaled > 32768) return 32768;
+  return static_cast<int32_t>(scaled);
+}
+
+inline bool HasReachableIntersection(const Rect& window_rect,
+                                     const std::vector<MonitorInfo>& monitors,
+                                     const RescueOptions& opts) noexcept {
+  for (const auto& m : monitors) {
+    if (!m.active || (opts.evacuate_virtual_displays && m.is_virtual_vdd) || m.work_area.empty()) {
+      continue;
+    }
+    const Rect inter = RectIntersection(window_rect, m.work_area);
+    const int32_t req_w = (std::min)(opts.min_visible_width, window_rect.width());
+    const int32_t req_h = (std::min)(opts.min_visible_height, window_rect.height());
+    // Also require top title-bar edge to lie within the work area vertically.
+    if (inter.width() >= req_w && inter.height() >= req_h &&
+        window_rect.top >= m.work_area.top - 8 && window_rect.top < m.work_area.bottom - req_h) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace detail
+
+inline Rect ClampWindowToWorkArea(const Rect& src_rect, uint32_t src_dpi,
+                                  const Rect& target_work_area, uint32_t target_dpi,
+                                  const Rect* src_work_area = nullptr,
+                                  size_t cascade_index = 0, int32_t cascade_step_px = 28) noexcept {
+  const int32_t work_w = target_work_area.width();
+  const int32_t work_h = target_work_area.height();
+  if (work_w <= 0 || work_h <= 0) return target_work_area;
+
+  int32_t w = detail::ScaleDimension(src_rect.width(), src_dpi, target_dpi);
+  int32_t h = detail::ScaleDimension(src_rect.height(), src_dpi, target_dpi);
+
+  const int32_t min_w = (std::min)(200, work_w);
+  const int32_t min_h = (std::min)(120, work_h);
+  w = (std::max)(min_w, (std::min)(w, work_w));
+  h = (std::max)(min_h, (std::min)(h, work_h));
+
+  int32_t x = target_work_area.left;
+  int32_t y = target_work_area.top;
+  if (src_work_area && !src_work_area->empty()) {
+    const int32_t rel_x = detail::ScaleDimension(src_rect.left - src_work_area->left, src_dpi, target_dpi);
+    const int32_t rel_y = detail::ScaleDimension(src_rect.top - src_work_area->top, src_dpi, target_dpi);
+    x = target_work_area.left + rel_x;
+    y = target_work_area.top + rel_y;
+  } else {
+    const int32_t slack_x = (std::max)(0, work_w - w);
+    const int32_t slack_y = (std::max)(0, work_h - h);
+    const int32_t step = (std::max)(0, cascade_step_px);
+    const int32_t offset = step > 0 ? static_cast<int32_t>((cascade_index % 8u) * static_cast<size_t>(step)) : 0;
+    x = target_work_area.left + (slack_x > 0 ? (std::min)(offset, slack_x) : 0);
+    y = target_work_area.top + (slack_y > 0 ? (std::min)(offset, slack_y) : 0);
+  }
+
+  x = (std::max)(target_work_area.left, (std::min)(x, target_work_area.right - w));
+  y = (std::max)(target_work_area.top, (std::min)(y, target_work_area.bottom - h));
+  return {x, y, x + w, y + h};
+}
+
+inline RescuePlan PlanWindowRescue(const std::vector<MonitorInfo>& monitors,
+                                   const std::vector<WindowInfo>& windows,
+                                   const RescueOptions& opts = {}) {
+  RescuePlan plan{};
+  const MonitorInfo* target = detail::SelectPrimaryPhysicalTarget(monitors);
+  if (!target) return plan;
+
+  plan.has_target_work_area = true;
+  plan.target_monitor_id = target->id;
+  plan.target_work_area = target->work_area;
+  plan.target_dpi = target->dpi > 0 ? target->dpi : 96;
+
+  size_t cascade_index = 0;
+  for (const auto& w : windows) {
+    if (!detail::IsEligibleWindow(w)) {
+      ++plan.skipped_non_eligible;
+      continue;
+    }
+    const MonitorInfo* current_mon = detail::FindMonitor(monitors, w.monitor_id);
+    std::string reason;
+    if (!current_mon || !current_mon->active) {
+      reason = "detached_monitor";
+    } else if (opts.evacuate_virtual_displays && current_mon->is_virtual_vdd) {
+      reason = "virtual_display";
+    } else if (!detail::HasReachableIntersection(w.rect, monitors, opts)) {
+      reason = "offscreen_bounds";
+    }
+
+    if (reason.empty()) {
+      ++plan.already_safe;
+      continue;
+    }
+
+    const uint32_t src_dpi = w.dpi > 0 ? w.dpi : (current_mon && current_mon->dpi > 0 ? current_mon->dpi : 96);
+    const Rect* src_work = (current_mon && !current_mon->work_area.empty()) ? &current_mon->work_area : nullptr;
+    const Rect dest = ClampWindowToWorkArea(w.rect, src_dpi, plan.target_work_area, plan.target_dpi,
+                                            src_work, cascade_index, opts.cascade_step_px);
+    ++cascade_index;
+    plan.moves.push_back({w.handle, w.rect, dest, w.maximized, std::move(reason)});
+  }
+  return plan;
+}
+
+inline RescueReport RescueStrandedWindows(IWindowBackend& backend, const RescueOptions& opts = {}) {
+  RescueReport report{};
+  std::vector<MonitorInfo> monitors;
+  std::vector<WindowInfo> windows;
+  if (!backend.EnumerateMonitors(&monitors)) {
+    report.error = "enumerate_monitors_failed";
+    return report;
+  }
+  if (!backend.EnumerateWindows(&windows)) {
+    report.error = "enumerate_windows_failed";
+    return report;
+  }
+
+  const RescuePlan plan = PlanWindowRescue(monitors, windows, opts);
+  report.already_safe = plan.already_safe;
+  report.skipped_non_eligible = plan.skipped_non_eligible;
+  if (!plan.has_target_work_area) {
+    report.error = "no_primary_physical_work_area";
+    return report;
+  }
+  report.planned = plan.moves.size();
+
+  for (const auto& move : plan.moves) {
+    if (!backend.MoveWindowTo(move)) {
+      ++report.failed;
+      continue;
+    }
+    ++report.moved;
+    if (opts.verify_dpi_settle) {
+      Rect observed{};
+      if (backend.GetWindowBounds(move.handle, &observed) &&
+          !ContainsRect(plan.target_work_area, observed)) {
+        RescueMove settle = move;
+        settle.from_rect = observed;
+        settle.restore_from_maximized = false;
+        settle.to_rect = ClampWindowToWorkArea(observed, plan.target_dpi, plan.target_work_area,
+                                               plan.target_dpi, nullptr, 0, 0);
+        if (backend.MoveWindowTo(settle)) {
+          ++report.settled_reapplied;
+        }
+      }
+    }
+  }
+
+  report.ok = (report.failed == 0);
+  if (!report.ok) report.error = "some_window_moves_failed";
+  return report;
+}
+
+class MockWindowBackend final : public IWindowBackend {
+ public:
+  std::vector<MonitorInfo> monitors;
+  std::vector<WindowInfo> windows;
+  std::vector<RescueMove> executed_moves;
+  uint64_t fail_move_handle = 0;
+  // Simulate a cross-DPI WM_DPICHANGED drift once on the first move for this handle.
+  uint64_t drift_once_handle = 0;
+  int32_t drift_dx = 400;
+  int32_t drift_dy = 250;
+
+  bool EnumerateMonitors(std::vector<MonitorInfo>* out) override {
+    if (!out) return false;
+    *out = monitors;
+    return true;
+  }
+
+  bool EnumerateWindows(std::vector<WindowInfo>* out) override {
+    if (!out) return false;
+    *out = windows;
+    return true;
+  }
+
+  bool MoveWindowTo(const RescueMove& move) override {
+    executed_moves.push_back(move);
+    if (move.handle == fail_move_handle) return false;
+    for (auto& w : windows) {
+      if (w.handle == move.handle) {
+        w.rect = move.to_rect;
+        if (move.restore_from_maximized) w.maximized = false;
+        if (drift_once_handle != 0 && w.handle == drift_once_handle) {
+          w.rect.left += drift_dx;
+          w.rect.right += drift_dx;
+          w.rect.top += drift_dy;
+          w.rect.bottom += drift_dy;
+          drift_once_handle = 0;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool GetWindowBounds(uint64_t handle, Rect* out) override {
+    if (!out) return false;
+    for (const auto& w : windows) {
+      if (w.handle == handle) {
+        *out = w.rect;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+#if defined(_WIN32) && !defined(LUME_DISABLE_WIN32_LIVE_BACKENDS)
+class Win32WindowBackend final : public IWindowBackend {
+ public:
+  bool EnumerateMonitors(std::vector<MonitorInfo>* out) override {
+    if (!out) return false;
+    out->clear();
+    const auto cb = [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+      MONITORINFOEXW mi{};
+      mi.cbSize = sizeof(mi);
+      if (!GetMonitorInfoW(monitor, &mi)) return TRUE;
+      MonitorInfo info{};
+      info.id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(monitor));
+      info.monitor_rect = {mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom};
+      info.work_area = {mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom};
+      info.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+      info.active = true;
+      const UINT sys_dpi = GetDpiForSystem();
+      info.dpi = sys_dpi > 0 ? sys_dpi : 96u;
+
+      DISPLAY_DEVICEW dev{};
+      dev.cb = sizeof(dev);
+      if (EnumDisplayDevicesW(mi.szDevice, 0, &dev, 0)) {
+        const std::wstring_view dev_str(dev.DeviceString);
+        const std::wstring_view dev_id(dev.DeviceID);
+        auto has_vdd = [](std::wstring_view s) {
+          std::wstring lower(s);
+          for (auto& ch : lower) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+          }
+          return lower.find(L"mttvdd") != std::wstring::npos ||
+                 lower.find(L"virtual display") != std::wstring::npos;
+        };
+        info.is_virtual_vdd = has_vdd(dev_str) || has_vdd(dev_id);
+      }
+
+      try {
+        reinterpret_cast<std::vector<MonitorInfo>*>(data)->push_back(info);
+        return TRUE;
+      } catch (...) {
+        return FALSE;
+      }
+    };
+    return EnumDisplayMonitors(nullptr, nullptr, cb, reinterpret_cast<LPARAM>(out)) != FALSE;
+  }
+
+  bool EnumerateWindows(std::vector<WindowInfo>* out) override {
+    if (!out) return false;
+    out->clear();
+    const auto cb = [](HWND hwnd, LPARAM data) -> BOOL {
+      if (!hwnd) return TRUE;
+      WindowInfo info{};
+      info.handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+      info.is_root_window = (GetAncestor(hwnd, GA_ROOT) == hwnd);
+      info.visible = (IsWindowVisible(hwnd) != FALSE);
+      info.minimized = (IsIconic(hwnd) != FALSE);
+      info.maximized = (IsZoomed(hwnd) != FALSE);
+      info.tool_window = ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0);
+      DWORD cloaked = 0;
+      if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        info.cloaked = true;
+      }
+      info.has_title = (GetWindowTextLengthW(hwnd) > 0);
+      RECT r{};
+      if (GetWindowRect(hwnd, &r)) {
+        info.rect = {r.left, r.top, r.right, r.bottom};
+      }
+      const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+      info.monitor_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
+      const UINT dpi = GetDpiForWindow(hwnd);
+      info.dpi = dpi > 0 ? dpi : 96u;
+      try {
+        reinterpret_cast<std::vector<WindowInfo>*>(data)->push_back(info);
+        return TRUE;
+      } catch (...) {
+        return FALSE;
+      }
+    };
+    return EnumWindows(cb, reinterpret_cast<LPARAM>(out)) != FALSE;
+  }
+
+  bool MoveWindowTo(const RescueMove& move) override {
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(move.handle));
+    if (!hwnd || !IsWindow(hwnd) || IsHungAppWindow(hwnd)) return false;
+    if (move.restore_from_maximized && IsZoomed(hwnd)) {
+      ShowWindow(hwnd, SW_RESTORE);
+    }
+    return SetWindowPos(hwnd, nullptr, move.to_rect.left, move.to_rect.top,
+                        move.to_rect.width(), move.to_rect.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+  }
+
+  bool GetWindowBounds(uint64_t handle, Rect* out) override {
+    if (!out) return false;
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(handle));
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return false;
+    *out = {r.left, r.top, r.right, r.bottom};
+    return true;
+  }
+};
+#endif  // _WIN32 && !LUME_DISABLE_WIN32_LIVE_BACKENDS
+
+}  // namespace lume::window_rescue

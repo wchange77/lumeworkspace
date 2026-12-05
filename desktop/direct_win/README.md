@@ -5,6 +5,8 @@ From an x64 MSVC Developer Command Prompt with Windows SDK 10.0.26100.0 or newer
 ```bat
 desktop\direct_win\build_msvc.cmd "%LUME_TEST_DIR%" c++17
 "%LUME_TEST_DIR%\lume-direct-win.exe" --self-test
+"%LUME_TEST_DIR%\lume-direct-win.exe" --doctor --json
+"%LUME_TEST_DIR%\lume-direct-win.exe" --restore-displays
 "%LUME_TEST_DIR%\lume-direct-win.exe" --list-displays
 "%LUME_TEST_DIR%\lume-direct-win.exe" --capture-display 0 --fps 60 --seconds 3
 ```

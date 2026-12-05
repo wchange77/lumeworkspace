@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 )
@@ -18,9 +19,35 @@ import (
 var (
 	// ErrSymlink indicates a target file or directory is a symlink or non-regular entry.
 	ErrSymlink = errors.New("persist: refusing symlink or non-regular path")
+	// ErrPermission indicates a target file or directory does not have owner-only permissions.
+	ErrPermission = errors.New("persist: file or directory permissions are not owner-private")
 	// ErrTooLarge indicates a regular file exceeds the caller's bounded read limit.
 	ErrTooLarge = errors.New("persist: file exceeds maximum allowed size")
 )
+
+var (
+	activeTempsMu sync.Mutex
+	activeTemps   = make(map[string]struct{})
+)
+
+func registerActiveTemp(path string) {
+	activeTempsMu.Lock()
+	activeTemps[path] = struct{}{}
+	activeTempsMu.Unlock()
+}
+
+func unregisterActiveTemp(path string) {
+	activeTempsMu.Lock()
+	delete(activeTemps, path)
+	activeTempsMu.Unlock()
+}
+
+func isActiveTemp(path string) bool {
+	activeTempsMu.Lock()
+	_, ok := activeTemps[path]
+	activeTempsMu.Unlock()
+	return ok
+}
 
 // WriteOptions controls permissions and publishing semantics for WriteFileAtomic.
 type WriteOptions struct {
@@ -28,7 +55,9 @@ type WriteOptions struct {
 	Perm os.FileMode
 	// DirPerm sets the mode for newly created parent directories (defaults to 0o700 when zero).
 	DirPerm os.FileMode
-	// RestrictPrivate applies localperm.RestrictCreated (0600/0700 on Unix, owner-only DACL on Windows).
+	// RestrictPrivate applies localperm.RestrictCreated to the written file (0600 on Unix,
+	// owner-only DACL on Windows). Parent directory owner-only enforcement applies when
+	// RestrictPrivate is true and DirPerm has no group/other permission bits (dirPerm&0o077 == 0).
 	RestrictPrivate bool
 	// TempPrefix overrides the sibling temp-file prefix (defaults to ".tmp-<base>-").
 	TempPrefix string
@@ -52,10 +81,40 @@ func RefuseSymlink(path string) error {
 	return nil
 }
 
-// EnsureDir verifies that dir (and the nearest existing ancestor when dir does
-// not yet exist) is a real directory, not a symlink, creating missing segments
-// with dirPerm (and owner-only restrictions when restrictPrivate is true) and
-// syncing the parent directory for newly created segments.
+// RefuseDirSymlinks verifies that existing ancestors of dir (and dir itself if it
+// exists) are real directories rather than symlinks, while exempting root-owned
+// top-level OS mount symlinks (such as macOS /tmp -> private/tmp and /var -> private/var).
+func RefuseDirSymlinks(dir string) error {
+	clean := filepath.Clean(dir)
+	if clean == "" || clean == "." {
+		return nil
+	}
+	cur := clean
+	for {
+		st, err := os.Lstat(cur)
+		if err == nil {
+			if st.Mode()&os.ModeSymlink != 0 {
+				if !isSystemMountSymlink(cur, st) {
+					return fmt.Errorf("%w: %s", ErrSymlink, cur)
+				}
+			} else if !st.IsDir() {
+				return fmt.Errorf("%w: %s", ErrSymlink, cur)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
+// EnsureDir verifies that dir (and existing ancestor segments) are real directories,
+// creating missing segments with dirPerm and syncing the parent directory for newly
+// created segments. When restrictPrivate is true and dirPerm&0o077 == 0, owner-only
+// permissions are enforced via localperm.Dir / localperm.RestrictCreated.
 func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 	clean := filepath.Clean(dir)
 	if clean == "" || clean == "." {
@@ -64,11 +123,21 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 	if dirPerm == 0 {
 		dirPerm = 0o700
 	}
+	enforcePrivateDir := restrictPrivate && dirPerm&0o077 == 0
+
+	if err := RefuseDirSymlinks(clean); err != nil {
+		return err
+	}
 
 	info, err := os.Lstat(clean)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("%w: %s", ErrSymlink, clean)
+		}
+		if enforcePrivateDir {
+			if err := localperm.Dir(clean); err != nil {
+				return fmt.Errorf("%w: %w", ErrPermission, err)
+			}
 		}
 		return nil
 	}
@@ -76,13 +145,17 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 		return err
 	}
 
-	// Walk upward until we hit the nearest existing ancestor; collect missing segments.
+	// Collect missing segments from leaf up to the nearest existing ancestor.
 	var missing []string
 	cur := clean
 	for {
 		st, statErr := os.Lstat(cur)
 		if statErr == nil {
-			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			if st.Mode()&os.ModeSymlink != 0 {
+				if !isSystemMountSymlink(cur, st) {
+					return fmt.Errorf("%w: %s", ErrSymlink, cur)
+				}
+			} else if !st.IsDir() {
 				return fmt.Errorf("%w: %s", ErrSymlink, cur)
 			}
 			break
@@ -110,9 +183,9 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 			return fmt.Errorf("%w: %s", ErrSymlink, seg)
 		}
-		if restrictPrivate {
+		if enforcePrivateDir {
 			if err := localperm.RestrictCreated(seg, true); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", ErrPermission, err)
 			}
 		}
 		if err := SyncDir(filepath.Dir(seg)); err != nil {
@@ -124,7 +197,7 @@ func EnsureDir(dir string, dirPerm os.FileMode, restrictPrivate bool) error {
 
 // WriteFileAtomic writes data durably to path using a 0600 sibling temporary
 // file -> write -> fsync(file) -> close -> atomic publish -> fsync(parent dir).
-// Pre-existing symlinks (live or dangling) at path or its parent dir are refused.
+// Pre-existing symlinks (live or dangling) at path or its parent dirs are refused.
 func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("persist: empty target path")
@@ -165,6 +238,7 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 		return fmt.Errorf("persist: create temp file in %s: %w", dir, err)
 	}
 	tmpPath := tmp.Name()
+	registerActiveTemp(tmpPath)
 	cleanup := true
 	defer func() {
 		if tmp != nil {
@@ -173,6 +247,7 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
+		unregisterActiveTemp(tmpPath)
 	}()
 
 	if opts.RestrictPrivate {
@@ -211,10 +286,8 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 		if err := os.Link(tmpPath, clean); err != nil {
 			return fmt.Errorf("persist: publish exclusive %s: %w", clean, err)
 		}
-		if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("persist: remove temp file after link: %w", err)
-		}
 		cleanup = false
+		_ = os.Remove(tmpPath)
 		return SyncDir(dir)
 	}
 
@@ -226,12 +299,34 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 }
 
 // CleanupStaleTemps removes leftover regular temp files in dir matching any of
-// prefixes (for example ".tmp-trust.json-"), left behind by a mid-write power loss.
+// prefixes (for example ".tmp-trust.json-"), skipping live in-process temp files.
 // Directories, symlinks, and non-matching files are never removed.
 func CleanupStaleTemps(dir string, prefixes ...string) (int, error) {
 	if len(prefixes) == 0 {
 		return 0, nil
 	}
+	return cleanupMatchingTemps(dir, func(name string) bool {
+		for _, p := range prefixes {
+			if p != "" && strings.HasPrefix(name, p) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// CleanupStaleTempsWithSuffix removes leftover regular temp files in dir whose
+// base name starts with prefix and ends with suffix, skipping live in-process temps.
+func CleanupStaleTempsWithSuffix(dir, prefix, suffix string) (int, error) {
+	if prefix == "" || suffix == "" {
+		return 0, nil
+	}
+	return cleanupMatchingTemps(dir, func(name string) bool {
+		return strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix)
+	})
+}
+
+func cleanupMatchingTemps(dir string, match func(name string) bool) (int, error) {
 	clean := filepath.Clean(dir)
 	info, err := os.Lstat(clean)
 	if errors.Is(err, os.ErrNotExist) {
@@ -243,6 +338,9 @@ func CleanupStaleTemps(dir string, prefixes ...string) (int, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return 0, fmt.Errorf("%w: %s", ErrSymlink, clean)
 	}
+	if err := RefuseDirSymlinks(clean); err != nil {
+		return 0, err
+	}
 
 	entries, err := os.ReadDir(clean)
 	if err != nil {
@@ -251,17 +349,13 @@ func CleanupStaleTemps(dir string, prefixes ...string) (int, error) {
 	removed := 0
 	for _, entry := range entries {
 		name := entry.Name()
-		matched := false
-		for _, p := range prefixes {
-			if p != "" && strings.HasPrefix(name, p) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !match(name) {
 			continue
 		}
 		full := filepath.Join(clean, name)
+		if isActiveTemp(full) {
+			continue
+		}
 		st, err := os.Lstat(full)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -270,6 +364,9 @@ func CleanupStaleTemps(dir string, prefixes ...string) (int, error) {
 			return removed, err
 		}
 		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			continue
+		}
+		if isActiveTemp(full) {
 			continue
 		}
 		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -285,27 +382,9 @@ func CleanupStaleTemps(dir string, prefixes ...string) (int, error) {
 	return removed, nil
 }
 
-// ReadPrivateRegularNoFollow checks symlink refusal and owner-only permissions
-// (Unix 0600 + owner / Windows protected owner DACL) BEFORE reading, then opens
-// without following symlinks (O_NOFOLLOW on Unix) and verifies os.SameFile so
-// the file cannot be swapped between permission check and read.
+// ReadPrivateRegularNoFollow checks symlink refusal (file + parent dirs) and
+// owner-only permissions (Unix 0600 + owner via fstat on the O_NOFOLLOW fd;
+// Windows protected owner DACL + FILE_FLAG_OPEN_REPARSE_POINT) before returning data.
 func ReadPrivateRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
-	before, err := os.Lstat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, path)
-	}
-	if err := localperm.File(path); err != nil {
-		return nil, nil, err
-	}
-	data, opened, err := ReadRegularNoFollow(path, maxBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !os.SameFile(before, opened) {
-		return nil, nil, fmt.Errorf("%w: %s changed while opening", ErrSymlink, path)
-	}
-	return data, opened, nil
+	return readPrivateRegularNoFollow(path, maxBytes)
 }

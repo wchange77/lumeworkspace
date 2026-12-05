@@ -66,8 +66,20 @@ func TestWriteFileAtomicDurableReplaceAndPermissions(t *testing.T) {
 	}
 }
 
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := localperm.RestrictCreated(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	dst := filepath.Join(dir, "once.key")
 
 	if err := WriteFileAtomic(dst, []byte("seed-1"), WriteOptions{RestrictPrivate: true, Exclusive: true}); err != nil {
@@ -136,8 +148,35 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 	if err := WriteFileAtomic(filepath.Join(dirLink, "nested", "file.json"), []byte("x"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("WriteFileAtomic under symlinked ancestor err = %v, want ErrSymlink", err)
 	}
+	// Existing subdirectory inside a symlinked ancestor must also be refused.
+	existingSub := filepath.Join(realSub, "existingSub")
+	if err := os.Mkdir(existingSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(dirLink, "existingSub", "file.json"), []byte("x"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteFileAtomic under dirLink/existingSub err = %v, want ErrSymlink", err)
+	}
+	if _, _, err := ReadRegularNoFollow(filepath.Join(dirLink, "existingSub", "file.json"), 64); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadRegularNoFollow under dirLink/existingSub err = %v, want ErrSymlink", err)
+	}
 	if err := SyncDir(dirLink); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("SyncDir on symlink err = %v, want ErrSymlink", err)
+	}
+
+	// Pre-existing 0755 dir must be refused with ErrPermission when private dir is enforced,
+	// while a caller explicitly requesting DirPerm 0755 (e.g. netmode hostapd.conf) succeeds.
+	looseDir := filepath.Join(dir, "loose-0755")
+	if err := os.Mkdir(looseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(looseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(looseDir, "secret.json"), []byte("x"), WriteOptions{RestrictPrivate: true}); !errors.Is(err, ErrPermission) {
+		t.Fatalf("WriteFileAtomic in 0755 dir with RestrictPrivate err = %v, want ErrPermission", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(looseDir, "hostapd.conf"), []byte("x"), WriteOptions{Perm: 0o600, DirPerm: 0o755, RestrictPrivate: true}); err != nil {
+		t.Fatalf("WriteFileAtomic in 0755 dir with explicit DirPerm=0755 failed: %v", err)
 	}
 }
 
@@ -201,10 +240,25 @@ func TestCleanupStaleTempsPreservesNonTempAndSymlinks(t *testing.T) {
 			t.Fatalf("symlink matching prefix was unexpectedly removed: %v", err)
 		}
 	}
+
+	// Active in-process temp files registered by WriteFileAtomic must never be deleted by CleanupStaleTemps.
+	active := filepath.Join(dir, ".tmp-trust.json-active")
+	if err := os.WriteFile(active, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	registerActiveTemp(active)
+	defer unregisterActiveTemp(active)
+	n2, err := CleanupStaleTemps(dir, ".tmp-trust.json-")
+	if err != nil || n2 != 0 {
+		t.Fatalf("CleanupStaleTemps unexpectedly removed active temp: n=%d err=%v", n2, err)
+	}
+	if _, err := os.Lstat(active); err != nil {
+		t.Fatalf("active temp file disappeared: %v", err)
+	}
 }
 
 func TestWriteFileAtomicConcurrentRace(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	dst := filepath.Join(dir, "concurrent.json")
 	if err := WriteFileAtomic(dst, []byte("{\"v\":0}"), WriteOptions{RestrictPrivate: true}); err != nil {
 		t.Fatal(err)

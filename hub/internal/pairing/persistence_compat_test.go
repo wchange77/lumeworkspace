@@ -353,6 +353,85 @@ func TestTrustStoreFailClosedOnUnrecoverableAndAttackScenarios(t *testing.T) {
 		}
 	})
 
+	t.Run("future_v2_schema_with_unknown_fields_never_downgrades_to_backup", func(t *testing.T) {
+		path, _, _, _ := setupSeededTrustStore(t)
+		// Future v2 schema adding a new top-level field must fail closed as unsupported_version,
+		// NOT be misclassified as malformed_json and overwritten by v1 .bak!
+		if err := os.WriteFile(path, []byte(`{"version":2,"generation":5,"devices":[]}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := OpenTrustStore(path)
+		var ce *CorruptionError
+		if !errors.Is(err, ErrUnsupportedVersion) || !errors.As(err, &ce) || ce.Reason != CorruptionReasonUnsupportedVersion {
+			t.Fatalf("expected CorruptionError(unsupported_version) for v2 with extra fields, got %v", err)
+		}
+	})
+
+	t.Run("loose_permission_primary_fails_closed_never_mirrors_or_downgrades", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permission mode test")
+		}
+		path, _, _, _ := setupSeededTrustStore(t)
+		bakBefore, err := os.ReadFile(trustBackupPath(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = OpenTrustStore(path)
+		var ce *CorruptionError
+		if !errors.Is(err, persist.ErrPermission) || !errors.As(err, &ce) || ce.Reason != CorruptionReasonPermission {
+			t.Fatalf("expected CorruptionError(permission) wrapping persist.ErrPermission, got %v", err)
+		}
+		bakAfter, err := os.ReadFile(trustBackupPath(path))
+		if err != nil || !bytes.Equal(bakBefore, bakAfter) {
+			t.Fatal(".bak was unexpectedly modified when primary had loose permissions")
+		}
+	})
+
+	t.Run("stripped_sha256_downgrade_on_primary_heals_from_verified_backup", func(t *testing.T) {
+		path, pubActive, _, pubRevoked := setupSeededTrustStore(t)
+		// Simulate attacker stripping sha256 AND flipping revoked:true -> false in primary
+		// while a verified v0.6 .bak exists: OpenTrustStore MUST reject stripped sha256 as
+		// checksum_mismatch and heal primary from .bak instead of overwriting .bak!
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc trustStoreFile
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc.SHA256 = ""
+		for i := range doc.Devices {
+			doc.Devices[i].Revoked = false
+			doc.Devices[i].RevokedAt = nil
+		}
+		tampered, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(tampered, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		healed, err := OpenTrustStore(path)
+		if err != nil {
+			t.Fatalf("expected self-heal from verified .bak on stripped sha256: %v", err)
+		}
+		rep := healed.RecoveryReport()
+		if !rep.RecoveredFromBackup || rep.PrimaryReason != CorruptionReasonChecksumMismatch {
+			t.Fatalf("RecoveryReport = %+v, want RecoveredFromBackup=true PrimaryReason=%q", rep, CorruptionReasonChecksumMismatch)
+		}
+		if !healed.IsAuthorized(KeyID(pubActive)) {
+			t.Fatal("active device lost during stripped-sha256 recovery")
+		}
+		if healed.IsAuthorized(KeyID(pubRevoked)) {
+			t.Fatal("revoked device revived via stripped-sha256 downgrade!")
+		}
+	})
+
 	t.Run("unverified_backup_without_sha256_rejected", func(t *testing.T) {
 		path, _, _, _ := setupSeededTrustStore(t)
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
@@ -528,6 +607,125 @@ func TestTrustStoreConcurrentMutationsAndReadsRace(t *testing.T) {
 	}
 }
 
+func TestTrustStoreRevokeBackupMirrorFailurePreventsRollbackAndRetriesCleanly(t *testing.T) {
+	path, pubActive, _, _ := setupSeededTrustStore(t)
+	activeID := KeyID(pubActive)
+	store, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	injectedErr := errors.New("simulated disk full on .bak mirror")
+	testBeforeBackupMirror = func(_ string) error { return injectedErr }
+	t.Cleanup(func() { testBeforeBackupMirror = nil })
+
+	// 1. Revoke commits primary trust.json, fails .bak mirror, unlinks stale N-1 .bak,
+	//    keeps device revoked in memory, and sets backupDirty=true.
+	if err := store.Revoke(activeID); !errors.Is(err, injectedErr) {
+		t.Fatalf("Revoke err = %v, want injected error", err)
+	}
+	if store.IsAuthorized(activeID) {
+		t.Fatal("revoked device must be immediately unauthorized in memory even on .bak mirror failure")
+	}
+	if _, statErr := os.Lstat(trustBackupPath(path)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("stale N-1 .bak must be unlinked on mirror failure to prevent revocation rollback: %v", statErr)
+	}
+
+	// 2. Once fault clears, retrying Revoke(activeID) must re-mirror verified .bak instead
+	//    of short-circuiting as a no-op!
+	testBeforeBackupMirror = nil
+	if err := store.Revoke(activeID); err != nil {
+		t.Fatalf("retry Revoke after fault cleared failed: %v", err)
+	}
+	if err := localperm.File(trustBackupPath(path)); err != nil {
+		t.Fatalf("re-mirrored .bak missing or not private: %v", err)
+	}
+
+	// 3. Zeroing primary now heals from verified .bak with activeID STILL revoked.
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatalf("OpenTrustStore after retry Revoke + zero primary: %v", err)
+	}
+	if reloaded.IsAuthorized(activeID) {
+		t.Fatal("revoked device revived after backup recovery!")
+	}
+}
+
+func TestConcurrentOpenTrustStoreAndLoadIdentityRaceFree(t *testing.T) {
+	// 1. Concurrent OpenTrustStore alongside active TrustStore mutations must never hit ENOENT
+	//    from CleanupStaleTemps deleting an in-flight temp file.
+	trustPath, _, _, _ := setupSeededTrustStore(t)
+	writer, err := OpenTrustStore(trustPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 12; i++ {
+			pub, _ := mustKeypair(t)
+			if err := writer.Add(Device{ID: KeyID(pub), Label: "Concurrent", Kind: "desktop", PublicKey: pub}); err != nil {
+				t.Errorf("writer.Add %d: %v", i, err)
+			}
+		}
+	}()
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				if _, err := OpenTrustStore(trustPath); err != nil {
+					t.Errorf("concurrent OpenTrustStore: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 2. Concurrent LoadIdentity on first creation (serialized cleanly; all callers get identical Pin
+	//    without deleting each other's .tmp-hub.key-*), plus read-only 0500 dir reload on Unix.
+	idDir := filepath.Join(t.TempDir(), "ident")
+	keyPath := filepath.Join(idDir, "hub.key")
+	pins := make(chan string, 6)
+	var idWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		idWG.Add(1)
+		go func() {
+			defer idWG.Done()
+			id, err := LoadIdentity(keyPath)
+			if err != nil {
+				t.Errorf("concurrent LoadIdentity: %v", err)
+				return
+			}
+			pins <- id.Pin()
+		}()
+	}
+	idWG.Wait()
+	close(pins)
+	var firstPin string
+	for p := range pins {
+		if firstPin == "" {
+			firstPin = p
+		} else if p != firstPin {
+			t.Fatalf("concurrent LoadIdentity returned divergent pins: %s vs %s", firstPin, p)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(idDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(idDir, 0o700) })
+		idRO, err := LoadIdentity(keyPath)
+		if err != nil || idRO.Pin() != firstPin {
+			t.Fatalf("LoadIdentity on read-only 0500 dir failed: %v", err)
+		}
+	}
+}
+
 func TestLoadIdentityPowerLossAndSymlinkHardening(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "idstate")
 	keyPath := filepath.Join(dir, "hub.key")
@@ -639,10 +837,14 @@ func TestUpgradeV04AndV05GoldenTrustStoresMTLSAndRotate(t *testing.T) {
 		if !store.RecoveryReport().LegacyFormat {
 			t.Fatal("expected LegacyFormat=true for v0.4 fixture without sha256")
 		}
-		// .bak is immediately seeded with verified SHA-256 on open.
+		// Both .bak and upgraded primary trust.json immediately carry verified SHA-256 on open.
 		bakRaw, err := os.ReadFile(trustBackupPath(path))
 		if err != nil || !bytes.Contains(bakRaw, []byte(`"sha256"`)) {
 			t.Fatalf("expected verified .bak with sha256 seeded on upgrade: %v", err)
+		}
+		primaryRaw, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(primaryRaw, []byte(`"sha256"`)) {
+			t.Fatalf("expected primary trust.json immediately upgraded with sha256: %v", err)
 		}
 
 		scenePub, scenePriv := deterministicEd25519("lume-golden-v04-scene-ed25519")

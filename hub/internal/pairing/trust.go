@@ -185,11 +185,12 @@ func WithTrustClock(clock Clock) TrustStoreOption {
 // TrustStore persists long-term Ed25519 public keys for paired devices.
 // When backed by a file path, updates are written atomically with 0600 permissions.
 type TrustStore struct {
-	mu       sync.Mutex // durable writes; authorization reads never wait on disk I/O
-	path     string
-	now      Clock
-	view     atomic.Pointer[trustView]
-	recovery RecoveryReport
+	mu          sync.Mutex // durable writes; authorization reads never wait on disk I/O
+	path        string
+	now         Clock
+	view        atomic.Pointer[trustView]
+	recovery    RecoveryReport
+	backupDirty bool // true if primary committed but mirroring .bak failed
 }
 
 type trustView struct {
@@ -264,20 +265,42 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 	}
 	s.recovery.CleanedTempFiles = cleaned
 
-	_, view, primaryDigest, legacy, reason, err := readAndVerifyRegistry(cleanPath, false, false)
+	// Probe .bak first so a verified checksummed .bak prevents stripped-sha256
+	// downgrade tampering on primary trust.json.
+	_, bakPreView, bakPreDigest, _, bakPreReason, bakPreErr := readAndVerifyRegistry(bakPath, true, true)
+	hasVerifiedBak := bakPreErr == nil
+
+	_, view, primaryDigest, legacy, reason, err := readAndVerifyRegistry(cleanPath, true, hasVerifiedBak)
 	if err == nil {
 		s.view.Store(view)
 		s.recovery.LegacyFormat = legacy
 		if symErr := persist.RefuseSymlink(bakPath); symErr != nil {
 			return nil, &CorruptionError{Path: bakPath, Reason: CorruptionReasonSymlink, Err: symErr}
 		}
-		if _, _, bakDigest, _, _, bakErr := readAndVerifyRegistry(bakPath, true, true); bakErr != nil || bakDigest != primaryDigest {
+		if !hasVerifiedBak || bakPreDigest != primaryDigest {
 			if syncErr := persistTrustFile(bakPath, view, false); syncErr != nil {
 				bakReason := CorruptionReasonIO
-				if errors.Is(syncErr, persist.ErrSymlink) {
+				switch {
+				case errors.Is(syncErr, persist.ErrSymlink):
 					bakReason = CorruptionReasonSymlink
+				case errors.Is(syncErr, persist.ErrPermission):
+					bakReason = CorruptionReasonPermission
 				}
 				return nil, &CorruptionError{Path: bakPath, Reason: bakReason, Err: syncErr}
+			}
+		}
+		// Immediately upgrade a legacy v0.4/v0.5 primary store to carry sha256 once
+		// verified .bak is safely persisted, while preserving LegacyFormat=true.
+		if legacy && !hasVerifiedBak {
+			if upgradeErr := persistTrustFile(cleanPath, view, false); upgradeErr != nil {
+				upReason := CorruptionReasonIO
+				switch {
+				case errors.Is(upgradeErr, persist.ErrSymlink):
+					upReason = CorruptionReasonSymlink
+				case errors.Is(upgradeErr, persist.ErrPermission):
+					upReason = CorruptionReasonPermission
+				}
+				return nil, &CorruptionError{Path: cleanPath, Reason: upReason, Err: upgradeErr}
 			}
 		}
 		return s, nil
@@ -291,21 +314,20 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 		reason = CorruptionReasonMissingPrimary
 	}
 
-	// Never fall back to .bak on active symlink tampering or explicit unsupported schema versions.
-	if reason == CorruptionReasonSymlink || reason == CorruptionReasonUnsupportedVersion {
+	// Never fall back to .bak on symlink tampering, loose/foreign permissions, or explicit unsupported schema versions.
+	if reason == CorruptionReasonSymlink || reason == CorruptionReasonUnsupportedVersion || reason == CorruptionReasonPermission {
 		return nil, &CorruptionError{Path: cleanPath, Reason: reason, Err: err}
 	}
 
-	_, bakView, _, _, bakReason, bakErr := readAndVerifyRegistry(bakPath, true, true)
-	if bakErr != nil {
+	if !hasVerifiedBak {
 		return nil, &CorruptionError{
 			Path:      cleanPath,
 			Reason:    reason,
-			BackupErr: fmt.Sprintf("%s: %v", bakReason, bakErr),
+			BackupErr: fmt.Sprintf("%s: %v", bakPreReason, bakPreErr),
 			Err:       err,
 		}
 	}
-	if healErr := persistTrustFile(cleanPath, bakView, false); healErr != nil {
+	if healErr := persistTrustFile(cleanPath, bakPreView, false); healErr != nil {
 		return nil, &CorruptionError{
 			Path:      cleanPath,
 			Reason:    reason,
@@ -313,7 +335,7 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 			Err:       err,
 		}
 	}
-	s.view.Store(bakView)
+	s.view.Store(bakPreView)
 	s.recovery.RecoveredFromBackup = true
 	s.recovery.PrimaryReason = reason
 	return s, nil
@@ -389,6 +411,12 @@ func (s *TrustStore) Revoke(deviceID string) error {
 		return ErrDeviceNotFound
 	}
 	if dev.Revoked {
+		if s.backupDirty && s.path != "" {
+			if err := persistTrustFile(trustBackupPath(s.path), s.view.Load(), false); err != nil {
+				return err
+			}
+			s.backupDirty = false
+		}
 		return nil
 	}
 
@@ -464,7 +492,7 @@ func (v *trustView) list(includeRevoked bool) []Device {
 }
 
 func readRegistry(path string) (map[string]Device, error) {
-	loaded, _, _, _, _, err := readAndVerifyRegistry(path, false, false)
+	loaded, _, _, _, _, err := readAndVerifyRegistry(path, true, false)
 	return loaded, err
 }
 
@@ -488,13 +516,27 @@ func readAndVerifyRegistry(path string, requirePrivatePerm, requireDigest bool) 
 			return nil, nil, "", false, CorruptionReasonIO, err
 		case errors.Is(err, persist.ErrSymlink):
 			return nil, nil, "", false, CorruptionReasonSymlink, err
-		case requirePrivatePerm && !errors.Is(err, persist.ErrTooLarge):
+		case errors.Is(err, persist.ErrPermission):
 			return nil, nil, "", false, CorruptionReasonPermission, fmt.Errorf("pairing: trust store permissions invalid: %w", err)
 		default:
 			return nil, nil, "", false, CorruptionReasonIO, err
 		}
 	}
 	return parseRegistryBytes(data, requireDigest)
+}
+
+func peekSchemaVersion(data []byte) (int, bool) {
+	var probe struct {
+		Version *int `json:"version"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&probe); err != nil || dec.Decode(new(any)) != io.EOF {
+		return 0, false
+	}
+	if probe.Version == nil {
+		return 0, false
+	}
+	return *probe.Version, true
 }
 
 func parseRegistryBytes(data []byte, requireDigest bool) (
@@ -513,17 +555,22 @@ func parseRegistryBytes(data []byte, requireDigest bool) (
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&payload); err != nil || dec.Decode(new(any)) != io.EOF {
+		if json.Valid(data) {
+			if ver, ok := peekSchemaVersion(data); ok && ver != trustStoreVersion {
+				return nil, nil, "", false, CorruptionReasonUnsupportedVersion, fmt.Errorf("%w: %d", ErrUnsupportedVersion, ver)
+			}
+		}
 		return nil, nil, "", false, CorruptionReasonMalformedJSON, errors.New("pairing: invalid trust registry JSON")
 	}
 
-	// Verify cryptographic SHA-256 digest BEFORE version checks so a bit-flip in the
-	// version field of a checksummed v0.6+ store is detected as checksum_mismatch rather
-	// than misclassified as an intentional future schema version.
-	computed, err := trustStoreDigest(payload.Version, payload.Devices)
-	if err != nil {
-		return nil, nil, "", false, CorruptionReasonMalformedJSON, fmt.Errorf("pairing: digest trust registry: %w", err)
-	}
 	if payload.SHA256 != "" {
+		// Verify cryptographic SHA-256 digest BEFORE version checks so a bit-flip in the
+		// version field of a checksummed v0.6+ store is detected as checksum_mismatch rather
+		// than misclassified as an intentional future schema version.
+		computed, err := trustStoreDigest(payload.Version, payload.Devices)
+		if err != nil {
+			return nil, nil, "", false, CorruptionReasonMalformedJSON, fmt.Errorf("pairing: digest trust registry: %w", err)
+		}
 		if len(payload.SHA256) != sha256.Size*2 {
 			return nil, nil, "", false, CorruptionReasonChecksumMismatch, fmt.Errorf("%w: malformed sha256 length", ErrChecksumMismatch)
 		}
@@ -533,9 +580,16 @@ func parseRegistryBytes(data []byte, requireDigest bool) (
 		if subtle.ConstantTimeCompare([]byte(strings.ToLower(payload.SHA256)), []byte(computed)) != 1 {
 			return nil, nil, "", false, CorruptionReasonChecksumMismatch, ErrChecksumMismatch
 		}
-	} else if requireDigest {
-		return nil, nil, "", false, CorruptionReasonChecksumMismatch, fmt.Errorf("%w: missing integrity digest", ErrChecksumMismatch)
 	} else {
+		// When sha256 is absent, check schema version BEFORE requireDigest so a deliberate
+		// future schema (e.g. {"version":99,"devices":[]}) fails closed as unsupported_version
+		// instead of downgrading to a v1 .bak.
+		if payload.Version != trustStoreVersion {
+			return nil, nil, "", false, CorruptionReasonUnsupportedVersion, fmt.Errorf("%w: %d", ErrUnsupportedVersion, payload.Version)
+		}
+		if requireDigest {
+			return nil, nil, "", false, CorruptionReasonChecksumMismatch, fmt.Errorf("%w: missing integrity digest", ErrChecksumMismatch)
+		}
 		legacy = true
 	}
 
@@ -577,6 +631,11 @@ func (e *backupMirrorError) Error() string {
 
 func (e *backupMirrorError) Unwrap() error { return e.err }
 
+// testBeforeBackupMirror is an unexported test seam injected right after primary
+// commits and before mirroring .bak so fault-injection tests can deterministically
+// exercise backupMirrorError without OS-level disk-full faults.
+var testBeforeBackupMirror func(bakPath string) error
+
 func (s *TrustStore) commit(devices map[string]Device) error {
 	view, err := newTrustView(devices)
 	if err != nil {
@@ -586,10 +645,12 @@ func (s *TrustStore) commit(devices map[string]Device) error {
 		if err := persistTrustPair(s.path, view); err != nil {
 			var bakErr *backupMirrorError
 			if errors.As(err, &bakErr) {
+				s.backupDirty = true
 				s.view.Store(view)
 			}
 			return err
 		}
+		s.backupDirty = false
 	}
 	s.view.Store(view)
 	return nil
@@ -630,15 +691,12 @@ func persistTrustPair(path string, v *trustView) error {
 	if err := persist.RefuseSymlink(bakPath); err != nil {
 		return fmt.Errorf("pairing: refuse backup trust store symlink: %w", err)
 	}
-	if _, err := cleanupTrustTemps(cleanPath); err != nil {
-		return fmt.Errorf("pairing: cleanup stale trust temps: %w", err)
-	}
 
 	// If primary already exists without a .bak sibling, snapshot the previous-valid
 	// generation into .bak before replacing primary.
 	if _, primaryStatErr := os.Lstat(cleanPath); primaryStatErr == nil {
 		if _, bakStatErr := os.Lstat(bakPath); errors.Is(bakStatErr, os.ErrNotExist) {
-			if _, prevView, _, _, _, prevErr := readAndVerifyRegistry(cleanPath, false, false); prevErr == nil {
+			if _, prevView, _, _, _, prevErr := readAndVerifyRegistry(cleanPath, true, false); prevErr == nil {
 				if err := persistTrustFile(bakPath, prevView, false); err != nil {
 					return fmt.Errorf("pairing: snapshot previous trust store: %w", err)
 				}
@@ -658,8 +716,23 @@ func persistTrustPair(path string, v *trustView) error {
 	if err := persist.WriteFileAtomic(cleanPath, encoded, writeOpts); err != nil {
 		return fmt.Errorf("pairing: persist trust store: %w", err)
 	}
-	if err := persist.WriteFileAtomic(bakPath, encoded, writeOpts); err != nil {
-		return &backupMirrorError{err: err}
+
+	var mirrorErr error
+	if hook := testBeforeBackupMirror; hook != nil {
+		mirrorErr = hook(bakPath)
+	}
+	if mirrorErr == nil {
+		mirrorErr = persist.WriteFileAtomic(bakPath, encoded, writeOpts)
+	}
+	if mirrorErr != nil {
+		// Best-effort unlink stale N-1 regular .bak so a later primary truncation can
+		// never roll back a committed revocation or key rotation.
+		if persist.RefuseSymlink(bakPath) == nil {
+			if rmErr := os.Remove(bakPath); rmErr == nil {
+				_ = persist.SyncDir(dir)
+			}
+		}
+		return &backupMirrorError{err: mirrorErr}
 	}
 	return nil
 }
@@ -699,53 +772,8 @@ func cleanupTrustTemps(trustPath string) (int, error) {
 	if err != nil {
 		return removed, err
 	}
-	legacyRemoved, err := cleanupLegacyTrustTemps(dir)
+	legacyRemoved, err := persist.CleanupStaleTempsWithSuffix(dir, ".trust-", ".tmp")
 	return removed + legacyRemoved, err
-}
-
-func cleanupLegacyTrustTemps(dir string) (int, error) {
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return 0, fmt.Errorf("%w: %s", persist.ErrSymlink, dir)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
-	removed := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, ".trust-") || !strings.HasSuffix(name, ".tmp") {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		st, err := os.Lstat(full)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return removed, err
-		}
-		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			continue
-		}
-		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return removed, err
-		}
-		removed++
-	}
-	if removed > 0 {
-		if err := persist.SyncDir(dir); err != nil {
-			return removed, err
-		}
-	}
-	return removed, nil
 }
 
 func validateDevice(dev Device) error {

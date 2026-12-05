@@ -5,43 +5,71 @@
 package persist
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 
+	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 	"golang.org/x/sys/windows"
 )
 
-// ReadRegularNoFollow verifies path via Lstat (refusing symlinks and reparse
-// points), opens it, verifies SameFile + IsRegular, and reads up to maxBytes.
+func isSystemMountSymlink(_ string, _ os.FileInfo) bool {
+	return false
+}
+
+// ReadRegularNoFollow opens path with FILE_FLAG_OPEN_REPARSE_POINT and full share
+// flags (FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE) so concurrent atomic
+// MoveFileEx replacements succeed and reparse points/symlinks are refused atomically.
 func ReadRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
-	linfo, err := os.Lstat(path)
-	if err != nil {
+	clean := filepath.Clean(path)
+	if err := RefuseDirSymlinks(filepath.Dir(clean)); err != nil {
 		return nil, nil, err
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, path)
-	}
-	if maxBytes >= 0 && linfo.Size() > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s (%d bytes)", ErrTooLarge, path, linfo.Size())
 	}
 
-	f, err := os.Open(path)
+	p, err := windows.UTF16PtrFromString(clean)
 	if err != nil {
 		return nil, nil, err
 	}
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil, nil, &os.PathError{Op: "open", Path: clean, Err: os.ErrNotExist}
+		}
+		return nil, nil, &os.PathError{Op: "open", Path: clean, Err: err}
+	}
+
+	var byHandle windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &byHandle); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, nil, err
+	}
+	if byHandle.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, clean)
+	}
+
+	f := os.NewFile(uintptr(h), clean)
 	defer f.Close()
 
 	finfo, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
 	}
-	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		return nil, nil, fmt.Errorf("%w: %s changed while opening", ErrSymlink, path)
+	if !finfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, clean)
 	}
 	if maxBytes >= 0 && finfo.Size() > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s (%d bytes)", ErrTooLarge, path, finfo.Size())
+		return nil, nil, fmt.Errorf("%w: %s (%d bytes)", ErrTooLarge, clean, finfo.Size())
 	}
 
 	var r io.Reader = f
@@ -53,9 +81,38 @@ func ReadRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, erro
 		return nil, nil, err
 	}
 	if maxBytes >= 0 && int64(len(data)) > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s", ErrTooLarge, path)
+		return nil, nil, fmt.Errorf("%w: %s", ErrTooLarge, clean)
 	}
 	return data, finfo, nil
+}
+
+func readPrivateRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	clean := filepath.Clean(path)
+	if err := RefuseDirSymlinks(filepath.Dir(clean)); err != nil {
+		return nil, nil, err
+	}
+	// Retry up to 3 times if a concurrent atomic MoveFileEx replaces the file with a
+	// fresh regular file between DACL verification and handle open.
+	for attempt := 0; attempt < 3; attempt++ {
+		before, err := os.Lstat(clean)
+		if err != nil {
+			return nil, nil, err
+		}
+		if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, clean)
+		}
+		if err := localperm.File(clean); err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", ErrPermission, err)
+		}
+		data, opened, err := ReadRegularNoFollow(clean, maxBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		if os.SameFile(before, opened) {
+			return data, opened, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("persist: %s changed concurrently during private read", clean)
 }
 
 // SyncDir verifies dir is a real directory on Windows. Write-through rename

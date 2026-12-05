@@ -121,6 +121,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	if *maxSlots < 1 || *maxSlots > bus.MaxSurroundSlots {
 		return fmt.Errorf("-max-slots must be between 1 and %d", bus.MaxSurroundSlots)
 	}
+	if *identityPath == "" {
+		*identityPath = filepath.Join(filepath.Dir(*trust), "hub.key")
+	}
+	// Acquire the single-instance socket locks BEFORE opening or recovering mutable
+	// trust/identity files so a second lumehub process can never race a live daemon.
+	busLn, err := bus.Listen(*socket)
+	if err != nil {
+		return err
+	}
+	defer busLn.Close()
+	adminLn, err := bus.Listen(bus.AdminPath(*socket))
+	if err != nil {
+		return err
+	}
+	defer adminLn.Close()
 	store, err := pairing.OpenTrustStore(*trust)
 	if err != nil {
 		return err
@@ -133,19 +148,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	if err != nil {
 		return err
 	}
-	if *identityPath == "" {
-		*identityPath = filepath.Join(filepath.Dir(*trust), "hub.key")
-	}
-	busLn, err := bus.Listen(*socket)
-	if err != nil {
-		return err
-	}
-	defer busLn.Close()
-	adminLn, err := bus.Listen(bus.AdminPath(*socket))
-	if err != nil {
-		return err
-	}
-	defer adminLn.Close()
 	id, err := pairing.LoadIdentity(*identityPath)
 	if err != nil {
 		return err

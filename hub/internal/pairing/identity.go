@@ -24,10 +24,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/persist"
 )
+
+var identityMu sync.Mutex
 
 // HubP256BindingOID identifies the non-critical X.509 v3 extension on the Hub's
 // ECDSA P-256 compatibility certificate carrying:
@@ -56,16 +59,18 @@ func LoadIdentity(path string) (*Identity, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("pairing: missing identity path")
 	}
+	identityMu.Lock()
+	defer identityMu.Unlock()
+
 	cleanPath := filepath.Clean(path)
 	dir := filepath.Dir(cleanPath)
 	base := filepath.Base(cleanPath)
 
-	if _, err := persist.CleanupStaleTemps(dir, ".tmp-"+base+"-"); err != nil {
-		return nil, fmt.Errorf("pairing: inspect identity dir %q: %w", dir, err)
-	}
-
 	raw, _, err := persist.ReadPrivateRegularNoFollow(cleanPath, ed25519.SeedSize)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, cleanErr := persist.CleanupStaleTemps(dir, ".tmp-"+base+"-"); cleanErr != nil {
+			return nil, fmt.Errorf("pairing: inspect identity dir %q: %w", dir, cleanErr)
+		}
 		id, err := NewIdentity()
 		if err != nil {
 			return nil, err

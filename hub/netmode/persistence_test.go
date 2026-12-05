@@ -109,6 +109,26 @@ func TestWriteOfflineAPConfigsPowerLossAndFaultInjection(t *testing.T) {
 		}
 	})
 
+	t.Run("preexisting_0755_dir_succeeds_with_0600_hostapd", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permission mode test")
+		}
+		dir := filepath.Join(t.TempDir(), "etc-lume-netmode")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteOfflineAPConfigs(dir, rendered); err != nil {
+			t.Fatalf("WriteOfflineAPConfigs in 0755 dir failed: %v", err)
+		}
+		info, err := os.Lstat(filepath.Join(dir, "hostapd.conf"))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("hostapd.conf mode = %v (%v), want 0600", info.Mode().Perm(), err)
+		}
+	})
+
 	t.Run("concurrent_writes_race_free", func(t *testing.T) {
 		dir := t.TempDir()
 		var wg sync.WaitGroup

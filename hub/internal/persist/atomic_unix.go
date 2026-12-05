@@ -13,24 +13,43 @@ import (
 	"syscall"
 )
 
-// ReadRegularNoFollow opens path without following symlinks (O_NOFOLLOW + Lstat),
-// verifies it is a regular file bounded by maxBytes, and returns its contents.
+func isSystemMountSymlink(path string, info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != 0 {
+		return false
+	}
+	switch filepath.Clean(path) {
+	case "/tmp", "/var", "/etc", "/var/run":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReadRegularNoFollow opens path atomically without following symlinks
+// (O_NOFOLLOW | O_NONBLOCK), verifies via fstat that the opened descriptor is
+// a regular file bounded by maxBytes, and returns its contents.
 func ReadRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
-	linfo, err := os.Lstat(path)
-	if err != nil {
+	return readRegularUnix(path, maxBytes, false)
+}
+
+func readPrivateRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	return readRegularUnix(path, maxBytes, true)
+}
+
+func readRegularUnix(path string, maxBytes int64, requirePrivate bool) ([]byte, os.FileInfo, error) {
+	clean := filepath.Clean(path)
+	if err := RefuseDirSymlinks(filepath.Dir(clean)); err != nil {
 		return nil, nil, err
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, path)
-	}
-	if maxBytes >= 0 && linfo.Size() > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s (%d bytes)", ErrTooLarge, path, linfo.Size())
-	}
 
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// Open atomically with O_NOFOLLOW | O_NONBLOCK so symlinks fail with ELOOP,
+	// FIFOs cannot block, and fstat inspects the exact opened inode without racing
+	// concurrent atomic renames.
+	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
-			return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, path)
+			return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, clean)
 		}
 		return nil, nil, err
 	}
@@ -40,11 +59,17 @@ func ReadRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		return nil, nil, fmt.Errorf("%w: %s changed while opening", ErrSymlink, path)
+	if !finfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %s", ErrSymlink, clean)
+	}
+	if requirePrivate {
+		stat, ok := finfo.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != uint32(os.Geteuid()) || finfo.Mode().Perm()&0o077 != 0 {
+			return nil, nil, fmt.Errorf("%w: must be owned by this account and inaccessible to group/others", ErrPermission)
+		}
 	}
 	if maxBytes >= 0 && finfo.Size() > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s (%d bytes)", ErrTooLarge, path, finfo.Size())
+		return nil, nil, fmt.Errorf("%w: %s (%d bytes)", ErrTooLarge, clean, finfo.Size())
 	}
 
 	var r io.Reader = f
@@ -56,13 +81,14 @@ func ReadRegularNoFollow(path string, maxBytes int64) ([]byte, os.FileInfo, erro
 		return nil, nil, err
 	}
 	if maxBytes >= 0 && int64(len(data)) > maxBytes {
-		return nil, nil, fmt.Errorf("%w: %s", ErrTooLarge, path)
+		return nil, nil, fmt.Errorf("%w: %s", ErrTooLarge, clean)
 	}
 	return data, finfo, nil
 }
 
 // SyncDir flushes directory metadata on Unix so recent renames, links, or unlinks
-// survive an abrupt power cut. Symlinked directories are refused via O_NOFOLLOW.
+// survive an abrupt power cut. Symlinked or non-directory targets are refused atomically
+// via O_NOFOLLOW | O_DIRECTORY.
 func SyncDir(dir string) error {
 	clean := filepath.Clean(dir)
 	linfo, err := os.Lstat(clean)
@@ -73,9 +99,9 @@ func SyncDir(dir string) error {
 		return fmt.Errorf("%w: %s", ErrSymlink, clean)
 	}
 
-	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 			return fmt.Errorf("%w: %s", ErrSymlink, clean)
 		}
 		return err

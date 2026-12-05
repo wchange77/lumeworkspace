@@ -70,12 +70,12 @@ type Hooks struct {
 	RequireSource bool
 
 	// MaxActiveSlots caps concurrent online remote surround sources (<= 0 defaults to DefaultSurroundSlots = 3, max MaxSurroundSlots = 6).
-	MaxActiveSlots    int
-	CanResolveConsent func(deviceID string) bool
-	OnInputReleaseAll func(tileID uint32)
-	OnSourceEvict     func(evict SourceEvict, label string)
-	OnSourceRequest   func(req SourceRequest)
-	OnSourceDecision  func(dec SourceDecision)
+	MaxActiveSlots     int
+	CanResolveConsent  func(deviceID string) bool
+	OnInputReleaseAll  func(tileID uint32)
+	OnSourceEvict      func(evict SourceEvict, label string)
+	OnSourceRequest    func(req SourceRequest)
+	OnSourceDecision   func(dec SourceDecision)
 	OnAudioRoute       func(route AudioRoute)
 	OnBoxAction        func(deviceID string, action BoxAction)
 	OnAdapterHeartbeat func(deviceID string, hb AdapterHeartbeat)
@@ -110,27 +110,28 @@ type Server struct {
 	slotMu  sync.Mutex // serializes surround-slot admission, FIFO eviction, and slot limit changes
 	focusMu sync.Mutex // only focus handoffs; never acquired while holding a tile lock
 
-	stateMu         sync.RWMutex
-	stateRev        uint64
-	maxActiveSlots  int
-	attachSeq       uint64
-	evictSeq        uint64
-	lastEviction    *EvictionRecord
-	audioRoute      AudioRoute
-	reqSeq          uint64
-	rememberSeq     uint64
-	pendingRequests map[string]pendingRequest
-	rememberedPeers map[RememberedPeer]uint64
-	tileLocks       map[uint32]*tileLock
-	attaching       map[uint32]*attachingSource
-	tiles           map[uint32]*TileState
-	focusedTileID   uint32
-	sources         map[uint32]*sourceLink
-	physical        map[uint32]physicalBinding
-	watchers        map[*tileWatcher]struct{}
-	ownerSession    *connSession
-	inputOwner      *connSession
-	inputDevice     string
+	stateMu          sync.RWMutex
+	stateRev         uint64
+	maxActiveSlots   int
+	attachSeq        uint64
+	evictSeq         uint64
+	lastEviction     *EvictionRecord
+	audioRoute       AudioRoute
+	reqSeq           uint64
+	rememberSeq      uint64
+	pendingRequests  map[string]pendingRequest
+	inFlightAutoReqs map[string]struct{}
+	rememberedPeers  map[RememberedPeer]uint64
+	tileLocks        map[uint32]*tileLock
+	attaching        map[uint32]*attachingSource
+	tiles            map[uint32]*TileState
+	focusedTileID    uint32
+	sources          map[uint32]*sourceLink
+	physical         map[uint32]physicalBinding
+	watchers         map[*tileWatcher]struct{}
+	ownerSession     *connSession
+	inputOwner       *connSession
+	inputDevice      string
 
 	connMu   sync.Mutex
 	listener net.Listener
@@ -163,16 +164,17 @@ func NewServer(authorizer pairing.Authorizer, hooks Hooks) (*Server, error) {
 			Mode:   AudioRouteModeFocus,
 			TileID: 0,
 		},
-		pendingRequests: make(map[string]pendingRequest),
-		rememberedPeers: make(map[RememberedPeer]uint64),
-		tileLocks:       make(map[uint32]*tileLock),
-		attaching:       make(map[uint32]*attachingSource),
-		tiles:           make(map[uint32]*TileState),
-		sources:         make(map[uint32]*sourceLink),
-		physical:        make(map[uint32]physicalBinding),
-		watchers:        make(map[*tileWatcher]struct{}),
-		ownerSession:    &connSession{authenticatedID: "owner"},
-		conns:           make(map[net.Conn]string),
+		pendingRequests:  make(map[string]pendingRequest),
+		inFlightAutoReqs: make(map[string]struct{}),
+		rememberedPeers:  make(map[RememberedPeer]uint64),
+		tileLocks:        make(map[uint32]*tileLock),
+		attaching:        make(map[uint32]*attachingSource),
+		tiles:            make(map[uint32]*TileState),
+		sources:          make(map[uint32]*sourceLink),
+		physical:         make(map[uint32]physicalBinding),
+		watchers:         make(map[*tileWatcher]struct{}),
+		ownerSession:     &connSession{authenticatedID: "owner"},
+		conns:            make(map[net.Conn]string),
 	}, nil
 }
 

@@ -87,11 +87,25 @@ func (s *Server) SetSlotLimitWithBaseRev(limit int, baseRev uint64) error {
 		s.slotMu.Unlock()
 		return err
 	}
-	s.maxActiveSlots = limit
+	activeCount, _ := s.activeRemoteAndOldestLocked(0)
+	if activeCount <= limit {
+		s.maxActiveSlots = limit
+		s.bumpStateRevLocked()
+		if s.compactSlotsLocked() {
+			s.bumpStateRevLocked()
+		}
+		s.stateMu.Unlock()
+		s.slotMu.Unlock()
+		return nil
+	}
+	// Consume baseRev atomically before releasing stateMu for FIFO eviction so no
+	// concurrent CAS writer with the same base_rev can also win, while keeping
+	// s.maxActiveSlots at the prior cap until excess online sources are evicted.
 	s.bumpStateRevLocked()
 	s.stateMu.Unlock()
 
 	var evictions []evictionNotice
+	var prevOldest uint32
 	for {
 		s.stateMu.RLock()
 		activeCount, oldestID := s.activeRemoteAndOldestLocked(0)
@@ -102,10 +116,29 @@ func (s *Server) SetSlotLimitWithBaseRev(limit int, baseRev uint64) error {
 		evicted, _, notice := s.evictTileLocked(oldestID, EvictReasonFifoCapacity, 0)
 		if evicted {
 			evictions = append(evictions, notice)
+			prevOldest = 0
+			continue
 		}
+		if prevOldest == oldestID {
+			break
+		}
+		prevOldest = oldestID
 	}
 
 	s.stateMu.Lock()
+	if activeCount, _ := s.activeRemoteAndOldestLocked(0); activeCount > limit {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		s.slotMu.Unlock()
+		s.dispatchEvictions(evictions)
+		return &RemoteError{
+			Code:     ErrCodeSourceUnavailable,
+			Message:  fmt.Sprintf("bus: unable to evict active remote tiles down to slot limit %d (%d remain)", limit, activeCount),
+			StateRev: rev,
+		}
+	}
+	s.maxActiveSlots = limit
+	s.bumpStateRevLocked()
 	if s.compactSlotsLocked() {
 		s.bumpStateRevLocked()
 	}
@@ -214,9 +247,25 @@ func (s *Server) submitSourceRequest(submitter string, req SourceRequest) (bool,
 	req.AuthStrength = req.EffectiveAuthStrength()
 
 	s.stateMu.Lock()
+	if _, dup := s.pendingRequests[req.ReqID]; dup {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: "duplicate pending req_id", StateRev: rev}
+	}
+	if _, inFlight := s.inFlightAutoReqs[req.ReqID]; inFlight {
+		rev := s.stateRev
+		s.stateMu.Unlock()
+		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: "duplicate in-flight req_id", StateRev: rev}
+	}
 	if req.AuthStrength == AuthStrengthCryptographic {
 		if _, remembered := s.rememberedPeers[RememberedPeer{Protocol: req.Protocol, PeerID: req.PeerID}]; remembered {
+			s.inFlightAutoReqs[req.ReqID] = struct{}{}
 			s.stateMu.Unlock()
+			defer func() {
+				s.stateMu.Lock()
+				delete(s.inFlightAutoReqs, req.ReqID)
+				s.stateMu.Unlock()
+			}()
 			if s.hooks.OnSourceRequest != nil {
 				s.hooks.OnSourceRequest(req)
 			}
@@ -230,11 +279,6 @@ func (s *Server) submitSourceRequest(submitter string, req SourceRequest) (bool,
 			}
 			return true, nil
 		}
-	}
-	if _, dup := s.pendingRequests[req.ReqID]; dup {
-		rev := s.stateRev
-		s.stateMu.Unlock()
-		return false, &RemoteError{Code: ErrCodeInvalidPayload, Message: "duplicate pending req_id", StateRev: rev}
 	}
 	if len(s.pendingRequests) >= maxPendingRequests {
 		rev := s.stateRev

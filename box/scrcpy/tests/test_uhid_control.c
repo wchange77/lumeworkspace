@@ -173,7 +173,7 @@ static void test_contract3_builders_and_fifo_eviction(void) {
     CHECK(lume_scrcpy_bus_build_source_request("req-42", "pixel-usb-1", "Notes \"App\"", json, sizeof(json), &jlen) == 0);
     CHECK(strcmp(json,
                  "{\"v\":1,\"type\":\"source.request\",\"req_id\":\"req-42\",\"protocol\":\"scrcpy\","
-                 "\"peer_id\":\"pixel-usb-1\",\"label\":\"Notes \\\"App\\\"\"}") == 0);
+                 "\"peer_id\":\"pixel-usb-1\",\"label\":\"Notes \\\"App\\\"\",\"auth_strength\":\"none\"}") == 0);
 
     CHECK(lume_scrcpy_bus_build_tile_upsert(1u, "Notes App", 1920u, 1080u, true, true, json, sizeof(json), &jlen) == 0);
     CHECK(strcmp(json,

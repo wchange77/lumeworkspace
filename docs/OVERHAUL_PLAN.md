@@ -223,7 +223,7 @@ To prevent multi-protocol sprawl, RK3566 single-VPU overload, local TCP head-of-
 - [x] Complete single-window capture across Windows (`WGC` + `hubbridge`), macOS (`ScreenCaptureKit` `--list-windows` / `--window-id` / `--window-title`), and Linux (`xdg-desktop-portal` + `PipeWire` `DMA-BUF`).
 - [x] Unify Direct-Plug 3DoF IMU across Windows/macOS/Linux via dynamically loaded `hidapi` (`direct/include/lume_direct_imu.h`, Contract 2 `LumePoseSample`, zero VID/PIDs).
 - [x] Converge `mobile/android` and `ios/LumeCast` into the lightweight **Lume Companion App** (D4) without duplicating `box/scrcpy` or `box/airplay`.
-- Add `box/moonlight/` (`moonlight-common-c`, `GPL-3.0`) for `Sunshine` hosts and optional `FreeRDP`/`libvncserver`/`Deskflow` integration points.
+- [x] Add `box/moonlight/` (`moonlight-common-c`, `GPL-3.0`) for `Sunshine` hosts and optional `FreeRDP`/`libvncserver`/`Deskflow` integration points.
 - **Exit Gate**: Zero `audit-public.sh` warnings, full CI green, all 6 release acceptance checks passed across RK3566, NUC, and RK3588.
 
 ---

@@ -33,6 +33,7 @@ CONTRACT_FILES = (
     "box/Cargo.toml",
     "box/linux/Cargo.toml",
     "box/audio/CMakeLists.txt",
+    "box/android/scripts/stage_native.sh",
     "box/crates/runtime/build.rs",
     "box/crates/glasses/Cargo.toml",
     "box/crates/pose/Cargo.toml",
@@ -40,7 +41,18 @@ CONTRACT_FILES = (
     "box/crates/runtime/Cargo.toml",
     "box/crates/scene/Cargo.toml",
     "rtc/CMakeLists.txt",
+    "direct/CMakeLists.txt",
     "hub/go.mod",
+    "desktop/hubbridge/go.mod",
+    "box/airplay/adapter-manifest.json",
+    "box/capture/adapter-manifest.json",
+    "box/miracast/adapter-manifest.json",
+    "box/moonlight/adapter-manifest.json",
+    "box/scrcpy/adapter-manifest.json",
+    "box/stream/adapter-manifest.json",
+    "box/remote/manifests/freerdp-manifest.json",
+    "box/remote/manifests/vnc-manifest.json",
+    "box/remote/manifests/deskflow-manifest.json",
 )
 
 
@@ -222,6 +234,10 @@ class VerifyContractsTest(unittest.TestCase):
             ("rtc/CMakeLists.txt", "\nfind_library(MNL moonlight-common-c)\n", "moonlight-common-c"),
             ("hub/go.mod", "\nrequire github.com/example/mediamtx v1.0.0\n", "mediamtx"),
             ("box/Cargo.toml", "\n# comment ok\nmembers = [\"mDNSResponder\"]\n", "mDNSResponder"),
+            ("direct/CMakeLists.txt", "\ntarget_link_libraries(lume_direct_capture PRIVATE libdeskflow.a)\n", "deskflow"),
+            ("desktop/hubbridge/go.mod", "\nrequire github.com/example/libvncserver v0.9.14\n", "libvncserver"),
+            ("box/android/scripts/stage_native.sh", "\n-lvncclient\n", "vncclient"),
+            ("rtc/CMakeLists.txt", "\ntarget_link_libraries(lume_frame_ingress PRIVATE -lvncserver)\n", "vncserver"),
         )
         for rel, addition, lib in cases:
             with self.subTest(rel=rel, lib=lib):
@@ -489,6 +505,76 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("LumeFrameDescriptor drift" in e for e in errors), errors)
             self.assertTrue(any("audio.route keys drift" in e for e in errors), errors)
+
+    def test_detects_contract6_forbidden_static_links_schema_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/adapter-lifecycle.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["isolation_policy"]["forbidden_core_static_links"].remove("deskflow")
+            sch.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("forbidden_core_static_links drift" in e for e in errors), errors)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/adapter-lifecycle.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["isolation_policy"]["forbidden_core_static_links"].append("unexpected-extra-lib")
+            sch.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("forbidden_core_static_links drift" in e for e in errors), errors)
+
+    def test_detects_missing_or_invalid_adapter_manifests(self) -> None:
+        # 1. Missing required core adapter manifest (box/scrcpy)
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            (root / "box/scrcpy/adapter-manifest.json").unlink()
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("missing required adapter manifest: box/scrcpy/adapter-manifest.json" in e for e in errors),
+                errors,
+            )
+
+        # 2. Missing required remote manifest (deskflow)
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            (root / "box/remote/manifests/deskflow-manifest.json").unlink()
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("missing required adapter manifest: box/remote/manifests/deskflow-manifest.json" in e for e in errors),
+                errors,
+            )
+
+        # 3. Disallowed additionalProperties, invalid enum, bool-as-int, out-of-bounds, bad pattern
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            mpath = root / "box/scrcpy/adapter-manifest.json"
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            data["adapter"] = "Bad Adapter!"
+            data["isolation"] = "in_process"
+            data["auth_strength"] = "psk"
+            data["idle_timeout_ms"] = 50
+            data["max_fds"] = True
+            data["extra_field"] = "nope"
+            mpath.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("disallowed additionalProperties" in e for e in errors), errors)
+            self.assertTrue(any("invalid adapter name" in e for e in errors), errors)
+            self.assertTrue(any("invalid isolation" in e for e in errors), errors)
+            self.assertTrue(any("invalid auth_strength" in e for e in errors), errors)
+            self.assertTrue(any("idle_timeout_ms=50 out of bounds" in e for e in errors), errors)
+            self.assertTrue(any("field max_fds must be an integer" in e for e in errors), errors)
+
+        # 4. Missing required field in manifest
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            mpath = root / "box/capture/adapter-manifest.json"
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            del data["auth_strength"]
+            mpath.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("missing required fields: ['auth_strength']" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

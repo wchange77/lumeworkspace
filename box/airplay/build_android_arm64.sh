@@ -135,7 +135,7 @@ if [[ ! -f $prefix/lib/libuxplay_airplay.a || ! -f $prefix/include/uxplay/raop.h
     printf '%s\n' "$ux_patch_sha" > "$ux_patch_stamp"
 fi
 
-"$cc" -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror -ffile-prefix-map="$script_dir=/lume-airplay" \
+"$cc" -std=c11 -O2 -fPIE -pie -Wl,-z,max-page-size=16384 -Wall -Wextra -Werror -ffile-prefix-map="$script_dir=/lume-airplay" \
     -I"$script_dir" -I"$prefix/include/uxplay" -I"$prefix/include" \
     "$script_dir/lume_airplay.c" \
     "$script_dir/airplay_trusted_clients.c" \

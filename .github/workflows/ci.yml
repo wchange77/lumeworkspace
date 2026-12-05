@@ -210,8 +210,11 @@ jobs:
           cmake --build build
           ctest --test-dir build --output-on-failure -V
 
-      - name: Syntax-check Android ARM64 PIE build script
-        run: bash -n box/scrcpy/build_android_arm64.sh
+      - name: Verify Contract 6 manifest and Android ARM64 PIE build script
+        run: |
+          set -euo pipefail
+          bash -n box/scrcpy/build_android_arm64.sh
+          python3 -c 'import json; m=json.load(open("box/scrcpy/adapter-manifest.json")); assert m=={"adapter":"scrcpy","activation":"on_demand","isolation":"separate_process","idle_timeout_ms":30000,"heartbeat_interval_ms":2000,"max_rss_mb":128,"max_fds":128,"auth_strength":"none"}'
 
   box-audio:
     name: Box Audio Mixer (C11 ASan/UBSan)

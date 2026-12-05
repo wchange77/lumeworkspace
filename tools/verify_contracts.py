@@ -24,8 +24,27 @@ FORBIDDEN_CORE_STATIC_LIBS = (
     "miraclecast",
     "moonlight-common-c",
     "freerdp",
+    "deskflow",
+    "libvncserver",
+    "vncserver",
+    "vncclient",
     "mDNSResponder",
     "dns_sd",
+)
+
+REQUIRED_CORE_ADAPTER_MANIFESTS = (
+    "box/airplay/adapter-manifest.json",
+    "box/capture/adapter-manifest.json",
+    "box/miracast/adapter-manifest.json",
+    "box/moonlight/adapter-manifest.json",
+    "box/scrcpy/adapter-manifest.json",
+    "box/stream/adapter-manifest.json",
+)
+
+REQUIRED_REMOTE_ADAPTER_MANIFESTS = (
+    "box/remote/manifests/freerdp-manifest.json",
+    "box/remote/manifests/vnc-manifest.json",
+    "box/remote/manifests/deskflow-manifest.json",
 )
 
 
@@ -327,6 +346,124 @@ def _forbidden_lib_pattern(lib: str) -> re.Pattern[str]:
     )
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _verify_adapter_manifests(root: Path, c6_defs: Dict[str, Any], errors: List[str]) -> None:
+    manifest_def = c6_defs.get("AdapterManifest") if isinstance(c6_defs.get("AdapterManifest"), dict) else {}
+    props = manifest_def.get("properties") if isinstance(manifest_def.get("properties"), dict) else {}
+    required_keys = set(manifest_def.get("required", [])) if isinstance(manifest_def.get("required"), list) else set()
+    allowed_keys = set(props.keys())
+    disallow_additional = manifest_def.get("additionalProperties") is False
+
+    adapter_prop = props.get("adapter") if isinstance(props.get("adapter"), dict) else {}
+    adapter_min = adapter_prop.get("minLength", 1)
+    adapter_max = adapter_prop.get("maxLength", 64)
+    adapter_pat_raw = adapter_prop.get("pattern", r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    adapter_pat = re.compile(adapter_pat_raw) if isinstance(adapter_pat_raw, str) else re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    act_enum = c6_defs.get("ActivationPolicy", {}).get("enum", [])
+    iso_const = c6_defs.get("IsolationBoundary", {}).get("const", "separate_process")
+    auth_enum = c6_defs.get("AuthStrength", {}).get("enum", [])
+
+    int_fields = ("idle_timeout_ms", "heartbeat_interval_ms", "max_rss_mb", "max_fds")
+
+    manifest_paths: List[Path] = []
+    seen: set[Path] = set()
+
+    for rel in REQUIRED_CORE_ADAPTER_MANIFESTS + REQUIRED_REMOTE_ADAPTER_MANIFESTS:
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"Contract 6: missing required adapter manifest: {rel}")
+        elif p not in seen:
+            seen.add(p)
+            manifest_paths.append(p)
+
+    box_dir = root / "box"
+    if box_dir.is_dir():
+        for p in sorted(box_dir.glob("*/adapter-manifest.json")):
+            if p.is_file() and p not in seen:
+                seen.add(p)
+                manifest_paths.append(p)
+    remote_manifests_dir = root / "box/remote/manifests"
+    if remote_manifests_dir.is_dir():
+        for p in sorted(remote_manifests_dir.glob("*.json")):
+            if p.is_file() and p not in seen:
+                seen.add(p)
+                manifest_paths.append(p)
+
+    seen_adapters: Dict[str, str] = {}
+    for path in sorted(manifest_paths):
+        rel = path.relative_to(root).as_posix()
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"Contract 6: invalid JSON in adapter manifest {rel}: {exc}")
+            continue
+        if not isinstance(obj, dict):
+            errors.append(f"Contract 6: adapter manifest {rel} must be a top-level JSON object")
+            continue
+
+        obj_keys = set(obj.keys())
+        missing = sorted(required_keys - obj_keys)
+        if missing:
+            errors.append(f"Contract 6: adapter manifest {rel} missing required fields: {missing}")
+        if disallow_additional:
+            extra = sorted(obj_keys - allowed_keys)
+            if extra:
+                errors.append(f"Contract 6: adapter manifest {rel} has disallowed additionalProperties: {extra}")
+
+        if "adapter" in obj:
+            ad = obj["adapter"]
+            if (
+                not isinstance(ad, str)
+                or not (_is_strict_int(adapter_min) and len(ad) >= adapter_min)
+                or not (_is_strict_int(adapter_max) and len(ad) <= adapter_max)
+                or not adapter_pat.match(ad)
+            ):
+                errors.append(f"Contract 6: adapter manifest {rel} invalid adapter name {ad!r}")
+            else:
+                if ad in seen_adapters:
+                    errors.append(
+                        f"Contract 6: duplicate adapter id {ad!r} in {rel} and {seen_adapters[ad]}"
+                    )
+                else:
+                    seen_adapters[ad] = rel
+
+        if "activation" in obj:
+            if not isinstance(obj["activation"], str) or obj["activation"] not in act_enum:
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} invalid activation {obj['activation']!r} (expected one of {act_enum})"
+                )
+
+        if "isolation" in obj:
+            if obj["isolation"] != iso_const:
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} invalid isolation {obj['isolation']!r} (expected {iso_const!r})"
+                )
+
+        if "auth_strength" in obj:
+            if not isinstance(obj["auth_strength"], str) or obj["auth_strength"] not in auth_enum:
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} invalid auth_strength {obj['auth_strength']!r} (expected one of {auth_enum})"
+                )
+
+        for field in int_fields:
+            if field not in obj:
+                continue
+            val = obj[field]
+            fprop = props.get(field) if isinstance(props.get(field), dict) else {}
+            fmin = fprop.get("minimum")
+            fmax = fprop.get("maximum")
+            if not _is_strict_int(val):
+                errors.append(f"Contract 6: adapter manifest {rel} field {field} must be an integer, got {val!r}")
+            elif (_is_strict_int(fmin) and val < fmin) or (_is_strict_int(fmax) and val > fmax):
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} field {field}={val} out of bounds [{fmin}, {fmax}]"
+                )
+
+
 def _scan_core_gpl_isolation(root: Path, errors: List[str]) -> None:
     targets: List[Path] = []
     seen: set[Path] = set()
@@ -341,9 +478,12 @@ def _scan_core_gpl_isolation(root: Path, errors: List[str]) -> None:
         "box/linux/Cargo.toml",
         "box/audio/CMakeLists.txt",
         "box/android/jni/CMakeLists.txt",
+        "box/android/scripts/stage_native.sh",
         "rtc/CMakeLists.txt",
         "rtc/android/CMakeLists.txt",
+        "direct/CMakeLists.txt",
         "hub/go.mod",
+        "desktop/hubbridge/go.mod",
     ):
         _add(root / rel)
     crates_dir = root / "box/crates"
@@ -866,16 +1006,33 @@ def verify_contracts(root: Path) -> List[str]:
         "box/linux/Cargo.toml",
         "box/audio/CMakeLists.txt",
         "box/android/jni/CMakeLists.txt",
+        "box/android/scripts/stage_native.sh",
         "box/**/build.rs",
         "rtc/CMakeLists.txt",
         "rtc/android/CMakeLists.txt",
+        "direct/CMakeLists.txt",
         "hub/go.mod",
+        "desktop/hubbridge/go.mod",
     }
     if not required_protected.issubset(protected_files):
         errors.append(
             f"Contract 6: adapter-lifecycle.schema.json protected_core_build_files missing {sorted(required_protected - protected_files)}"
         )
 
+    schema_forbidden_raw = c6_iso.get("forbidden_core_static_links")
+    schema_forbidden = (
+        set(schema_forbidden_raw)
+        if isinstance(schema_forbidden_raw, list) and all(isinstance(x, str) for x in schema_forbidden_raw)
+        else set()
+    )
+    expected_forbidden = set(FORBIDDEN_CORE_STATIC_LIBS)
+    if schema_forbidden != expected_forbidden:
+        errors.append(
+            f"Contract 6: forbidden_core_static_links drift: "
+            f"schema={sorted(schema_forbidden)} vs verifier={sorted(expected_forbidden)}"
+        )
+
+    _verify_adapter_manifests(root, c6_defs, errors)
     _scan_core_gpl_isolation(root, errors)
 
     # --- Physical HID Wire Parity (hw/esp-hid C11 vs hub/internal/esphid Go) ---

@@ -5,16 +5,19 @@
 Offline default mode (invoked by tools/audit-public.sh, zero network, < 1 s):
   1. Validates every *PIN.txt file for HTTPS-only non-floating URLs, pinned
      versions/commits, 64-hex SHA-256 digests, GPL-3.0-only compatible SPDX
-     licenses, and bijective 1-to-1 reconciliation with THIRD_PARTY_NOTICES.md.
-  2. Validates Cargo.lock and Cargo.toml files for pinned crate checksums,
-     non-floating sources, and strictly in-repo path dependencies/overrides.
-  3. Validates Go go.mod and go.sum files for in-repo replace paths, pinned
-     module versions, and complete SHA-256 (h1:) go.sum checksum coverage.
+     licenses, and bijective 1-to-1 reconciliation with THIRD_PARTY_NOTICES.md
+     (plus pinned AirPlay build script commits when present).
+  2. Validates Cargo.lock, Cargo.toml, and .cargo/config* files for pinned
+     crate checksums, non-floating sources, in-repo GPL-3.0-only package
+     licenses, no wildcard/custom-registry overrides, and strictly in-repo
+     workspace/path/patch targets.
+  3. Validates Go go.mod, go.sum, and go.work files for in-repo replace/use
+     paths, pinned module versions, and Go 1.17+ SHA-256 (h1:) go.sum coverage.
 
 Optional --online mode (for local/release preflight):
-  Runs govulncheck (when installed), cargo audit (when installed), OSV batch
-  advisory queries for all pinned Cargo/Go dependencies, and cargo metadata
-  SPDX license compatibility verification against GPL-3.0-only.
+  Runs govulncheck -format json (when installed), cargo-audit (when installed),
+  OSV batch advisory queries for all pinned Cargo/Go dependencies, and
+  cargo metadata --locked SPDX license verification against GPL-3.0-only.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     import tomllib  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
@@ -79,10 +82,29 @@ REQUIRED_PIN_KEYS = (
     "UPSTREAM_COPYRIGHT",
 )
 
+DOWNLOAD_URL_SUFFIXES = ("_URL", "_URI", "_ARCHIVE", "_TARBALL")
+ALL_URL_SUFFIXES = ("_URL", "_URI", "_ARCHIVE", "_TARBALL", "_REPO", "_SOURCE")
+
+AIRPLAY_BUILD_SCRIPT = "box/airplay/build_android_arm64.sh"
+AIRPLAY_SCRIPT_PINS = (
+    ("UXPLAY_REPO", "UXPLAY_COMMIT"),
+    ("LIBPLIST_REPO", "LIBPLIST_COMMIT"),
+    ("OPENSSL_REPO", "OPENSSL_COMMIT"),
+)
+
+ALLOWED_CARGO_REGISTRIES = frozenset(
+    {
+        "https://github.com/rust-lang/crates.io-index",
+        "https://index.crates.io/",
+        "https://index.crates.io",
+    }
+)
+
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 GO_PINNED_VER_RE = re.compile(r"^v\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
 GO_H1_RE = re.compile(r"^h1:([A-Za-z0-9+/]+={0,2})$")
+OSV_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 PIN_REF_IN_NOTICE_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*PIN\.txt)\b")
 
 FLOATING_REFS = frozenset(
@@ -145,6 +167,7 @@ GPL3_COMPATIBLE_EXCEPTIONS = frozenset(
 )
 
 SPDX_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|/|[A-Za-z0-9.+-]+")
+OSV_BATCH_LIMIT = 1000
 
 
 @dataclass
@@ -175,6 +198,30 @@ def _rel_posix(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _read_text_checked(
+    path: Path,
+    rel: str,
+    errors: List[str],
+    root_resolved: Path,
+) -> Optional[str]:
+    """Read UTF-8 file text while rejecting dangling/escaping symlinks and I/O errors."""
+    if path.is_symlink():
+        if not path.exists():
+            errors.append(f"{rel}: dangling symlink")
+            return None
+        resolved = path.resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            errors.append(f"{rel}: symlink target escapes repository root")
+            return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"{rel}: failed to read UTF-8 file: {exc}")
+        return None
+
+
 def _is_floating_ref(value: str) -> bool:
     low = value.strip().lower()
     if not low:
@@ -195,7 +242,6 @@ def is_gpl3_compatible_spdx(expr: str) -> bool:
     if not raw:
         return False
     tokens = SPDX_TOKEN_RE.findall(raw)
-    # Reject unexpected punctuation or unparsed junk outside recognized tokens.
     rebuilt = re.sub(r"\s+", "", "".join(tokens))
     compact = re.sub(r"\s+", "", raw)
     if rebuilt != compact or not tokens:
@@ -271,9 +317,12 @@ def _validate_https_url(url: str, label: str, errors: List[str]) -> bool:
     return True
 
 
-def _parse_pin_file(path: Path, rel: str, errors: List[str]) -> Dict[str, str]:
+def _parse_pin_file(path: Path, rel: str, errors: List[str], root_resolved: Path) -> Dict[str, str]:
+    raw = _read_text_checked(path, rel, errors, root_resolved)
+    if raw is None:
+        return {}
     values: Dict[str, str] = {}
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -309,11 +358,17 @@ class NoticeRow:
     raw_line: str
 
 
-def _parse_notices_table(notices_path: Path, errors: List[str]) -> Tuple[str, List[NoticeRow]]:
-    if not notices_path.is_file():
+def _parse_notices_table(
+    notices_path: Path,
+    errors: List[str],
+    root_resolved: Path,
+) -> Tuple[str, List[NoticeRow]]:
+    if not notices_path.exists() and not notices_path.is_symlink():
         errors.append("missing THIRD_PARTY_NOTICES.md")
         return "", []
-    text = notices_path.read_text(encoding="utf-8")
+    text = _read_text_checked(notices_path, "THIRD_PARTY_NOTICES.md", errors, root_resolved)
+    if text is None:
+        return "", []
     rows: List[NoticeRow] = []
     for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
@@ -322,7 +377,6 @@ def _parse_notices_table(notices_path: Path, errors: List[str]) -> Tuple[str, Li
         cells = [c.strip() for c in stripped[1:-1].split("|")]
         if len(cells) < 5:
             continue
-        # Skip header and alignment separator rows.
         if cells[0].lower() == "component" or all(re.fullmatch(r":?-{2,}:?", c) for c in cells[:5]):
             continue
         rows.append(
@@ -351,10 +405,76 @@ def _contains_version_token(haystack: str, version: str) -> bool:
     return re.search(rf"(?<![0-9A-Za-z._-])v?{escaped}(?![0-9A-Za-z._-])", haystack) is not None
 
 
+def _url_embeds_pinned_token(
+    uval: str,
+    versions: Sequence[str],
+    tags: Sequence[str],
+    commits: Sequence[str],
+) -> bool:
+    """Boundary-aware check that a download/source URL embeds a pinned version, tag, or commit."""
+    for ver in versions:
+        if re.search(rf"(?<![0-9A-Za-z.])v?{re.escape(ver)}(?![0-9A-Za-z.])", uval):
+            return True
+    for tag in tags:
+        if re.search(rf"(?<![0-9A-Za-z.]){re.escape(tag)}(?![0-9A-Za-z.])", uval):
+            return True
+    for sha in commits:
+        if re.search(rf"(?<![0-9a-fA-F]){re.escape(sha)}(?![0-9a-fA-F])", uval):
+            return True
+    return False
+
+
 def _contains_exact_repo_url(haystack: str, repo_url: str) -> bool:
     norm = repo_url.rstrip("/")
+    if norm.endswith(".git"):
+        norm = norm[:-4]
     escaped = re.escape(norm)
     return re.search(rf"{escaped}(?:/?(?![A-Za-z0-9._~/-]))", haystack) is not None
+
+
+def _verify_airplay_script_pins(
+    root: Path,
+    notice_rows: Sequence[NoticeRow],
+    errors: List[str],
+    root_resolved: Path,
+) -> None:
+    """Reconcile pinned upstream commits in box/airplay/build_android_arm64.sh with THIRD_PARTY_NOTICES.md."""
+    script_path = root / AIRPLAY_BUILD_SCRIPT
+    if not script_path.exists() and not script_path.is_symlink():
+        return
+    text = _read_text_checked(script_path, AIRPLAY_BUILD_SCRIPT, errors, root_resolved)
+    if text is None:
+        return
+    assignments: Dict[str, str] = {}
+    for m in re.finditer(r'^([A-Z0-9_]+)="([^"]+)"', text, flags=re.MULTILINE):
+        assignments[m.group(1)] = m.group(2)
+
+    for repo_key, commit_key in AIRPLAY_SCRIPT_PINS:
+        repo = assignments.get(repo_key, "")
+        commit = assignments.get(commit_key, "")
+        if not repo or not commit:
+            errors.append(f"{AIRPLAY_BUILD_SCRIPT}: missing {repo_key} or {commit_key}")
+            continue
+        _validate_https_url(repo, f"{AIRPLAY_BUILD_SCRIPT}:{repo_key}", errors)
+        if not COMMIT_SHA_RE.fullmatch(commit):
+            errors.append(
+                f"{AIRPLAY_BUILD_SCRIPT}: {commit_key} must be 40 lowercase hex characters, got {commit!r}"
+            )
+            continue
+        if not notice_rows:
+            continue
+        matched = [r for r in notice_rows if _contains_exact_repo_url(r.source, repo)]
+        if len(matched) != 1:
+            errors.append(
+                f"{AIRPLAY_BUILD_SCRIPT}: {repo_key} ({repo}) expected 1 row in THIRD_PARTY_NOTICES.md, found {len(matched)}"
+            )
+            continue
+        row = matched[0]
+        if not _contains_exact_token(f"{row.component} {row.usage}", commit):
+            errors.append(
+                f"{AIRPLAY_BUILD_SCRIPT}: THIRD_PARTY_NOTICES.md row (line {row.line_no}) "
+                f"is missing pinned {commit_key}={commit!r}"
+            )
 
 
 def _verify_pins_and_notices(
@@ -362,6 +482,7 @@ def _verify_pins_and_notices(
     all_files: Sequence[Path],
     errors: List[str],
     stats: AuditStats,
+    root_resolved: Path,
 ) -> None:
     pin_paths = [p for p in all_files if p.name.endswith("PIN.txt")]
     pin_rel_map = {_rel_posix(p, root): p for p in pin_paths}
@@ -370,18 +491,19 @@ def _verify_pins_and_notices(
         if expected_rel not in pin_rel_map:
             errors.append(f"missing expected pin file: {expected_rel}")
 
-    notices_text, notice_rows = _parse_notices_table(root / "THIRD_PARTY_NOTICES.md", errors)
+    notices_text, notice_rows = _parse_notices_table(root / "THIRD_PARTY_NOTICES.md", errors, root_resolved)
 
-    # Bijective check: every *PIN.txt path mentioned in THIRD_PARTY_NOTICES.md must exist on disk.
     for ref in sorted(set(PIN_REF_IN_NOTICE_RE.findall(notices_text))):
         if ref not in pin_rel_map:
             errors.append(f"THIRD_PARTY_NOTICES.md references missing pin file: {ref}")
 
     for rel, pin_path in sorted(pin_rel_map.items()):
         stats.pin_files += 1
-        data = _parse_pin_file(pin_path, rel, errors)
+        before_errs = len(errors)
+        data = _parse_pin_file(pin_path, rel, errors, root_resolved)
         if not data:
-            errors.append(f"{rel}: empty or unreadable pin file")
+            if len(errors) == before_errs:
+                errors.append(f"{rel}: empty or unreadable pin file")
             continue
 
         for req_key in REQUIRED_PIN_KEYS:
@@ -418,39 +540,44 @@ def _verify_pins_and_notices(
                 if any(ch.isspace() for ch in val) or _is_floating_ref(val):
                     errors.append(f"{rel}: {key} must be a pinned non-floating tag, got {val!r}")
 
-            is_url_key = key.endswith(("_URL", "_REPO", "_SOURCE")) or "://" in val
+            is_url_key = key.endswith(ALL_URL_SUFFIXES) or "://" in val
             if is_url_key:
                 ok_url = _validate_https_url(val, f"{rel}:{key}", errors)
                 if ok_url and key not in ("UPSTREAM_REPO", "UPSTREAM_LICENSE_URL"):
                     download_urls[key] = val
 
-        # Cross-check paired *_VERSION and *_TAG keys for same prefix.
         for vkey, vval in versions.items():
             tkey = vkey[: -len("_VERSION")] + "_TAG"
             if tkey in tags:
                 tval = tags[tkey]
-                if tval.lstrip("vV") != vval and vval not in tval:
+                if tval.lstrip("vV") != vval and not _contains_version_token(tval, vval):
                     errors.append(f"{rel}: {vkey}={vval!r} does not match {tkey}={tval!r}")
 
-        pinned_tokens = list(versions.values()) + list(tags.values()) + list(commits.values())
         if not versions and not commits:
             errors.append(f"{rel}: must declare at least one pinned *_VERSION or *_COMMIT")
+
+        ver_list = list(versions.values())
+        tag_list = list(tags.values())
+        commit_list = list(commits.values())
 
         for ukey, uval in download_urls.items():
             for pat in FLOATING_URL_PATTERNS:
                 if pat.search(uval):
                     errors.append(f"{rel}: {ukey} points to a floating ref: {uval!r}")
                     break
-            if pinned_tokens and not any(tok in uval for tok in pinned_tokens):
+            if (ver_list or tag_list or commit_list) and not _url_embeds_pinned_token(
+                uval, ver_list, tag_list, commit_list
+            ):
                 errors.append(
                     f"{rel}: {ukey} does not embed any pinned version/tag/commit from this pin file: {uval!r}"
                 )
-            if ukey.endswith("_URL"):
-                expected_sha_key = ukey[: -len("_URL")] + "_SHA256"
-                if expected_sha_key not in sha256s:
-                    errors.append(f"{rel}: download URL {ukey} is missing paired {expected_sha_key}")
+            for suffix in DOWNLOAD_URL_SUFFIXES:
+                if ukey.endswith(suffix):
+                    expected_sha_key = ukey[: -len(suffix)] + "_SHA256"
+                    if expected_sha_key not in sha256s:
+                        errors.append(f"{rel}: download URL {ukey} is missing paired {expected_sha_key}")
+                    break
 
-        # Reconcile 1-to-1 with THIRD_PARTY_NOTICES.md table row.
         repo_url = data.get("UPSTREAM_REPO", "")
         if not repo_url or not notice_rows:
             continue
@@ -466,7 +593,8 @@ def _verify_pins_and_notices(
             )
             continue
         row = matched_rows[0]
-        if upstream_license and not _contains_exact_token(row.license_cell, upstream_license):
+        normalized_license = row.license_cell.strip().strip("`").strip()
+        if upstream_license and normalized_license != upstream_license:
             errors.append(
                 f"{rel}: THIRD_PARTY_NOTICES.md row (line {row.line_no}) license {row.license_cell!r} "
                 f"does not match UPSTREAM_LICENSE {upstream_license!r}"
@@ -487,121 +615,25 @@ def _verify_pins_and_notices(
                     f"{rel}: THIRD_PARTY_NOTICES.md row (line {row.line_no}) is missing pinned {ckey}={cval!r}"
                 )
 
-
-def _load_toml(path: Path, rel: str, errors: List[str]) -> Optional[Dict[str, Any]]:
-    raw = path.read_text(encoding="utf-8")
-    if tomllib is not None:
-        try:
-            parsed = tomllib.loads(raw)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{rel}: invalid TOML: {exc}")
-            return None
-        if not isinstance(parsed, dict):
-            errors.append(f"{rel}: expected TOML table")
-            return None
-        return parsed
-    return _fallback_parse_toml(raw, rel, errors)
+    _verify_airplay_script_pins(root, notice_rows, errors, root_resolved)
 
 
-def _strip_toml_comment(line: str) -> str:
-    in_double = False
-    in_single = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if in_double:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-        elif in_single:
-            if ch == "'":
-                in_single = False
-        else:
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#":
-                return line[:idx]
-    return line
-
-
-def _parse_simple_toml_value(raw: str) -> Any:
-    val = raw.strip()
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        return val[1:-1]
-    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-        return val[1:-1]
-    if val.startswith("{") and val.endswith("}"):
-        inner = val[1:-1].strip()
-        out: Dict[str, Any] = {}
-        if not inner:
-            return out
-        # Split inline table entries on top-level commas.
-        parts: List[str] = []
-        buf: List[str] = []
-        depth = 0
-        in_q: Optional[str] = None
-        for ch in inner:
-            if in_q:
-                buf.append(ch)
-                if ch == in_q:
-                    in_q = None
-            elif ch in ('"', "'"):
-                in_q = ch
-                buf.append(ch)
-            elif ch in ("[", "{"):
-                depth += 1
-                buf.append(ch)
-            elif ch in ("]", "}"):
-                depth -= 1
-                buf.append(ch)
-            elif ch == "," and depth == 0:
-                parts.append("".join(buf))
-                buf = []
-            else:
-                buf.append(ch)
-        if buf:
-            parts.append("".join(buf))
-        for item in parts:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                out[k.strip().strip('"').strip("'")] = _parse_simple_toml_value(v)
-        return out
-    return val
-
-
-def _fallback_parse_toml(raw: str, rel: str, errors: List[str]) -> Dict[str, Any]:  # pragma: no cover
-    """Minimal Cargo.toml / Cargo.lock fallback parser for Python < 3.11."""
-    doc: Dict[str, Any] = {}
-    cur: Dict[str, Any] = doc
-    for line in raw.splitlines():
-        cleaned = _strip_toml_comment(line).strip()
-        if not cleaned:
-            continue
-        if cleaned.startswith("[[") and cleaned.endswith("]]"):
-            sec = cleaned[2:-2].strip()
-            lst = doc.setdefault(sec, [])
-            item: Dict[str, Any] = {}
-            lst.append(item)
-            cur = item
-        elif cleaned.startswith("[") and cleaned.endswith("]"):
-            sec = cleaned[1:-1].strip()
-            target = doc
-            for part in re.findall(r"'[^']*'|\"[^\"]*\"|[^.]+", sec):
-                key = part.strip().strip('"').strip("'")
-                nxt = target.setdefault(key, {})
-                if not isinstance(nxt, dict):
-                    errors.append(f"{rel}: conflicting TOML table {sec!r}")
-                    return doc
-                target = nxt
-            cur = target
-        elif "=" in cleaned:
-            k, v = cleaned.split("=", 1)
-            cur[k.strip().strip('"').strip("'")] = _parse_simple_toml_value(v)
-    return doc
+def _load_toml(path: Path, rel: str, errors: List[str], root_resolved: Path) -> Optional[Dict[str, Any]]:
+    if tomllib is None:  # pragma: no cover
+        errors.append(f"{rel}: Python >= 3.11 stdlib tomllib is required to parse TOML")
+        return None
+    raw = _read_text_checked(path, rel, errors, root_resolved)
+    if raw is None:
+        return None
+    try:
+        parsed = tomllib.loads(raw)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"{rel}: invalid TOML: {exc}")
+        return None
+    if not isinstance(parsed, dict):
+        errors.append(f"{rel}: expected TOML table")
+        return None
+    return parsed
 
 
 def _is_absolute_or_windows_path(raw: str) -> bool:
@@ -614,7 +646,13 @@ def _is_absolute_or_windows_path(raw: str) -> bool:
     return Path(raw).is_absolute()
 
 
-def _check_in_repo_path(base_dir: Path, raw_path: str, root_resolved: Path, label: str, errors: List[str]) -> Optional[Path]:
+def _check_in_repo_path(
+    base_dir: Path,
+    raw_path: str,
+    root_resolved: Path,
+    label: str,
+    errors: List[str],
+) -> Optional[Path]:
     if _is_absolute_or_windows_path(raw_path):
         errors.append(f"{label}: absolute local path override is forbidden: {raw_path!r}")
         return None
@@ -641,9 +679,19 @@ def _check_cargo_dep_table(
     if not isinstance(table, dict):
         return
     for dep_name, spec in table.items():
+        label = f"{rel}:[{section_name}].{dep_name}"
+        if isinstance(spec, str):
+            if _is_floating_ref(spec):
+                errors.append(f"{label}: wildcard or floating crate version is forbidden: {spec!r}")
+            continue
         if not isinstance(spec, dict):
             continue
-        label = f"{rel}:[{section_name}].{dep_name}"
+        if "version" in spec:
+            ver = spec["version"]
+            if not isinstance(ver, str) or _is_floating_ref(ver):
+                errors.append(f"{label}: wildcard or floating crate version is forbidden: {ver!r}")
+        if "registry" in spec or "registry-index" in spec:
+            errors.append(f"{label}: custom alternate Cargo registry override is forbidden")
         if "path" in spec:
             dep_path = spec["path"]
             if not isinstance(dep_path, str):
@@ -665,32 +713,106 @@ def _check_cargo_dep_table(
                 errors.append(f"{label}: git dependency must pin a 40-char lowercase hex rev (got {rev!r})")
 
 
+def _verify_cargo_config(
+    cfg_path: Path,
+    rel: str,
+    root_resolved: Path,
+    errors: List[str],
+) -> None:
+    doc = _load_toml(cfg_path, rel, errors, root_resolved)
+    if doc is None:
+        return
+    cfg_base = cfg_path.parent.parent if cfg_path.parent.name == ".cargo" else cfg_path.parent
+
+    sources = doc.get("source")
+    if isinstance(sources, dict):
+        validated_local_sources: Set[str] = set()
+        for src_name, src_tbl in sources.items():
+            if not isinstance(src_tbl, dict):
+                continue
+            label = f"{rel}:[source.{src_name}]"
+            if "directory" in src_tbl:
+                dval = src_tbl["directory"]
+                if isinstance(dval, str) and _check_in_repo_path(cfg_base, dval, root_resolved, label, errors):
+                    validated_local_sources.add(src_name)
+                elif not isinstance(dval, str):
+                    errors.append(f"{label}: directory must be a string")
+            if "local-registry" in src_tbl:
+                lval = src_tbl["local-registry"]
+                if isinstance(lval, str) and _check_in_repo_path(cfg_base, lval, root_resolved, label, errors):
+                    validated_local_sources.add(src_name)
+                elif not isinstance(lval, str):
+                    errors.append(f"{label}: local-registry must be a string")
+            if "registry" in src_tbl:
+                rval = str(src_tbl["registry"])
+                raw_url = rval.split("+", 1)[1] if rval.startswith(("registry+", "sparse+")) else rval
+                _validate_https_url(raw_url, label, errors)
+                if raw_url not in ALLOWED_CARGO_REGISTRIES:
+                    errors.append(f"{label}: custom alternate Cargo source registry is forbidden: {rval!r}")
+            if "git" in src_tbl:
+                _validate_https_url(str(src_tbl["git"]), label, errors)
+                if "branch" in src_tbl:
+                    errors.append(f"{label}: floating git branch source is forbidden")
+                rev = src_tbl.get("rev")
+                if not isinstance(rev, str) or not COMMIT_SHA_RE.fullmatch(rev):
+                    errors.append(f"{label}: git source must pin a 40-char lowercase hex rev")
+
+        for src_name, src_tbl in sources.items():
+            if not isinstance(src_tbl, dict) or "replace-with" not in src_tbl:
+                continue
+            target = src_tbl["replace-with"]
+            label = f"{rel}:[source.{src_name}].replace-with"
+            if not isinstance(target, str) or target not in validated_local_sources:
+                errors.append(
+                    f"{label}: Cargo source override {target!r} must target a validated in-repo source"
+                )
+
+    patch = doc.get("patch")
+    if isinstance(patch, dict):
+        for source_key, patch_tbl in patch.items():
+            _check_cargo_dep_table(patch_tbl, cfg_base, root_resolved, rel, f"patch.{source_key}", errors)
+
+    replace = doc.get("replace")
+    if isinstance(replace, dict):
+        _check_cargo_dep_table(replace, cfg_base, root_resolved, rel, "replace", errors)
+
+
 def _verify_cargo(
     root: Path,
     all_files: Sequence[Path],
     errors: List[str],
     stats: AuditStats,
+    root_resolved: Path,
 ) -> List[Tuple[str, str]]:
-    """Verify Cargo.toml and Cargo.lock integrity; return list of (crate_name, version)."""
-    root_resolved = root.resolve()
+    """Verify Cargo.toml, .cargo/config*, and Cargo.lock integrity; return external (crate, version) pairs."""
     cargo_tomls = [p for p in all_files if p.name == "Cargo.toml"]
     cargo_locks = [p for p in all_files if p.name == "Cargo.lock"]
+    cargo_configs = [p for p in all_files if p.parent.name == ".cargo" and p.name in ("config", "config.toml")]
     lock_rel_map = {_rel_posix(p, root): p for p in cargo_locks}
 
     for expected_lock in EXPECTED_CARGO_LOCKS:
         if expected_lock not in lock_rel_map:
             errors.append(f"missing expected Cargo.lock: {expected_lock}")
 
+    for cfg_path in sorted(cargo_configs):
+        _verify_cargo_config(cfg_path, _rel_posix(cfg_path, root), root_resolved, errors)
+
     local_package_names: Set[str] = set()
     for toml_path in sorted(cargo_tomls):
         stats.cargo_tomls += 1
         rel = _rel_posix(toml_path, root)
-        doc = _load_toml(toml_path, rel, errors)
+        doc = _load_toml(toml_path, rel, errors, root_resolved)
         if doc is None:
             continue
         pkg = doc.get("package")
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
-            local_package_names.add(pkg["name"])
+        if isinstance(pkg, dict):
+            if isinstance(pkg.get("name"), str):
+                local_package_names.add(pkg["name"])
+            pkg_lic = pkg.get("license")
+            if pkg_lic != "GPL-3.0-only":
+                errors.append(
+                    f"{rel}: [package].license must be 'GPL-3.0-only' (got {pkg_lic!r})"
+                )
 
         for dep_sec in ("dependencies", "dev-dependencies", "build-dependencies"):
             _check_cargo_dep_table(doc.get(dep_sec), toml_path.parent, root_resolved, rel, dep_sec, errors)
@@ -700,6 +822,32 @@ def _verify_cargo(
             _check_cargo_dep_table(
                 ws.get("dependencies"), toml_path.parent, root_resolved, rel, "workspace.dependencies", errors
             )
+            for list_key in ("members", "default-members"):
+                entries = ws.get(list_key)
+                if entries is None:
+                    continue
+                if not isinstance(entries, list):
+                    errors.append(f"{rel}: [workspace].{list_key} must be a list")
+                    continue
+                for member in entries:
+                    label = f"{rel}:[workspace].{list_key}"
+                    if not isinstance(member, str) or not member.strip():
+                        errors.append(f"{label}: invalid member entry {member!r}")
+                        continue
+                    if any(ch in member for ch in ("*", "?", "[")):
+                        if _is_absolute_or_windows_path(member) or ".." in Path(member).parts:
+                            errors.append(f"{label}: unsafe glob pattern {member!r}")
+                            continue
+                        matches = list(toml_path.parent.glob(member))
+                        if not matches:
+                            errors.append(f"{label}: glob pattern matched no paths: {member!r}")
+                        for match in matches:
+                            try:
+                                match.resolve().relative_to(root_resolved)
+                            except ValueError:
+                                errors.append(f"{label}: glob match escapes repository root: {member!r}")
+                    else:
+                        _check_in_repo_path(toml_path.parent, member, root_resolved, label, errors)
 
         targets = doc.get("target")
         if isinstance(targets, dict):
@@ -730,7 +878,7 @@ def _verify_cargo(
     external_crates: Set[Tuple[str, str]] = set()
     for rel, lock_path in sorted(lock_rel_map.items()):
         stats.cargo_locks += 1
-        doc = _load_toml(lock_path, rel, errors)
+        doc = _load_toml(lock_path, rel, errors, root_resolved)
         if doc is None:
             continue
         packages = doc.get("package")
@@ -760,6 +908,10 @@ def _verify_cargo(
             if source.startswith(("registry+", "sparse+")):
                 registry_url = source.split("+", 1)[1]
                 _validate_https_url(registry_url, f"{rel}:{name}@{version}", errors)
+                if registry_url not in ALLOWED_CARGO_REGISTRIES:
+                    errors.append(
+                        f"{rel}: external crate {name}@{version} uses untrusted registry: {source!r}"
+                    )
                 if not isinstance(checksum, str) or not SHA256_HEX_RE.fullmatch(checksum):
                     errors.append(
                         f"{rel}: external crate {name}@{version} missing valid 64-hex SHA-256 checksum"
@@ -769,7 +921,7 @@ def _verify_cargo(
                 git_url = source[len("git+") :]
                 _validate_https_url(git_url, f"{rel}:{name}@{version}", errors)
                 parsed = urllib.parse.urlsplit(git_url)
-                query = urllib.parse.parse_qs(parsed.query)
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 if "branch" in query:
                     errors.append(
                         f"{rel}: git crate {name}@{version} uses floating branch reference: {source!r}"
@@ -793,22 +945,137 @@ def _verify_cargo(
     return sorted(external_crates)
 
 
-def _strip_go_comment(line: str) -> str:
-    idx = line.find("//")
-    return line if idx == -1 else line[:idx]
+def _split_go_comment(line: str) -> Tuple[str, str]:
+    """Split a go.mod / go.work line into (code, comment) respecting quoted strings."""
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = None
+        elif in_quote == "`":
+            if ch == "`":
+                in_quote = None
+        else:
+            if ch in ('"', "`"):
+                in_quote = ch
+            elif ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                return line[:idx], line[idx + 2 :]
+    return line, ""
+
+
+def _tokenize_go_line(text: str, rel: str, line_no: int, errors: List[str]) -> Optional[List[str]]:
+    """Tokenize a go.mod / go.work statement respecting double-quoted and backtick-quoted paths."""
+    # Normalize Go raw backtick strings into double quotes for shlex only when no double quotes conflict.
+    tokens: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = text[i]
+        if ch == "`":
+            end = text.find("`", i + 1)
+            if end == -1:
+                errors.append(f"{rel}:{line_no}: unterminated backtick string: {text!r}")
+                return None
+            tokens.append(text[i + 1 : end])
+            i = end + 1
+        elif ch == '"':
+            j = i + 1
+            buf: List[str] = []
+            closed = False
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                elif text[j] == '"':
+                    closed = True
+                    j += 1
+                    break
+                else:
+                    buf.append(text[j])
+                    j += 1
+            if not closed:
+                errors.append(f"{rel}:{line_no}: unterminated quoted string: {text!r}")
+                return None
+            tokens.append("".join(buf))
+            i = j
+        else:
+            j = i
+            while j < n and not text[j].isspace():
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+    return tokens
+
+
+def _parse_go_require_entry(
+    entry: str,
+    comment: str,
+    rel: str,
+    line_no: int,
+    requires: List[Tuple[str, str, bool]],
+    errors: List[str],
+) -> None:
+    parts = _tokenize_go_line(entry, rel, line_no, errors)
+    if parts is None:
+        return
+    if len(parts) != 2:
+        errors.append(f"{rel}:{line_no}: malformed require entry: {entry!r}")
+        return
+    is_indirect = re.search(r"\bindirect\b", comment) is not None
+    requires.append((parts[0], parts[1], is_indirect))
+
+
+def _parse_go_replace_entry(
+    entry: str,
+    rel: str,
+    line_no: int,
+    replaces: List[Tuple[str, Optional[str], str, Optional[str]]],
+    errors: List[str],
+) -> None:
+    parts = _tokenize_go_line(entry, rel, line_no, errors)
+    if parts is None:
+        return
+    if "=>" not in parts:
+        errors.append(f"{rel}:{line_no}: malformed replace entry (missing '=>'): {entry!r}")
+        return
+    arrow_idx = parts.index("=>")
+    lparts = parts[:arrow_idx]
+    rparts = parts[arrow_idx + 1 :]
+    if "=>" in rparts or len(lparts) not in (1, 2) or len(rparts) not in (1, 2):
+        errors.append(f"{rel}:{line_no}: malformed replace entry: {entry!r}")
+        return
+    old_mod = lparts[0]
+    old_ver = lparts[1] if len(lparts) == 2 else None
+    new_target = rparts[0]
+    new_ver = rparts[1] if len(rparts) == 2 else None
+    replaces.append((old_mod, old_ver, new_target, new_ver))
 
 
 def _parse_go_mod(
     path: Path,
     rel: str,
     errors: List[str],
-) -> Tuple[List[Tuple[str, str]], List[Tuple[str, Optional[str], str, Optional[str]]]]:
-    requires: List[Tuple[str, str]] = []
+    root_resolved: Path,
+) -> Tuple[List[Tuple[str, str, bool]], List[Tuple[str, Optional[str], str, Optional[str]]]]:
+    raw = _read_text_checked(path, rel, errors, root_resolved)
+    if raw is None:
+        return [], []
+    requires: List[Tuple[str, str, bool]] = []
     replaces: List[Tuple[str, Optional[str], str, Optional[str]]] = []
     block: Optional[str] = None
 
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = _strip_go_comment(raw_line).strip()
+    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
+        code, comment = _split_go_comment(raw_line)
+        line = code.strip()
         if not line:
             continue
         if block is not None:
@@ -816,71 +1083,144 @@ def _parse_go_mod(
                 block = None
                 continue
             if block == "require":
-                parts = line.split()
-                if len(parts) != 2:
-                    errors.append(f"{rel}:{line_no}: malformed require entry: {line!r}")
-                else:
-                    requires.append((parts[0], parts[1]))
+                _parse_go_require_entry(line, comment, rel, line_no, requires, errors)
             elif block == "replace":
-                _parse_go_replace_line(line, rel, line_no, replaces, errors)
+                _parse_go_replace_entry(line, rel, line_no, replaces, errors)
             continue
 
-        if line.startswith("require ("):
-            if line.endswith(")"):
-                inner = line[len("require (") : -1].strip()
+        m_block = re.match(r"^(require|replace)\s*\((.*)$", line)
+        if m_block:
+            directive, rest = m_block.group(1), m_block.group(2).strip()
+            if rest == "":
+                block = directive
+            elif rest.endswith(")"):
+                inner = rest[:-1].strip()
                 if inner:
-                    parts = inner.split()
-                    if len(parts) == 2:
-                        requires.append((parts[0], parts[1]))
+                    if directive == "require":
+                        _parse_go_require_entry(inner, comment, rel, line_no, requires, errors)
                     else:
-                        errors.append(f"{rel}:{line_no}: malformed require entry: {line!r}")
+                        _parse_go_replace_entry(inner, rel, line_no, replaces, errors)
             else:
-                block = "require"
-        elif line.startswith("require "):
-            parts = line[len("require ") :].split()
-            if len(parts) != 2:
-                errors.append(f"{rel}:{line_no}: malformed require directive: {line!r}")
+                errors.append(f"{rel}:{line_no}: malformed {directive}( directive: {line!r}")
+            continue
+
+        m_single = re.match(r"^(require|replace)\s+(.*)$", line)
+        if m_single:
+            directive, rest = m_single.group(1), m_single.group(2).strip()
+            if directive == "require":
+                _parse_go_require_entry(rest, comment, rel, line_no, requires, errors)
             else:
-                requires.append((parts[0], parts[1]))
-        elif line.startswith("replace ("):
-            if line.endswith(")"):
-                inner = line[len("replace (") : -1].strip()
-                if inner:
-                    _parse_go_replace_line(inner, rel, line_no, replaces, errors)
-            else:
-                block = "replace"
-        elif line.startswith("replace "):
-            _parse_go_replace_line(line[len("replace ") :].strip(), rel, line_no, replaces, errors)
+                _parse_go_replace_entry(rest, rel, line_no, replaces, errors)
+            continue
+
+        if re.match(r"^(require|replace)(?:$|[^A-Za-z0-9_])", line):
+            errors.append(f"{rel}:{line_no}: unrecognized require/replace directive syntax: {line!r}")
+
+    if block is not None:
+        errors.append(f"{rel}: unterminated {block} ( ... ) block")
 
     return requires, replaces
 
 
-def _parse_go_replace_line(
-    line: str,
+def _verify_go_work(
+    work_path: Path,
     rel: str,
-    line_no: int,
-    replaces: List[Tuple[str, Optional[str], str, Optional[str]]],
+    root_resolved: Path,
     errors: List[str],
 ) -> None:
-    if "=>" not in line:
-        errors.append(f"{rel}:{line_no}: malformed replace entry (missing '=>'): {line!r}")
+    raw = _read_text_checked(work_path, rel, errors, root_resolved)
+    if raw is None:
         return
-    lhs, rhs = [s.strip() for s in line.split("=>", 1)]
-    lparts = lhs.split()
-    rparts = rhs.split()
-    if len(lparts) not in (1, 2) or len(rparts) not in (1, 2):
-        errors.append(f"{rel}:{line_no}: malformed replace entry: {line!r}")
-        return
-    old_mod = lparts[0].strip('"')
-    old_ver = lparts[1].strip('"') if len(lparts) == 2 else None
-    new_target = rparts[0].strip('"')
-    new_ver = rparts[1].strip('"') if len(rparts) == 2 else None
-    replaces.append((old_mod, old_ver, new_target, new_ver))
+    uses: List[str] = []
+    replaces: List[Tuple[str, Optional[str], str, Optional[str]]] = []
+    block: Optional[str] = None
+
+    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
+        code, _ = _split_go_comment(raw_line)
+        line = code.strip()
+        if not line:
+            continue
+        if block is not None:
+            if line == ")":
+                block = None
+                continue
+            if block == "use":
+                parts = _tokenize_go_line(line, rel, line_no, errors)
+                if parts is not None:
+                    if len(parts) != 1:
+                        errors.append(f"{rel}:{line_no}: malformed go.work use entry: {line!r}")
+                    else:
+                        uses.append(parts[0])
+            elif block == "replace":
+                _parse_go_replace_entry(line, rel, line_no, replaces, errors)
+            continue
+
+        m_block = re.match(r"^(use|replace)\s*\((.*)$", line)
+        if m_block:
+            directive, rest = m_block.group(1), m_block.group(2).strip()
+            if rest == "":
+                block = directive
+            elif rest.endswith(")"):
+                inner = rest[:-1].strip()
+                if inner:
+                    if directive == "use":
+                        parts = _tokenize_go_line(inner, rel, line_no, errors)
+                        if parts is not None and len(parts) == 1:
+                            uses.append(parts[0])
+                        elif parts is not None:
+                            errors.append(f"{rel}:{line_no}: malformed go.work use entry: {inner!r}")
+                    else:
+                        _parse_go_replace_entry(inner, rel, line_no, replaces, errors)
+            else:
+                errors.append(f"{rel}:{line_no}: malformed go.work {directive}( directive: {line!r}")
+            continue
+
+        m_single = re.match(r"^(use|replace)\s+(.*)$", line)
+        if m_single:
+            directive, rest = m_single.group(1), m_single.group(2).strip()
+            if directive == "use":
+                parts = _tokenize_go_line(rest, rel, line_no, errors)
+                if parts is not None and len(parts) == 1:
+                    uses.append(parts[0])
+                elif parts is not None:
+                    errors.append(f"{rel}:{line_no}: malformed go.work use entry: {rest!r}")
+            else:
+                _parse_go_replace_entry(rest, rel, line_no, replaces, errors)
+            continue
+
+        if re.match(r"^(use|replace)(?:$|[^A-Za-z0-9_])", line):
+            errors.append(f"{rel}:{line_no}: unrecognized go.work directive syntax: {line!r}")
+
+    if block is not None:
+        errors.append(f"{rel}: unterminated {block} ( ... ) block")
+
+    for use_path in uses:
+        label = f"{rel}:use {use_path}"
+        resolved = _check_in_repo_path(work_path.parent, use_path, root_resolved, label, errors)
+        if resolved is not None and not (resolved / "go.mod").is_file():
+            errors.append(f"{label}: go.work use target has no go.mod")
+
+    for old_mod, _, new_target, new_ver in replaces:
+        label = f"{rel}:replace {old_mod}"
+        if new_ver is None:
+            resolved = _check_in_repo_path(work_path.parent, new_target, root_resolved, label, errors)
+            if resolved is not None and not (resolved / "go.mod").is_file():
+                errors.append(f"{label}: local replace target {new_target!r} has no go.mod")
+        elif _is_floating_ref(new_ver) or not GO_PINNED_VER_RE.fullmatch(new_ver):
+            errors.append(f"{label}: remote replace version must be pinned semver, got {new_ver!r}")
 
 
-def _parse_go_sum(sum_path: Path, rel: str, errors: List[str]) -> Set[Tuple[str, str]]:
+def _parse_go_sum(
+    sum_path: Path,
+    rel: str,
+    errors: List[str],
+    root_resolved: Path,
+) -> Set[Tuple[str, str]]:
+    raw = _read_text_checked(sum_path, rel, errors, root_resolved)
+    if raw is None:
+        return set()
     entries: Set[Tuple[str, str]] = set()
-    for line_no, raw_line in enumerate(sum_path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
@@ -912,20 +1252,28 @@ def _verify_go(
     all_files: Sequence[Path],
     errors: List[str],
     stats: AuditStats,
-) -> List[Tuple[str, str]]:
-    """Verify go.mod and go.sum integrity; return list of external (module, version)."""
-    root_resolved = root.resolve()
+    root_resolved: Path,
+) -> Tuple[List[Tuple[str, str]], List[Path]]:
+    """Verify go.mod, go.sum, and go.work integrity.
+
+    Returns (external (module, version) pairs, go.mod paths that have external requires).
+    """
     go_mods = [p for p in all_files if p.name == "go.mod"]
+    go_works = [p for p in all_files if p.name == "go.work"]
     mod_rel_map = {_rel_posix(p, root): p for p in go_mods}
 
     for expected_mod in EXPECTED_GO_MODS:
         if expected_mod not in mod_rel_map:
             errors.append(f"missing expected go.mod: {expected_mod}")
 
+    for work_path in sorted(go_works):
+        _verify_go_work(work_path, _rel_posix(work_path, root), root_resolved, errors)
+
     external_go_mods: Set[Tuple[str, str]] = set()
+    mods_with_external_deps: List[Path] = []
     for rel, mod_path in sorted(mod_rel_map.items()):
         stats.go_mods += 1
-        requires, replaces = _parse_go_mod(mod_path, rel, errors)
+        requires, replaces = _parse_go_mod(mod_path, rel, errors, root_resolved)
 
         local_replaced_any: Set[str] = set()
         local_replaced_exact: Set[Tuple[str, str]] = set()
@@ -950,8 +1298,8 @@ def _verify_go(
                 else:
                     remote_replace_exact[(old_mod, old_ver)] = (new_target, new_ver)
 
-        required_sum_targets: List[Tuple[str, str]] = []
-        for mod, ver in requires:
+        required_sum_targets: List[Tuple[str, str, bool]] = []
+        for mod, ver, is_indirect in requires:
             if mod in local_replaced_any or (mod, ver) in local_replaced_exact:
                 continue
             target_mod, target_ver = remote_replace_exact.get(
@@ -960,25 +1308,26 @@ def _verify_go(
             if _is_floating_ref(target_ver) or not GO_PINNED_VER_RE.fullmatch(target_ver):
                 errors.append(f"{rel}: require {target_mod} must use pinned semver, got {target_ver!r}")
                 continue
-            required_sum_targets.append((target_mod, target_ver))
+            required_sum_targets.append((target_mod, target_ver, is_indirect))
             external_go_mods.add((target_mod, target_ver))
 
         sum_path = mod_path.parent / "go.sum"
         sum_rel = _rel_posix(sum_path, root)
         if required_sum_targets:
-            if not sum_path.is_file():
+            mods_with_external_deps.append(mod_path)
+            if not sum_path.exists() and not sum_path.is_symlink():
                 errors.append(f"{rel}: missing sibling go.sum required for external modules ({sum_rel})")
                 continue
-            sum_entries = _parse_go_sum(sum_path, sum_rel, errors)
-            for mod, ver in required_sum_targets:
-                if (mod, ver) not in sum_entries:
-                    errors.append(f"{sum_rel}: missing module checksum entry for {mod} {ver}")
+            sum_entries = _parse_go_sum(sum_path, sum_rel, errors, root_resolved)
+            for mod, ver, is_indirect in required_sum_targets:
                 if (mod, f"{ver}/go.mod") not in sum_entries:
                     errors.append(f"{sum_rel}: missing go.mod checksum entry for {mod} {ver}/go.mod")
-        elif sum_path.is_file():
-            _parse_go_sum(sum_path, sum_rel, errors)
+                if not is_indirect and (mod, ver) not in sum_entries:
+                    errors.append(f"{sum_rel}: missing module checksum entry for {mod} {ver}")
+        elif sum_path.exists() or sum_path.is_symlink():
+            _parse_go_sum(sum_path, sum_rel, errors, root_resolved)
 
-    return sorted(external_go_mods)
+    return sorted(external_go_mods), mods_with_external_deps
 
 
 def _find_tool(name: str, extra_dirs: Sequence[Path] = ()) -> Optional[str]:
@@ -992,35 +1341,166 @@ def _find_tool(name: str, extra_dirs: Sequence[Path] = ()) -> Optional[str]:
     return None
 
 
+def _go_tool_search_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    gobin = os.environ.get("GOBIN", "").strip()
+    if gobin:
+        dirs.append(Path(gobin))
+    gopath = os.environ.get("GOPATH", "").strip()
+    if gopath:
+        for item in gopath.split(os.pathsep):
+            if item.strip():
+                dirs.append(Path(item.strip()) / "bin")
+    dirs.append(Path.home() / "go" / "bin")
+    return dirs
+
+
 def _osv_post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     body = json.dumps(payload)
     curl_bin = shutil.which("curl")
-    if curl_bin:
+    if not curl_bin:
+        raise RuntimeError("curl is required for OSV online query")
+    try:
         proc = subprocess.run(
-            [curl_bin, "-fsSL", "--max-time", "30", "-H", "Content-Type: application/json", "-d", body, url],
+            [
+                curl_bin,
+                "-fsSL",
+                "--globoff",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "30",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                "@-",
+                url,
+            ],
+            input=body,
             text=True,
             capture_output=True,
+            timeout=120,
             check=False,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"curl POST {url} failed ({proc.returncode}): {proc.stderr.strip()}")
-        return json.loads(proc.stdout)
-    raise RuntimeError("curl is required for OSV online query")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"curl POST {url} failed: {exc}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"curl POST {url} failed ({proc.returncode}): {proc.stderr.strip()}")
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from {url}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"expected JSON object from {url}")
+    return parsed
 
 
 def _osv_get_json(url: str) -> Dict[str, Any]:
     curl_bin = shutil.which("curl")
-    if curl_bin:
+    if not curl_bin:
+        raise RuntimeError("curl is required for OSV online query")
+    try:
         proc = subprocess.run(
-            [curl_bin, "-fsSL", "--max-time", "30", url],
+            [
+                curl_bin,
+                "-fsSL",
+                "--globoff",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "30",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                url,
+            ],
             text=True,
             capture_output=True,
+            timeout=120,
             check=False,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"curl GET {url} failed ({proc.returncode}): {proc.stderr.strip()}")
-        return json.loads(proc.stdout)
-    raise RuntimeError("curl is required for OSV online query")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"curl GET {url} failed: {exc}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"curl GET {url} failed ({proc.returncode}): {proc.stderr.strip()}")
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from {url}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"expected JSON object from {url}")
+    return parsed
+
+
+def _parse_govulncheck_json_stream(
+    raw_output: str,
+    rel: str,
+    errors: List[str],
+    stats: AuditStats,
+) -> None:
+    """Parse concatenated JSON objects from `govulncheck -format json`."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(raw_output)
+    objs_parsed = 0
+    seen_errors: Set[Tuple[str, str]] = set()
+    seen_warnings: Set[Tuple[str, str]] = set()
+
+    while idx < length:
+        while idx < length and raw_output[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            obj, idx = decoder.raw_decode(raw_output, idx)
+        except json.JSONDecodeError as exc:
+            errors.append(f"govulncheck ({rel}): malformed JSON output: {exc}")
+            return
+        if not isinstance(obj, dict):
+            errors.append(f"govulncheck ({rel}): expected JSON object in stream")
+            return
+        objs_parsed += 1
+        finding = obj.get("finding")
+        if not isinstance(finding, dict):
+            continue
+        osv_id = str(finding.get("osv", "UNKNOWN"))
+        fixed = str(finding.get("fixed_version", ""))
+        trace = finding.get("trace")
+        root_frame = trace[0] if isinstance(trace, list) and trace and isinstance(trace[0], dict) else {}
+        mod = str(root_frame.get("module", ""))
+        ver = str(root_frame.get("version", ""))
+        called = bool(root_frame.get("function"))
+        fix_note = f", fixed {fixed}" if fixed else ""
+
+        if mod == "stdlib":
+            key = (osv_id, mod)
+            if key not in seen_warnings:
+                seen_warnings.add(key)
+                stats.online_warnings.append(
+                    f"govulncheck ({rel}): local Go stdlib advisory {osv_id} ({ver}{fix_note}) — upgrade Go toolchain"
+                )
+        elif called:
+            key = (osv_id, mod)
+            if key not in seen_errors:
+                seen_errors.add(key)
+                errors.append(
+                    f"govulncheck ({rel}): called vulnerability {osv_id} in {mod}@{ver}{fix_note}"
+                )
+        else:
+            key = (osv_id, mod)
+            if key not in seen_warnings:
+                seen_warnings.add(key)
+                stats.online_warnings.append(
+                    f"govulncheck ({rel}): uncalled module advisory {osv_id} in {mod}@{ver}{fix_note}"
+                )
+
+    if objs_parsed == 0:
+        errors.append(f"govulncheck ({rel}): produced empty JSON output")
 
 
 def _run_online_checks(
@@ -1028,37 +1508,49 @@ def _run_online_checks(
     all_files: Sequence[Path],
     external_crates: Sequence[Tuple[str, str]],
     external_go_mods: Sequence[Tuple[str, str]],
+    go_mods_with_external_deps: Sequence[Path],
     errors: List[str],
     stats: AuditStats,
 ) -> None:
     home = Path.home()
     cargo_bin = _find_tool("cargo", (home / ".cargo" / "bin",))
-    govulncheck_bin = _find_tool("govulncheck", (home / "go" / "bin",))
+    govulncheck_bin = _find_tool("govulncheck", _go_tool_search_dirs())
     cargo_audit_bin = _find_tool("cargo-audit", (home / ".cargo" / "bin",))
 
-    # 1. Cargo metadata SPDX license audit across every workspace Cargo.toml that has a sibling Cargo.lock.
+    # 1. Cargo metadata SPDX license audit across every workspace Cargo.toml with a sibling Cargo.lock.
     if cargo_bin:
         lock_dirs = {p.parent for p in all_files if p.name == "Cargo.lock"}
         for lock_dir in sorted(lock_dirs):
             manifest = lock_dir / "Cargo.toml"
             if not manifest.is_file():
                 continue
-            proc = subprocess.run(
-                [cargo_bin, "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
-                cwd=root,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                errors.append(
-                    f"online cargo metadata failed for {_rel_posix(manifest, root)}: {proc.stderr.strip()}"
+            rel = _rel_posix(manifest, root)
+            try:
+                proc = subprocess.run(
+                    [cargo_bin, "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
+                    cwd=root,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
+                    check=False,
                 )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                errors.append(f"online cargo metadata failed for {rel}: {exc}")
                 continue
-            meta = json.loads(proc.stdout)
+            if proc.returncode != 0:
+                errors.append(f"online cargo metadata failed for {rel}: {proc.stderr.strip()}")
+                continue
+            try:
+                meta = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                errors.append(f"online cargo metadata returned invalid JSON for {rel}: {exc}")
+                continue
+            if not isinstance(meta, dict):
+                errors.append(f"online cargo metadata returned non-object JSON for {rel}")
+                continue
             ws_ids = set(meta.get("workspace_members", []))
             for pkg in meta.get("packages", []):
-                if pkg.get("id") in ws_ids:
+                if not isinstance(pkg, dict) or pkg.get("id") in ws_ids:
                     continue
                 stats.cargo_crates_audited += 1
                 lic = pkg.get("license") or ""
@@ -1070,22 +1562,29 @@ def _run_online_checks(
     else:
         stats.online_warnings.append("cargo not found; skipped cargo metadata license verification")
 
-    # 2. Optional local govulncheck across Go modules.
+    # 2. Optional local govulncheck across Go modules with external dependencies.
     if govulncheck_bin:
-        for mod_path in sorted(p for p in all_files if p.name == "go.mod"):
-            proc = subprocess.run(
-                [govulncheck_bin, "./..."],
-                cwd=mod_path.parent,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                rel = _rel_posix(mod_path, root)
-                stats.online_warnings.append(
-                    f"govulncheck reported findings in {rel} (exit {proc.returncode}): "
-                    f"{(proc.stdout + proc.stderr).strip()[:400]}"
+        for mod_path in sorted(go_mods_with_external_deps):
+            rel = _rel_posix(mod_path, root)
+            try:
+                proc = subprocess.run(
+                    [govulncheck_bin, "-format", "json", "./..."],
+                    cwd=mod_path.parent,
+                    text=True,
+                    capture_output=True,
+                    timeout=180,
+                    check=False,
                 )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                errors.append(f"govulncheck ({rel}) failed: {exc}")
+                continue
+            if proc.returncode != 0:
+                errors.append(
+                    f"govulncheck ({rel}) exited with code {proc.returncode}: "
+                    f"{(proc.stderr or proc.stdout).strip()[:400]}"
+                )
+                continue
+            _parse_govulncheck_json_stream(proc.stdout, rel, errors, stats)
     else:
         stats.online_warnings.append(
             "govulncheck not installed (install via: go install golang.org/x/vuln/cmd/govulncheck@latest); "
@@ -1095,15 +1594,20 @@ def _run_online_checks(
     # 3. Optional local cargo-audit across Cargo.lock files.
     if cargo_audit_bin:
         for lock_path in sorted(p for p in all_files if p.name == "Cargo.lock"):
-            proc = subprocess.run(
-                [cargo_audit_bin, "audit", "--file", str(lock_path)],
-                cwd=root,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
+            rel = _rel_posix(lock_path, root)
+            try:
+                proc = subprocess.run(
+                    [cargo_audit_bin, "audit", "--file", str(lock_path)],
+                    cwd=root,
+                    text=True,
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                errors.append(f"cargo audit ({rel}) failed: {exc}")
+                continue
             if proc.returncode != 0:
-                rel = _rel_posix(lock_path, root)
                 errors.append(
                     f"cargo audit reported findings in {rel} (exit {proc.returncode}): "
                     f"{(proc.stdout + proc.stderr).strip()[:400]}"
@@ -1125,32 +1629,61 @@ def _run_online_checks(
         queries.append({"package": {"name": mod, "ecosystem": "Go"}, "version": clean_ver})
         targets.append(("Go", mod, ver))
 
-    if queries:
+    vid_summary_cache: Dict[str, str] = {}
+    for start in range(0, len(queries), OSV_BATCH_LIMIT):
+        batch_queries = queries[start : start + OSV_BATCH_LIMIT]
+        batch_targets = targets[start : start + OSV_BATCH_LIMIT]
         try:
-            resp = _osv_post_json("https://api.osv.dev/v1/querybatch", {"queries": queries})
-            results = resp.get("results", [])
-            for (eco, name, ver), res in zip(targets, results):
-                for vuln in res.get("vulns", []):
-                    vid = vuln.get("id", "UNKNOWN")
-                    summary = ""
-                    try:
-                        detail = _osv_get_json(f"https://api.osv.dev/v1/vulns/{vid}")
-                        summary = detail.get("summary", "")
-                    except RuntimeError:
-                        summary = "(summary unavailable)"
-                    advisory = {
-                        "id": vid,
-                        "ecosystem": eco,
-                        "package": name,
-                        "version": ver,
-                        "summary": summary,
-                    }
-                    stats.online_advisories.append(advisory)
-                    errors.append(
-                        f"online OSV advisory {vid} on {eco}:{name}@{ver}: {summary}"
-                    )
+            resp = _osv_post_json("https://api.osv.dev/v1/querybatch", {"queries": batch_queries})
         except RuntimeError as exc:
             errors.append(f"online OSV query failed: {exc}")
+            break
+        results = resp.get("results")
+        if not isinstance(results, list) or len(results) != len(batch_targets):
+            got_len = len(results) if isinstance(results, list) else type(results).__name__
+            errors.append(
+                f"online OSV querybatch returned invalid results length (expected {len(batch_targets)}, got {got_len})"
+            )
+            break
+        for (eco, name, ver), res in zip(batch_targets, results):
+            if not isinstance(res, dict):
+                errors.append(f"online OSV result entry for {eco}:{name}@{ver} is not a JSON object")
+                continue
+            if res.get("next_page_token"):
+                errors.append(
+                    f"online OSV result for {eco}:{name}@{ver} was paginated (next_page_token set); cannot verify completeness"
+                )
+            vulns = res.get("vulns") or []
+            if not isinstance(vulns, list):
+                errors.append(f"online OSV vulns field for {eco}:{name}@{ver} is not a list")
+                continue
+            for vuln in vulns:
+                if not isinstance(vuln, dict):
+                    errors.append(f"online OSV vuln item for {eco}:{name}@{ver} is not a JSON object")
+                    continue
+                vid = vuln.get("id")
+                if not isinstance(vid, str) or not OSV_ID_RE.fullmatch(vid):
+                    errors.append(f"online OSV returned invalid advisory ID {vid!r} for {eco}:{name}@{ver}")
+                    continue
+                if vid in vid_summary_cache:
+                    summary = vid_summary_cache[vid]
+                else:
+                    safe_vid = urllib.parse.quote(vid, safe="")
+                    try:
+                        detail = _osv_get_json(f"https://api.osv.dev/v1/vulns/{safe_vid}")
+                        summary = str(detail.get("summary", ""))
+                    except RuntimeError:
+                        summary = "(summary unavailable)"
+                    vid_summary_cache[vid] = summary
+                advisory = {
+                    "id": vid,
+                    "ecosystem": eco,
+                    "package": name,
+                    "version": ver,
+                    "summary": summary,
+                }
+                stats.online_advisories.append(advisory)
+                errors.append(f"online OSV advisory {vid} on {eco}:{name}@{ver}: {summary}")
 
 
 def verify_supply_chain(root: Path, *, online: bool = False) -> Tuple[List[str], AuditStats]:
@@ -1159,13 +1692,22 @@ def verify_supply_chain(root: Path, *, online: bool = False) -> Tuple[List[str],
     if not root.is_dir():
         return [f"repository root does not exist: {root}"], stats
 
+    root_resolved = root.resolve()
     all_files = _walk_files(root)
-    _verify_pins_and_notices(root, all_files, errors, stats)
-    external_crates = _verify_cargo(root, all_files, errors, stats)
-    external_go_mods = _verify_go(root, all_files, errors, stats)
+    _verify_pins_and_notices(root, all_files, errors, stats, root_resolved)
+    external_crates = _verify_cargo(root, all_files, errors, stats, root_resolved)
+    external_go_mods, go_mods_with_ext = _verify_go(root, all_files, errors, stats, root_resolved)
 
     if online:
-        _run_online_checks(root, all_files, external_crates, external_go_mods, errors, stats)
+        _run_online_checks(
+            root,
+            all_files,
+            external_crates,
+            external_go_mods,
+            go_mods_with_ext,
+            errors,
+            stats,
+        )
 
     return errors, stats
 
@@ -1173,7 +1715,11 @@ def verify_supply_chain(root: Path, *, online: bool = False) -> Tuple[List[str],
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Verify LumeWorkspace supply-chain pins, lockfiles, and notices.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--online", action="store_true", help="Run online CVE (govulncheck/OSV) and cargo metadata license checks.")
+    parser.add_argument(
+        "--online",
+        action="store_true",
+        help="Run online CVE (govulncheck/OSV) and cargo metadata license checks.",
+    )
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON report.")
     args = parser.parse_args(argv)
 

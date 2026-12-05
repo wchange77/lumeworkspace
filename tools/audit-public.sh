@@ -168,6 +168,8 @@ if [[ -f "./tools/verify_supply_chain.py" ]]; then
     echo "  FAIL: supply-chain pin/lockfile/notice verification failed"
     FAIL=1
   fi
+else
+  echo "[SKIP] supply-chain check — ./tools/verify_supply_chain.py not present"
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

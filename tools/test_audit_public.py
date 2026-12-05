@@ -5,11 +5,18 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from test_verify_supply_chain import clone_supply_chain_fixture  # noqa: E402
+
 AUDIT_SCRIPT = REPO_ROOT / "tools/audit-public.sh"
 
 
@@ -119,41 +126,15 @@ class AuditPublicTest(unittest.TestCase):
             (root / "sub/.build-check/out.txt").write_text(f"{leaked_ip}\n", encoding="utf-8")
             res = _run_audit(root)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("[SKIP] supply-chain check", res.stdout)
 
     def test_invokes_supply_chain_verifier_when_present(self) -> None:
+        self.assertTrue((REPO_ROOT / "tools/verify_supply_chain.py").is_file())
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_fixture(root)
             shutil.copy2(REPO_ROOT / "tools/verify_supply_chain.py", root / "tools/verify_supply_chain.py")
-            for rel in (
-                "THIRD_PARTY_NOTICES.md",
-                "box/stream/MEDIAMTX_PIN.txt",
-                "box/moonlight/MOONLIGHT_COMMON_C_PIN.txt",
-                "box/scrcpy/SCRCPY_SERVER_PIN.txt",
-                "desktop/extensions/VDD_MIT_PIN.txt",
-                "box/Cargo.toml",
-                "box/Cargo.lock",
-                "box/crates/glasses/Cargo.toml",
-                "box/crates/hud/Cargo.toml",
-                "box/crates/pose/Cargo.toml",
-                "box/crates/render/Cargo.toml",
-                "box/crates/runtime/Cargo.toml",
-                "box/crates/scene/Cargo.toml",
-                "box/linux/Cargo.toml",
-                "tools/e2e/box-runtime/Cargo.toml",
-                "tools/e2e/box-runtime/Cargo.lock",
-                "tools/virt/lavapipe-box/Cargo.toml",
-                "tools/virt/lavapipe-box/Cargo.lock",
-                "hub/go.mod",
-                "hub/go.sum",
-                "desktop/hubbridge/go.mod",
-                "desktop/hubbridge/go.sum",
-                "tools/e2e/adapter/go.mod",
-                "tools/virt/netmode-harness/go.mod",
-            ):
-                dst = root / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(REPO_ROOT / rel, dst)
+            clone_supply_chain_fixture(root, REPO_ROOT)
 
             ok_res = _run_audit(root)
             self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)

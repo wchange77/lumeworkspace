@@ -345,7 +345,7 @@ PY
     HAPD_CONF="$WORK_DIR/hostapd_live.conf"
     sed "s/^interface=.*/interface=${HWSIM_IFACE}/" "$SOFTAP_DIR/hostapd.conf" >"$HAPD_CONF"
     chmod 600 "$HAPD_CONF"
-    "$HOSTAPD_BIN" -dd "$HAPD_CONF" >"$WORK_DIR/hostapd.log" 2>&1 &
+    "$HOSTAPD_BIN" -d "$HAPD_CONF" >"$WORK_DIR/hostapd.log" 2>&1 &
     HPID=$!
     OK_AP=0
     for _ in $(seq 1 30); do
@@ -353,12 +353,15 @@ PY
         OK_AP=1
         break
       fi
+      if ! kill -0 "$HPID" 2>/dev/null; then
+        break
+      fi
       sleep 0.2
     done
     kill "$HPID" 2>/dev/null || true
     wait "$HPID" 2>/dev/null || true
     if [[ "$OK_AP" -ne 1 ]]; then
-      tail -n 30 "$WORK_DIR/hostapd.log" >&2
+      cat "$WORK_DIR/hostapd.log" >&2
       exit 1
     fi
     echo "[PASS] Live hostapd 5 GHz AP-ENABLED verified on mac80211_hwsim interface $HWSIM_IFACE"

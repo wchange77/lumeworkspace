@@ -39,6 +39,7 @@ STREAM_TIMEOUT="30"
 MIN_FRAMES="5"
 LOCK_MODE="sleep"
 MAX_EMULATORS="2"
+MAX_SESSION_ATTEMPTS="6"
 CREATE_AVD="0"
 DRY_RUN="0"
 SELF_TEST="0"
@@ -73,6 +74,9 @@ Options:
   --stream-timeout <sec>   Seconds to wait for LAU1 frames + live checks (default: 30)
   --min-frames <n>         Minimum LAU1 video frames required (default: 5)
   --max-emulators <n>      Refuse to exceed N running emulators total (default: 2)
+  --max-session-attempts <n>
+                           Bounded virtual-display session retries on Android 12 ColorFade
+                           black-overlay race (1..10, default: 6)
   --create-avd             Create missing AVD(s) with swiftshader_indirect config
   --dry-run                Validate inputs and print planned gate steps without launching QEMU
   --self-test              Run offline self-tests for LAU1/display/lockscreen/PNG parsers
@@ -115,6 +119,7 @@ while [[ $# -gt 0 ]]; do
     --stream-timeout) [[ $# -ge 2 ]] || die "--stream-timeout requires a value"; STREAM_TIMEOUT="$2"; shift 2 ;;
     --min-frames) [[ $# -ge 2 ]] || die "--min-frames requires a value"; MIN_FRAMES="$2"; shift 2 ;;
     --max-emulators) [[ $# -ge 2 ]] || die "--max-emulators requires a value"; MAX_EMULATORS="$2"; shift 2 ;;
+    --max-session-attempts) [[ $# -ge 2 ]] || die "--max-session-attempts requires a value"; MAX_SESSION_ATTEMPTS="$2"; shift 2 ;;
     --create-avd) CREATE_AVD="1"; shift ;;
     --dry-run) DRY_RUN="1"; shift ;;
     --self-test) SELF_TEST="1"; shift ;;
@@ -184,10 +189,72 @@ def find_virtual_display_id(display_txt: str):
     return virt_ids[0] if virt_ids else None
 
 
+def check_vd_colorfade(display_txt: str, vd_id: int) -> dict:
+    """Detect Android 12 DisplayPowerController[vd_id] ColorFade black curtain race.
+
+    On API 32, scrcpy-server creates virtual displays without VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP
+    (gated on SDK_INT >= 33), so DisplayPowerController[vd_id] inherits DisplayGroup 0's policy=OFF
+    while Display 0 is asleep. When ColorFade.prepare() wins the screenshot race against SurfaceFlinger
+    setup, Android attaches an opaque black ColorFade BLAST layer (z=1073741825, mColorFadePrepared=true,
+    mColorFadeLevel=0.0) over the virtual display for its entire lifetime.
+    """
+    blocks = re.split(r"(?m)^[ \t]*Display Power Controller:\s*$", display_txt)[1:]
+    for blk in blocks:
+        # In Android 12 dumpsys display, subsections like "Display Power State:" and
+        # "Color Fade State:" can appear at column 0 inside a Display Power Controller block.
+        # Bound the last DPC block only at unrelated top-level DisplayManagerService sections.
+        m_end = re.search(
+            r"(?m)^(?:Display Devices:|Logical Displays:|Display Groups:|Display Mode Director:|PersistentDataStore:|DisplayManagerService)",
+            blk,
+        )
+        sec = blk[: m_end.start()] if m_end else blk
+        m_id = re.search(r"\bmDisplayId=(\d+)\b", sec)
+        if not m_id or int(m_id.group(1)) != vd_id:
+            continue
+        m_prep = re.search(r"\bmColorFadePrepared=(true|false)\b", sec)
+        m_lvl = re.search(r"\bmColorFadeLevel=([0-9]+(?:\.[0-9]+)?)\b", sec)
+        m_st = re.search(r"\bmScreenState=([A-Z_]+)\b", sec)
+        m_pol = re.search(r"\bmPowerRequest=[^\n]*\bpolicy=([A-Z_]+)\b", sec)
+        prepared = (m_prep.group(1) == "true") if m_prep else False
+        level = float(m_lvl.group(1)) if m_lvl else None
+        screen_state = m_st.group(1) if m_st else ""
+        policy = m_pol.group(1) if m_pol else ""
+        obscured = prepared and (
+            screen_state == "OFF"
+            or policy == "OFF"
+            or (level is not None and level <= 0.01)
+        )
+        return {
+            "dpc_found": True,
+            "colorfade_prepared": prepared,
+            "colorfade_level": level,
+            "screen_state": screen_state,
+            "policy": policy,
+            "colorfade_obscured": obscured,
+        }
+    return {
+        "dpc_found": False,
+        "colorfade_prepared": False,
+        "colorfade_level": None,
+        "screen_state": "",
+        "policy": "",
+        "colorfade_obscured": False,
+    }
+
+
 def check_vd_window(display_txt: str, windows_txt: str, target_pkg: str) -> dict:
     vd_id = find_virtual_display_id(display_txt)
     if vd_id is None:
-        return {"virtual_display_id": None, "app_window_found": False, "app_window_drawn": False, "window_header": ""}
+        return {
+            "virtual_display_id": None,
+            "app_window_found": False,
+            "app_window_drawn": False,
+            "window_header": "",
+            "vd_colorfade_prepared": False,
+            "vd_colorfade_level": None,
+            "vd_colorfade_obscured": False,
+        }
+    cf = check_vd_colorfade(display_txt, vd_id)
     blocks = re.split(r"(?m)^\s*Window #\d+\s+", windows_txt)[1:]
     vd_pat = re.compile(rf"\bmDisplayId={vd_id}\b")
     pkg_pat = re.compile(rf"\bpackage={re.escape(target_pkg)}\b")
@@ -215,6 +282,9 @@ def check_vd_window(display_txt: str, windows_txt: str, target_pkg: str) -> dict
         "app_window_found": found,
         "app_window_drawn": drawn,
         "window_header": chosen_hdr,
+        "vd_colorfade_prepared": cf["colorfade_prepared"],
+        "vd_colorfade_level": cf["colorfade_level"],
+        "vd_colorfade_obscured": cf["colorfade_obscured"],
     }
 
 
@@ -529,6 +599,37 @@ if mode == "self-test":
     vdw_drawn = check_vd_window(disp_ok, win_drawn, "com.android.settings")
     assert vdw_pending["virtual_display_id"] == 2 and vdw_pending["app_window_found"] and not vdw_pending["app_window_drawn"]
     assert vdw_drawn["virtual_display_id"] == 2 and vdw_drawn["app_window_found"] and vdw_drawn["app_window_drawn"]
+    assert not vdw_drawn["vd_colorfade_obscured"]
+
+    # 3b. Android 12 DisplayPowerController ColorFade overlay detector must distinguish Display 0
+    #     (always ColorFade-prepared while asleep) from Virtual Display 2 (clean vs obscured).
+    dpc_d0_black_vd2_clean = (
+        disp_ok
+        + "Display Power Controllers: size=2\n"
+        + "Display Power Controller:\n"
+        + "  mDisplayId=0\n"
+        + "  mPowerRequest=policy=OFF\n"
+        + "Display Power State:\n"
+        + "  mScreenState=OFF\n"
+        + "  mColorFadePrepared=true\n"
+        + "  mColorFadeLevel=0.0\n"
+        + "Display Power Controller:\n"
+        + "  mDisplayId=2\n"
+        + "  mPowerRequest=policy=OFF\n"
+        + "Display Power State:\n"
+        + "  mScreenState=OFF\n"
+        + "  mColorFadePrepared=false\n"
+        + "  mColorFadeLevel=0.0\n"
+        + "Logical Displays: size=2\n"
+    )
+    dpc_d0_black_vd2_obscured = dpc_d0_black_vd2_clean.replace(
+        "mColorFadePrepared=false", "mColorFadePrepared=true"
+    )
+    vdw_cf_clean = check_vd_window(dpc_d0_black_vd2_clean, win_drawn, "com.android.settings")
+    vdw_cf_obscured = check_vd_window(dpc_d0_black_vd2_obscured, win_drawn, "com.android.settings")
+    assert not vdw_cf_clean["vd_colorfade_obscured"] and not vdw_cf_clean["vd_colorfade_prepared"]
+    assert vdw_cf_obscured["vd_colorfade_obscured"] and vdw_cf_obscured["vd_colorfade_prepared"]
+    assert vdw_cf_obscured["vd_colorfade_level"] == 0.0
 
     # 4. Whole-stream ffmpeg select expression covers late-rendered tail frames beyond frame 120
     sel_expr = build_ffmpeg_select_expr(200)
@@ -561,6 +662,8 @@ if mode == "self-test":
         "fallback_home_rejected": not dres_fallback_home["ok"],
         "vd_window_pending_not_drawn": vdw_pending["app_window_found"] and not vdw_pending["app_window_drawn"],
         "vd_window_has_drawn": vdw_drawn["app_window_drawn"],
+        "vd_colorfade_clean_not_obscured": not vdw_cf_clean["vd_colorfade_obscured"],
+        "vd_colorfade_obscured_detected": vdw_cf_obscured["vd_colorfade_obscured"],
         "ffmpeg_tail_select_expr": sel_expr,
         "negative_dump_rejected": (not dres_bad["ok"]) and (not dres_no_app["ok"]) and (not dres_pin_no_kg["ok"]),
         "trailing_black_tolerated": dir_ok["ok"] and dir_ok["valid_frames"] == 1,
@@ -657,7 +760,7 @@ elif mode == "check-vd-window":
     pkg = sys.argv[4]
     res = check_vd_window(disp, wins, pkg)
     print(json.dumps(res, sort_keys=True))
-    sys.exit(0 if res["app_window_drawn"] else 1)
+    sys.exit(0 if (res["app_window_drawn"] and not res["vd_colorfade_obscured"]) else 1)
 
 elif mode == "ffmpeg-select":
     total = int(sys.argv[2])
@@ -719,7 +822,8 @@ if [[ -z "$PHONE_SERIAL" && -z "$BOX_SERIAL" && -n "$BOX_AVD" && "$PHONE_PORT" =
 fi
 for pair in "tile-id:${TILE_ID}:1:65535" "lau1-port:${LAU1_PORT}:1024:65535" "forward-port:${FORWARD_PORT}:1024:65535" \
             "memory-mb:${MEMORY_MB}:512:16384" "cores:${CORES}:1:8" "boot-timeout:${BOOT_TIMEOUT}:10:900" \
-            "stream-timeout:${STREAM_TIMEOUT}:3:120" "min-frames:${MIN_FRAMES}:1:1000" "max-emulators:${MAX_EMULATORS}:1:4"; do
+            "stream-timeout:${STREAM_TIMEOUT}:3:120" "min-frames:${MIN_FRAMES}:1:1000" \
+            "max-emulators:${MAX_EMULATORS}:1:4" "max-session-attempts:${MAX_SESSION_ATTEMPTS}:1:10"; do
   IFS=: read -r lbl val lo hi <<< "$pair"
   is_uint "$val" || die "--${lbl} must be an integer in ${lo}..${hi} (got: $val)"
   if (( val < lo || val > hi )); then
@@ -776,8 +880,8 @@ if [[ "$DRY_RUN" == "1" ]]; then
     "$LAU1_PORT" "$TILE_ID" "$MIN_FRAMES"
   printf '[dry-run] %q --new-display %s --start-app %s --serial %s --tile-id %s --lau1-host 127.0.0.1 --lau1-port %s --forward-port %s --server-version %s --uhid --screen-off\n' \
     "$SCRCPY_BIN" "$NEW_DISPLAY" "$START_APP" "$TARGET_PHONE_SERIAL" "$TILE_ID" "$LAU1_PORT" "$FORWARD_PORT" "$EXPECTED_PIN_VER"
-  printf '[dry-run] assert dumpsys display (VIRTUAL scrcpy displayId > 0) + Display 0 locked/OFF + %s launched + LAU1 H.264 frames decoded non-black/non-green\n' \
-    "$START_APP"
+  printf '[dry-run] assert dumpsys display (VIRTUAL scrcpy displayId > 0, no ColorFade black overlay; max_session_attempts=%s) + Display 0 locked/OFF + %s launched + LAU1 H.264 frames decoded non-black/non-green\n' \
+    "$MAX_SESSION_ATTEMPTS" "$START_APP"
   printf '[dry-run] send Contract 3 input.release_all + source.evict -> verify adapter.heartbeat stopped -> teardown emulator(s)\n'
   printf '[emu_scrcpy_gate] DRY-RUN summary: {"box_serial":"%s","dry_run":true,"gpu":"swiftshader_indirect","lock_mode":"%s","new_display":"%s","phone_serial":"%s","start_app":"%s"}\n' \
     "${TARGET_BOX_SERIAL:-}" "$LOCK_MODE" "$NEW_DISPLAY" "$TARGET_PHONE_SERIAL" "$START_APP"
@@ -832,6 +936,7 @@ if (( RUNNING_EMUS + NEED_BOOT > MAX_EMULATORS )); then
 fi
 
 RUN_TMP="$(mktemp -d)"
+CURRENT_STOP_FILE=""
 PHONE_PID=""
 BOX_PID=""
 SCRCPY_PID=""
@@ -861,7 +966,9 @@ teardown_emu() {
 cleanup() {
   local rc=$?
   exec 3>&- 2>/dev/null || true
-  touch "${RUN_TMP}/stop_rx" >/dev/null 2>&1 || true
+  if [[ -n "$CURRENT_STOP_FILE" ]]; then
+    touch "$CURRENT_STOP_FILE" >/dev/null 2>&1 || true
+  fi
   if [[ -n "$SCRCPY_PID" ]]; then
     kill "$SCRCPY_PID" >/dev/null 2>&1 || true
     wait "$SCRCPY_PID" >/dev/null 2>&1 || true
@@ -1041,78 +1148,118 @@ fi
 "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell input keyevent KEYCODE_SLEEP
 sleep 2
 
-# Start LAU1 TCP receiver (give +10s grace over STREAM_TIMEOUT so live dumps/nudges finish cleanly)
-H264_FILE="${RUN_TMP}/stream.h264"
-META_FILE="${RUN_TMP}/lau1_meta.json"
-READY_FILE="${RUN_TMP}/rx_ready"
-STOP_FILE="${RUN_TMP}/stop_rx"
-BUS_FIFO="${RUN_TMP}/bus.in"
-BUS_OUT="${RUN_TMP}/bus.out"
-BUS_ERR="${RUN_TMP}/bus.err"
-mkfifo "$BUS_FIFO"
-
-# Safety ceiling well above loop wall time (lau1-server exits immediately on stop_rx/EOF)
-RX_TIMEOUT=$(( STREAM_TIMEOUT * 2 + 15 ))
-run_gate_python_helper lau1-server "$LAU1_PORT" "$TILE_ID" "$H264_FILE" "$META_FILE" "$READY_FILE" "$STOP_FILE" "$RX_TIMEOUT" &
-RX_PID=$!
-for (( _i = 0; _i < 50; _i++ )); do
-  [[ -f "$READY_FILE" ]] && break
-  sleep 0.1
-done
-[[ -f "$READY_FILE" ]] || die "LAU1 TCP receiver failed to bind 127.0.0.1:${LAU1_PORT}"
-
-# Launch lume-scrcpy with open stdin FIFO for Contract 3 eviction
-exec 3<>"$BUS_FIFO"
-"$SCRCPY_BIN" \
-  --new-display "$NEW_DISPLAY" \
-  --start-app "$START_APP" \
-  --serial "$TARGET_PHONE_SERIAL" \
-  --tile-id "$TILE_ID" \
-  --lau1-host 127.0.0.1 \
-  --lau1-port "$LAU1_PORT" \
-  --forward-port "$FORWARD_PORT" \
-  --server-version "$EXPECTED_PIN_VER" \
-  --uhid \
-  --screen-off \
-  <&3 >"$BUS_OUT" 2>"$BUS_ERR" &
-SCRCPY_PID=$!
-
-# Wait for virtual display + cold app draw (non-trivial H.264 bytes + HAS_DRAWN window)
-# while session stays alive. If cold-booted app stalls on a slow SwiftShader runner, actively
-# re-launch / nudge ONLY the virtual display (preserving Display 0 asleep/OFF).
+# Capture + verify scrcpy virtual-display session with bounded retry for the Android 12 (API 32)
+# DisplayPowerController ColorFade race (where scrcpy-server < API 33 shares DisplayGroup 0 and
+# DisplayPowerController[vd] intermittently leaves an opaque black ColorFade BLAST layer at
+# z=1073741825 over the virtual display while Display 0 is asleep).
 MIN_DRAW_BYTES=8192
-PROBE_DISP="${RUN_TMP}/probe_display.txt"
-PROBE_WINS="${RUN_TMP}/probe_windows.txt"
-VD_WINDOW_JSON="{}"
 RESOLVED_COMP="$(
   "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell cmd package resolve-activity --brief "$START_APP" 2>/dev/null \
     | tr -d '\r' | awk '/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+\/[A-Za-z0-9_.$]+$/ { comp = $0 } END { print comp }' || true
 )"
-for (( _i = 1; _i <= STREAM_TIMEOUT; _i++ )); do
-  if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
-    printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
-    cat "$BUS_ERR" >&2 || true
-    exit 1
-  fi
-  H264_SIZE=0
-  if [[ -f "$H264_FILE" ]]; then
-    H264_SIZE="$(wc -c < "$H264_FILE" | tr -d '[:space:]')"
-  fi
-  if (( _i >= 3 )); then
-    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display 2>/dev/null | tr -d '\r' > "$PROBE_DISP" || true
-    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys window windows 2>/dev/null | tr -d '\r' > "$PROBE_WINS" || true
-    APP_DRAWN="0"
-    if VD_WINDOW_JSON="$(run_gate_python_helper check-vd-window "$PROBE_DISP" "$PROBE_WINS" "$START_APP" 2>/dev/null)"; then
-      APP_DRAWN="1"
-    fi
-    if (( H264_SIZE >= MIN_DRAW_BYTES )) && { [[ "$APP_DRAWN" == "1" ]] || (( _i >= 10 && H264_SIZE >= 16384 )); }; then
-      # Allow one brief beat so the newly drawn surface flushes into MediaCodec/LAU1
+RX_TIMEOUT=$(( STREAM_TIMEOUT * 2 + 15 ))
+SESSION_ATTEMPTS=0
+COLORFADE_RETRIES=0
+DUMPS_JSON=""
+LAU1_META=""
+FRAME_JSON='{"skipped":"ffmpeg not installed"}'
+
+for (( ATTEMPT = 1; ATTEMPT <= MAX_SESSION_ATTEMPTS; ATTEMPT++ )); do
+  SESSION_ATTEMPTS="$ATTEMPT"
+  ATTEMPT_TMP="${RUN_TMP}/attempt_${ATTEMPT}"
+  mkdir -p -- "$ATTEMPT_TMP"
+
+  # Ensure Display 0 remains asleep before retry attempts (lume-scrcpy restores physical display
+  # power mode via SurfaceControl on exit; PowerManager normally stays Asleep, check defensively).
+  if (( ATTEMPT > 1 )); then
+    PWR_PRE="$("$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys power 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$PWR_PRE" != *mWakefulness=Asleep* ]]; then
+      "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true
       sleep 1
-      break
     fi
-    if (( _i == 6 || _i == 12 || _i == 18 )); then
-      VD_ID="$(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d.get("virtual_display_id") or "")' "${VD_WINDOW_JSON:-{}}" 2>/dev/null || true)"
-      if [[ "$VD_ID" =~ ^[1-9][0-9]*$ ]]; then
+  fi
+
+  H264_FILE="${ATTEMPT_TMP}/stream.h264"
+  META_FILE="${ATTEMPT_TMP}/lau1_meta.json"
+  READY_FILE="${ATTEMPT_TMP}/rx_ready"
+  STOP_FILE="${ATTEMPT_TMP}/stop_rx"
+  CURRENT_STOP_FILE="$STOP_FILE"
+  BUS_FIFO="${ATTEMPT_TMP}/bus.in"
+  BUS_OUT="${ATTEMPT_TMP}/bus.out"
+  BUS_ERR="${ATTEMPT_TMP}/bus.err"
+  PROBE_DISP="${ATTEMPT_TMP}/probe_display.txt"
+  PROBE_WINS="${ATTEMPT_TMP}/probe_windows.txt"
+  DISP_DUMP="${ATTEMPT_TMP}/display.txt"
+  ACT_DUMP="${ATTEMPT_TMP}/activities.txt"
+  POL_DUMP="${ATTEMPT_TMP}/policy.txt"
+  PWR_DUMP="${ATTEMPT_TMP}/power.txt"
+  mkfifo "$BUS_FIFO"
+
+  "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" forward --remove "tcp:${FORWARD_PORT}" >/dev/null 2>&1 || true
+  run_gate_python_helper lau1-server "$LAU1_PORT" "$TILE_ID" "$H264_FILE" "$META_FILE" "$READY_FILE" "$STOP_FILE" "$RX_TIMEOUT" &
+  RX_PID=$!
+  for (( _i = 0; _i < 50; _i++ )); do
+    [[ -f "$READY_FILE" ]] && break
+    sleep 0.1
+  done
+  [[ -f "$READY_FILE" ]] || die "LAU1 TCP receiver failed to bind 127.0.0.1:${LAU1_PORT}"
+
+  # Launch lume-scrcpy with open stdin FIFO for Contract 3 eviction
+  exec 3<>"$BUS_FIFO"
+  "$SCRCPY_BIN" \
+    --new-display "$NEW_DISPLAY" \
+    --start-app "$START_APP" \
+    --serial "$TARGET_PHONE_SERIAL" \
+    --tile-id "$TILE_ID" \
+    --lau1-host 127.0.0.1 \
+    --lau1-port "$LAU1_PORT" \
+    --forward-port "$FORWARD_PORT" \
+    --server-version "$EXPECTED_PIN_VER" \
+    --uhid \
+    --screen-off \
+    <&3 >"$BUS_OUT" 2>"$BUS_ERR" &
+  SCRCPY_PID=$!
+
+  # Wait for virtual display + cold app draw (non-trivial H.264 bytes + HAS_DRAWN window)
+  # while verifying DisplayPowerController[vd] has not covered the virtual display with an
+  # opaque black ColorFade overlay. If cold-booted app stalls without ColorFade, actively
+  # re-launch / nudge ONLY the virtual display (preserving Display 0 asleep/OFF).
+  VD_WINDOW_JSON="{}"
+  RETRY_COLORFADE="0"
+  for (( _i = 1; _i <= STREAM_TIMEOUT; _i++ )); do
+    if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
+      printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
+      cat "$BUS_ERR" >&2 || true
+      exit 1
+    fi
+    H264_SIZE=0
+    if [[ -f "$H264_FILE" ]]; then
+      H264_SIZE="$(wc -c < "$H264_FILE" | tr -d '[:space:]')"
+    fi
+    if (( _i >= 3 )); then
+      "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display 2>/dev/null | tr -d '\r' > "$PROBE_DISP" || true
+      "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys window windows 2>/dev/null | tr -d '\r' > "$PROBE_WINS" || true
+      VD_WINDOW_JSON="$(run_gate_python_helper check-vd-window "$PROBE_DISP" "$PROBE_WINS" "$START_APP" 2>/dev/null || true)"
+      [[ -n "$VD_WINDOW_JSON" ]] || VD_WINDOW_JSON="{}"
+      IFS=' ' read -r VD_ID APP_DRAWN VD_COLORFADE_OBSCURED <<<"$(
+        python3 -c 'import json, sys
+d = json.loads(sys.argv[1])
+print(d.get("virtual_display_id") or 0, 1 if d.get("app_window_drawn") else 0, 1 if d.get("vd_colorfade_obscured") else 0)
+' "$VD_WINDOW_JSON" 2>/dev/null || printf '0 0 0\n'
+      )"
+      if [[ "$VD_COLORFADE_OBSCURED" == "1" ]] && (( ATTEMPT < MAX_SESSION_ATTEMPTS )); then
+        printf '[emu_scrcpy_gate] WARN: Android DisplayPowerController ColorFade overlay obscured virtual display %s (attempt %s/%s); evicting and retrying...\n' \
+          "$VD_ID" "$ATTEMPT" "$MAX_SESSION_ATTEMPTS" >&2
+        RETRY_COLORFADE="1"
+        break
+      fi
+      # Wait until t>=4s so DisplayPowerController[vd] has settled its initial ColorFade decision
+      if (( _i >= 4 && H264_SIZE >= MIN_DRAW_BYTES )) && [[ "$VD_COLORFADE_OBSCURED" == "0" ]] && { [[ "$APP_DRAWN" == "1" ]] || (( _i >= 10 && H264_SIZE >= 16384 )); }; then
+        # Allow one brief beat so the newly drawn surface flushes into MediaCodec/LAU1
+        sleep 1
+        break
+      fi
+      if [[ "$VD_COLORFADE_OBSCURED" == "0" ]] && (( _i == 6 || _i == 12 || _i == 18 )) && [[ "$VD_ID" =~ ^[1-9][0-9]*$ ]]; then
         printf '[emu_scrcpy_gate] Cold-boot nudge at t=%ss (h264=%sB, drawn=%s) on virtual display %s...\n' \
           "$_i" "$H264_SIZE" "$APP_DRAWN" "$VD_ID"
         if [[ -n "$RESOLVED_COMP" ]]; then
@@ -1121,71 +1268,93 @@ for (( _i = 1; _i <= STREAM_TIMEOUT; _i++ )); do
         "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell input -d "$VD_ID" keyevent KEYCODE_DPAD_DOWN >/dev/null 2>&1 || true
       fi
     fi
+    sleep 1
+  done
+  if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
+    printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
+    cat "$BUS_ERR" >&2 || true
+    exit 1
   fi
-  sleep 1
-done
-if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
-  printf '[emu_scrcpy_gate] ERROR: lume-scrcpy exited early; stderr:\n' >&2
-  cat "$BUS_ERR" >&2 || true
-  exit 1
-fi
 
-# Capture live phone display / activity / lockscreen / power state WHILE scrcpy virtual display is active
-DISP_DUMP="${RUN_TMP}/display.txt"
-ACT_DUMP="${RUN_TMP}/activities.txt"
-POL_DUMP="${RUN_TMP}/policy.txt"
-PWR_DUMP="${RUN_TMP}/power.txt"
-"$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display | tr -d '\r' > "$DISP_DUMP"
-"$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys activity activities | tr -d '\r' > "$ACT_DUMP"
-"$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys window policy | tr -d '\r' > "$POL_DUMP"
-"$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys power | tr -d '\r' > "$PWR_DUMP"
+  if [[ "$RETRY_COLORFADE" != "1" ]]; then
+    # Capture live phone display / activity / lockscreen / power state WHILE scrcpy virtual display is active
+    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display | tr -d '\r' > "$DISP_DUMP"
+    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys activity activities | tr -d '\r' > "$ACT_DUMP"
+    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys window policy | tr -d '\r' > "$POL_DUMP"
+    "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys power | tr -d '\r' > "$PWR_DUMP"
 
-# Verify box app is still alive if two-emulator mode is active
-if [[ -n "$BOX_APP_PID" ]]; then
-  BOX_PID_NOW="$("$ADB_BIN" -s "$TARGET_BOX_SERIAL" shell "pidof org.lumeworkspace.box || true" | tr -d '\r[:space:]')"
-  [[ -n "$BOX_PID_NOW" ]] || die "box app org.lumeworkspace.box died on ${TARGET_BOX_SERIAL} during concurrent scrcpy session"
-fi
+    # Verify box app is still alive if two-emulator mode is active
+    if [[ -n "$BOX_APP_PID" ]]; then
+      BOX_PID_NOW="$("$ADB_BIN" -s "$TARGET_BOX_SERIAL" shell "pidof org.lumeworkspace.box || true" | tr -d '\r[:space:]')"
+      [[ -n "$BOX_PID_NOW" ]] || die "box app org.lumeworkspace.box died on ${TARGET_BOX_SERIAL} during concurrent scrcpy session"
+    fi
+  fi
 
-# Exercise Contract 3 anti-stuck-key release_all + source.evict for clean teardown
-printf '{"v":1,"type":"input.release_all","tile_id":%s}\n' "$TILE_ID" >&3
-sleep 0.2
-printf '{"v":1,"type":"source.evict","tile_id":%s,"reason":"operator_close"}\n' "$TILE_ID" >&3
-exec 3>&-
-
-# Wait for lume-scrcpy and LAU1 receiver to finish cleanly (bounded — never hang on wedged child)
-for (( _i = 0; _i < 30; _i++ )); do
-  kill -0 "$SCRCPY_PID" 2>/dev/null || break
+  # Exercise Contract 3 anti-stuck-key release_all + source.evict for clean teardown
+  printf '{"v":1,"type":"input.release_all","tile_id":%s}\n' "$TILE_ID" >&3
   sleep 0.2
-done
-if kill -0 "$SCRCPY_PID" 2>/dev/null; then
-  die "lume-scrcpy did not exit within 6s after source.evict; stderr: $(cat "$BUS_ERR")"
-fi
-touch "$STOP_FILE"
-wait "$SCRCPY_PID" || die "lume-scrcpy exited non-zero; stderr: $(cat "$BUS_ERR")"
-SCRCPY_PID=""
-for (( _i = 0; _i < 25; _i++ )); do
-  kill -0 "$RX_PID" 2>/dev/null || break
-  sleep 0.2
-done
-if kill -0 "$RX_PID" 2>/dev/null; then
-  die "LAU1 verifier did not exit within 5s after stop signal"
-fi
-wait "$RX_PID" || die "LAU1 verifier exited non-zero: $(cat "$META_FILE" 2>/dev/null || true)"
-RX_PID=""
+  printf '{"v":1,"type":"source.evict","tile_id":%s,"reason":"operator_close"}\n' "$TILE_ID" >&3
+  exec 3>&-
 
-# Verify Contract 3 stdout lifecycle events
-grep -q '"type":"tile.upsert"' "$BUS_OUT" || die "lume-scrcpy did not emit tile.upsert: $(cat "$BUS_OUT")"
-grep -q '"state":"active"' "$BUS_OUT" || die "lume-scrcpy did not emit active heartbeat"
-grep -q '"state":"stopped"' "$BUS_OUT" || die "lume-scrcpy did not emit stopped heartbeat"
+  # Wait for lume-scrcpy and LAU1 receiver to finish cleanly (bounded — never hang on wedged child)
+  for (( _i = 0; _i < 30; _i++ )); do
+    kill -0 "$SCRCPY_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$SCRCPY_PID" 2>/dev/null; then
+    die "lume-scrcpy did not exit within 6s after source.evict; stderr: $(cat "$BUS_ERR")"
+  fi
+  touch "$STOP_FILE"
+  wait "$SCRCPY_PID" || die "lume-scrcpy exited non-zero; stderr: $(cat "$BUS_ERR")"
+  SCRCPY_PID=""
+  for (( _i = 0; _i < 25; _i++ )); do
+    kill -0 "$RX_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$RX_PID" 2>/dev/null; then
+    die "LAU1 verifier did not exit within 5s after stop signal"
+  fi
+  if [[ "$RETRY_COLORFADE" == "1" ]]; then
+    wait "$RX_PID" || true
+  else
+    wait "$RX_PID" || die "LAU1 verifier exited non-zero: $(cat "$META_FILE" 2>/dev/null || true)"
+  fi
+  RX_PID=""
+  "$ADB_BIN" -s "$TARGET_PHONE_SERIAL" forward --remove "tcp:${FORWARD_PORT}" >/dev/null 2>&1 || true
 
-# Verify virtual display + locked Display 0
-DUMPS_JSON="$(run_gate_python_helper analyze-dumps "$DISP_DUMP" "$ACT_DUMP" "$POL_DUMP" "$PWR_DUMP" "$START_APP" "$LOCK_MODE")" || \
-  die "display/lockscreen check FAILED: ${DUMPS_JSON:-no output}"
-printf '[emu_scrcpy_gate] Display/lockscreen check PASS: %s\n' "$DUMPS_JSON"
+  # Verify virtual display is removed cleanly after eviction on EVERY attempt (bounded async release wait)
+  VD_CLEAN="0"
+  for (( _i = 0; _i < 10; _i++ )); do
+    POST_DISP="$("$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display | tr -d '\r' || true)"
+    if ! printf '%s\n' "$POST_DISP" | grep -q "virtual:com.android.shell,2000,scrcpy"; then
+      VD_CLEAN="1"
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "$VD_CLEAN" != "1" ]]; then
+    die "scrcpy virtual display leaked after source.evict (attempt ${ATTEMPT}/${MAX_SESSION_ATTEMPTS})"
+  fi
 
-# Verify LAU1 frames & IRAP
-LAU1_META="$(cat "$META_FILE")"
-python3 - "$META_FILE" "$MIN_FRAMES" <<'PY'
+  if [[ "$RETRY_COLORFADE" == "1" ]]; then
+    COLORFADE_RETRIES=$(( COLORFADE_RETRIES + 1 ))
+    sleep 1
+    continue
+  fi
+
+  # Verify Contract 3 stdout lifecycle events
+  grep -q '"type":"tile.upsert"' "$BUS_OUT" || die "lume-scrcpy did not emit tile.upsert: $(cat "$BUS_OUT")"
+  grep -q '"state":"active"' "$BUS_OUT" || die "lume-scrcpy did not emit active heartbeat"
+  grep -q '"state":"stopped"' "$BUS_OUT" || die "lume-scrcpy did not emit stopped heartbeat"
+
+  # Verify virtual display + locked Display 0
+  DUMPS_JSON="$(run_gate_python_helper analyze-dumps "$DISP_DUMP" "$ACT_DUMP" "$POL_DUMP" "$PWR_DUMP" "$START_APP" "$LOCK_MODE")" || \
+    die "display/lockscreen check FAILED: ${DUMPS_JSON:-no output}"
+  printf '[emu_scrcpy_gate] Display/lockscreen check PASS: %s\n' "$DUMPS_JSON"
+
+  # Verify LAU1 frames & IRAP
+  LAU1_META="$(cat "$META_FILE")"
+  python3 - "$META_FILE" "$MIN_FRAMES" <<'PY'
 import json, sys
 from pathlib import Path
 m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -1197,45 +1366,43 @@ if m.get("frames", 0) < min_frames:
 if m.get("iraps", 0) < 1:
     raise SystemExit("no LAU1 IRAP keyframe received")
 PY
-printf '[emu_scrcpy_gate] LAU1 stream check PASS: %s\n' "$LAU1_META"
+  printf '[emu_scrcpy_gate] LAU1 stream check PASS: %s\n' "$LAU1_META"
 
-# Optional ffmpeg decode check sampled across the ENTIRE virtual-display stream (including tail frames)
-# so late first-frame renders after frame 120 are never truncated, while still rejecting all-black / pure-green streams.
-FRAME_JSON='{"skipped":"ffmpeg not installed"}'
-if command -v ffmpeg >/dev/null 2>&1 && [[ -s "$H264_FILE" ]]; then
-  FRAMES_DIR="${RUN_TMP}/frames"
-  mkdir -p -- "$FRAMES_DIR"
-  TOTAL_LAU1_FRAMES="$(python3 -c 'import json, pathlib, sys; print(int(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("frames", 0)))' "$META_FILE" 2>/dev/null || printf '0')"
-  SELECT_EXPR="$(run_gate_python_helper ffmpeg-select "${TOTAL_LAU1_FRAMES:-1}")"
-  ffmpeg -y -f h264 -i "$H264_FILE" -vf "$SELECT_EXPR" -vsync vfr "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
-  PNG_COUNT="$(find "$FRAMES_DIR" -maxdepth 1 -name '*.png' -size +0c | wc -l | tr -d '[:space:]')"
-  if (( PNG_COUNT == 0 )); then
-    ffmpeg -y -f h264 -i "$H264_FILE" -frames:v 120 "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
+  # Optional ffmpeg decode check sampled across the ENTIRE virtual-display stream (including tail frames)
+  # so late first-frame renders after frame 120 are never truncated, while still rejecting all-black / pure-green streams.
+  FRAME_JSON='{"skipped":"ffmpeg not installed"}'
+  if command -v ffmpeg >/dev/null 2>&1 && [[ -s "$H264_FILE" ]]; then
+    FRAMES_DIR="${ATTEMPT_TMP}/frames"
+    mkdir -p -- "$FRAMES_DIR"
+    TOTAL_LAU1_FRAMES="$(python3 -c 'import json, pathlib, sys; print(int(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("frames", 0)))' "$META_FILE" 2>/dev/null || printf '0')"
+    SELECT_EXPR="$(run_gate_python_helper ffmpeg-select "${TOTAL_LAU1_FRAMES:-1}")"
+    ffmpeg -y -f h264 -i "$H264_FILE" -vf "$SELECT_EXPR" -vsync vfr "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
+    PNG_COUNT="$(find "$FRAMES_DIR" -maxdepth 1 -name '*.png' -size +0c | wc -l | tr -d '[:space:]')"
+    if (( PNG_COUNT == 0 )); then
+      ffmpeg -y -f h264 -i "$H264_FILE" -frames:v 120 "${FRAMES_DIR}/frame_%04d.png" >/dev/null 2>&1 || true
+    fi
+    if ! FRAME_JSON="$(run_gate_python_helper classify-png-dir "$FRAMES_DIR")"; then
+      [[ -n "$FRAME_JSON" ]] || FRAME_JSON='{"verdict":"no_decoded_frames"}'
+      FRAME_VERDICT="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("verdict", ""))' "$FRAME_JSON" 2>/dev/null || true)"
+      if [[ "$FRAME_VERDICT" == "all_black" ]] && (( ATTEMPT < MAX_SESSION_ATTEMPTS )); then
+        printf '[emu_scrcpy_gate] WARN: attempt %s/%s decoded all_black (vd_window=%s); retrying fresh virtual display while Display 0 stays off...\n' \
+          "$ATTEMPT" "$MAX_SESSION_ATTEMPTS" "$VD_WINDOW_JSON" >&2
+        COLORFADE_RETRIES=$(( COLORFADE_RETRIES + 1 ))
+        sleep 1
+        continue
+      fi
+      printf '[emu_scrcpy_gate] Diagnostics: vd_window=%s\n' "$VD_WINDOW_JSON" >&2
+      printf '[emu_scrcpy_gate] Diagnostics: scrcpy stderr tail:\n' >&2
+      tail -n 15 "$BUS_ERR" >&2 || true
+      die "decoded virtual-display frame check FAILED: ${FRAME_JSON:-no decoded frames}"
+    fi
+    printf '[emu_scrcpy_gate] Decoded virtual-display frame PASS: %s\n' "$FRAME_JSON"
   fi
-  if ! FRAME_JSON="$(run_gate_python_helper classify-png-dir "$FRAMES_DIR")"; then
-    printf '[emu_scrcpy_gate] Diagnostics: vd_window=%s\n' "${VD_WINDOW_JSON:-{}}" >&2
-    printf '[emu_scrcpy_gate] Diagnostics: scrcpy stderr tail:\n' >&2
-    tail -n 15 "$BUS_ERR" >&2 || true
-    die "decoded virtual-display frame check FAILED: ${FRAME_JSON:-no decoded frames}"
-  fi
-  printf '[emu_scrcpy_gate] Decoded virtual-display frame PASS: %s\n' "$FRAME_JSON"
-fi
 
-# Verify virtual display is removed cleanly after eviction (bounded wait for DisplayManagerService async release)
-VD_CLEAN="0"
-for (( _i = 0; _i < 10; _i++ )); do
-  POST_DISP="$("$ADB_BIN" -s "$TARGET_PHONE_SERIAL" shell dumpsys display | tr -d '\r' || true)"
-  if ! printf '%s\n' "$POST_DISP" | grep -q "virtual:com.android.shell,2000,scrcpy"; then
-    VD_CLEAN="1"
-    break
-  fi
-  sleep 0.5
+  break
 done
-if [[ "$VD_CLEAN" != "1" ]]; then
-  die "scrcpy virtual display leaked after source.evict"
-fi
 
-SUMMARY="$(python3 - "$TARGET_PHONE_SERIAL" "${TARGET_BOX_SERIAL:-}" "$START_APP" "$NEW_DISPLAY" "$LOCK_MODE" "$DUMPS_JSON" "$LAU1_META" "$FRAME_JSON" "$APP_COUNT" "${BOX_APP_PID:-}" <<'PY'
+SUMMARY="$(python3 - "$TARGET_PHONE_SERIAL" "${TARGET_BOX_SERIAL:-}" "$START_APP" "$NEW_DISPLAY" "$LOCK_MODE" "$DUMPS_JSON" "$LAU1_META" "$FRAME_JSON" "$APP_COUNT" "${BOX_APP_PID:-}" "$SESSION_ATTEMPTS" "$COLORFADE_RETRIES" <<'PY'
 import json, sys
 print(json.dumps({
     "status": "PASS",
@@ -1246,6 +1413,8 @@ print(json.dumps({
     "new_display": sys.argv[4],
     "lock_mode": sys.argv[5],
     "listed_apps": int(sys.argv[9]),
+    "session_attempts": int(sys.argv[11]),
+    "colorfade_retries": int(sys.argv[12]),
     "display_check": json.loads(sys.argv[6]),
     "lau1": json.loads(sys.argv[7]),
     "decoded_frame": json.loads(sys.argv[8]),

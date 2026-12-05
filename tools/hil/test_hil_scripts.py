@@ -465,6 +465,8 @@ esac
         self.assertTrue(parsed["fallback_home_rejected"])
         self.assertTrue(parsed["vd_window_pending_not_drawn"])
         self.assertTrue(parsed["vd_window_has_drawn"])
+        self.assertTrue(parsed["vd_colorfade_clean_not_obscured"])
+        self.assertTrue(parsed["vd_colorfade_obscured_detected"])
         self.assertIn("gte(n,192)", parsed["ffmpeg_tail_select_expr"])
         self.assertTrue(parsed["negative_dump_rejected"])
         self.assertTrue(parsed["trailing_black_tolerated"])
@@ -493,6 +495,7 @@ esac
                 "--start-app", "com.android.settings",
                 "--new-display", "1280x720/240",
                 "--lock-mode", "pin",
+                "--max-session-attempts", "4",
             ])
             self.assertEqual(ok.returncode, 0, ok.stderr)
             for expected in (
@@ -502,6 +505,7 @@ esac
                 "KEYCODE_SLEEP",
                 "--new-display 1280x720/240 --start-app com.android.settings",
                 "--uhid --screen-off",
+                "max_session_attempts=4",
                 "input.release_all + source.evict",
             ):
                 self.assertIn(expected, ok.stdout)
@@ -514,10 +518,17 @@ esac
                 [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--lock-mode", "face"],
                 [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--phone-port", "5563"],
                 [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--tile-id", "0"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--max-session-attempts", "0"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--max-session-attempts", "11"],
             ]
             for argv in bad_cases:
                 res = _run(argv)
                 self.assertNotEqual(res.returncode, 0, f"expected failure for {argv}, got stdout={res.stdout}")
+
+        # Regression guard: never embed unescaped '{}' inside bash ${var:-...} default expansions
+        # (bash closes ${...} at the first '}' and appends a trailing '}' breaking JSON parsing).
+        gate_src = EMU_SCRCPY_GATE.read_text(encoding="utf-8")
+        self.assertNotRegex(gate_src, r"\$\{[A-Za-z0-9_]+:-\{\}\}")
 
     def test_hil_scripts_have_zero_private_ips_or_personal_paths(self) -> None:
         # Build regexes dynamically so this test file itself never embeds forbidden literals.

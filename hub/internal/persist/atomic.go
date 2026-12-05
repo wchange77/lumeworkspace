@@ -26,8 +26,12 @@ var (
 )
 
 var (
-	activeTempsMu sync.Mutex
-	activeTemps   = make(map[string]struct{})
+	// tempLifecycleMu prevents CleanupStaleTemps from observing a freshly created
+	// temp file before WriteFileAtomic registers it in activeTemps.
+	// Lock order: tempLifecycleMu -> activeTempsMu.
+	tempLifecycleMu sync.RWMutex
+	activeTempsMu   sync.Mutex
+	activeTemps     = make(map[string]struct{})
 )
 
 func registerActiveTemp(path string) {
@@ -245,12 +249,15 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 	if prefix == "" {
 		prefix = ".tmp-" + base + "-"
 	}
+	tempLifecycleMu.RLock()
 	tmp, err := os.CreateTemp(dir, prefix+"*")
 	if err != nil {
+		tempLifecycleMu.RUnlock()
 		return fmt.Errorf("persist: create temp file in %s: %w", dir, err)
 	}
-	tmpPath := tmp.Name()
+	tmpPath := filepath.Clean(tmp.Name())
 	registerActiveTemp(tmpPath)
+	tempLifecycleMu.RUnlock()
 	cleanup := true
 	defer func() {
 		if tmp != nil {
@@ -354,8 +361,10 @@ func cleanupMatchingTemps(dir string, match func(name string) bool) (int, error)
 		return 0, err
 	}
 
+	tempLifecycleMu.Lock()
 	entries, err := os.ReadDir(clean)
 	if err != nil {
+		tempLifecycleMu.Unlock()
 		return 0, err
 	}
 	removed := 0
@@ -373,19 +382,19 @@ func cleanupMatchingTemps(dir string, match func(name string) bool) (int, error)
 			continue
 		}
 		if err != nil {
+			tempLifecycleMu.Unlock()
 			return removed, err
 		}
 		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
 			continue
 		}
-		if isActiveTemp(full) {
-			continue
-		}
 		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			tempLifecycleMu.Unlock()
 			return removed, err
 		}
 		removed++
 	}
+	tempLifecycleMu.Unlock()
 	if removed > 0 {
 		if err := SyncDir(clean); err != nil {
 			return removed, err

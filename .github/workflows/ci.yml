@@ -964,7 +964,7 @@ jobs:
             --scrcpy-bin "$RUNNER_TEMP/build-scrcpy/lume-scrcpy" \
             --scrcpy-server "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" \
             --start-app com.android.settings --new-display 1280x720/240 \
-            --lock-mode pin --cores 2
+            --lock-mode sleep --cores 2
 
   linux-virt-hw:
     name: Linux Virtual Hardware Suite (lavapipe + netns/hwsim + V4L2/ffmpeg)
@@ -1074,9 +1074,15 @@ jobs:
           fi
 
           if modinfo mac80211_hwsim >/dev/null 2>&1; then
-            sudo modprobe mac80211_hwsim radios=2
+            if ! grep -q '^cfg80211 ' /proc/modules; then
+              sudo modprobe cfg80211 ieee80211_regdom=US
+            fi
+            # regtest=5 (HWSIM_REGTEST_CUSTOM_WORLD) applies hwsim_world_regdom_custom_01
+            # so 5 GHz UNII-1 ch 36 (5180 MHz) is allowed for AP mode even if hosted VM
+            # kernels keep global country 00 NO-IR without signed regulatory.db.
+            sudo modprobe mac80211_hwsim radios=2 regtest=5
             grep -q '^mac80211_hwsim ' /proc/modules
-            echo "[OK] loaded kernel module mac80211_hwsim (radios=2)"
+            echo "[OK] loaded kernel module mac80211_hwsim (radios=2 regtest=5)"
           else
             echo "[SKIP] kernel module mac80211_hwsim unavailable on ${KVER} (hosted kernel)"
           fi
@@ -1091,9 +1097,7 @@ jobs:
         run: |
           set -euo pipefail
           if grep -q '^mac80211_hwsim ' /proc/modules; then
-            sudo iw reg set US
-            sleep 0.2
-            iw reg get | head -n 15
+            iw phy phy0 channels | grep -A3 "5180 MHz" || true
             ROOT_WORK="$(sudo mktemp -d /tmp/lume-virt-net-root.XXXXXX)"
             trap 'sudo rm -rf "$ROOT_WORK"' EXIT
             sudo -E env "PATH=$PATH" bash tools/virt/virt_netmode_offline.sh --work-dir "$ROOT_WORK"

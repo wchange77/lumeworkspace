@@ -13,10 +13,13 @@
       "box/linux/Cargo.toml",
       "box/audio/CMakeLists.txt",
       "box/android/jni/CMakeLists.txt",
+      "box/android/scripts/stage_native.sh",
       "box/**/build.rs",
       "rtc/CMakeLists.txt",
       "rtc/android/CMakeLists.txt",
-      "hub/go.mod"
+      "direct/CMakeLists.txt",
+      "hub/go.mod",
+      "desktop/hubbridge/go.mod"
     ],
     "forbidden_core_static_links": [
       "uxplay",
@@ -24,6 +27,10 @@
       "miraclecast",
       "moonlight-common-c",
       "freerdp",
+      "deskflow",
+      "libvncserver",
+      "vncserver",
+      "vncclient",
       "mDNSResponder",
       "dns_sd"
     ]

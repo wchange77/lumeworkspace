@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +88,17 @@ static void* mock_usbmuxd_thread(void* arg) {
     if (cfd < 0) {
         return NULL;
     }
+#ifdef SO_NOSIGPIPE
+    {
+        int no_sigpipe = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, (socklen_t)sizeof(no_sigpipe));
+    }
+#endif
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
     uint8_t req[512];
     ssize_t got = recv(cfd, req, sizeof(req), 0);
     if (got > 16) {
@@ -103,8 +115,8 @@ static void* mock_usbmuxd_thread(void* arg) {
         put_le32_test(hdr + 4, 1u);
         put_le32_test(hdr + 8, 8u);
         put_le32_test(hdr + 12, 1u);
-        (void)send(cfd, hdr, sizeof(hdr), 0);
-        (void)send(cfd, k_resp, blen, 0);
+        (void)send(cfd, hdr, sizeof(hdr), send_flags);
+        (void)send(cfd, k_resp, blen, send_flags);
     }
     close(cfd);
     return NULL;
@@ -442,6 +454,17 @@ static void* bad_usbmux_thread(void* arg) {
     if (cfd < 0) {
         return NULL;
     }
+#ifdef SO_NOSIGPIPE
+    {
+        int no_sigpipe = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, (socklen_t)sizeof(no_sigpipe));
+    }
+#endif
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
     if (s->mode == 0) {
         /* Immediate close to exercise broken-pipe handling without SIGPIPE crash. */
         close(cfd);
@@ -456,8 +479,8 @@ static void* bad_usbmux_thread(void* arg) {
     put_le32_test(hdr + 4, (s->mode == 1) ? 99u : 1u); /* bad version in mode 1 */
     put_le32_test(hdr + 8, 8u);
     put_le32_test(hdr + 12, (s->mode == 1) ? 7u : 1u); /* bad tag in mode 1 */
-    (void)send(cfd, hdr, sizeof(hdr), 0);
-    (void)send(cfd, k_fake, blen, 0);
+    (void)send(cfd, hdr, sizeof(hdr), send_flags);
+    (void)send(cfd, k_fake, blen, send_flags);
     close(cfd);
     return NULL;
 }
@@ -595,6 +618,9 @@ static void test_audit_regressions_usbmux_json_and_mdns(void) {
 }
 
 int main(void) {
+#ifdef SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+#endif
     test_iphone_ipheth_and_usbmuxd_probe();
     test_rfc3927_ipv4ll_state_machine();
     test_rfc6762_mdns_roundtrip_and_malformed_rejection();

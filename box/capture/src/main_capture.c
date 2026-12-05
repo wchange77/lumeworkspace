@@ -16,11 +16,13 @@
 #endif
 
 #include "capture_internal.h"
+#include "lume_adapter_sandbox.h"
 #include "lume_capture_backend.h"
 #include "lume_capture_esp_hid.h"
 #include "lume_capture_lifecycle.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -28,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop_flag = 0;
@@ -43,12 +46,13 @@ static void print_usage(FILE* out) {
             "  lume-capture --manifest\n"
             "  lume-capture --list-devices [--json]\n"
             "  lume-capture --probe-esp-hid [--json]\n"
-            "  lume-capture --self-test\n"
+            "  lume-capture --self-test [--sandbox off|best-effort|strict]\n"
             "  lume-capture --run --backend virtual|v4l2|hdmirx --tile-id N\n"
             "               [--device /dev/video0] [--width W] [--height H]\n"
             "               [--pixfmt nv12|yuyv|rgba8|h264] [--idle-timeout-ms MS]\n"
             "               [--esp-hid auto|none|/dev/...] [--local-unix PATH]\n"
-            "               [--lau1-host HOST --lau1-port PORT]\n");
+            "               [--lau1-host HOST --lau1-port PORT]\n"
+            "               [--sandbox off|best-effort|strict]\n");
 }
 
 static int parse_u32_arg(const char* s, uint32_t* out) {
@@ -247,6 +251,188 @@ static void emit_heartbeat(LumeCaptureLifecycle* lc, uint64_t now_ms) {
     }
 }
 
+static bool path_has_dot_segments(const char* path) {
+    const char* p = path;
+    while (*p != '\0') {
+        while (*p == '/') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char* seg = p;
+        while (*p != '\0' && *p != '/') {
+            ++p;
+        }
+        size_t slen = (size_t)(p - seg);
+        if ((slen == 1u && seg[0] == '.') ||
+            (slen == 2u && seg[0] == '.' && seg[1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_ambient_shared_dir(const char* canon_dir) {
+    if (!canon_dir || canon_dir[0] != '/') {
+        return true;
+    }
+    static const char* const k_ambient[] = {
+        "/",
+        "/tmp",
+        "/var/tmp",
+        "/private/tmp",
+        "/dev",
+        "/dev/shm",
+        "/run",
+        "/var/run",
+        "/private/var/run",
+        "/home",
+        "/Users"
+    };
+    for (size_t i = 0u; i < (sizeof(k_ambient) / sizeof(k_ambient[0])); ++i) {
+        if (strcmp(canon_dir, k_ambient[i]) == 0) {
+            return true;
+        }
+    }
+    /* Reject top-level /run/user/<uid> (require a dedicated subdir). */
+    if (strncmp(canon_dir, "/run/user/", 10u) == 0 && strchr(canon_dir + 10u, '/') == NULL) {
+        return true;
+    }
+    const char* home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        char canon_home[PATH_MAX];
+        if (realpath(home, canon_home) != NULL && strcmp(canon_dir, canon_home) == 0) {
+            return true;
+        }
+        if (strcmp(canon_dir, home) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int resolve_local_unix_sandbox_rw(const char* local_unix, char* out, size_t out_cap) {
+    if (!local_unix || local_unix[0] != '/' || !out || out_cap < 2u) {
+        return -EINVAL;
+    }
+    size_t ulen = strlen(local_unix);
+    if (ulen == 0u || ulen >= PATH_MAX || local_unix[ulen - 1u] == '/' ||
+        path_has_dot_segments(local_unix)) {
+        return -EINVAL;
+    }
+
+    /* lume-capture is an AF_UNIX client (connect() + anonymous memfd_create()).
+     * When the receiver socket already exists, allowlist ONLY that socket inode
+     * (never its parent directory). */
+    struct stat st;
+    if (lstat(local_unix, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            return -EINVAL;
+        }
+        if (ulen >= out_cap) {
+            return -ENAMETOOLONG;
+        }
+        memcpy(out, local_unix, ulen + 1u);
+        return 0;
+    }
+    if (errno != ENOENT) {
+        return -errno;
+    }
+
+    /* Socket does not exist yet: canonicalize parent directory and refuse
+     * shared/ambient directories (require a dedicated runtime subdir). */
+    const char* slash = strrchr(local_unix, '/');
+    if (!slash || slash == local_unix) {
+        return -EINVAL;
+    }
+    size_t plen = (size_t)(slash - local_unix);
+    while (plen > 1u && local_unix[plen - 1u] == '/') {
+        --plen;
+    }
+    if (plen == 0u || (plen == 1u && local_unix[0] == '/')) {
+        return -EINVAL;
+    }
+    char parent[PATH_MAX];
+    if (plen >= sizeof(parent)) {
+        return -ENAMETOOLONG;
+    }
+    memcpy(parent, local_unix, plen);
+    parent[plen] = '\0';
+
+    char canon_dir[PATH_MAX];
+    if (!realpath(parent, canon_dir)) {
+        return -errno;
+    }
+    if (is_ambient_shared_dir(canon_dir)) {
+        return -EINVAL;
+    }
+    size_t clen = strlen(canon_dir);
+    if (clen >= out_cap) {
+        return -ENAMETOOLONG;
+    }
+    memcpy(out, canon_dir, clen + 1u);
+    return 0;
+}
+
+static int apply_capture_sandbox(LumeSandboxMode mode,
+                                 LumeCaptureBackendKind backend,
+                                 const char* device_path,
+                                 const char* local_unix,
+                                 int keep_hid_fd) {
+    if (mode == LUME_SANDBOX_MODE_OFF) {
+        return 0;
+    }
+
+    LumeSandboxConfig scfg;
+    lume_sandbox_default_config(&scfg);
+    scfg.mode = mode;
+    scfg.max_open_fds = LUME_CAPTURE_DEFAULT_MAX_FDS;
+
+    const char* rw_paths[4];
+    size_t rw_count = 0u;
+    char unix_rw[PATH_MAX];
+
+    /* Only allowlist --device for real V4L2/HDMI-RX backends (never virtual). */
+    if (backend != LUME_CAPTURE_BACKEND_VIRTUAL && device_path && device_path[0] != '\0') {
+        rw_paths[rw_count++] = device_path;
+    }
+    if (local_unix && local_unix[0] != '\0') {
+        int drc = resolve_local_unix_sandbox_rw(local_unix, unix_rw, sizeof(unix_rw));
+        if (drc != 0) {
+            fprintf(stderr, "lume-capture: refusing sandbox RW for --local-unix '%s' (%d)\n",
+                    local_unix, drc);
+            return drc;
+        }
+        rw_paths[rw_count++] = unix_rw;
+    }
+
+    int keep_fds[2];
+    size_t keep_count = 0u;
+    if (keep_hid_fd > 2) {
+        keep_fds[keep_count++] = keep_hid_fd;
+    }
+
+    scfg.rw_paths = rw_paths;
+    scfg.rw_path_count = rw_count;
+    scfg.keep_fds = keep_fds;
+    scfg.keep_fd_count = keep_count;
+
+    LumeSandboxReport rep;
+    int rc = lume_sandbox_apply(&scfg, &rep);
+    if (rc != 0) {
+        char json[1024];
+        if (lume_sandbox_format_report_json(&rep, json, sizeof(json)) == 0) {
+            fprintf(stderr, "lume-capture: sandbox failed (%d: %s): %s\n",
+                    rc, strerror(-rc), json);
+        } else {
+            fprintf(stderr, "lume-capture: sandbox failed (%d: %s)\n", rc, strerror(-rc));
+        }
+        return rc;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool do_manifest = false;
     bool do_list = false;
@@ -254,6 +440,7 @@ int main(int argc, char** argv) {
     bool do_selftest = false;
     bool do_run = false;
     bool as_json = false;
+    LumeSandboxMode sandbox_mode = LUME_SANDBOX_MODE_OFF;
 
     LumeCaptureBackendKind backend = LUME_CAPTURE_BACKEND_VIRTUAL;
     LumeCapturePixFmt pixfmt = LUME_CAPTURE_PIXFMT_NV12;
@@ -338,6 +525,11 @@ int main(int argc, char** argv) {
             if (parse_u32_arg(argv[++i], &idle_timeout_ms) != 0) {
                 return 2;
             }
+        } else if (strcmp(arg, "--sandbox") == 0 && i + 1 < argc) {
+            if (lume_sandbox_parse_mode(argv[++i], &sandbox_mode) != 0) {
+                fprintf(stderr, "lume-capture: invalid --sandbox mode %s\n", argv[i]);
+                return 2;
+            }
         } else {
             fprintf(stderr, "lume-capture: unknown argument %s\n", arg);
             print_usage(stderr);
@@ -355,6 +547,9 @@ int main(int argc, char** argv) {
         return cmd_probe_esp_hid(as_json);
     }
     if (do_selftest) {
+        if (apply_capture_sandbox(sandbox_mode, LUME_CAPTURE_BACKEND_VIRTUAL, NULL, NULL, -1) != 0) {
+            return 1;
+        }
         return cmd_self_test();
     }
     if (!do_run) {
@@ -377,11 +572,29 @@ int main(int argc, char** argv) {
     }
     emit_heartbeat(&lc, now_ms);
 
+    /* Validate backend/device contract BEFORE mutating irreversible sandbox state. */
+    if (backend != LUME_CAPTURE_BACKEND_VIRTUAL) {
+        if (!device_path || !lume_capture_validate_video_dev_path(device_path)) {
+            fprintf(stderr,
+                    "lume-capture: backend requires a valid /dev/videoN --device path\n");
+            return 2;
+        }
+    }
+
     LumeCaptureEspHidBinder hid_binder;
     lume_capture_esp_hid_init(&hid_binder, NULL);
     if (strcmp(esp_hid_arg, "none") != 0) {
         const char* explicit_hid = (strcmp(esp_hid_arg, "auto") == 0) ? NULL : esp_hid_arg;
         (void)lume_capture_esp_hid_auto_bind(&hid_binder, tile_id, explicit_hid);
+    }
+
+    if (apply_capture_sandbox(sandbox_mode,
+                              backend,
+                              device_path,
+                              local_unix,
+                              hid_binder.open ? hid_binder.serial_fd : -1) != 0) {
+        lume_capture_esp_hid_close(&hid_binder);
+        return 1;
     }
 
     LumeFramePool* pool = NULL;
@@ -438,6 +651,8 @@ int main(int argc, char** argv) {
     size_t line_used = 0u;
     bool discard_until_nl = false;
     uint64_t last_hid_hb_ms = now_ms;
+    uint64_t last_virtual_h264_ms = 0u;
+    uint64_t virtual_h264_seq = 0u;
 
     while (!g_stop_flag) {
         now_ms = lume_capture_now_ms();
@@ -452,6 +667,28 @@ int main(int argc, char** argv) {
         if (hid_binder.open && now_ms >= last_hid_hb_ms && (now_ms - last_hid_hb_ms) >= 250u) {
             (void)lume_capture_esp_hid_send_heartbeat(&hid_binder);
             last_hid_hb_ms = now_ms;
+        }
+
+        if (backend == LUME_CAPTURE_BACKEND_VIRTUAL &&
+            pixfmt == LUME_CAPTURE_PIXFMT_H264 &&
+            (local_unix != NULL || (lau1_host != NULL && lau1_port != 0u)) &&
+            (virtual_h264_seq == 0u ||
+             (now_ms >= last_virtual_h264_ms && (now_ms - last_virtual_h264_ms) >= 33u))) {
+            static const uint8_t k_virt_idr[] = {
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x47, 0xFE, 0x88,
+                0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF, 0xFE, 0xF6, 0xF0, 0x80
+            };
+            static const uint8_t k_virt_p[] = {
+                0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x10, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66
+            };
+            bool is_key = (virtual_h264_seq % 30u) == 0u;
+            const uint8_t* au = is_key ? k_virt_idr : k_virt_p;
+            size_t au_len = is_key ? sizeof(k_virt_idr) : sizeof(k_virt_p);
+            uint64_t ts_us = now_ms * 1000ULL;
+            (void)lume_capture_virtual_produce_h264_au(sess, au, au_len, ts_us, ts_us, is_key);
+            virtual_h264_seq++;
+            last_virtual_h264_ms = now_ms;
         }
 
         if (backend != LUME_CAPTURE_BACKEND_VIRTUAL) {

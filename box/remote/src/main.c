@@ -6,6 +6,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "lume_adapter_sandbox.h"
 #include "lume_remote_plugin.h"
 
 #include <errno.h>
@@ -16,9 +17,38 @@
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage (Tier 2 experimental process-isolated remote plugin harness):\n"
-            "  lume-remote-experimental --self-test [--manifests-dir DIR]\n"
-            "  lume-remote-experimental --validate-manifest FILE\n"
+            "  lume-remote-experimental --self-test [--manifests-dir DIR] [--sandbox off|best-effort|strict]\n"
+            "  lume-remote-experimental --validate-manifest FILE [--sandbox off|best-effort|strict]\n"
             "  lume-remote-experimental --help\n");
+}
+
+static int apply_remote_sandbox(LumeSandboxMode mode, const char *ro_path) {
+    if (mode == LUME_SANDBOX_MODE_OFF) {
+        return 0;
+    }
+    LumeSandboxConfig scfg;
+    lume_sandbox_default_config(&scfg);
+    scfg.mode = mode;
+    const char *ro_paths[1];
+    if (ro_path && ro_path[0] != '\0') {
+        ro_paths[0] = ro_path;
+        scfg.ro_paths = ro_paths;
+        scfg.ro_path_count = 1u;
+    }
+    LumeSandboxReport rep;
+    int rc = lume_sandbox_apply(&scfg, &rep);
+    if (rc != 0) {
+        char json[1024];
+        if (lume_sandbox_format_report_json(&rep, json, sizeof(json)) == 0) {
+            fprintf(stderr, "lume-remote-experimental: sandbox failed (%d: %s): %s\n",
+                    rc, strerror(-rc), json);
+        } else {
+            fprintf(stderr, "lume-remote-experimental: sandbox failed (%d: %s)\n",
+                    rc, strerror(-rc));
+        }
+        return rc;
+    }
+    return 0;
 }
 
 static bool dir_has_manifests(const char *dir) {
@@ -30,7 +60,7 @@ static bool dir_has_manifests(const char *dir) {
     return stat(probe, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static int run_self_test(const char *manifests_dir_override) {
+static int run_self_test(const char *manifests_dir_override, LumeSandboxMode sandbox_mode) {
     const char *mdir = manifests_dir_override;
     if (!mdir) {
         if (dir_has_manifests("manifests")) {
@@ -41,6 +71,10 @@ static int run_self_test(const char *manifests_dir_override) {
             fprintf(stderr, "self-test: manifests directory not found (pass --manifests-dir DIR)\n");
             return 1;
         }
+    }
+
+    if (apply_remote_sandbox(sandbox_mode, mdir) != 0) {
+        return 1;
     }
 
     static const char *const k_names[3] = {
@@ -136,6 +170,7 @@ int main(int argc, char **argv) {
     bool do_self_test = false;
     const char *manifests_dir = NULL;
     const char *validate_file = NULL;
+    LumeSandboxMode sandbox_mode = LUME_SANDBOX_MODE_OFF;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -154,12 +189,22 @@ int main(int argc, char **argv) {
             validate_file = argv[++i];
             continue;
         }
+        if (strcmp(argv[i], "--sandbox") == 0 && i + 1 < argc) {
+            if (lume_sandbox_parse_mode(argv[++i], &sandbox_mode) != 0) {
+                fprintf(stderr, "lume-remote-experimental: invalid --sandbox mode: %s\n", argv[i]);
+                return 2;
+            }
+            continue;
+        }
         fprintf(stderr, "lume-remote-experimental: unknown argument: %s\n", argv[i]);
         print_usage(stderr);
         return 2;
     }
 
     if (validate_file) {
+        if (apply_remote_sandbox(sandbox_mode, validate_file) != 0) {
+            return 1;
+        }
         LumeRemoteManifest m;
         if (lume_remote_manifest_load_file(validate_file, &m) != 0) {
             fprintf(stderr, "lume-remote-experimental: invalid manifest\n");
@@ -170,7 +215,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (do_self_test) {
-        return run_self_test(manifests_dir);
+        return run_self_test(manifests_dir, sandbox_mode);
     }
     print_usage(stderr);
     return 2;

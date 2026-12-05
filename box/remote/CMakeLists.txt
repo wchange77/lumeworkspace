@@ -49,11 +49,13 @@ add_library(lume_remote_experimental STATIC
     src/remote_manifest.c
     src/remote_plugin.c
     ${LUME_REPO_ROOT}/rtc/src/tile_fence.c
+    ${LUME_REPO_ROOT}/box/sandbox/src/lume_adapter_sandbox.c
 )
 target_include_directories(lume_remote_experimental
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${LUME_REPO_ROOT}/rtc/include>
+        $<BUILD_INTERFACE:${LUME_REPO_ROOT}/box/include>
 )
 target_compile_definitions(lume_remote_experimental PUBLIC
     LUME_REMOTE_FREERDP_OPT_IN=$<BOOL:${LUME_ENABLE_FREERDP}>
@@ -89,4 +91,22 @@ if(LUME_REMOTE_BUILD_TESTS AND NOT ANDROID)
              COMMAND test_remote_evict_and_fence
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(remote_evict_and_fence PROPERTIES TIMEOUT 30)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(LUME_REMOTE_SANDBOX_TEST_MODE "strict")
+    else()
+        set(LUME_REMOTE_SANDBOX_TEST_MODE "best-effort")
+    endif()
+    add_test(NAME remote_self_test_sandbox
+             COMMAND lume-remote-experimental
+                     --self-test
+                     --manifests-dir "${CMAKE_CURRENT_SOURCE_DIR}/manifests"
+                     --sandbox "${LUME_REMOTE_SANDBOX_TEST_MODE}")
+    set_tests_properties(remote_self_test_sandbox PROPERTIES TIMEOUT 30)
+    if(LUME_REMOTE_ENABLE_SANITIZERS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Under strict seccomp (ptrace=EPERM) + PR_SET_DUMPABLE=0, LSan's exit-time
+        # stop-the-world ptrace cannot attach; keep ASan memory checks + UBSan active.
+        set_tests_properties(remote_self_test_sandbox PROPERTIES
+            ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+    endif()
 endif()

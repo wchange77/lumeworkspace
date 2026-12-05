@@ -78,7 +78,8 @@ static void print_usage(FILE *out) {
             "              --tile-id N (--lau1-host HOST --lau1-port PORT | --lau1-unix PATH)\n"
             "              [--uhid] [--screen-off] [--codec h264|h265] [--audio]\n"
             "              [--scid 8HEX] [--forward-port PORT] [--adb-host HOST] [--adb-port PORT]\n"
-            "              [--server-version VER] [--req-id ID] [--idle-timeout-ms MS]\n"
+            "              [--server-version VER] [--req-id ID] [--idle-timeout-ms 30000]\n"
+            "              [--heartbeat-interval-ms 2000]\n"
             "  lume-scrcpy --help\n");
 }
 
@@ -271,9 +272,32 @@ typedef struct SessionParams {
     uint16_t forward_port;
     const char *req_id;
     uint32_t idle_timeout_ms;
+    uint32_t heartbeat_interval_ms;
     bool uhid_enabled;
     bool screen_off;
 } SessionParams;
+
+static void emit_adapter_heartbeat(LumeScrcpyLifecycleState state,
+                                   uint64_t idle_ms,
+                                   uint32_t active_tiles) {
+    uint32_t rss_mb = 0u;
+    uint32_t open_fds = 0u;
+    lume_scrcpy_probe_process_resources(&rss_mb, &open_fds);
+    char hb_json[320];
+    if (lume_scrcpy_bus_build_adapter_heartbeat(
+            state,
+            LUME_SCRCPY_DEFAULT_AUTH_STRENGTH,
+            idle_ms,
+            rss_mb,
+            open_fds,
+            active_tiles,
+            hb_json,
+            sizeof(hb_json),
+            NULL) == 0) {
+        printf("%s\n", hb_json);
+        fflush(stdout);
+    }
+}
 
 static int open_lau1_channel(const SessionParams *sp, int *out_fd, LumeLau1SocketKind *out_kind) {
     *out_fd = -1;
@@ -459,6 +483,7 @@ static int run_session(const SessionParams *sp) {
     }
     adapter_init = true;
     lume_scrcpy_adapter_set_reclaim_cb(&adapter, reclaim_gop_queue_cb, &gop_q);
+    emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_STARTING, 0u, 0u);
 
     const char *label = has_non_whitespace(device_name) ? device_name : sp->launch_cfg->start_app;
     if (sp->req_id && sp->req_id[0] != '\0') {
@@ -471,6 +496,13 @@ static int run_session(const SessionParams *sp) {
     }
 
     if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+        if (sp->launch_cfg->start_app && sp->launch_cfg->start_app[0] != '\0') {
+            rc = lume_scrcpy_adapter_start_app(&adapter, sp->launch_cfg->start_app);
+            if (rc != 0) {
+                fprintf(stderr, "lume-scrcpy: START_APP failed (%d)\n", rc);
+                goto cleanup;
+            }
+        }
         if (sp->uhid_enabled) {
             rc = lume_scrcpy_adapter_open_uhid(&adapter);
             if (rc != 0) {
@@ -503,15 +535,26 @@ static int run_session(const SessionParams *sp) {
     bool stdin_discard_until_nl = false;
     bool stdin_open = !isatty(STDIN_FILENO);
     uint64_t last_activity_ms = lume_scrcpy_monotonic_ms();
+    uint64_t last_heartbeat_ms = last_activity_ms;
+    if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+        emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_ACTIVE, 0u, 1u);
+    }
 
     while (!g_stop_requested &&
            (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE ||
             adapter.state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING)) {
-        if (sp->idle_timeout_ms > 0u) {
-            uint64_t now = lume_scrcpy_monotonic_ms();
-            if (now >= last_activity_ms && (now - last_activity_ms) >= (uint64_t)sp->idle_timeout_ms) {
-                break;
-            }
+        uint64_t loop_now = lume_scrcpy_monotonic_ms();
+        uint64_t idle_elapsed = (loop_now >= last_activity_ms) ? (loop_now - last_activity_ms) : 0u;
+        if (sp->idle_timeout_ms > 0u && idle_elapsed >= (uint64_t)sp->idle_timeout_ms) {
+            emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_IDLE, idle_elapsed, 0u);
+            break;
+        }
+        if (loop_now >= last_heartbeat_ms &&
+            (loop_now - last_heartbeat_ms) >= (uint64_t)sp->heartbeat_interval_ms) {
+            LumeScrcpyLifecycleState hb_state = lume_scrcpy_adapter_lifecycle_state(&adapter);
+            uint32_t active_tiles = (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) ? 1u : 0u;
+            emit_adapter_heartbeat(hb_state, idle_elapsed, active_tiles);
+            last_heartbeat_ms = loop_now;
         }
 
         struct pollfd pfds[6];
@@ -567,6 +610,7 @@ static int run_session(const SessionParams *sp) {
             uint64_t now = lume_scrcpy_monotonic_ms();
             uint64_t elapsed = (now >= last_activity_ms) ? (now - last_activity_ms) : 0u;
             if (elapsed >= (uint64_t)sp->idle_timeout_ms) {
+                emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_IDLE, elapsed, 0u);
                 break;
             }
             uint64_t remain = (uint64_t)sp->idle_timeout_ms - elapsed;
@@ -690,6 +734,9 @@ static int run_session(const SessionParams *sp) {
                                      * orphan P-frames leak after consent approval. */
                                     gop_q.awaiting_irap = true;
                                     (void)lume_scrcpy_adapter_reset_video(&adapter);
+                                    if (sp->launch_cfg->start_app && sp->launch_cfg->start_app[0] != '\0') {
+                                        (void)lume_scrcpy_adapter_start_app(&adapter, sp->launch_cfg->start_app);
+                                    }
                                     if (sp->uhid_enabled) {
                                         (void)lume_scrcpy_adapter_open_uhid(&adapter);
                                     }
@@ -709,6 +756,8 @@ static int run_session(const SessionParams *sp) {
                                             upsert_emitted = true;
                                         }
                                     }
+                                    emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_ACTIVE, 0u, 1u);
+                                    last_heartbeat_ms = lume_scrcpy_monotonic_ms();
                                 }
                             }
                         } else {
@@ -762,6 +811,9 @@ static int run_session(const SessionParams *sp) {
     exit_code = 0;
 
 cleanup:
+    if (adapter_init) {
+        emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_DRAINING, 0u, 0u);
+    }
     if (adapter_init && ctrl_fd >= 0) {
         (void)lume_scrcpy_adapter_close_uhid(&adapter);
         if (display_powered_off) {
@@ -775,6 +827,7 @@ cleanup:
         lume_scrcpy_adapter_mark_bus_evicted(&adapter);
         lume_scrcpy_adapter_mark_render_frames_released(&adapter);
         (void)lume_scrcpy_adapter_try_reclaim(&adapter);
+        emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_STOPPED, 0u, 0u);
     }
     if (gop_q_init) {
         lume_lau1_gop_queue_destroy(&gop_q);
@@ -804,7 +857,8 @@ int main(int argc, char **argv) {
     uint16_t forward_port = 27183u;
     uint32_t scid = 0x12345678u;
     const char *req_id = NULL;
-    uint32_t idle_timeout_ms = 0u;
+    uint32_t idle_timeout_ms = LUME_SCRCPY_DEFAULT_IDLE_TIMEOUT_MS;
+    uint32_t heartbeat_interval_ms = LUME_SCRCPY_DEFAULT_HEARTBEAT_MS;
     bool uhid = false;
     bool screen_off = false;
     bool audio = false;
@@ -871,8 +925,21 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--req-id") == 0 && i + 1 < argc) {
             req_id = argv[++i];
         } else if (strcmp(argv[i], "--idle-timeout-ms") == 0 && i + 1 < argc) {
-            if (parse_u32(argv[++i], &idle_timeout_ms, 10) != 0) {
-                fprintf(stderr, "lume-scrcpy: invalid --idle-timeout-ms\n");
+            if (parse_u32(argv[++i], &idle_timeout_ms, 10) != 0 ||
+                !lume_scrcpy_validate_idle_timeout_ms(idle_timeout_ms)) {
+                fprintf(stderr,
+                        "lume-scrcpy: --idle-timeout-ms out of Contract 6 bounds (%u..%u)\n",
+                        LUME_SCRCPY_MIN_IDLE_TIMEOUT_MS,
+                        LUME_SCRCPY_MAX_IDLE_TIMEOUT_MS);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--heartbeat-interval-ms") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &heartbeat_interval_ms, 10) != 0 ||
+                !lume_scrcpy_validate_heartbeat_interval_ms(heartbeat_interval_ms)) {
+                fprintf(stderr,
+                        "lume-scrcpy: --heartbeat-interval-ms out of Contract 6 bounds (%u..%u)\n",
+                        LUME_SCRCPY_MIN_HEARTBEAT_MS,
+                        LUME_SCRCPY_MAX_HEARTBEAT_MS);
                 return 2;
             }
         } else if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
@@ -939,6 +1006,7 @@ int main(int argc, char **argv) {
     sp.forward_port = forward_port;
     sp.req_id = req_id;
     sp.idle_timeout_ms = idle_timeout_ms;
+    sp.heartbeat_interval_ms = heartbeat_interval_ms;
     sp.uhid_enabled = uhid;
     sp.screen_off = screen_off;
 

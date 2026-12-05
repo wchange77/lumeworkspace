@@ -15,6 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 HIL_DIR = REPO_ROOT / "tools" / "hil"
 PERSIST_ADB = HIL_DIR / "rk3566_persist_adb.sh"
 BOARD_SMOKE = HIL_DIR / "board_smoke.sh"
+EMU_SMOKE = HIL_DIR / "emu_smoke.sh"
+EMU_SCRCPY_GATE = HIL_DIR / "emu_scrcpy_gate.sh"
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -23,12 +25,13 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
 
 class HilScriptsTest(unittest.TestCase):
     def test_scripts_exist_executable_and_pass_bash_syntax(self) -> None:
-        for script in (PERSIST_ADB, BOARD_SMOKE):
+        for script in (PERSIST_ADB, BOARD_SMOKE, EMU_SMOKE, EMU_SCRCPY_GATE):
             self.assertTrue(script.is_file(), f"missing {script}")
             mode = script.stat().st_mode
             self.assertTrue(bool(mode & stat.S_IXUSR), f"{script} is not executable")
             res = _run(["bash", "-n", str(script)])
             self.assertEqual(res.returncode, 0, f"bash -n failed on {script}: {res.stderr}")
+            self.assertIn("SPDX-License-Identifier: GPL-3.0-only", script.read_text(encoding="utf-8"))
 
     def test_help_flags_succeed_and_document_cli(self) -> None:
         r1 = _run([str(PERSIST_ADB), "--help"])
@@ -38,8 +41,29 @@ class HilScriptsTest(unittest.TestCase):
 
         r2 = _run([str(BOARD_SMOKE), "--help"])
         self.assertEqual(r2.returncode, 0, r2.stderr)
-        for token in ("--serial", "--apk", "--package", "--activity", "--evdev", "--min-free-mb", "--dry-run", "--self-test"):
+        for token in (
+            "--serial", "--apk", "--package", "--activity", "--evdev",
+            "--input-mode", "--emulator", "--settle-sec", "--min-free-mb", "--report", "--dry-run", "--self-test",
+        ):
             self.assertIn(token, r2.stdout)
+
+        r3 = _run([str(EMU_SMOKE), "--help"])
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        for token in (
+            "--sdk", "--avd-home", "--avd", "--system-image", "--apk",
+            "--port", "--memory-mb", "--cores", "--boot-timeout", "--input-mode",
+            "--max-emulators", "--create-avd", "--dry-run",
+        ):
+            self.assertIn(token, r3.stdout)
+
+        r4 = _run([str(EMU_SCRCPY_GATE), "--help"])
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        for token in (
+            "--phone-avd", "--phone-serial", "--box-avd", "--box-apk",
+            "--scrcpy-bin", "--scrcpy-server", "--start-app", "--new-display",
+            "--lock-mode", "--dry-run", "--self-test",
+        ):
+            self.assertIn(token, r4.stdout)
 
     def test_persist_adb_dry_run_and_argument_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -152,6 +176,18 @@ class HilScriptsTest(unittest.TestCase):
             self.assertLess(idx_back, idx_menu_open)
             self.assertLess(idx_menu_open, idx_menu_close)
 
+            report_out = Path(td) / "board_smoke_report.json"
+            ok_report = _run([
+                str(BOARD_SMOKE),
+                "--dry-run",
+                "--serial", "TEST-SERIAL-02",
+                "--evdev", "/dev/input/event2",
+                "--report", str(report_out),
+            ])
+            self.assertEqual(ok_report.returncode, 0, ok_report.stderr)
+            self.assertIn(f"[dry-run] write summary JSON report -> {report_out}", ok_report.stdout)
+            self.assertFalse(report_out.exists(), "--dry-run must not write the report file")
+
             bad_cases = [
                 [str(BOARD_SMOKE), "--dry-run"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "-bad"],
@@ -161,6 +197,10 @@ class HilScriptsTest(unittest.TestCase):
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--evdev", "/tmp/not-evdev"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--evdev", "/dev/input/event0;id"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--min-free-mb", "0"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report", ""],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report", str(td)],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report", str(Path(td) / "no-such-dir" / "out.json")],
                 [str(BOARD_SMOKE), "--unknown-flag"],
             ]
             for argv in bad_cases:
@@ -241,6 +281,239 @@ class HilScriptsTest(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(res.stdout.strip(), want)
+
+    def test_board_smoke_emulator_and_keyevent_fallback_dry_run(self) -> None:
+        ok = _run([
+            str(BOARD_SMOKE),
+            "--dry-run",
+            "--emulator",
+            "--serial", "emulator-5560",
+            "--settle-sec", "4",
+        ])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for expected in (
+            "input_mode=keyevent",
+            "emulator=1",
+            "emulator AudioOut output thread",
+            "input keyevent KEYCODE_DPAD_RIGHT",
+            "input keyevent KEYCODE_DPAD_UP",
+            "input keyevent KEYCODE_DPAD_DOWN",
+            "input keyevent KEYCODE_DPAD_CENTER",
+            "input keyevent --longpress KEYCODE_BACK",
+            "input keyevent KEYCODE_MENU",
+            '"emulator":true',
+            '"input_mode":"keyevent"',
+        ):
+            self.assertIn(expected, ok.stdout)
+
+        # Confirm exact BoxNav -> TileControl -> Back long-press reclaim -> HUD menu open/close order
+        idx_select = ok.stdout.index("input keyevent KEYCODE_DPAD_CENTER")
+        idx_back = ok.stdout.index("input keyevent --longpress KEYCODE_BACK")
+        idx_menu_open = ok.stdout.index("input keyevent KEYCODE_MENU")
+        idx_menu_close = ok.stdout.index("input keyevent KEYCODE_MENU", idx_menu_open + 1)
+        self.assertLess(idx_select, idx_back)
+        self.assertLess(idx_back, idx_menu_open)
+        self.assertLess(idx_menu_open, idx_menu_close)
+
+        for bad in (
+            [str(BOARD_SMOKE), "--dry-run", "--serial", "emulator-5560", "--input-mode", "bogus"],
+            [str(BOARD_SMOKE), "--dry-run", "--serial", "emulator-5560", "--settle-sec", "-1"],
+            [str(BOARD_SMOKE), "--dry-run", "--serial", "emulator-5560", "--settle-sec", "abc"],
+        ):
+            res = _run(bad)
+            self.assertNotEqual(res.returncode, 0, f"expected failure for {bad}")
+
+    def test_board_smoke_report_file_written_on_live_stub(self) -> None:
+        import os
+        import struct
+        import zlib
+
+        def _make_png(w: int, h: int) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                for x in range(w):
+                    raw.extend(((x * 13 + 40) & 0xFF, (y * 17 + 80) & 0xFF, ((x + y) * 9 + 120) & 0xFF))
+
+            def _chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b"")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            png_path = td_path / "valid.png"
+            png_path.write_bytes(_make_png(16, 16))
+            report_path = td_path / "smoke_summary.json"
+            fake_adb = td_path / "adb"
+            fake_adb.write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+shift 2 # -s <serial>
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  wait-for-device) exit 0 ;;
+  exec-out) cat {str(png_path)!r} ;;
+  shell)
+    case "$*" in
+      "df -h /data") printf 'Filesystem Size Used Avail Use%% Mounted on\\n/dev/dm-3 24G 5G 19G 22%% /data\\n' ;;
+      *"df -P -k /data"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/dm-3 24576000 5242880 19333120 22%% /data\\n' ;;
+      "am start"*) printf 'Status: ok\\nActivity: org.lumeworkspace.box/.MainActivity\\n' ;;
+      "pidof"*) printf '4242\\n' ;;
+      "dumpsys media.audio_flinger") printf 'Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\\n  Sample rate: 48000 Hz\\n  HAL frame count: 1024\\n' ;;
+      input*) exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_adb.chmod(0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{td}:{env.get('PATH', '')}"
+            res = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "emulator-5560",
+                    "--emulator",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--report", str(report_path),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertTrue(report_path.is_file(), "expected --report JSON file to be written")
+            parsed = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["status"], "PASS")
+            self.assertEqual(parsed["serial"], "emulator-5560")
+            self.assertEqual(parsed["input_mode"], "keyevent")
+            self.assertTrue(parsed["emulator"])
+            self.assertEqual(parsed["app_pid"], "4242")
+            summary_line = [ln for ln in res.stdout.splitlines() if ln.startswith("[board_smoke] SUMMARY: ")]
+            self.assertEqual(len(summary_line), 1)
+            self.assertEqual(parsed, json.loads(summary_line[0].split("SUMMARY: ", 1)[1]))
+
+    def test_emu_smoke_dry_run_and_safety_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_apk = Path(td) / "lumebox-android-arm64.apk"
+            fake_apk.write_bytes(b"PK\x03\x04fake-arm64-apk")
+
+            ok = _run([
+                str(EMU_SMOKE),
+                "--dry-run",
+                "--avd", "lume-box-api32",
+                "--apk", str(fake_apk),
+                "--port", "5560",
+                "--create-avd",
+            ])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            for expected in (
+                "env -u DISPLAY",
+                "-no-window -gpu swiftshader_indirect",
+                "-no-boot-anim -no-snapshot -no-metrics",
+                "sys.boot_completed == 1",
+                "wm dismiss-keyguard",
+                "input keyevent KEYCODE_DPAD_CENTER",
+                "adb -s emulator-5560 emu kill",
+                '"gpu":"swiftshader_indirect"',
+            ):
+                self.assertIn(expected, ok.stdout)
+
+            bad_cases = [
+                [str(EMU_SMOKE), "--dry-run", "--port", "5561"],  # odd console port
+                [str(EMU_SMOKE), "--dry-run", "--port", "5552"],  # below 5554
+                [str(EMU_SMOKE), "--dry-run", "--port", "5586"],  # above 5584
+                [str(EMU_SMOKE), "--dry-run", "--avd", "bad;id"],
+                [str(EMU_SMOKE), "--dry-run", "--system-image", "system-images;android-32;a;b;extra"],
+                [str(EMU_SMOKE), "--dry-run", "--memory-mb", "256"],
+                [str(EMU_SMOKE), "--dry-run", "--cores", "0"],
+                [str(EMU_SMOKE), "--dry-run", "--cores", "16"],
+                [str(EMU_SMOKE), "--dry-run", "--max-emulators", "0"],
+                [str(EMU_SMOKE), "--dry-run", "--max-emulators", "9"],
+                [str(EMU_SMOKE), "--dry-run", "--input-mode", "invalid"],
+                [str(EMU_SMOKE), "--dry-run", "--apk", str(Path(td) / "missing.apk")],
+                [str(EMU_SMOKE), "--unknown-flag"],
+            ]
+            for argv in bad_cases:
+                res = _run(argv)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {argv}, got stdout={res.stdout}")
+
+        # Static safety guard: emulator wrappers must never select host GPU acceleration
+        for script in (EMU_SMOKE, EMU_SCRCPY_GATE):
+            txt = script.read_text(encoding="utf-8")
+            self.assertIn("-gpu swiftshader_indirect", txt)
+            self.assertNotRegex(txt, r"-gpu\s+(host|auto|angle)")
+
+    def test_emu_scrcpy_gate_self_test_dry_run_and_validation(self) -> None:
+        st = _run([str(EMU_SCRCPY_GATE), "--self-test"])
+        self.assertEqual(st.returncode, 0, f"self-test failed: {st.stderr}\n{st.stdout}")
+        json_lines = [line for line in st.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual(len(json_lines), 1, f"expected JSON self-test output: {st.stdout}")
+        parsed = json.loads(json_lines[0])
+        self.assertEqual(parsed["self_test"], "PASS")
+        self.assertTrue(parsed["bad_lau1_rejected"])
+        self.assertTrue(parsed["pin_without_keyguard_rejected"])
+        self.assertTrue(parsed["negative_dump_rejected"])
+        self.assertTrue(parsed["trailing_black_tolerated"])
+        self.assertTrue(parsed["all_bad_frames_rejected"])
+        self.assertTrue(parsed["positive_dump_check"]["ok"])
+        self.assertTrue(parsed["positive_dump_check"]["app_on_virtual_display"])
+        self.assertTrue(parsed["positive_dump_check"]["main_display_signals"]["d0_state_off"])
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "lume-scrcpy"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            fake_srv = Path(td) / "scrcpy-server-v3.3.4"
+            fake_srv.write_bytes(b"fake-jar")
+            fake_apk = Path(td) / "box.apk"
+            fake_apk.write_bytes(b"PK\x03\x04box")
+
+            ok = _run([
+                str(EMU_SCRCPY_GATE),
+                "--dry-run",
+                "--phone-avd", "lume-phone-api32",
+                "--box-avd", "lume-box-api32",
+                "--box-apk", str(fake_apk),
+                "--scrcpy-bin", str(fake_bin),
+                "--scrcpy-server", str(fake_srv),
+                "--start-app", "com.android.settings",
+                "--new-display", "1280x720/240",
+                "--lock-mode", "pin",
+            ])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            for expected in (
+                "-avd lume-phone-api32 -port 5562 -no-window -gpu swiftshader_indirect",
+                "-avd lume-box-api32 -port 5560 -no-window -gpu swiftshader_indirect",
+                "locksettings set-pin 1234",
+                "KEYCODE_SLEEP",
+                "--new-display 1280x720/240 --start-app com.android.settings",
+                "--uhid --screen-off",
+                "input.release_all + source.evict",
+            ):
+                self.assertIn(expected, ok.stdout)
+
+            bad_cases = [
+                [str(EMU_SCRCPY_GATE), "--dry-run"],  # missing --scrcpy-bin / --scrcpy-server
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--box-avd", "b", "--phone-port", "5560", "--box-port", "5560"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--start-app", "com.bad;id"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--new-display", "1x2"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--lock-mode", "face"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--phone-port", "5563"],
+                [str(EMU_SCRCPY_GATE), "--dry-run", "--scrcpy-bin", str(fake_bin), "--scrcpy-server", str(fake_srv), "--tile-id", "0"],
+            ]
+            for argv in bad_cases:
+                res = _run(argv)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {argv}, got stdout={res.stdout}")
 
     def test_hil_scripts_have_zero_private_ips_or_personal_paths(self) -> None:
         # Build regexes dynamically so this test file itself never embeds forbidden literals.

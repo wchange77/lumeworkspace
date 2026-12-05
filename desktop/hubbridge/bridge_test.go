@@ -171,6 +171,8 @@ func TestBackendProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString("{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")
 	case "refused":
 		_, _ = os.Stdout.WriteString("{\"v\":1,\"type\":\"ack\",\"ok\":false}\n")
+	case "window_closed":
+		_, _ = os.Stdout.WriteString("{\"v\":1,\"type\":\"ack\",\"ok\":false,\"reason\":\"window_closed\"}\n")
 	case "oversized":
 		_, _ = os.Stdout.WriteString(strings.Repeat(" ", 4096) + "\n")
 	case "timeout":
@@ -186,7 +188,7 @@ func TestNativeBackendAcknowledgment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"valid", "refused", "oversized", "timeout"} {
+	for _, mode := range []string{"valid", "refused", "window_closed", "oversized", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("LUME_BRIDGE_TEST_BACKEND", mode)
 			b, err := startBackend([]string{exe, "-test.run=^TestBackendProcess$"}, os.Stderr)
@@ -209,6 +211,9 @@ func TestNativeBackendAcknowledgment(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("backend did not give a success acknowledgment")
+			}
+			if mode == "window_closed" && !errors.Is(err, errWindowClosed) {
+				t.Fatalf("expected errWindowClosed, got %v", err)
 			}
 			if mode == "timeout" && !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("expected backend exchange timeout, got %v", err)

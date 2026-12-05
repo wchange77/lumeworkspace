@@ -23,7 +23,7 @@ struct LumeDirectMacOSCLI {
         args: [String],
         stdout: (String) -> Void = { print($0) },
         stderr: (String) -> Void = { fputs("\($0)\n", Darwin.stderr) },
-        liveCapture: (Int, CGWindowID?, Int32, Int) async throws -> Void = runLiveCapture
+        liveCapture: (Int, CGWindowID?, String?, Int32, Int) async throws -> Void = runLiveCapture
     ) async -> Int32 {
         if args.isEmpty || args.contains("--help") || args.contains("-h") {
             printUsage(stdout: stdout)
@@ -33,25 +33,37 @@ struct LumeDirectMacOSCLI {
         do {
             if args.contains("--self-test") {
                 try await runSelfTest()
-                stdout("[direct/macos] SELF-TEST PASSED — CMSampleBuffer -> IOSurfaceRef -> LumeFramePool & capture exit paths verified.")
+                stdout("[direct/macos] SELF-TEST PASSED — CMSampleBuffer -> IOSurfaceRef -> LumeFramePool, single-window catalog/lifecycle & exit paths verified.")
                 return 0
             }
             if args.contains("--list-displays") {
                 try await listDisplays()
                 return 0
             }
+            if args.contains("--list-windows") {
+                try await listWindowsJSON(stdout: stdout)
+                return 0
+            }
             if let idx = args.firstIndex(of: "--capture-display") {
                 let displayIdx = (idx + 1 < args.count) ? (Int(args[idx + 1]) ?? 0) : 0
                 let fps = parseIntArg(args, flag: "--fps", defaultVal: 60)
                 let seconds = parseIntArg(args, flag: "--seconds", defaultVal: 3)
-                try await liveCapture(displayIdx, nil, Int32(fps), seconds)
+                try await liveCapture(displayIdx, nil, nil, Int32(fps), seconds)
                 return 0
             }
-            if let idx = args.firstIndex(of: "--capture-window"), idx + 1 < args.count,
+            if let idx = args.firstIndex(of: "--capture-window") ?? args.firstIndex(of: "--window-id"),
+               idx + 1 < args.count,
                let winId = CGWindowID(args[idx + 1]) {
                 let fps = parseIntArg(args, flag: "--fps", defaultVal: 60)
                 let seconds = parseIntArg(args, flag: "--seconds", defaultVal: 3)
-                try await liveCapture(0, winId, Int32(fps), seconds)
+                try await liveCapture(0, winId, nil, Int32(fps), seconds)
+                return 0
+            }
+            if let idx = args.firstIndex(of: "--window-title"), idx + 1 < args.count {
+                let title = args[idx + 1]
+                let fps = parseIntArg(args, flag: "--fps", defaultVal: 60)
+                let seconds = parseIntArg(args, flag: "--seconds", defaultVal: 3)
+                try await liveCapture(0, nil, title, Int32(fps), seconds)
                 return 0
             }
             stderr("Unknown arguments: \(args.joined(separator: " "))")
@@ -66,12 +78,16 @@ struct LumeDirectMacOSCLI {
     private static func printUsage(stdout: (String) -> Void = { print($0) }) {
         stdout("""
         Usage: lume-direct-macos <mode>
-          --self-test                           Headless CMSampleBuffer -> IOSurfaceRef -> LumeFramePool test (no screen permission required)
+          --self-test                           Headless CMSampleBuffer -> IOSurfaceRef -> LumeFramePool & single-window test (no screen permission required)
           --list-displays                       List ScreenCaptureKit shareable displays & windows
+          --list-windows                        List filtered capturable application windows as JSON
           --capture-display <index> [--fps 60] [--seconds 3]
                                                 Live zero-copy display capture into LumeFramePool
+          --window-id <windowID> [--fps 60] [--seconds 3]
           --capture-window <windowID> [--fps 60] [--seconds 3]
-                                                Live zero-copy single-window capture into LumeFramePool
+                                                Live zero-copy single-window capture by CGWindowID
+          --window-title <title> [--fps 60] [--seconds 3]
+                                                Live zero-copy single-window capture selected by window/app title
         """)
     }
 
@@ -303,6 +319,9 @@ struct LumeDirectMacOSCLI {
 
         // 9-12. Synthetic controllable capture session exit-path tests (no TCC required).
         try await runSyntheticCaptureSelfTests()
+
+        // 13. Single-window catalog filtering, selection, JSON output, resize & close lifecycle (no TCC required).
+        try await runSingleWindowLifecycleSelfTests()
     }
 
     private enum SyntheticStreamError: Error, CustomStringConvertible, Sendable {
@@ -348,7 +367,7 @@ struct LumeDirectMacOSCLI {
             args: ["--capture-display", "0", "--fps", "60", "--seconds", "1"],
             stdout: stdout,
             stderr: stderr,
-            liveCapture: { _, _, _, _ in
+            liveCapture: { _, _, _, _, _ in
                 _ = try await runCaptureSession(
                     bridge: bridge,
                     capture: capture,
@@ -646,6 +665,214 @@ struct LumeDirectMacOSCLI {
         }
     }
 
+    private static func runSingleWindowLifecycleSelfTests() async throws {
+        // 13a. Window catalog filtering excludes invisible, zero-size, blank-title, minimized,
+        // cloaked, non-zero window layer (status bar / overlay), and system chrome apps.
+        let catalog: [LumeMacWindowInfo] = [
+            LumeMacWindowInfo(window_id: 0, pid: 10, title: "ZeroID", app_name: "Code", x: 0, y: 0, width: 800, height: 600),
+            LumeMacWindowInfo(window_id: 11, pid: 11, title: "Offscreen", app_name: "Code", x: 0, y: 0, width: 800, height: 600, visible: false),
+            LumeMacWindowInfo(window_id: 12, pid: 12, title: "ZeroW", app_name: "Code", x: 0, y: 0, width: 0, height: 600),
+            LumeMacWindowInfo(window_id: 13, pid: 13, title: "   ", app_name: "Code", x: 0, y: 0, width: 800, height: 600),
+            LumeMacWindowInfo(window_id: 14, pid: 14, title: "Minimized", app_name: "Safari", x: 0, y: 0, width: 800, height: 600, minimized: true),
+            LumeMacWindowInfo(window_id: 15, pid: 15, title: "StatusBar", app_name: "MenuBar", x: 0, y: 0, width: 1920, height: 24, window_layer: 25),
+            LumeMacWindowInfo(window_id: 16, pid: 16, title: "Control Center", app_name: "Control Center", x: 0, y: 0, width: 320, height: 480),
+            LumeMacWindowInfo(window_id: 101, pid: 500, title: "LumeWorkspace — main.swift", app_name: "Xcode", x: 100, y: 80, width: 1440, height: 900, dpi: 144),
+            LumeMacWindowInfo(window_id: 202, pid: 600, title: "Terminal — zsh", app_name: "Terminal", x: 40, y: 40, width: 1024, height: 768, dpi: 144),
+        ]
+
+        let filtered = LumeMacWindowCatalog.filterCapturable(catalog)
+        try expect(filtered.count == 2, "expected 2 capturable macOS windows, got \(filtered.count)")
+        try expect(filtered[0].window_id == 101 && filtered[1].window_id == 202, "unexpected filtered window IDs")
+
+        // 13b. --list-windows JSON encoding excludes invalid windows and preserves schema.
+        let jsonText = try LumeMacWindowCatalog.encodeJSON(catalog)
+        try expect(jsonText.contains("\"window_id\":101") && jsonText.contains("\"window_id\":202"),
+                   "encoded window JSON missing capturable windows")
+        try expect(!jsonText.contains("StatusBar") && !jsonText.contains("Control Center") && !jsonText.contains("Offscreen"),
+                   "encoded window JSON leaked filtered windows")
+
+        // 13c. Selection by --window-id and --window-title (exact & substring, rejects uncapturable).
+        try expect(LumeMacWindowCatalog.select(from: catalog, windowId: 15) == nil,
+                   "status bar window must not be selectable by ID")
+        try expect(LumeMacWindowCatalog.select(from: catalog, windowId: 101)?.app_name == "Xcode",
+                   "selection by window ID failed")
+        try expect(LumeMacWindowCatalog.select(from: catalog, titleQuery: "main.swift")?.window_id == 101,
+                   "selection by title substring failed")
+        try expect(LumeMacWindowCatalog.select(from: catalog, titleQuery: "terminal")?.window_id == 202,
+                   "selection by app/title failed")
+
+        // 13d. Single-window resize -> lume_direct_tile_reconfigure + updated tile.upsert,
+        // followed by window close/interruption -> tile.upsert with single_window:true, online:false.
+        let bridge = try LumeDirectTileBridge(
+            tileId: 7,
+            width: 1440,
+            height: 900,
+            label: "Xcode: main.swift",
+            singleWindow: true
+        )
+        let resizeEvents = LockedArray<String>()
+        bridge.setResizeHandler { _, _, upsert in
+            resizeEvents.append(upsert)
+        }
+        let closedEvents = LockedArray<String>()
+        let capture = LumeScreenCaptureStream(bridge: bridge) { offlineUpsert in
+            closedEvents.append(offlineUpsert)
+        }
+
+        let (sbInitial, surfInitial) = try makeIOSurfaceSampleBuffer(
+            width: 1440, height: 900, frameStatus: .complete, ptsSeconds: 20.0
+        )
+        let (sbResized, surfResized) = try makeIOSurfaceSampleBuffer(
+            width: 1920, height: 1080, frameStatus: .complete, ptsSeconds: 20.1
+        )
+        let initBase = withExtendedLifetime(sbInitial) { CFGetRetainCount(surfInitial) }
+        let resBase = withExtendedLifetime(sbResized) { CFGetRetainCount(surfResized) }
+
+        capture.handleSampleBuffer(sbInitial)
+        capture.handleSampleBuffer(sbResized)
+        let dims = bridge.currentDimensions()
+        try expect(dims.width == 1920 && dims.height == 1080 && dims.resizeCount == 1,
+                   "single-window resize did not reconfigure bridge dimensions")
+        let recordedResizes = resizeEvents.snapshot()
+        try expect(recordedResizes.count == 1 &&
+                   recordedResizes[0].contains("\"width\":1920") &&
+                   recordedResizes[0].contains("\"height\":1080") &&
+                   recordedResizes[0].contains("\"single_window\":true") &&
+                   recordedResizes[0].contains("\"online\":true"),
+                   "single-window resize did not emit expected tile.upsert: \(recordedResizes)")
+
+        // Simulate window close / ScreenCaptureKit interruption -> offline tile.upsert.
+        capture.handleStreamStop(error: SyntheticStreamError.disconnected("target window closed"))
+        let recordedClosed = closedEvents.snapshot()
+        try expect(recordedClosed.count == 1 &&
+                   recordedClosed[0].contains("\"tile_id\":7") &&
+                   recordedClosed[0].contains("\"single_window\":true") &&
+                   recordedClosed[0].contains("\"online\":false"),
+                   "window close did not emit single_window:true, online:false tile.upsert: \(recordedClosed)")
+
+        let finalOffline = try bridge.emitOfflineUpsertAndClose()
+        try expect(finalOffline.contains("\"single_window\":true") && finalOffline.contains("\"online\":false"),
+                   "emitOfflineUpsertAndClose did not format offline single-window tile.upsert")
+        try expectBridgeClosed(bridge, "single-window close lifecycle")
+
+        let initAfter = withExtendedLifetime(sbInitial) { CFGetRetainCount(surfInitial) }
+        let resAfter = withExtendedLifetime(sbResized) { CFGetRetainCount(surfResized) }
+        try expect(initAfter == initBase && resAfter == resBase,
+                   "single-window resize/close leaked IOSurface retains")
+
+        // 13e. Invalid/non-finite/null/out-of-range CGRect bounds must not trap and are filtered out.
+        let badRects: [CGRect] = [
+            .null,
+            .infinite,
+            CGRect(x: CGFloat.nan, y: 0, width: 100, height: 100),
+            CGRect(x: 0, y: CGFloat.infinity, width: 100, height: 100),
+            CGRect(x: 0, y: 0, width: -10, height: 100),
+            CGRect(x: 1e20, y: -1e20, width: 1e20, height: 100),
+        ]
+        for (idx, rect) in badRects.enumerated() {
+            let info = LumeMacWindowCatalog.makeWindowInfo(
+                windowId: UInt32(900 + idx),
+                pid: 99,
+                title: "BadRect \(idx)",
+                appName: "TestApp",
+                frame: rect,
+                isOnScreen: true,
+                windowLayer: 0,
+                scaleFactor: 2.0
+            )
+            try expect(!LumeMacWindowCatalog.isCapturable(info) && info.width == 0 && info.height == 0,
+                       "bad CGRect[\(idx)] was not rejected safely")
+        }
+        let scaledInfo = LumeMacWindowCatalog.makeWindowInfo(
+            windowId: 950,
+            pid: 99,
+            title: "Retina Window",
+            appName: "Xcode",
+            frame: CGRect(x: 10, y: 20, width: 800, height: 600),
+            isOnScreen: true,
+            windowLayer: 0,
+            scaleFactor: 2.0
+        )
+        try expect(scaledInfo.width == 1600 && scaledInfo.height == 1200 && scaledInfo.dpi == 144 && !scaledInfo.minimized,
+                   "scaled window info geometry/DPI mismatch")
+
+        // 13f. >128-byte UTF-8 Chinese/Emoji & worst-case JSON-escaped 128-byte labels + paused resize guard + lock safety.
+        let longCnTitle = String(repeating: "中文窗口标题🚀", count: 20)
+        let longWin = LumeMacWindowInfo(
+            window_id: 951, pid: 100, title: longCnTitle, app_name: "LumeIDE",
+            x: 0, y: 0, width: 1280, height: 720
+        )
+        let truncatedLabel = LumeMacWindowCatalog.tileLabel(for: longWin)
+        try expect(!truncatedLabel.isEmpty && truncatedLabel.utf8.count <= Int(LUME_DIRECT_MAX_LABEL),
+                   "UTF-8 tileLabel exceeded 128 bytes: \(truncatedLabel.utf8.count)")
+        let longBridge = try LumeDirectTileBridge(
+            tileId: 8, width: 1280, height: 720, label: truncatedLabel, singleWindow: true
+        )
+        let longUpsert = try longBridge.formatTileUpsertNDJSON(online: true)
+        try expect(longUpsert.contains("\"tile_id\":8") && longUpsert.contains("\"single_window\":true"),
+                   "truncated UTF-8 label tile.upsert failed")
+        longBridge.close()
+
+        // Worst-case 128-byte label with quotes/backslashes/control chars needs >512B buffer (now 1024B).
+        let worstCaseLabel = String(repeating: "\u{0001}\"\\A", count: 32) // 128 bytes -> ~384+ escaped bytes
+        try expect(worstCaseLabel.utf8.count == 128, "worst-case label setup mismatch")
+        let escBridge = try LumeDirectTileBridge(
+            tileId: 9, width: 800, height: 600, label: worstCaseLabel, singleWindow: true
+        )
+        let escResizeEvents = LockedArray<String>()
+        escBridge.setResizeHandler { _, _, u in escResizeEvents.append(u) }
+        // Paused bridge must return .paused without reconfiguring or invoking onResize.
+        try escBridge.setVisibility(.hidden)
+        let (sbWhilePaused, surfWhilePaused) = try makeIOSurfaceSampleBuffer(
+            width: 1024, height: 768, frameStatus: .complete, ptsSeconds: 21.0
+        )
+        let pausedRetainBefore = withExtendedLifetime(sbWhilePaused) { CFGetRetainCount(surfWhilePaused) }
+        let pausedRes = try escBridge.submitSampleBuffer(sbWhilePaused)
+        try expect(pausedRes == .paused, "paused submit with different size must return .paused")
+        try expect(escBridge.currentDimensions().width == 800 && escBridge.currentDimensions().resizeCount == 0 &&
+                   escResizeEvents.snapshot().isEmpty,
+                   "paused submit must not trigger reconfigure or onResize")
+        let pausedRetainAfter = withExtendedLifetime(sbWhilePaused) { CFGetRetainCount(surfWhilePaused) }
+        try expect(pausedRetainAfter == pausedRetainBefore, "paused submit leaked IOSurface retain")
+
+        // Resume + reconfigure with worst-case escaped label succeeds and leaves lock unlocked.
+        try escBridge.setVisibility(.focus)
+        let escUpsert = try escBridge.reconfigure(width: 1024, height: 768)
+        try expect(escUpsert.contains("\\u0001") && escUpsert.contains("\"width\":1024"),
+                   "worst-case escaped label reconfigure failed")
+        escBridge.close()
+        // Throwing reconfigure after close must not leak NSLock (subsequent calls must not deadlock).
+        var threwClosed = false
+        do {
+            _ = try escBridge.reconfigure(width: 640, height: 480)
+        } catch LumeDirectMacError.closed {
+            threwClosed = true
+        }
+        try expect(threwClosed, "reconfigure after close must throw .closed")
+        _ = escBridge.currentDimensions() // Proves lock was released on throw.
+    }
+
+    private final class LockedArray<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [T] = []
+        func append(_ item: T) {
+            lock.lock()
+            items.append(item)
+            lock.unlock()
+        }
+        func snapshot() -> [T] {
+            lock.lock()
+            defer { lock.unlock() }
+            return items
+        }
+    }
+
+    private static func listWindowsJSON(stdout: (String) -> Void = { print($0) }) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let windows = content.windows.map { LumeMacWindowCatalog.fromSCWindow($0) }
+        stdout(try LumeMacWindowCatalog.encodeJSON(windows))
+    }
+
     private static func listDisplays() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         print("Displays (\(content.displays.count)):")
@@ -741,7 +968,13 @@ struct LumeDirectMacOSCLI {
         return summary
     }
 
-    private static func runLiveCapture(displayIndex: Int, windowId: CGWindowID?, fps: Int32, seconds: Int) async throws {
+    private static func runLiveCapture(
+        displayIndex: Int,
+        windowId: CGWindowID?,
+        windowTitle: String?,
+        fps: Int32,
+        seconds: Int
+    ) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         let width: Int
@@ -749,14 +982,21 @@ struct LumeDirectMacOSCLI {
         let label: String
         let singleWindow: Bool
 
-        if let windowId {
-            guard let win = content.windows.first(where: { $0.windowID == windowId }) else {
-                throw LumeDirectMacError.captureUnavailable("windowID \(windowId) not found")
+        if windowId != nil || windowTitle != nil {
+            let infos = content.windows.map { LumeMacWindowCatalog.fromSCWindow($0) }
+            guard let selected = LumeMacWindowCatalog.select(
+                from: infos,
+                windowId: windowId.map { UInt32($0) },
+                titleQuery: windowTitle
+            ),
+            let win = content.windows.first(where: { UInt32($0.windowID) == selected.window_id }) else {
+                let targetDesc = windowId.map { "windowID \($0)" } ?? "title \"\(windowTitle ?? "")\""
+                throw LumeDirectMacError.captureUnavailable("capturable window (\(targetDesc)) not found")
             }
             filter = SCContentFilter(desktopIndependentWindow: win)
-            width = max(1, Int(win.frame.width))
-            height = max(1, Int(win.frame.height))
-            label = win.owningApplication?.applicationName ?? "Window \(windowId)"
+            width = max(1, Int(selected.width))
+            height = max(1, Int(selected.height))
+            label = LumeMacWindowCatalog.tileLabel(for: selected)
             singleWindow = true
         } else {
             guard displayIndex >= 0 && displayIndex < content.displays.count else {
@@ -777,14 +1017,30 @@ struct LumeDirectMacOSCLI {
             label: label,
             singleWindow: singleWindow
         )
-        let capture = LumeScreenCaptureStream(bridge: bridge)
+        if singleWindow {
+            print(try bridge.formatTileUpsertNDJSON(online: true))
+            bridge.setResizeHandler { _, _, upsert in
+                print(upsert)
+            }
+        }
+        let capture = LumeScreenCaptureStream(bridge: bridge) { offlineUpsert in
+            if singleWindow {
+                print(offlineUpsert)
+            }
+        }
         _ = try await runCaptureSession(
             bridge: bridge,
             capture: capture,
             label: label,
             duration: TimeInterval(seconds),
             start: { try await capture.start(filter: filter, width: width, height: height, fps: fps) },
-            stop: { await capture.stop() }
+            stop: {
+                await capture.stop()
+                if singleWindow && capture.lastOfflineUpsert() == nil,
+                   let offline = try? bridge.formatTileUpsertNDJSON(online: false) {
+                    print(offline)
+                }
+            }
         )
     }
 }

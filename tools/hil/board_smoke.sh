@@ -12,7 +12,11 @@ APK_PATH=""
 PACKAGE="org.lumeworkspace.box"
 ACTIVITY=".MainActivity"
 EVDEV=""
+INPUT_MODE=""
+EMULATOR_MODE="0"
+SETTLE_SEC=""
 MIN_FREE_MB="512"
+REPORT_PATH=""
 DRY_RUN="0"
 SELF_TEST="0"
 
@@ -38,7 +42,11 @@ Options:
   --package <name>      Android package name (default: org.lumeworkspace.box)
   --activity <name>     Launch activity name (default: .MainActivity)
   --evdev <device>      Explicit RK3566 evdev node (default: auto-detect adc-key*)
+  --input-mode <mode>   Input injection mode: evdev | keyevent | auto (default: evdev; auto with --emulator)
+  --emulator            Enable Android emulator adjustments (AudioFlinger standby check, auto input fallback)
+  --settle-sec <sec>    Seconds to wait after am start before screencap (default: 1.5; 4 with --emulator)
   --min-free-mb <mb>    Minimum free space on /data in MiB (default: 512)
+  --report <file.json>  Optional path to write the final JSON summary report
   --dry-run             Validate inputs and print planned HIL steps without touching a device
   --self-test           Run offline synthetic PNG frame-classifier self-tests (pure-green/all-black/valid)
   --help                Show this help text and exit
@@ -81,9 +89,28 @@ while [[ $# -gt 0 ]]; do
       EVDEV="$2"
       shift 2
       ;;
+    --input-mode)
+      [[ $# -ge 2 ]] || die "--input-mode requires a value"
+      INPUT_MODE="$2"
+      shift 2
+      ;;
+    --emulator)
+      EMULATOR_MODE="1"
+      shift
+      ;;
+    --settle-sec)
+      [[ $# -ge 2 ]] || die "--settle-sec requires a value"
+      SETTLE_SEC="$2"
+      shift 2
+      ;;
     --min-free-mb)
       [[ $# -ge 2 ]] || die "--min-free-mb requires a value"
       MIN_FREE_MB="$2"
+      shift 2
+      ;;
+    --report)
+      [[ $# -ge 2 && -n "$2" ]] || die "--report requires a non-empty path"
+      REPORT_PATH="$2"
       shift 2
       ;;
     --dry-run)
@@ -368,12 +395,36 @@ fi
 if [[ -n "$EVDEV" && ! "$EVDEV" =~ ^/dev/input/event[0-9]+$ ]]; then
   die "invalid --evdev path (expected /dev/input/eventN): $EVDEV"
 fi
+if [[ -z "$INPUT_MODE" ]]; then
+  if [[ "$EMULATOR_MODE" == "1" ]]; then
+    INPUT_MODE="auto"
+  else
+    INPUT_MODE="evdev"
+  fi
+fi
+case "$INPUT_MODE" in
+  evdev|keyevent|auto) ;;
+  *) die "invalid --input-mode (expected evdev, keyevent, or auto): $INPUT_MODE" ;;
+esac
+if [[ -z "$SETTLE_SEC" ]]; then
+  if [[ "$EMULATOR_MODE" == "1" ]]; then
+    SETTLE_SEC="4"
+  else
+    SETTLE_SEC="1.5"
+  fi
+fi
+[[ "$SETTLE_SEC" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "invalid --settle-sec (expected non-negative number): $SETTLE_SEC"
 if [[ -n "$APK_PATH" ]]; then
   [[ -f "$APK_PATH" && -r "$APK_PATH" ]] || die "APK file not readable: $APK_PATH"
 fi
 is_uint "$MIN_FREE_MB" || die "--min-free-mb must be a positive integer (got: $MIN_FREE_MB)"
 if (( MIN_FREE_MB < 1 )); then
   die "--min-free-mb must be >= 1 (got: $MIN_FREE_MB)"
+fi
+if [[ -n "$REPORT_PATH" ]]; then
+  [[ ! -d "$REPORT_PATH" ]] || die "--report path must be a file, not a directory: $REPORT_PATH"
+  REPORT_DIR="$(dirname "$REPORT_PATH")"
+  [[ -d "$REPORT_DIR" && -w "$REPORT_DIR" ]] || die "--report parent directory does not exist or is not writable: $REPORT_DIR"
 fi
 
 send_key_tap() {
@@ -405,10 +456,38 @@ send_key_long_press() {
     "sendevent ${dev} ${EV_KEY} ${code} 1 && sendevent ${dev} ${EV_SYN} ${SYN_REPORT} 0 && sleep ${hold_sec} && sendevent ${dev} ${EV_KEY} ${code} 0 && sendevent ${dev} ${EV_SYN} ${SYN_REPORT} 0"
 }
 
+send_keyevent_tap() {
+  local keycode="$1"
+  local label="$2"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '[dry-run] adb -s %s shell input keyevent %s  # %s\n' "$SERIAL" "$keycode" "$label"
+    return 0
+  fi
+  adb -s "$SERIAL" shell input keyevent "$keycode"
+}
+
+send_keyevent_long_press() {
+  local keycode="$1"
+  local label="$2"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '[dry-run] adb -s %s shell input keyevent --longpress %s  # %s\n' "$SERIAL" "$keycode" "$label"
+    return 0
+  fi
+  adb -s "$SERIAL" shell input keyevent --longpress "$keycode"
+}
+
 if [[ "$DRY_RUN" == "1" ]]; then
   DEV_PLAN="${EVDEV:-/dev/input/event_auto_adc_keys}"
-  printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s min_free_mb=%s\n' \
-    "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$MIN_FREE_MB"
+  PLAN_INPUT="$INPUT_MODE"
+  if [[ "$PLAN_INPUT" == "auto" ]]; then
+    if [[ -n "$EVDEV" ]]; then
+      PLAN_INPUT="evdev"
+    else
+      PLAN_INPUT="keyevent"
+    fi
+  fi
+  printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s input_mode=%s emulator=%s min_free_mb=%s\n' \
+    "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$PLAN_INPUT" "$EMULATOR_MODE" "$MIN_FREE_MB"
   printf '[dry-run] adb -s %s wait-for-device\n' "$SERIAL"
   printf '[dry-run] adb -s %s shell "df -h /data && (df -P -k /data 2>/dev/null || df -k /data)"  # assert >= %s MiB\n' "$SERIAL" "$MIN_FREE_MB"
   if [[ -n "$APK_PATH" ]]; then
@@ -416,16 +495,37 @@ if [[ "$DRY_RUN" == "1" ]]; then
   fi
   printf '[dry-run] adb -s %s shell "am start -W -n %s/%s" && check no Error + pidof %s\n' "$SERIAL" "$PACKAGE" "$ACTIVITY" "$PACKAGE"
   printf '[dry-run] adb -s %s exec-out screencap -p > frame.png && frame_analyzer(non-green, non-black)\n' "$SERIAL"
-  printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or app stream + same-line non-zero timestamp/latency\n' "$SERIAL"
-  send_key_tap "$DEV_PLAN" "$KEY_RIGHT" "KEY_RIGHT (106): switch tile focus"
-  send_key_tap "$DEV_PLAN" "$KEY_UP" "KEY_UP (103): focus zoom in"
-  send_key_tap "$DEV_PLAN" "$KEY_DOWN" "KEY_DOWN (108): focus zoom out"
-  send_key_tap "$DEV_PLAN" "$KEY_SELECT" "KEY_SELECT (353): enter TileControl"
-  send_key_long_press "$DEV_PLAN" "$KEY_BACK" "1.2" "KEY_BACK (158) >=1s long-press: reclaim TileControl -> BoxNav + release_all"
-  send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): open HUD menu"
-  send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): close HUD menu"
-  printf '[board_smoke] DRY-RUN summary: {"dry_run":true,"serial":"%s","package":"%s","activity":"%s","steps":7}\n' \
-    "$SERIAL" "$PACKAGE" "$ACTIVITY"
+  if [[ "$EMULATOR_MODE" == "1" ]]; then
+    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or emulator AudioOut output thread (sample rate + HAL frame count)\n' "$SERIAL"
+  else
+    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or app stream + same-line non-zero timestamp/latency\n' "$SERIAL"
+  fi
+  if [[ "$PLAN_INPUT" == "keyevent" ]]; then
+    send_keyevent_tap "KEYCODE_DPAD_RIGHT" "KEYCODE_DPAD_RIGHT (22): switch tile focus"
+    send_keyevent_tap "KEYCODE_DPAD_UP" "KEYCODE_DPAD_UP (19): focus zoom in"
+    send_keyevent_tap "KEYCODE_DPAD_DOWN" "KEYCODE_DPAD_DOWN (20): focus zoom out"
+    send_keyevent_tap "KEYCODE_DPAD_CENTER" "KEYCODE_DPAD_CENTER (23): enter TileControl"
+    send_keyevent_long_press "KEYCODE_BACK" "KEYCODE_BACK (4) long-press: reclaim TileControl -> BoxNav + release_all"
+    send_keyevent_tap "KEYCODE_MENU" "KEYCODE_MENU (82): open HUD menu"
+    send_keyevent_tap "KEYCODE_MENU" "KEYCODE_MENU (82): close HUD menu"
+  else
+    send_key_tap "$DEV_PLAN" "$KEY_RIGHT" "KEY_RIGHT (106): switch tile focus"
+    send_key_tap "$DEV_PLAN" "$KEY_UP" "KEY_UP (103): focus zoom in"
+    send_key_tap "$DEV_PLAN" "$KEY_DOWN" "KEY_DOWN (108): focus zoom out"
+    send_key_tap "$DEV_PLAN" "$KEY_SELECT" "KEY_SELECT (353): enter TileControl"
+    send_key_long_press "$DEV_PLAN" "$KEY_BACK" "1.2" "KEY_BACK (158) >=1s long-press: reclaim TileControl -> BoxNav + release_all"
+    send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): open HUD menu"
+    send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): close HUD menu"
+  fi
+  if [[ -n "$REPORT_PATH" ]]; then
+    printf '[dry-run] write summary JSON report -> %s\n' "$REPORT_PATH"
+  fi
+  EMU_JSON_BOOL="false"
+  if [[ "$EMULATOR_MODE" == "1" ]]; then
+    EMU_JSON_BOOL="true"
+  fi
+  printf '[board_smoke] DRY-RUN summary: {"dry_run":true,"emulator":%s,"input_mode":"%s","package":"%s","activity":"%s","serial":"%s","steps":7}\n' \
+    "$EMU_JSON_BOOL" "$PLAN_INPUT" "$PACKAGE" "$ACTIVITY" "$SERIAL"
   exit 0
 fi
 
@@ -458,7 +558,7 @@ printf '%s\n' "$AM_OUT"
 if printf '%s\n' "$AM_OUT" | grep -Eq '(^Error:|Exception)'; then
   die "am start reported launch failure"
 fi
-sleep 1.5
+sleep "$SETTLE_SEC"
 APP_PID="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
 [[ -n "$APP_PID" ]] || die "application process ${PACKAGE} is not running after am start"
 
@@ -466,9 +566,24 @@ APP_PID="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 TMP_FRAME="${TMP_DIR}/frame.png"
-adb -s "$SERIAL" exec-out screencap -p > "$TMP_FRAME"
-[[ -s "$TMP_FRAME" ]] || die "screencap produced an empty frame"
-FRAME_JSON="$(run_frame_analyzer analyze "$TMP_FRAME")" || die "first-frame check FAILED: ${FRAME_JSON:-invalid png}"
+MAX_FRAME_ATTEMPTS=1
+if [[ "$EMULATOR_MODE" == "1" ]]; then
+  MAX_FRAME_ATTEMPTS=3
+fi
+FRAME_JSON=""
+for (( attempt = 1; attempt <= MAX_FRAME_ATTEMPTS; attempt++ )); do
+  adb -s "$SERIAL" exec-out screencap -p > "$TMP_FRAME"
+  [[ -s "$TMP_FRAME" ]] || die "screencap produced an empty frame"
+  if FRAME_JSON="$(run_frame_analyzer analyze "$TMP_FRAME")"; then
+    break
+  fi
+  if (( attempt < MAX_FRAME_ATTEMPTS )) && printf '%s' "$FRAME_JSON" | grep -q '"all_black"'; then
+    printf '[board_smoke] Frame attempt %d/%d still black during cold emulator start; retrying...\n' "$attempt" "$MAX_FRAME_ATTEMPTS" >&2
+    sleep 2
+    continue
+  fi
+  die "first-frame check FAILED: ${FRAME_JSON:-invalid png}"
+done
 printf '[board_smoke] First-frame check PASS: %s\n' "$FRAME_JSON"
 
 # Step 5: Inspect AAudio output stream & latency/timestamp baseline via temp files (avoids E2BIG)
@@ -476,7 +591,7 @@ AF_FILE="${TMP_DIR}/audio_flinger.txt"
 LOG_FILE="${TMP_DIR}/logcat.txt"
 adb -s "$SERIAL" shell dumpsys media.audio_flinger | tr -d '\r' > "$AF_FILE" || true
 adb -s "$SERIAL" logcat -d -t 200 2>/dev/null | tr -d '\r' > "$LOG_FILE" || true
-AUDIO_JSON="$(python3 - "$AF_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" <<'PY'
+AUDIO_JSON="$(python3 - "$AF_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" "$EMULATOR_MODE" <<'PY'
 import json
 import re
 import sys
@@ -486,6 +601,7 @@ af = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
 app_pid = sys.argv[3].strip()
 package = sys.argv[4].strip()
+emulator_mode = sys.argv[5].strip() == "1"
 
 has_aaudio_mmap = bool(re.search(r"\b(AAudio|MMAP)\b", af, re.IGNORECASE)) or bool(
     re.search(r"\b(AAudio|lume_audio)\b", log, re.IGNORECASE)
@@ -498,67 +614,136 @@ lat_matches = re.findall(r"(?:HAL latency|Output latency|latency)[^\n0-9]*([1-9]
 ts_matches = re.findall(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", af, re.IGNORECASE)
 latency_ms = float(lat_matches[0]) if lat_matches else 0.0
 has_nonzero_ts = bool(ts_matches) or latency_ms > 0.0
-ok = (has_aaudio_mmap or has_app_audio_client) and has_nonzero_ts
-print(json.dumps({
+strict_ok = (has_aaudio_mmap or has_app_audio_client) and has_nonzero_ts
+
+# Headless ranchu emulator AudioFlinger has a standby MIXER output thread without hardware MMAP/latency lines.
+out_thread_matches = re.findall(r"Output thread\s+0x[0-9a-fA-F]+,\s*name\s+(\S+).*?type\s+\d+\s*\((MIXER|DIRECT|OFFLOAD|MMAP)\)", af)
+sr_matches = re.findall(r"Sample rate:\s*([1-9][0-9]*)\s*Hz", af)
+hal_fc_matches = re.findall(r"HAL frame count:\s*([1-9][0-9]*)", af)
+emu_output_ok = bool(out_thread_matches) and bool(sr_matches) and bool(hal_fc_matches)
+
+if strict_ok:
+    ok = True
+    audio_mode = "strict_aaudio"
+elif emulator_mode and emu_output_ok:
+    ok = True
+    audio_mode = "emulator_audioflinger"
+else:
+    ok = False
+    audio_mode = "emulator_audioflinger" if emulator_mode else "strict_aaudio"
+
+res = {
     "ok": ok,
+    "audio_mode": audio_mode,
     "aaudio_or_mmap_detected": has_aaudio_mmap,
     "app_audio_client_detected": has_app_audio_client,
     "latency_ms": latency_ms,
     "nonzero_timebase_detected": has_nonzero_ts,
-}, sort_keys=True))
+}
+if emulator_mode:
+    res["output_thread_detected"] = bool(out_thread_matches)
+    res["sample_rate_hz"] = int(sr_matches[0]) if sr_matches else 0
+    res["hal_frame_count"] = int(hal_fc_matches[0]) if hal_fc_matches else 0
+print(json.dumps(res, sort_keys=True))
 sys.exit(0 if ok else 1)
 PY
 )" || die "AAudio / AudioFlinger verification FAILED: ${AUDIO_JSON:-no output}"
 printf '[board_smoke] AAudio/AudioFlinger check PASS: %s\n' "$AUDIO_JSON"
 
-# Step 6: Detect RK3566 evdev keypad node if not provided and inject zero-touch scan code sequence
-if [[ -z "$EVDEV" ]]; then
-  EVDEV="$(adb -s "$SERIAL" shell cat /proc/bus/input/devices | tr -d '\r' | awk '
-    /^N: Name=/ { match_dev = (tolower($0) ~ /adc-key|rk.*key|keypad|gpio-key/) }
-    /^H: Handlers=/ && match_dev {
-      sub(/^H: Handlers=/, "")
-      for (i = 1; i <= NF; i++) {
-        if ($i ~ /^event[0-9]+$/) { print "/dev/input/" $i; exit }
+# Step 6: Detect RK3566 evdev keypad node or use input keyevent fallback when configured
+RESOLVED_INPUT_MODE="$INPUT_MODE"
+if [[ "$RESOLVED_INPUT_MODE" == "evdev" || "$RESOLVED_INPUT_MODE" == "auto" ]]; then
+  if [[ -z "$EVDEV" ]]; then
+    EVDEV="$(adb -s "$SERIAL" shell "cat /proc/bus/input/devices 2>/dev/null || true" | tr -d '\r' | awk '
+      /^N: Name=/ { match_dev = (tolower($0) ~ /adc-key|rk.*key|keypad|gpio-key/) }
+      /^H: Handlers=/ && match_dev {
+        sub(/^H: Handlers=/, "")
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^event[0-9]+$/) { print "/dev/input/" $i; exit }
+        }
       }
-    }
-  ')"
-  [[ -n "$EVDEV" ]] || die "could not auto-detect RK3566 evdev node; pass --evdev /dev/input/eventN"
+    ')"
+  fi
+  if [[ -n "$EVDEV" ]]; then
+    EVDEV_WRITABLE="$(adb -s "$SERIAL" shell "test -w ${EVDEV} && echo yes || echo no" | tr -d '\r[:space:]')"
+    if [[ "$EVDEV_WRITABLE" == "yes" ]]; then
+      RESOLVED_INPUT_MODE="evdev"
+    elif [[ "$RESOLVED_INPUT_MODE" == "auto" ]]; then
+      printf '[board_smoke] evdev node %s not writable by adb shell; falling back to input keyevent.\n' "$EVDEV"
+      EVDEV="input:keyevent"
+      RESOLVED_INPUT_MODE="keyevent"
+    else
+      die "evdev node ${EVDEV} is not writable by adb shell (run adb root or use --input-mode keyevent)"
+    fi
+  else
+    if [[ "$RESOLVED_INPUT_MODE" == "auto" ]]; then
+      printf '[board_smoke] No RK3566 evdev keypad node found; falling back to input keyevent.\n'
+      EVDEV="input:keyevent"
+      RESOLVED_INPUT_MODE="keyevent"
+    else
+      die "could not auto-detect RK3566 evdev node; pass --evdev /dev/input/eventN or --input-mode keyevent"
+    fi
+  fi
+else
+  EVDEV="input:keyevent"
 fi
-printf '[board_smoke] Injecting RK3566 evdev sequence on %s...\n' "$EVDEV"
-send_key_tap "$EVDEV" "$KEY_RIGHT" "KEY_RIGHT"
-sleep 0.25
-send_key_tap "$EVDEV" "$KEY_UP" "KEY_UP (focus zoom)"
-sleep 0.35
-send_key_tap "$EVDEV" "$KEY_DOWN" "KEY_DOWN (zoom out)"
-sleep 0.35
-send_key_tap "$EVDEV" "$KEY_SELECT" "KEY_SELECT (enter TileControl)"
-sleep 0.25
-send_key_long_press "$EVDEV" "$KEY_BACK" "1.2" "KEY_BACK long-press (>=1s: reclaim BoxNav + release_all)"
-sleep 0.25
-send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (open HUD)"
-sleep 0.25
-send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (close HUD)"
-sleep 0.25
 
-# Verify target process survived entire evdev smoke loop without crash
+if [[ "$RESOLVED_INPUT_MODE" == "keyevent" ]]; then
+  printf '[board_smoke] Injecting BoxNav/TileControl keyevent sequence via Android input keyevent...\n'
+  send_keyevent_tap "KEYCODE_DPAD_RIGHT" "KEYCODE_DPAD_RIGHT"
+  sleep 0.25
+  send_keyevent_tap "KEYCODE_DPAD_UP" "KEYCODE_DPAD_UP (focus zoom)"
+  sleep 0.35
+  send_keyevent_tap "KEYCODE_DPAD_DOWN" "KEYCODE_DPAD_DOWN (zoom out)"
+  sleep 0.35
+  send_keyevent_tap "KEYCODE_DPAD_CENTER" "KEYCODE_DPAD_CENTER (enter TileControl)"
+  sleep 0.25
+  send_keyevent_long_press "KEYCODE_BACK" "KEYCODE_BACK long-press (reclaim BoxNav + release_all)"
+  sleep 0.25
+  send_keyevent_tap "KEYCODE_MENU" "KEYCODE_MENU (open HUD)"
+  sleep 0.25
+  send_keyevent_tap "KEYCODE_MENU" "KEYCODE_MENU (close HUD)"
+  sleep 0.25
+else
+  printf '[board_smoke] Injecting RK3566 evdev sequence on %s...\n' "$EVDEV"
+  send_key_tap "$EVDEV" "$KEY_RIGHT" "KEY_RIGHT"
+  sleep 0.25
+  send_key_tap "$EVDEV" "$KEY_UP" "KEY_UP (focus zoom)"
+  sleep 0.35
+  send_key_tap "$EVDEV" "$KEY_DOWN" "KEY_DOWN (zoom out)"
+  sleep 0.35
+  send_key_tap "$EVDEV" "$KEY_SELECT" "KEY_SELECT (enter TileControl)"
+  sleep 0.25
+  send_key_long_press "$EVDEV" "$KEY_BACK" "1.2" "KEY_BACK long-press (>=1s: reclaim BoxNav + release_all)"
+  sleep 0.25
+  send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (open HUD)"
+  sleep 0.25
+  send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (close HUD)"
+  sleep 0.25
+fi
+
+# Verify target process survived entire key smoke loop without crash
 PID_AFTER="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
-[[ -n "$PID_AFTER" ]] || die "application process ${PACKAGE} is not running after evdev smoke sequence"
+[[ -n "$PID_AFTER" ]] || die "application process ${PACKAGE} is not running after key smoke sequence"
 
-SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" <<'PY'
+SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" <<'PY'
 import json
 import sys
 
-print(json.dumps({
-    "status": "PASS",
-    "serial": sys.argv[1],
-    "package": sys.argv[2],
-    "activity": sys.argv[3],
-    "evdev": sys.argv[4],
-    "data_free_mb": int(sys.argv[5]),
-    "app_pid": sys.argv[6],
-    "first_frame": json.loads(sys.argv[7]),
-    "audio": json.loads(sys.argv[8]),
-    "evdev_sequence": [
+input_mode = sys.argv[9]
+emulator_mode = sys.argv[10] == "1"
+seq = (
+    [
+        "KEYCODE_DPAD_RIGHT(22)",
+        "KEYCODE_DPAD_UP(19)",
+        "KEYCODE_DPAD_DOWN(20)",
+        "KEYCODE_DPAD_CENTER(23)",
+        "KEYCODE_BACK_LONG(4,--longpress)",
+        "KEYCODE_MENU(82,open)",
+        "KEYCODE_MENU(82,close)",
+    ]
+    if input_mode == "keyevent"
+    else [
         "KEY_RIGHT(106)",
         "KEY_UP(103)",
         "KEY_DOWN(108)",
@@ -566,8 +751,27 @@ print(json.dumps({
         "KEY_BACK_LONG(158,>=1s)",
         "KEY_MENU(139,open)",
         "KEY_MENU(139,close)",
-    ],
+    ]
+)
+
+print(json.dumps({
+    "status": "PASS",
+    "serial": sys.argv[1],
+    "package": sys.argv[2],
+    "activity": sys.argv[3],
+    "evdev": sys.argv[4],
+    "input_mode": input_mode,
+    "emulator": emulator_mode,
+    "data_free_mb": int(sys.argv[5]),
+    "app_pid": sys.argv[6],
+    "first_frame": json.loads(sys.argv[7]),
+    "audio": json.loads(sys.argv[8]),
+    "evdev_sequence": seq,
 }, sort_keys=True))
 PY
 )"
 printf '[board_smoke] SUMMARY: %s\n' "$SUMMARY"
+if [[ -n "$REPORT_PATH" ]]; then
+  printf '%s\n' "$SUMMARY" > "$REPORT_PATH"
+  printf '[board_smoke] Wrote summary report: %s\n' "$REPORT_PATH"
+fi

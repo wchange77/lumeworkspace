@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "capture_validation.h"
 
+#include <dwmapi.h>
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -157,10 +159,94 @@ unsigned ParseUnsigned(std::string_view text, unsigned min, unsigned max, const 
   return value;
 }
 
+void ListWindows() {
+  struct WindowItem {
+    HWND hwnd;
+    DWORD pid;
+    UINT dpi;
+    RECT bounds;
+    std::string title;
+  };
+  std::vector<WindowItem> windows;
+  const auto collect = [](HWND hwnd, LPARAM data) -> BOOL {
+    if (!hwnd || GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+    wchar_t title[512]{};
+    const int length = GetWindowTextW(hwnd, title, 512);
+    if (length <= 0) return TRUE;
+    RECT bounds{};
+    if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds)) != S_OK &&
+        !GetWindowRect(hwnd, &bounds)) return TRUE;
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return TRUE;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(hwnd, &pid)) return TRUE;
+    auto* out = reinterpret_cast<std::vector<WindowItem>*>(data);
+    out->push_back({hwnd, pid, GetDpiForWindow(hwnd), bounds,
+                    winrt::to_string(std::wstring_view(title, static_cast<size_t>(length)))});
+    return TRUE;
+  };
+  EnumWindows(collect, reinterpret_cast<LPARAM>(&windows));
+  std::cout << "Windows (" << windows.size() << "):\n";
+  for (const auto& w : windows) {
+    std::cout << "  hwnd=0x" << std::hex << reinterpret_cast<uintptr_t>(w.hwnd) << std::dec
+              << " pid=" << w.pid << " dpi=" << w.dpi
+              << ' ' << (w.bounds.right - w.bounds.left) << 'x' << (w.bounds.bottom - w.bounds.top)
+              << " \"" << w.title << "\"\n";
+  }
+}
+
+void CaptureWindow(HWND window, unsigned fps, unsigned duration) {
+  Require(winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported(),
+          "Windows Graphics Capture is unavailable in this session");
+  Require(window != nullptr && IsWindow(window), "window handle is not valid");
+  const auto adapter = SelectHardware();
+  const auto producer = MakeDevice(adapter.get());
+  const auto consumer = MakeDevice(adapter.get()).as<ID3D11Device1>();
+  using TimeSpan = winrt::Windows::Foundation::TimeSpan;
+  WgcSource source(producer.get(), 1, TimeSpan{10'000'000 / fps});
+  source.SelectWindow(window);
+  source.SetVisibility(LUME_DIRECT_VIS_FOCUS);
+
+  const auto started = steady_clock::now();
+  const auto deadline = started + seconds(duration);
+  bool closed = false;
+  do {
+    const HRESULT result = source.Poll();
+    if (result == DXGI_ERROR_ACCESS_LOST) {
+      closed = true;
+      break;
+    }
+    winrt::check_hresult(result);
+    if (result == S_OK) {
+      LumeFrameDescriptor frame{};
+      LumeFrameToken token{};
+      Require(source.tile().ConsumeLatest(&frame, &token) == LUME_POOL_OK,
+              "could not read the published window frame");
+      Require(static_cast<bool>(OpenFrame(consumer.get(), frame)), "could not open the published window frame");
+      VerifyRelease(source.tile(), frame, token);
+    }
+    const auto remaining = ceil<milliseconds>(deadline - steady_clock::now()).count();
+    if (remaining > 0) source.WaitForFrame(static_cast<DWORD>((std::min)(remaining, int64_t{100})));
+  } while (steady_clock::now() < deadline);
+  source.SetVisibility(LUME_DIRECT_VIS_HIDDEN);
+  const auto pool = source.tile().Stats();
+  const auto handles = source.tile().Handles();
+  const auto capture = source.Stats();
+  Require(pool.in_flight == 0 && pool.submitted_total == pool.released_total &&
+          handles.opened == handles.closed && capture.exports.opened == capture.exports.closed,
+          "DXGI single-window capture leaked a frame or an NT handle");
+  std::cout << "DXGI_SHARED=2 single_window=true frames=" << pool.consumed_total
+            << " closed=" << (closed ? "true" : "false") << " nt_handles_leaked=0\n";
+}
+
 void Usage(std::ostream& out) {
   out << "Usage: lume-direct-win.exe --self-test\n"
       << "       lume-direct-win.exe --list-displays\n"
-      << "       lume-direct-win.exe --capture-display <index> [--fps 60] [--seconds 3]\n";
+      << "       lume-direct-win.exe --list-windows\n"
+      << "       lume-direct-win.exe --capture-display <index> [--fps 60] [--seconds 3]\n"
+      << "       lume-direct-win.exe --capture-window <hwnd> [--fps 60] [--seconds 3]\n";
 }
 
 }  // namespace
@@ -184,8 +270,12 @@ int main(int argc, char* argv[]) {
       ListDisplays(Displays());
       return 0;
     }
-    if (argc < 3 || mode != "--capture-display") throw std::invalid_argument("invalid capture command");
-    const unsigned index = ParseUnsigned(argv[2], 0, UINT_MAX, "display index must be nonnegative");
+    if (argc == 2 && mode == "--list-windows") {
+      ListWindows();
+      return 0;
+    }
+    if (argc < 3 || (mode != "--capture-display" && mode != "--capture-window"))
+      throw std::invalid_argument("invalid capture command");
     unsigned fps = 0;
     unsigned seconds = 0;
     for (int i = 3; i < argc; i += 2) {
@@ -196,6 +286,23 @@ int main(int argc, char* argv[]) {
         seconds = ParseUnsigned(argv[i + 1], 1, 3600, "--seconds must be 1..3600");
       else throw std::invalid_argument("unknown or repeated capture option");
     }
+    if (mode == "--capture-window") {
+      std::string_view raw{argv[2]};
+      int base = 10;
+      if (raw.substr(0, 2) == "0x" || raw.substr(0, 2) == "0X") {
+        raw.remove_prefix(2);
+        base = 16;
+      }
+      uintptr_t parsed = 0;
+      const auto res = std::from_chars(raw.data(), raw.data() + raw.size(), parsed, base);
+      if (raw.empty() || res.ec != std::errc{} || res.ptr != raw.data() + raw.size() || parsed == 0) {
+        throw std::invalid_argument("invalid window handle; use --list-windows");
+      }
+      apartment.emplace();
+      CaptureWindow(reinterpret_cast<HWND>(parsed), fps ? fps : 60, seconds ? seconds : 3);
+      return 0;
+    }
+    const unsigned index = ParseUnsigned(argv[2], 0, UINT_MAX, "display index must be nonnegative");
     const auto displays = Displays();
     if (index >= displays.size()) throw std::invalid_argument("display index is out of range; use --list-displays");
     apartment.emplace();

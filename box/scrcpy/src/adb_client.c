@@ -629,7 +629,10 @@ int lume_scrcpy_build_server_cmd(const LumeScrcpyLaunchConfig *cfg,
         return -EINVAL;
     }
 
-    /* cleanup=false prevents scrcpy-server from unlinking /data/local/tmp/scrcpy-server
+    /* Upstream scrcpy-server v3.x launches apps via the control socket (TYPE_START_APP=16)
+     * rather than a server CLI key, and omits display_ime_policy so Android 12 untrusted
+     * virtual displays do not throw SecurityException in WindowManagerService.
+     * cleanup=false prevents scrcpy-server from unlinking /data/local/tmp/scrcpy-server
      * across subsequent launches; clipboard_autosync=false avoids unwanted clipboard reads. */
     int n = snprintf(
         out,
@@ -644,8 +647,6 @@ int lume_scrcpy_build_server_cmd(const LumeScrcpyLaunchConfig *cfg,
         " video_codec=%s"
         " audio_codec=opus"
         " new_display=%s"
-        " start_app=%s"
-        " display_ime_policy=local"
         " vd_destroy_content=true"
         " tunnel_forward=true"
         " send_device_meta=true"
@@ -658,8 +659,7 @@ int lume_scrcpy_build_server_cmd(const LumeScrcpyLaunchConfig *cfg,
         cfg->scid,
         cfg->audio ? "true" : "false",
         codec_str,
-        cfg->new_display,
-        cfg->start_app);
+        cfg->new_display);
 
     if (n < 0 || (size_t)n >= out_cap) {
         out[0] = '\0';

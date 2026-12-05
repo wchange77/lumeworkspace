@@ -13,12 +13,15 @@ import (
 	"time"
 )
 
+var errWindowClosed = errors.New("captured window closed")
+
 type backend struct {
 	cmd       *exec.Cmd
 	input     *os.File
 	output    *os.File
 	responses *bufio.Reader
 	exited    chan struct{}
+	exitErr   error
 	failed    error
 }
 
@@ -45,7 +48,7 @@ func startBackend(command []string, stderr io.Writer) (*backend, error) {
 	p := &backend{cmd: cmd, input: input, output: output,
 		responses: bufio.NewReaderSize(output, 4096), exited: make(chan struct{})}
 	go func() {
-		_ = cmd.Wait()
+		p.exitErr = cmd.Wait()
 		close(p.exited)
 	}()
 	return p, nil
@@ -73,27 +76,77 @@ func (p *backend) exchange(ctx context.Context, message any) error {
 			return
 		}
 		var ack struct {
-			V    int    `json:"v"`
-			Type string `json:"type"`
-			OK   bool   `json:"ok"`
+			V      int    `json:"v"`
+			Type   string `json:"type"`
+			OK     bool   `json:"ok"`
+			Reason string `json:"reason,omitempty"`
 		}
-		if decodeObject(line, &ack) != nil || ack.V != 1 || ack.Type != "ack" || !ack.OK {
+		if decodeObject(line, &ack) != nil || ack.V != 1 || ack.Type != "ack" {
+			result <- errors.New("desktop backend rejected the command or returned an invalid acknowledgment")
+			return
+		}
+		if !ack.OK {
+			if ack.Reason == "window_closed" {
+				result <- errWindowClosed
+				return
+			}
 			result <- errors.New("desktop backend rejected the command or returned an invalid acknowledgment")
 			return
 		}
 		result <- nil
 	}()
+	drainAfterExit := func(fallback error) error {
+		// Child process has exited so its stdout write-end is closed. Wait briefly
+		// for the reader goroutine to finish parsing any buffered final ack (such as
+		// window_closed) instead of masking it with a generic exit or cancel error.
+		timer := time.NewTimer(backendDeadline)
+		defer timer.Stop()
+		select {
+		case r := <-result:
+			if errors.Is(r, errWindowClosed) {
+				return errWindowClosed
+			}
+			if r == nil {
+				return nil
+			}
+			return fallback
+		case <-timer.C:
+			return fallback
+		}
+	}
 	select {
 	case p.failed = <-result:
-	case <-ctx.Done():
-		p.failed = ctx.Err()
 	case <-p.exited:
-		p.failed = errors.New("desktop backend exited")
+		p.failed = drainAfterExit(errors.New("desktop backend exited"))
+	case <-ctx.Done():
+		select {
+		case r := <-result:
+			if errors.Is(r, errWindowClosed) {
+				p.failed = errWindowClosed
+			} else {
+				p.failed = ctx.Err()
+			}
+		case <-p.exited:
+			p.failed = drainAfterExit(ctx.Err())
+		default:
+			p.failed = ctx.Err()
+		}
 	}
 	if p.failed == nil {
 		p.failed = ctx.Err()
 	}
 	return p.failed
+}
+
+// exitedCleanly reports whether the backend process has already exited with
+// status 0 before EOF shutdown. Reading p.exitErr is synchronized by close(p.exited).
+func (p *backend) exitedCleanly() bool {
+	select {
+	case <-p.exited:
+		return p.exitErr == nil
+	default:
+		return false
+	}
 }
 
 func (p *backend) close() {

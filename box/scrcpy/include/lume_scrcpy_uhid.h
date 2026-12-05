@@ -24,6 +24,7 @@ extern "C" {
 #define LUME_SCRCPY_CTRL_UHID_CREATE       12u
 #define LUME_SCRCPY_CTRL_UHID_INPUT        13u
 #define LUME_SCRCPY_CTRL_UHID_DESTROY      14u
+#define LUME_SCRCPY_CTRL_START_APP         16u
 #define LUME_SCRCPY_CTRL_RESET_VIDEO       17u
 
 /* Virtual UHID device IDs. */
@@ -147,6 +148,13 @@ int lume_scrcpy_ctrl_encode_back_or_screen_on(bool down,
                                               uint8_t *out,
                                               size_t out_cap,
                                               size_t *out_len);
+
+/* Encodes upstream scrcpy v3.x SC_CONTROL_MSG_TYPE_START_APP (16):
+ * [type=16 (u8), name_len (u8, 1..255), UTF-8 package/app name bytes]. */
+int lume_scrcpy_ctrl_encode_start_app(const char *app_name,
+                                      uint8_t *out,
+                                      size_t out_cap,
+                                      size_t *out_len);
 
 /* Encodes upstream scrcpy v3.x SC_CONTROL_MSG_TYPE_RESET_VIDEO (17, 1 byte)
  * to force an immediate encoder reset / IDR keyframe on LAU1 KEY_REQUEST. */

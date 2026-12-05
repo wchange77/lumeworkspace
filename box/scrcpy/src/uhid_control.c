@@ -412,6 +412,27 @@ int lume_scrcpy_ctrl_encode_back_or_screen_on(bool down,
     return 0;
 }
 
+int lume_scrcpy_ctrl_encode_start_app(const char *app_name,
+                                      uint8_t *out,
+                                      size_t out_cap,
+                                      size_t *out_len) {
+    if (!app_name || app_name[0] == '\0' || !out || !out_len) {
+        return -EINVAL;
+    }
+    size_t name_len = strlen(app_name);
+    if (name_len > 255u) {
+        return -EINVAL;
+    }
+    if (out_cap < 2u + name_len) {
+        return -ENOBUFS;
+    }
+    out[0] = (uint8_t)LUME_SCRCPY_CTRL_START_APP;
+    out[1] = (uint8_t)name_len;
+    memcpy(out + 2, app_name, name_len);
+    *out_len = 2u + name_len;
+    return 0;
+}
+
 int lume_scrcpy_ctrl_encode_reset_video(uint8_t *out,
                                         size_t out_cap,
                                         size_t *out_len) {

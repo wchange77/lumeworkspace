@@ -22,7 +22,7 @@
 | **Zero-Install Consent Gate** | In-glasses **Accept / Reject** card (box Confirm to allow; optional "Remember device") | Protects AirPlay, Miracast, DLNA, and LAN stream pushes on shared Wi-Fi while allowing 1-click reconnect for remembered devices |
 | **Offline / Zero-Router Casting** | **4-path offline matrix**, zero internet/STUN/cloud requirement | (1) Box 5 GHz offline SoftAP; (2) Wired USB/Ethernet (`scrcpy` USB / RNDIS, iPhone `ipheth`/`usbmuxd`, PC Ethernet IPv4LL `169.254.0.0/16` + mDNS); (3) Physical UVC / RK3588 HDMI-RX capture + ESP32-S3 TinyUSB HID; (4) Direct-Plug PC mode |
 | **Desktop Casting Strategy** | **Dual-track**: keep `CrossDesk + MiniRTC` (1-click pairing, single-window, MIT virtual display) + add `moonlight-common-c` receiver plugin for `Sunshine` hosts | Zero-config office workflow via LumeWorkspace Desktop plus high-refresh low-latency compatibility for existing Sunshine hosts |
-| **Android Phone Strategy** | **Layered**: `LumeCast` + `DLNA` + Linux-box `Miracast` for zero-setup wireless; **`Genymobile/scrcpy` (`scrcpy-server`, `Apache-2.0`)** for off-screen single-app virtual display (`--new-display --start-app`) + accessibility-free UHID input | Direct thin protocol adapter (no Qt/Electron GUI wrappers); USB + wireless ADB on NUC/RK3588, wireless ADB + free USB Host port on RK3566 |
+| **Mobile App Strategy (D4)** | **Converged**: shrink `mobile/android` & `ios/LumeCast` into the lightweight **Lume Companion App** (QR pairing, wireless touchpad/keyboard remote, URL/Wi-Fi push, lightweight fallback cast); keep heavy off-screen Android single-app virtual display + UHID exclusively in **`box/scrcpy/`** (`scrcpy-server`, `Apache-2.0`) and native iOS mirroring/Video URL/audio in **`box/airplay/`** | Eliminates duplicated mobile screen-recording/virtual-display stacks; keeps companion apps lean and focused on ergonomics alongside zero-install box adapters |
 | **Multi-Screen Audio** | Default **Follow Focused Tile**, 1-click menu switch to **Mix All** or **Lock to Tile** | Unified 48 kHz stereo low-latency PCM/Opus mixer (`AAudio` on RK3566, `PipeWire`/`ALSA` on NUC/RK3588) |
 
 ---
@@ -158,12 +158,12 @@ Additive, v0.1-compatible NDJSON extensions in [CONTRACTS.md](./CONTRACTS.md):
 | `box/miracast/` *(new)* | [albfan/miraclecast](https://github.com/albfan/miraclecast) + MS-MICE ([AirShow](https://github.com/zitlem/AirShow) reference) | `LGPL` / `GPL-3.0` | Linux Wi-Fi Direct Miracast Sink + 3-box LAN MS-MICE (`Win+K` without Wi-Fi switch) |
 | `box/moonlight/` *(new)* | [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c) (for [Sunshine](https://github.com/LizardByte/Sunshine)) | `GPL-3.0` | High-refresh low-latency PC client into any tile |
 | `box/capture/` *(new)* | Linux `V4L2` + `DMA-BUF` + existing `hw/esp-hid` (TinyUSB) | `GPL-3.0-only` / `MIT` | UVC capture dongles & RK3588 native HDMI-RX zero-copy + automatic ESP32-S3 HID binding |
-| `desktop/` & `direct/` *(upgrade)* | [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) + [hidapi](https://github.com/libusb/hidapi) + optional [FreeRDP](https://github.com/FreeRDP/FreeRDP)/[libvncserver](https://github.com/LibVNC/libvncserver)/[Deskflow](https://github.com/deskflow/deskflow) | `MIT` / `GPL-3.0` / `Apache-2.0` / `GPL-2.0+` | Replace closed-source `usbmmidd_v2`, add Win/macOS/Linux single-window capture, unify Direct-Plug 3DoF via `hidapi` |
+| `desktop/` & `direct/` *(upgrade)* | [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) + [hidapi](https://github.com/libusb/hidapi) + `xdg-desktop-portal`/`PipeWire` + optional [FreeRDP](https://github.com/FreeRDP/FreeRDP)/[libvncserver](https://github.com/LibVNC/libvncserver)/[Deskflow](https://github.com/deskflow/deskflow) | `MIT` / `GPL-3.0` / `LGPL-2.1+` / `Apache-2.0` / `GPL-2.0+` | Sole default MIT virtual display provider (closed-source driver removed), Win/macOS/Linux single-window capture, unified Direct-Plug 3DoF via `hidapi` |
 
 **Explicit Compliance Exclusions**:
 - **Never** statically link Apple `mDNSResponder` source (`APSL-2.0` is GPL-incompatible): use OS Bonjour / Android `NsdManager` / Linux `Avahi` (`LGPL`) / Rust `mdns-sd` (`MIT/Apache-2.0`).
 - **Never** bundle legacy unmaintained stacks (`shairplay`, `Platinum`, `ijkplayer`, `ACE`, monolithic `Kodi`, Qt/Electron shells).
-- **Commercial shipping gate**: remove closed-source `usbmmidd_v2` in Phase 5 and keep [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) accurate.
+- **Commercial shipping gate**: closed-source `usbmmidd_v2` has been removed in Phase 5 (`desktop/extensions/VDD_MIT_PIN.txt` + `tools/audit-public.sh` commercial clearance gate) and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) documents MIT `VirtualDrivers/Virtual-Display-Driver`.
 - **Platform honesty**: encrypted Google Cast requires hardware attestation certs (unsupported in pure OSS receivers); iOS sandbox disallows arbitrary background virtual-display app casting (video apps use AirPlay/DLNA URL cast, general UI uses mirroring); non-root Android apps are limited to OS `LocalOnlyHotspot` and first-time USB Host permission prompts, whereas Linux boxes (`hostapd`/`hidraw`) and provisioned dev/root Android boxes support fixed-SSID 5 GHz SoftAP and unattended USB policies.
 - **Clean-room protocol hygiene**: never copy proprietary/decompiled vendor code or opaque capability blobs; implement Miracast capability negotiation strictly from the public Wi-Fi Display specification (Table 6-1 standard resolution/FPS bitmaps) and Microsoft's public `[MS-MICE]` specification.
 
@@ -218,11 +218,12 @@ To prevent multi-protocol sprawl, RK3566 single-VPU overload, local TCP head-of-
 - Complete zero-router wired helpers: iPhone `ipheth`/`usbmuxd` auto-detect, PC Ethernet IPv4LL (`169.254.0.0/16`) + mDNS, RK3566 offline hotspot guidance.
 - **Exit Gate**: With router powered off, verify all 4 offline paths (5 GHz AP, USB phone, Ethernet direct PC, UVC/HDMI-RX + ESP32-S3 HID).
 
-### Phase 5: Desktop Productivity, Moonlight & GPL-3.0 Commercial Clearance
-- Replace closed-source `usbmmidd_v2` in `desktop/` with MIT `VirtualDrivers/Virtual-Display-Driver` and update [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
-- Complete single-window capture on Windows (`WGC`), macOS (`ScreenCaptureKit`), and Linux (`xdg-desktop-portal` + `PipeWire`).
-- Add `box/moonlight/` (`moonlight-common-c`, `GPL-3.0`) for `Sunshine` hosts and optional `FreeRDP`/`libvncserver`/`Deskflow` integration points.
-- Unify Direct-Plug 3DoF IMU across Windows/macOS/Linux via `libusb/hidapi`.
+### Phase 5: Desktop Productivity, Moonlight, Mobile Companion Convergence & GPL-3.0 Commercial Clearance
+- [x] Replace closed-source `usbmmidd_v2` in `desktop/` with sole default MIT `VirtualDrivers/Virtual-Display-Driver` (`VDD_MIT_PIN.txt`, `vdd_mit_config.py`, `tools/audit-public.sh` clearance gate) and update [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+- [x] Complete single-window capture across Windows (`WGC` + `hubbridge`), macOS (`ScreenCaptureKit` `--list-windows` / `--window-id` / `--window-title`), and Linux (`xdg-desktop-portal` + `PipeWire` `DMA-BUF`).
+- [x] Unify Direct-Plug 3DoF IMU across Windows/macOS/Linux via dynamically loaded `hidapi` (`direct/include/lume_direct_imu.h`, Contract 2 `LumePoseSample`, zero VID/PIDs).
+- [x] Converge `mobile/android` and `ios/LumeCast` into the lightweight **Lume Companion App** (D4) without duplicating `box/scrcpy` or `box/airplay`.
+- [x] Add `box/moonlight/` (`moonlight-common-c`, `GPL-3.0`) for `Sunshine` hosts and optional `FreeRDP`/`libvncserver`/`Deskflow` integration points.
 - **Exit Gate**: Zero `audit-public.sh` warnings, full CI green, all 6 release acceptance checks passed across RK3566, NUC, and RK3588.
 
 ---

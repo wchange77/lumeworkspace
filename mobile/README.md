@@ -1,13 +1,26 @@
-# `mobile/` — Mobile Screen-Cast & Input Control Bridges
+# `mobile/` — Lume Companion App & Fallback Cast Bridges
 
-Mobile source bridges bringing Android and iOS screens into LumeWorkspace alongside desktop tiles (filling upstream CrossDesk's mobile-source gap).
+> **Product Scope Convergence (D4)**: `mobile/android` and `ios/LumeCast` are converged into the lightweight **Lume Companion App** for LumeWorkspace AR boxes and Direct-Plug hosts.
 
-## Supported Mobile Sources
+## Lume Companion App Responsibilities
 
-| Platform | Video Source | Input Control Path | Contract 3 `kind` |
-| :--- | :--- | :--- | :--- |
-| **Android** | `MediaProjection` H.264/H.265 hardware encode | Accessibility / ADB touch + key + system actions (`back`/`home`/`recents`) via `mobile/bridge` | `"android"` |
-| **iOS / iPadOS** | `ReplayKit` Broadcast Extension H.264 encode | Physical BLE/USB HID via `hw/esp-hid` + `hub/internal/esphid` (view-only when unbound) | `"ios"` |
+1. **QR / 6-Digit Pairing (`lume://pair`)**: Enroll phones with the Hub over pinned TLS 1.3 mTLS without cloud accounts.
+2. **Wireless Touchpad / Keyboard Remote Control**: Act as a low-friction pocket touchpad, keyboard, and quick-action remote for the AR box when no physical mouse/keyboard is attached.
+3. **Stream URL & Wi-Fi Credential Push**: Push RTSP/RTMP/HLS/DLNA URLs and offline/LAN Wi-Fi credentials directly to the AR box so users rarely need the on-screen D-pad keyboard.
+4. **Lightweight Fallback Screen Casting**: Retain existing `MediaProjection` (Android, `"android"`) and `ReplayKit` (iOS, `"ios"`) screen broadcast as a fallback when `box/scrcpy` (ADB) or `box/airplay` (AirPlay) is unavailable.
+
+### Explicit Non-Duplication Boundary
+
+- **Do NOT add heavy virtual-display, off-screen app casting, or duplicate screen-recording features** into `mobile/android` or `ios/LumeCast`.
+- **Android primary off-screen single-app virtual display + UHID input** lives in `box/scrcpy/` (`scrcpy-server` `--new-display --start-app`).
+- **iOS / iPadOS primary zero-install mirroring, Video URL handoff, and audio** lives in `box/airplay/` (`UxPlay`).
+
+## Fallback Mobile Cast Sources (Maintained)
+
+| Platform | Primary Zero-Install / Box Path | Companion Fallback Video Source | Input Control Path | Contract 3 `kind` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Android** | `box/scrcpy` (single-app virtual display + UHID) / `box/stream` DLNA | `MediaProjection` H.264/H.265 hardware encode | Opt-in Accessibility touch + key + system actions (`back`/`home`/`recents`) via `mobile/bridge` | `"android"` |
+| **iOS / iPadOS** | `box/airplay` (native AirPlay Mirroring + Video URL + Audio) | `ReplayKit` Broadcast Extension H.264 encode | Physical BLE/USB HID via `hw/esp-hid` + `hub/internal/esphid` (view-only when unbound) | `"ios"` |
 
 ## Submodules & Specs
 

@@ -19,6 +19,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,11 +27,13 @@
 #define NUM_PRODUCERS  6u
 #define RENDER_BLOCKS  3000u
 #define BLOCK_FRAMES   240u
+#define BASE_CLOCK_US  1000000ULL
 
 typedef struct ProducerCtx {
     LumeAudioBus *bus;
     uint32_t base_tile_id;
     atomic_bool *stop_flag;
+    atomic_uint_fast64_t *virtual_clock_us;
     atomic_uint_fast64_t pushes;
 } ProducerCtx;
 
@@ -53,6 +56,14 @@ static void *producer_thread(void *arg) {
             tile_id = ctx->base_tile_id + ((iter >> 5) % 3u) * NUM_PRODUCERS;
         }
 
+        /*
+         * Tag frames on the consumer's shared virtual CLOCK_MONOTONIC timeline
+         * (matching real Contract 5 producers). Using the unthrottled spin
+         * counter `iter` as a fake clock races tens of seconds ahead of
+         * render_at_f32() under 1-2 vCPU scheduling and traps slots in
+         * compute_slot_avsync() gross-skew hold (>250 ms ahead -> silence).
+         */
+        uint64_t pts_us = atomic_load_explicit(ctx->virtual_clock_us, memory_order_relaxed);
         size_t written = 0u;
         if ((iter & 1u) == 0u) {
             for (size_t i = 0u; i < 128u; i++) {
@@ -65,7 +76,7 @@ static void *producer_thread(void *arg) {
                 f32_buf[1] = INFINITY;
             }
             LumeAudioFrameF32 frame;
-            frame.pts_us = 1000000ULL + ((uint64_t)iter * 128ULL * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE;
+            frame.pts_us = pts_us;
             frame.samples_f32 = f32_buf;
             frame.frames = 128u;
             (void)lume_audio_bus_push_frame_f32(ctx->bus, tile_id, &frame, &written);
@@ -76,7 +87,7 @@ static void *producer_thread(void *arg) {
                 s16_buf[i * 2u + 1u] = v;
             }
             LumeAudioFrameS16 frame;
-            frame.pts_us = 1000000ULL + ((uint64_t)iter * 128ULL * 1000000ULL) / LUME_AUDIO_SAMPLE_RATE;
+            frame.pts_us = pts_us;
             frame.samples_s16 = s16_buf;
             frame.frames = 128u;
             (void)lume_audio_bus_push_frame_s16(ctx->bus, tile_id, &frame, &written);
@@ -160,6 +171,8 @@ int main(void) {
 
     atomic_bool stop_flag;
     atomic_init(&stop_flag, false);
+    atomic_uint_fast64_t virtual_clock_us;
+    atomic_init(&virtual_clock_us, BASE_CLOCK_US);
 
     pthread_t prod_threads[NUM_PRODUCERS];
     ProducerCtx prod_ctx[NUM_PRODUCERS];
@@ -167,6 +180,7 @@ int main(void) {
         prod_ctx[i].bus = bus;
         prod_ctx[i].base_tile_id = i + 1u;
         prod_ctx[i].stop_flag = &stop_flag;
+        prod_ctx[i].virtual_clock_us = &virtual_clock_us;
         atomic_init(&prod_ctx[i].pushes, 0u);
         if (pthread_create(&prod_threads[i], NULL, producer_thread, &prod_ctx[i]) != 0) {
             fprintf(stderr, "FAIL: create producer thread %u\n", (unsigned int)i);
@@ -184,14 +198,32 @@ int main(void) {
         return 1;
     }
 
+    /*
+     * Ensure both the controller and at least one producer have started before
+     * rendering so an overloaded 1-vCPU scheduler cannot finish RENDER_BLOCKS
+     * empty before worker threads receive their first time slice.
+     */
+    while (atomic_load_explicit(&ctrl_ctx.ops, memory_order_relaxed) == 0u) {
+        sched_yield();
+    }
+    for (;;) {
+        LumeAudioBusStats init_stats;
+        lume_audio_bus_get_stats(bus, &init_stats);
+        if (init_stats.pushed_frames > 0u) {
+            break;
+        }
+        sched_yield();
+    }
+
     /* Real-time consumer renders RENDER_BLOCKS blocks of 240 frames (5 ms quanta). */
     float render_buf[BLOCK_FRAMES * 2];
     uint64_t bad_samples = 0u;
     uint64_t nonzero_samples = 0u;
 
     for (uint32_t b = 0u; b < RENDER_BLOCKS; b++) {
-        uint64_t ts_us = 1000000ULL + ((uint64_t)b * BLOCK_FRAMES * 1000000ULL) /
-                                          (uint64_t)LUME_AUDIO_SAMPLE_RATE;
+        uint64_t ts_us = BASE_CLOCK_US + ((uint64_t)b * BLOCK_FRAMES * 1000000ULL) /
+                                             (uint64_t)LUME_AUDIO_SAMPLE_RATE;
+        atomic_store_explicit(&virtual_clock_us, ts_us, memory_order_relaxed);
         size_t got = lume_audio_bus_render_at_f32(bus, render_buf, BLOCK_FRAMES, ts_us);
         if (got != BLOCK_FRAMES) {
             bad_samples++;
@@ -204,6 +236,9 @@ int main(void) {
             } else if (v != 0.0f) {
                 nonzero_samples++;
             }
+        }
+        if ((b & 63u) == 63u) {
+            sched_yield();
         }
     }
 
@@ -235,10 +270,11 @@ int main(void) {
         return 1;
     }
 
-    printf("test_audio_concurrency: ALL PASSED (rendered=%llu frames, pushed=%llu, ctrl_ops=%llu, sanitized=%llu)\n",
+    printf("test_audio_concurrency: ALL PASSED (rendered=%llu frames, pushed=%llu, ctrl_ops=%llu, nonzero=%llu, sanitized=%llu)\n",
            (unsigned long long)stats.rendered_frames,
            (unsigned long long)stats.pushed_frames,
            (unsigned long long)atomic_load_explicit(&ctrl_ctx.ops, memory_order_relaxed),
+           (unsigned long long)nonzero_samples,
            (unsigned long long)stats.sanitized_samples);
     return 0;
 }

@@ -1,0 +1,10 @@
+{
+  "adapter": "scrcpy",
+  "activation": "on_demand",
+  "isolation": "separate_process",
+  "idle_timeout_ms": 30000,
+  "heartbeat_interval_ms": 2000,
+  "max_rss_mb": 128,
+  "max_fds": 128,
+  "auth_strength": "none"
+}

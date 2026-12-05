@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
-# LumeCast for iOS
+# LumeCast for iOS — Lume Companion App
 
-Open-source iOS 16+ ReplayKit screen-broadcast companion for **LumeWorkspace** (`GPL-3.0-only`).
+Open-source iOS 16+ lightweight **Lume Companion App** for **LumeWorkspace** (`GPL-3.0-only`).
+
+> **Lightweight Companion Role (D4)**: `ios/LumeCast` is converged as the lightweight **Lume Companion App** (QR/6-digit pairing, wireless touchpad/keyboard remote, stream URL / Wi-Fi credential push, and lightweight ReplayKit fallback casting when native `box/airplay` is unavailable). Native zero-install iOS AirPlay Mirroring, Video URL handoff, and AAC/ALAC audio are handled by `box/airplay/` — do not duplicate heavy screen-recording features here.
 
 ## Pair and cast
 

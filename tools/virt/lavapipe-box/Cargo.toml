@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[workspace]
+
+[package]
+name = "lume-virt-lavapipe-box"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Headless Mesa lavapipe Vulkan + button-HUD virtual hardware harness for box/linux"
+
+[[bin]]
+name = "lume-virt-lavapipe-box"
+path = "src/main.rs"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+lume-box-linux = { path = "../../../box/linux", features = ["native-vulkan"] }
+lume-glasses = { path = "../../../box/crates/glasses" }
+lume-hud = { path = "../../../box/crates/hud" }
+lume-pose = { path = "../../../box/crates/pose" }
+lume-render = { path = "../../../box/crates/render", features = ["native-vulkan"] }
+lume-scene = { path = "../../../box/crates/scene" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

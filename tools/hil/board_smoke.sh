@@ -16,6 +16,7 @@ INPUT_MODE=""
 EMULATOR_MODE="0"
 SETTLE_SEC=""
 MIN_FREE_MB="512"
+REPORT_PATH=""
 DRY_RUN="0"
 SELF_TEST="0"
 
@@ -45,6 +46,7 @@ Options:
   --emulator            Enable Android emulator adjustments (AudioFlinger standby check, auto input fallback)
   --settle-sec <sec>    Seconds to wait after am start before screencap (default: 1.5; 4 with --emulator)
   --min-free-mb <mb>    Minimum free space on /data in MiB (default: 512)
+  --report <file.json>  Optional path to write the final JSON summary report
   --dry-run             Validate inputs and print planned HIL steps without touching a device
   --self-test           Run offline synthetic PNG frame-classifier self-tests (pure-green/all-black/valid)
   --help                Show this help text and exit
@@ -104,6 +106,11 @@ while [[ $# -gt 0 ]]; do
     --min-free-mb)
       [[ $# -ge 2 ]] || die "--min-free-mb requires a value"
       MIN_FREE_MB="$2"
+      shift 2
+      ;;
+    --report)
+      [[ $# -ge 2 && -n "$2" ]] || die "--report requires a non-empty path"
+      REPORT_PATH="$2"
       shift 2
       ;;
     --dry-run)
@@ -414,6 +421,11 @@ is_uint "$MIN_FREE_MB" || die "--min-free-mb must be a positive integer (got: $M
 if (( MIN_FREE_MB < 1 )); then
   die "--min-free-mb must be >= 1 (got: $MIN_FREE_MB)"
 fi
+if [[ -n "$REPORT_PATH" ]]; then
+  [[ ! -d "$REPORT_PATH" ]] || die "--report path must be a file, not a directory: $REPORT_PATH"
+  REPORT_DIR="$(dirname "$REPORT_PATH")"
+  [[ -d "$REPORT_DIR" && -w "$REPORT_DIR" ]] || die "--report parent directory does not exist or is not writable: $REPORT_DIR"
+fi
 
 send_key_tap() {
   local dev="$1"
@@ -504,6 +516,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
     send_key_long_press "$DEV_PLAN" "$KEY_BACK" "1.2" "KEY_BACK (158) >=1s long-press: reclaim TileControl -> BoxNav + release_all"
     send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): open HUD menu"
     send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): close HUD menu"
+  fi
+  if [[ -n "$REPORT_PATH" ]]; then
+    printf '[dry-run] write summary JSON report -> %s\n' "$REPORT_PATH"
   fi
   EMU_JSON_BOOL="false"
   if [[ "$EMULATOR_MODE" == "1" ]]; then
@@ -756,3 +771,7 @@ print(json.dumps({
 PY
 )"
 printf '[board_smoke] SUMMARY: %s\n' "$SUMMARY"
+if [[ -n "$REPORT_PATH" ]]; then
+  printf '%s\n' "$SUMMARY" > "$REPORT_PATH"
+  printf '[board_smoke] Wrote summary report: %s\n' "$REPORT_PATH"
+fi

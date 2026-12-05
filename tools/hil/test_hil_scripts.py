@@ -43,7 +43,7 @@ class HilScriptsTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         for token in (
             "--serial", "--apk", "--package", "--activity", "--evdev",
-            "--input-mode", "--emulator", "--settle-sec", "--min-free-mb", "--dry-run", "--self-test",
+            "--input-mode", "--emulator", "--settle-sec", "--min-free-mb", "--report", "--dry-run", "--self-test",
         ):
             self.assertIn(token, r2.stdout)
 
@@ -176,6 +176,18 @@ class HilScriptsTest(unittest.TestCase):
             self.assertLess(idx_back, idx_menu_open)
             self.assertLess(idx_menu_open, idx_menu_close)
 
+            report_out = Path(td) / "board_smoke_report.json"
+            ok_report = _run([
+                str(BOARD_SMOKE),
+                "--dry-run",
+                "--serial", "TEST-SERIAL-02",
+                "--evdev", "/dev/input/event2",
+                "--report", str(report_out),
+            ])
+            self.assertEqual(ok_report.returncode, 0, ok_report.stderr)
+            self.assertIn(f"[dry-run] write summary JSON report -> {report_out}", ok_report.stdout)
+            self.assertFalse(report_out.exists(), "--dry-run must not write the report file")
+
             bad_cases = [
                 [str(BOARD_SMOKE), "--dry-run"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "-bad"],
@@ -185,6 +197,10 @@ class HilScriptsTest(unittest.TestCase):
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--evdev", "/tmp/not-evdev"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--evdev", "/dev/input/event0;id"],
                 [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--min-free-mb", "0"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report"],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report", ""],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report", str(td)],
+                [str(BOARD_SMOKE), "--dry-run", "--serial", "TEST-SERIAL-02", "--report", str(Path(td) / "no-such-dir" / "out.json")],
                 [str(BOARD_SMOKE), "--unknown-flag"],
             ]
             for argv in bad_cases:
@@ -306,6 +322,85 @@ class HilScriptsTest(unittest.TestCase):
         ):
             res = _run(bad)
             self.assertNotEqual(res.returncode, 0, f"expected failure for {bad}")
+
+    def test_board_smoke_report_file_written_on_live_stub(self) -> None:
+        import os
+        import struct
+        import zlib
+
+        def _make_png(w: int, h: int) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                for x in range(w):
+                    raw.extend(((x * 13 + 40) & 0xFF, (y * 17 + 80) & 0xFF, ((x + y) * 9 + 120) & 0xFF))
+
+            def _chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b"")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            png_path = td_path / "valid.png"
+            png_path.write_bytes(_make_png(16, 16))
+            report_path = td_path / "smoke_summary.json"
+            fake_adb = td_path / "adb"
+            fake_adb.write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+shift 2 # -s <serial>
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  wait-for-device) exit 0 ;;
+  exec-out) cat {str(png_path)!r} ;;
+  shell)
+    case "$*" in
+      "df -h /data") printf 'Filesystem Size Used Avail Use%% Mounted on\\n/dev/dm-3 24G 5G 19G 22%% /data\\n' ;;
+      *"df -P -k /data"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/dm-3 24576000 5242880 19333120 22%% /data\\n' ;;
+      "am start"*) printf 'Status: ok\\nActivity: org.lumeworkspace.box/.MainActivity\\n' ;;
+      "pidof"*) printf '4242\\n' ;;
+      "dumpsys media.audio_flinger") printf 'Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\\n  Sample rate: 48000 Hz\\n  HAL frame count: 1024\\n' ;;
+      input*) exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_adb.chmod(0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{td}:{env.get('PATH', '')}"
+            res = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "emulator-5560",
+                    "--emulator",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--report", str(report_path),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertTrue(report_path.is_file(), "expected --report JSON file to be written")
+            parsed = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["status"], "PASS")
+            self.assertEqual(parsed["serial"], "emulator-5560")
+            self.assertEqual(parsed["input_mode"], "keyevent")
+            self.assertTrue(parsed["emulator"])
+            self.assertEqual(parsed["app_pid"], "4242")
+            summary_line = [ln for ln in res.stdout.splitlines() if ln.startswith("[board_smoke] SUMMARY: ")]
+            self.assertEqual(len(summary_line), 1)
+            self.assertEqual(parsed, json.loads(summary_line[0].split("SUMMARY: ", 1)[1]))
 
     def test_emu_smoke_dry_run_and_safety_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:

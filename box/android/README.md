@@ -9,7 +9,7 @@ Use JDK 17, Gradle 8.7, stable Rust, Go 1.22 or later, CMake, Ninja and Python 3
 From the repository root:
 
 ```sh
-sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;26.3.11579264'
+sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'ndk;26.3.11579264'
 rustup target add aarch64-linux-android
 bash ./tools/audit-public.sh
 bash box/android/scripts/stage_native.sh --apk
@@ -17,7 +17,7 @@ bash box/android/scripts/stage_native.sh --apk
 
 Upload `box/android/build/lumebox-android-arm64.apk` as the CI artifact. The APK uses the runner's debug signing key and supports sideloading with `adb install -r`. To reuse an existing debug signing key, set `ANDROID_USER_HOME` to the directory containing it.
 
-Omit `--apk` to stage just the four native files under `app/build/generated/lumeNative/jniLibs/arm64-v8a/`. Pass `--ndk DIR` to choose an NDK or supply `--box-so FILE`, `--rtc-so FILE` and `--lumehub-bin FILE` to reuse individual Android ARM64 builds. The script builds omitted inputs and always compiles the JNI host. It checks the Box C and JNI exports against the header and Java declarations. `liblumehub.so` is a PIE executable that Android extracts to its read-only native library directory. Gradle uses legacy JNI packaging for extraction and includes the GPL license and third-party notices.
+Omit `--apk` to stage just the four native files under `app/build/generated/lumeNative/jniLibs/arm64-v8a/`. Pass `--ndk DIR` to choose an NDK or supply `--box-so FILE`, `--rtc-so FILE` and `--lumehub-bin FILE` to reuse individual Android ARM64 builds. The script builds omitted inputs with `-Wl,-z,max-page-size=16384` (16 KB ELF `PT_LOAD` alignment for Android 15/16) and always compiles the JNI host. It checks the Box C and JNI exports against the header and Java declarations, verifies every staged `.so` via `verify_16kb_alignment.py`, and when `--apk` is passed repacks `.so` entries uncompressed on 16 KB ZIP boundaries while keeping `android:extractNativeLibs="true"` so Android extracts PIE `liblumehub.so` (and optional `liblumeairplay.so`) into the read-only native library directory, then signs and verifies with `apksigner`.
 
 ## Run the workspace
 

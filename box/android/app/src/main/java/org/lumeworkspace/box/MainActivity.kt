@@ -209,8 +209,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                window.isStatusBarContrastEnforced = false
+            }
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.R..Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Match Android 15 (SDK 35) enforced edge-to-edge on API 30..34 so the
+            // full-screen 3-screen Vulkan SurfaceView never shifts when system bars toggle.
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+        }
         window.attributes = window.attributes.apply {
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val savedDisplayMode = prefs.getString(PREF_DISPLAY_MODE, null)
@@ -304,8 +321,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val initialProfile = buildCurrentDisplayProfile()
         stereoOverlay.stereoMode = initialProfile.overlayMode
         setProfileStatus(profileSummary(initialProfile), isError = false)
-        @Suppress("DEPRECATION")
-        val initialRotation = windowManager.defaultDisplay.rotation
+        val initialRotation = activeDisplay().rotation
         renderer.setInitialProfile(
             initialProfile.json,
             initialRotation,
@@ -483,11 +499,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun activeDisplay() =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+
     override fun surfaceCreated(holder: SurfaceHolder) {}
 
-    @Suppress("DEPRECATION")
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val display = windowManager.defaultDisplay
+        val display = activeDisplay()
         surfaceWidth = width
         surfaceHeight = height
         surfaceRefreshHz = display.refreshRate

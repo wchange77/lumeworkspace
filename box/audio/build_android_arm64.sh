@@ -125,10 +125,14 @@ rm -f -- "$out"
 "$ar" rcs "$out" "${objs[@]}"
 "$ranlib" "$out"
 
-# Smoke-link a shared probe against NDK libaaudio.so with --no-undefined to prove
-# every AAudio API 28 symbol resolves cleanly in the real Android ARM64 sysroot.
+# Smoke-link a shared probe against NDK libaaudio.so with --no-undefined and 16 KB
+# page alignment to prove every AAudio API 28 symbol resolves cleanly and PT_LOAD is aligned.
 probe_so="$work/liblumeaudio_link_probe.so"
-"$cc" -shared -Wl,--no-undefined -Wl,--whole-archive "$out" -Wl,--no-whole-archive \
+"$cc" -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    -Wl,--whole-archive "$out" -Wl,--no-whole-archive \
     -laaudio -lm -o "$probe_so"
+verifier="$script_dir/../android/scripts/verify_16kb_alignment.py"
+[[ -f $verifier ]] || die "missing 16 KB alignment verifier: $verifier"
+python3 "$verifier" --elf "$probe_so"
 
 echo "build_android_arm64: built $out (API ${api}, $(du -h "$out" | awk '{print $1}')) and verified libaaudio link"

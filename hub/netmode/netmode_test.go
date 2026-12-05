@@ -7,11 +7,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/persist"
 )
 
 type recordedCmd struct {
@@ -188,15 +191,11 @@ func TestRenderOfflineAPConfigsAtomicPermissionsAndNoSymlinkFollow(t *testing.T)
 		t.Fatal("Avahi XML must never reference mDNSResponder")
 	}
 
-	// Pre-populate a loose 0644 file AND a symlink trap at hostapd.conf; atomic write must
-	// replace it with a 0600 regular file without modifying the symlink target!
+	// 1. Pre-populate a loose 0644 regular file at hostapd.conf; atomic write must replace
+	// it with a 0600 regular file so WPA2 passphrases are never left on a 0644 inode.
 	outDir := t.TempDir()
-	victim := filepath.Join(t.TempDir(), "victim.txt")
-	if err := os.WriteFile(victim, []byte("untouched"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	hostapdDst := filepath.Join(outDir, "hostapd.conf")
-	if err := os.Symlink(victim, hostapdDst); err != nil {
+	if err := os.WriteFile(hostapdDst, []byte("old-loose"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteOfflineAPConfigs(outDir, rendered); err != nil {
@@ -206,15 +205,32 @@ func TestRenderOfflineAPConfigsAtomicPermissionsAndNoSymlinkFollow(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		t.Fatal("hostapd.conf must be atomically replaced with a regular file, not a symlink")
+	if !info.Mode().IsRegular() {
+		t.Fatal("hostapd.conf must be a regular file")
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("hostapd.conf permissions = %o, want 0600", mode)
-	}
-	victimData, err := os.ReadFile(victim)
-	if err != nil || string(victimData) != "untouched" {
-		t.Fatalf("symlink victim was modified: %q (%v)", string(victimData), err)
+	if runtime.GOOS != "windows" {
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("hostapd.conf permissions = %o, want 0600", mode)
+		}
+
+		// 2. Plant a symlink trap at hostapd.conf; WriteOfflineAPConfigs must refuse it with
+		// persist.ErrSymlink and leave the symlink target completely untouched.
+		trapDir := t.TempDir()
+		victim := filepath.Join(t.TempDir(), "victim.txt")
+		if err := os.WriteFile(victim, []byte("untouched"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		trapDst := filepath.Join(trapDir, "hostapd.conf")
+		if err := os.Symlink(victim, trapDst); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteOfflineAPConfigs(trapDir, rendered); !errors.Is(err, persist.ErrSymlink) {
+			t.Fatalf("WriteOfflineAPConfigs symlink err = %v, want persist.ErrSymlink", err)
+		}
+		victimData, err := os.ReadFile(victim)
+		if err != nil || string(victimData) != "untouched" {
+			t.Fatalf("symlink victim was modified: %q (%v)", string(victimData), err)
+		}
 	}
 }
 

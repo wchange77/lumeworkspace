@@ -586,14 +586,20 @@ inline HostProbeData CollectWin32HostProbe(const std::filesystem::path& journal_
       DisplayDriverEntry entry{};
       wchar_t desc[512]{};
       if (SetupDiGetDeviceRegistryPropertyW(devs, &data, SPDRP_DEVICEDESC, nullptr,
-                                            reinterpret_cast<BYTE*>(desc), sizeof(desc), nullptr)) {
+                                            reinterpret_cast<BYTE*>(desc),
+                                            static_cast<DWORD>(sizeof(desc) - sizeof(wchar_t)),
+                                            nullptr)) {
+        desc[511] = L'\0';
         entry.name = display_topology::detail::WideToUtf8(desc);
       }
       wchar_t hwids[2048]{};
       DWORD reg_type = 0;
       if (SetupDiGetDeviceRegistryPropertyW(devs, &data, SPDRP_HARDWAREID, &reg_type,
-                                            reinterpret_cast<BYTE*>(hwids), sizeof(hwids), nullptr) &&
+                                            reinterpret_cast<BYTE*>(hwids),
+                                            static_cast<DWORD>(sizeof(hwids) - 2 * sizeof(wchar_t)),
+                                            nullptr) &&
           reg_type == REG_MULTI_SZ) {
+        hwids[2046] = L'\0';
         hwids[2047] = L'\0';
         std::string joined;
         for (const wchar_t* p = hwids; p < hwids + 2047 && *p; p += std::wcslen(p) + 1) {
@@ -634,7 +640,7 @@ inline HostProbeData CollectWin32HostProbe(const std::filesystem::path& journal_
         }
         for (UINT o = 0;; ++o) {
           IDXGIOutput* output = nullptr;
-          if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND || !output) break;
+          if (FAILED(adapter->EnumOutputs(o, &output)) || !output) break;
           info.has_active_outputs = true;
           IDXGIOutput6* output6 = nullptr;
           if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6),

@@ -12,10 +12,10 @@ from unittest.mock import Mock, patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config
 from bringup_check import (
-    JOURNAL_MAGIC, check_isolation, check_mit_vdd_hardening, check_topology_journal,
-    detect_conflicting_idd_drivers, detect_hdr_capture_state, detect_hybrid_gpu,
-    detect_remote_session, fnv1a_64_hex, format_doctor_text, known_folder, local_query,
-    macos_signing_status, main as bringup_main, profile_roots, run_doctor,
+    JOURNAL_MAGIC, JOURNAL_MAX_BYTES, check_isolation, check_mit_vdd_hardening,
+    check_topology_journal, detect_conflicting_idd_drivers, detect_hdr_capture_state,
+    detect_hybrid_gpu, detect_remote_session, fnv1a_64_hex, format_doctor_text, known_folder,
+    local_query, macos_signing_status, main as bringup_main, profile_roots, run_doctor,
     validate_manifests, windows_service_status,
 )
 import vdd_mit_config
@@ -207,6 +207,13 @@ class BringupCheckTest(unittest.TestCase):
             self.assertEqual(bad.severity, "warn")
             self.assertIn("checksum mismatch", bad.summary)
 
+            oversized = base / "oversized.journal"
+            oversized.write_bytes(b"x" * (JOURNAL_MAX_BYTES + 16))
+            with patch.object(Path, "open", side_effect=AssertionError("must reject oversized before open")):
+                big = check_topology_journal(oversized)
+            self.assertEqual(big.severity, "warn")
+            self.assertIn("invalid size", big.summary)
+
             link = base / "link.journal"
             try:
                 link.symlink_to(jpath)
@@ -240,6 +247,12 @@ class BringupCheckTest(unittest.TestCase):
                 platform="win32", binding_path=binding, pipe_dacl_verified=False
             )
             self.assertEqual(failed_pipe.severity, "fail")
+
+            with patch("bringup_check.vdd_mit_config.verify_binding_file",
+                       side_effect=PermissionError("Access denied")):
+                unreadable = check_mit_vdd_hardening(platform="win32", binding_path=binding)
+            self.assertEqual(unreadable.severity, "fail")
+            self.assertIn("Access denied", unreadable.detail)
 
     def test_doctor_cli_json_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as directory:

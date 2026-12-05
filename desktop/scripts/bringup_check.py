@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -479,30 +480,48 @@ def detect_hdr_capture_state(displays: Sequence[Mapping[str, object]] | None) ->
 
 
 def check_topology_journal(journal_path: Path, *, now_epoch: float | None = None) -> DoctorCheck:
-    if journal_path.is_symlink():
-        return DoctorCheck(
-            id="stale_topology_journal",
-            severity="fail",
-            summary="Display topology journal path is a symlink",
-            detail=f"Refusing symlink at {journal_path}.",
-        )
-    if not journal_path.exists():
+    try:
+        st = journal_path.lstat()
+    except FileNotFoundError:
         return DoctorCheck(
             id="stale_topology_journal",
             severity="pass",
             summary="No stale display topology crash journal present",
             detail=f"Checked {journal_path}.",
         )
-    if not journal_path.is_file():
+    except OSError as exc:
+        return DoctorCheck(
+            id="stale_topology_journal",
+            severity="warn",
+            summary="Display topology journal could not be inspected",
+            detail=f"{journal_path}: {exc}",
+        )
+
+    if stat.S_ISLNK(st.st_mode):
+        return DoctorCheck(
+            id="stale_topology_journal",
+            severity="fail",
+            summary="Display topology journal path is a symlink",
+            detail=f"Refusing symlink at {journal_path}.",
+        )
+    if not stat.S_ISREG(st.st_mode):
         return DoctorCheck(
             id="stale_topology_journal",
             severity="fail",
             summary="Display topology journal path is not a regular file",
             detail=f"Unexpected path entry at {journal_path}.",
         )
+    if st.st_size <= 0 or st.st_size > JOURNAL_MAX_BYTES:
+        return DoctorCheck(
+            id="stale_topology_journal",
+            severity="warn",
+            summary="Display topology journal has invalid size",
+            detail=f"{journal_path} ({st.st_size} bytes).",
+        )
 
     try:
-        raw = journal_path.read_bytes()
+        with journal_path.open("rb") as stream:
+            raw = stream.read(JOURNAL_MAX_BYTES + 1)
     except OSError as exc:
         return DoctorCheck(
             id="stale_topology_journal",
@@ -582,7 +601,7 @@ def check_mit_vdd_hardening(
 ) -> DoctorCheck:
     try:
         vdd_mit_config.verify_pin_file(pin_path)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         return DoctorCheck(
             id="mit_vdd_hardening",
             severity="fail",
@@ -618,14 +637,9 @@ def check_mit_vdd_hardening(
             detail="Provision %ProgramFiles%\\LumeWorkspace\\vdd-mit-device.txt with require-pipe-dacl.",
         )
 
-    if binding_path.is_symlink():
-        return DoctorCheck(
-            id="mit_vdd_hardening",
-            severity="fail",
-            summary="MIT MttVDD binding file is a symlink",
-            detail=f"Refusing symlinked binding at {binding_path}.",
-        )
-    if not binding_path.exists():
+    try:
+        bst = binding_path.lstat()
+    except FileNotFoundError:
         return DoctorCheck(
             id="mit_vdd_hardening",
             severity="info",
@@ -635,14 +649,29 @@ def check_mit_vdd_hardening(
                 "with admin-owned vdd-mit-device.txt + require-pipe-dacl + PIPE_REJECT_REMOTE_CLIENTS."
             ),
         )
-
-    try:
-        binding = vdd_mit_config.verify_binding_file(binding_path)
-    except ValueError as exc:
+    except OSError as exc:
         return DoctorCheck(
             id="mit_vdd_hardening",
             severity="fail",
-            summary="MIT MttVDD binding file failed syntax validation",
+            summary="MIT MttVDD binding file could not be inspected",
+            detail=f"{binding_path}: {exc}",
+        )
+
+    if stat.S_ISLNK(bst.st_mode):
+        return DoctorCheck(
+            id="mit_vdd_hardening",
+            severity="fail",
+            summary="MIT MttVDD binding file is a symlink",
+            detail=f"Refusing symlinked binding at {binding_path}.",
+        )
+
+    try:
+        binding = vdd_mit_config.verify_binding_file(binding_path)
+    except (ValueError, OSError) as exc:
+        return DoctorCheck(
+            id="mit_vdd_hardening",
+            severity="fail",
+            summary="MIT MttVDD binding file failed ACL or syntax validation",
             detail=str(exc),
         )
 

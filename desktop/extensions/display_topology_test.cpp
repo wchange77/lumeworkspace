@@ -332,6 +332,39 @@ void TestFullRestoreVerifyAndUndockedFallback() {
            "built-in display not activated on undocked fallback");
   }
 
+  // Scenario 2b: Multi-monitor undocked fallback — two previously inactive physical monitors on the same
+  // adapter must be activated with distinct source_ids, cleared clone_group_id, and non-overlapping layout.
+  {
+    MockTopologyBackend mock;
+    auto docked = MakePhysical(20, 0, true, 0, 3840, 2160, 0x10AC, 0xD001, "\\\\?\\DISPLAY#EXT4K#1");
+    mock.state.targets = {docked};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "docked snapshot failed");
+
+    auto p_a = MakePhysical(1, 0, false, 0, 2560, 1600, 0x0610, 0xE001, "\\\\?\\DISPLAY#EDP#0", {50, 0});
+    p_a.active = false;
+    p_a.clone_group_id = 9;
+    auto p_b = MakePhysical(2, 0, false, 0, 1920, 1080, 0x1E6D, 0xE002, "\\\\?\\DISPLAY#HDMI#1", {50, 0});
+    p_b.active = false;
+    p_b.clone_group_id = 9;
+    auto v1 = MakeVdd(10, 0, true, 0, {50, 0});
+    mock.state.targets = {p_a, p_b, v1};
+
+    VerificationReport verify{};
+    const auto restore = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(restore.ok && restore.action == "restored_fallback_physical" && verify.ok,
+           "multi-monitor undocked fallback failed");
+    const auto& out_a = mock.state.targets[0];
+    const auto& out_b = mock.state.targets[1];
+    const auto& out_v = mock.state.targets[2];
+    Expect(out_a.active && out_a.primary && out_a.pos_x == 0 && out_a.pos_y == 0 &&
+               out_a.clone_group_id == 0,
+           "fallback monitor A geometry/primary invalid");
+    Expect(out_b.active && !out_b.primary && out_b.pos_x == 2560 && out_b.pos_y == 0 &&
+               out_b.clone_group_id == 0 && out_b.source_id != out_a.source_id,
+           "fallback monitor B collided with monitor A");
+    Expect(!out_v.active, "VDD remained active after multi-monitor undocked fallback");
+  }
+
   // Scenario 3: Backend silently ignores ApplyTopology -> verify_restored catches it and keeps journal!
   {
     MockTopologyBackend mock;

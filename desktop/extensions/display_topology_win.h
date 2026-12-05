@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -596,10 +597,11 @@ inline bool SaveJournalAtomic(const std::filesystem::path& path, const TopologyS
 
 #ifdef _WIN32
   if (detail::IsReparsePoint(path)) return fail("journal_target_is_reparse_point");
-  static uint32_t seq = 0;
+  static std::atomic<uint32_t> seq{0};
+  const uint32_t next_seq = seq.fetch_add(1, std::memory_order_relaxed) + 1;
   const std::wstring tmp_name = path.filename().wstring() + L".tmp." +
                                 std::to_wstring(GetCurrentProcessId()) + L"." +
-                                std::to_wstring(++seq);
+                                std::to_wstring(next_seq);
   const auto tmp_path = parent.empty() ? std::filesystem::path(tmp_name) : (parent / tmp_name);
   HANDLE file = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
@@ -632,10 +634,11 @@ inline bool SaveJournalAtomic(const std::filesystem::path& path, const TopologyS
   return true;
 #else
   if (detail::IsSymlinkPath(path)) return fail("journal_target_is_symlink");
-  static uint32_t seq = 0;
+  static std::atomic<uint32_t> seq{0};
+  const uint32_t next_seq = seq.fetch_add(1, std::memory_order_relaxed) + 1;
   const std::string tmp_name = path.filename().string() + ".tmp." +
                                std::to_string(detail::CurrentPid()) + "." +
-                               std::to_string(++seq);
+                               std::to_string(next_seq);
   const auto tmp_path = parent.empty() ? std::filesystem::path(tmp_name) : (parent / tmp_name);
   const int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
   if (fd < 0) return fail("journal_temp_create_failed");
@@ -1111,25 +1114,29 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
       }
       if (has_avail_phys) {
         for (auto& t : req.desired_targets) {
-          if (t.is_virtual_vdd) {
-            t.active = false;
-            t.primary = false;
-          }
+          t.active = false;
+          t.primary = false;
+          t.clone_group_id = 0;
         }
         bool picked = false;
+        int32_t next_x = 0;
         for (auto& t : req.desired_targets) {
           if (!t.is_virtual_vdd && t.target_available) {
-            t.active = true;
             t.primary = !picked;
-            if (!picked) {
-              t.pos_x = 0;
-              t.pos_y = 0;
-              picked = true;
-            }
+            picked = true;
             if (t.width == 0 || t.height == 0) {
               t.width = 1920;
               t.height = 1080;
             }
+            if (t.refresh_num == 0 || t.refresh_den == 0) {
+              t.refresh_num = 60000;
+              t.refresh_den = 1000;
+            }
+            t.pos_x = next_x;
+            t.pos_y = 0;
+            t.source_id = detail::PickUnusedSourceId(req.desired_targets, t.adapter_luid);
+            t.active = true;
+            next_x += static_cast<int32_t>(t.width);
           }
         }
         if (!backend.ApplyTopology(req, &err)) {

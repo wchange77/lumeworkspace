@@ -190,3 +190,13 @@ if [[ -n "$ZIPALIGN" && -x "$ZIPALIGN" ]]; then
     "$ZIPALIGN" -c 4 "$DIST_DIR/lumecast-android-release-unsigned.apk"
   fi
 fi
+
+VERIFIER="$ANDROID_DIR/../../box/android/scripts/verify_16kb_alignment.py"
+if [[ ! -f "$VERIFIER" ]]; then
+  echo "[lumecast] ERROR: missing 16 KB alignment verifier: $VERIFIER" >&2
+  exit 1
+fi
+echo "[lumecast] Verifying ELF PT_LOAD and 16 KB ZIP offsets via verify_16kb_alignment.py..."
+python3 "$VERIFIER" --zipalign none \
+  --apk "$DIST_DIR/lumecast-android-debug.apk" \
+  --apk "$DIST_DIR/lumecast-android-release-unsigned.apk"

@@ -888,14 +888,18 @@ jobs:
             echo "ERROR: /dev/kvm is absent — KVM hardware virtualization is required on this runner" >&2
             exit 1
           fi
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            if command -v setfacl >/dev/null 2>&1; then
-              sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-            else
-              sudo chown "root:$(id -gn)" /dev/kvm
-              sudo chmod 0660 /dev/kvm
-            fi
+          KVM_GROUP="$(stat -c '%G' /dev/kvm)"
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            KVM_GROUP="$(id -gn)"
+          else
+            [[ -n "$KVM_GROUP" && "$KVM_GROUP" != "root" ]] && getent group "$KVM_GROUP" >/dev/null 2>&1 || {
+              echo "ERROR: unexpected /dev/kvm group '${KVM_GROUP}' (cannot grant least-privilege group access)" >&2
+              exit 1
+            }
+            sudo usermod -aG "$KVM_GROUP" "$(id -un)"
           fi
+          echo "KVM_GROUP=$KVM_GROUP" >> "$GITHUB_ENV"
+          /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail -s' <<'EOF'
           ls -l /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
           python3 - <<'PY'
@@ -909,6 +913,7 @@ jobs:
           print(f"[kvm] KVM_GET_API_VERSION={ver}")
           assert ver == 12, f"unexpected KVM API version: {ver}"
           PY
+          EOF
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -996,6 +1001,7 @@ jobs:
           ANDROID_AVD_HOME: ${{ runner.temp }}/avd
         run: |
           set -euo pipefail
+          /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail -s' <<'EOF'
           tools/hil/emu_smoke.sh \
             --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
             --avd ci-box-api32 --create-avd \
@@ -1009,6 +1015,7 @@ jobs:
             --scrcpy-server "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" \
             --start-app com.android.settings --new-display 1280x720/240 \
             --lock-mode sleep --cores 2
+          EOF
 
   linux-virt-hw:
     name: Linux Virtual Hardware Suite (lavapipe + netns/hwsim + V4L2/ffmpeg)

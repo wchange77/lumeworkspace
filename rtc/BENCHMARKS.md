@@ -55,19 +55,19 @@ TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/rtc-tsan --output-on-failure
 
 If a Linux sanitizer runtime reports an address-space mapping conflict, retry the affected command with `setarch "$(uname -m)" -R`. All 14 CTest targets passed with ASan/UBSan and with TSan, including the strict C11/C++17 header build. The deterministic corpora exercised 4,000 Annex-B splits, 65,536 header inputs, 2,048 receiver datagrams and 16,384 generated JNI handle values. MediaCodec fault injection covered flush, failed configure, reopen, exhausted recovery and renderer leases held across reset. The public audit passed. An API 28 arm64 build with NDK r26 linked only the five allowed Android system libraries.
 
-Device glass-to-glass latency remains pending. RK3566 decode results are below.
+Device glass-to-glass latency remains pending. Baseline RK3566 decode results (measured on `v0.2.0` hardware bring-up / `v0.3.0` PR #32 and PR #58, prior to `#87` auto-codec and `#98` Wave 2.5 changes) are below.
 
 ## Acceptance gates
 
 | Gate (target RK3566) | Target | Status | Evidence |
 | :--- | :--- | :--- | :--- |
-| Focus decode + handoff | ≤ 10 ms | **Fails on RK3566**: p50 13.8 / p99 24.7 ms (H.264), 13.5 / 23.9 ms (H.265). The RK OMX decoder rejects `low-latency` | RK3566 results below |
+| Focus decode + handoff | ≤ 10 ms | **Fails on RK3566 (`v0.2.0` bring-up baseline)**: p50 13.8 / p99 24.7 ms (H.264), 13.5 / 23.9 ms (H.265). The RK OMX decoder rejects `low-latency` | RK3566 baseline results below |
 | Focus glass-to-glass (LAN, 1080p60) | ≤ 35 ms | **pending**: needs sender + renderer + camera rig | budget in ADR-001 A3 |
-| 1 focus 1080p60 + 3 peripheral 720p15, ≥ 30 min | stable | RK3566: 30 min passes, 0 decode errors, full frame rate on every tile, RSS 74760 → 75100 KB | RK3566 results below |
+| 1 focus 1080p60 + 3 peripheral 720p15, ≥ 30 min | stable | RK3566 (`v0.2.0` bring-up baseline): 30 min passes, 0 decode errors, full frame rate on every tile, RSS 74760 → 75100 KB; re-measurement on current integration branch pending | RK3566 baseline results below |
 | 0 software-decode fallback | 0 | Android: AOSP software codecs refused at open (`-ENODEV`). Linux: structural (no software decoder in the worker); `--gates` requires `rkmpp` | ADR-001 Android path, A1 |
 | No OOM / frame-pool leak | 0 | Host: 0 outstanding frames, 0 fd delta, flat worker RSS | invariant checks below |
 | 0 video while hidden | 0 | Host: 0 AUs reached a worker while its tile was hidden (Linux); 0 AUs decoded and 0 buffers held while hidden, even with the sender still sending (Android) | `hidden_zero_video`; `test_mediacodec_ingress` |
-| hidden → valid frame | ≤ 150 ms | RK3566 H.264 (idle): avg 98 / max 114 ms (0 of 29; passes). RK3566 H.265 cold reopen: avg 186 / max 214 ms idle, 270 / 314 ms loaded (29 of 29; fails). RK3566 H.265 short-grace warm (≤ 3 s hide, 1 warm slot): 1-tile p50 18.3 / max 35.8 ms (0 of 29), 4-tile focus p50 29.2 / max 42.2 ms (0 of 29); cold reopen after grace expiry or multi-tile reclaim still > 150 ms. Decode-ready only (excludes network/Vulkan/display M2P). Host: Linux max 66.7 ms, Android fake-NDK max 36.8 ms | RK3566 results below; `resume` scenario; `test_mediacodec_ingress` |
+| hidden → valid frame | ≤ 150 ms | RK3566 H.264 (idle, `v0.2.0` bring-up baseline): avg 98 / max 114 ms (0 of 29; passes). RK3566 H.265 cold reopen: avg 186 / max 214 ms idle, 270 / 314 ms loaded (29 of 29; fails). RK3566 H.265 short-grace warm (`v0.3.0` + PR #58, ≤ 3 s hide, 1 warm slot): 1-tile p50 18.3 / max 35.8 ms (0 of 29), 4-tile focus p50 29.2 / max 42.2 ms (0 of 29); cold reopen after grace expiry or multi-tile reclaim still > 150 ms. Decode-ready only (excludes network/Vulkan/display M2P). Host: Linux max 66.7 ms, Android fake-NDK max 36.8 ms | RK3566 baseline results below; `resume` scenario; `test_mediacodec_ingress` |
 
 ## Checks enforced on every run (CI included)
 
@@ -158,7 +158,9 @@ Manual run on macOS loopback: `tools/gen-test-streams.sh` 1080p60 output sent th
 | H.265, ≈19 Mbps | UDP | 240 / 240 | 8186 | 0 / 0 / 0 | same |
 | H.264 / H.265 | TCP | 240 / 240 each | 240 | 0 / 0 / 0 | same |
 
-## RK3566 results (2026-12-03, Android 11)
+## RK3566 results (2026-12-03, Android 11 — `v0.2.0` hardware bring-up baseline)
+
+> **Baseline provenance:** Measured on the `v0.2.0` hardware bring-up branch (`test/rk3566-bringup`, commits `fc01466` / `5e08420`; hardened and merged in PR #32 / `v0.3.0`). Kept as real-device baseline data — subsequent `rtc/` additions (`#87` auto H.264/H.265 codec detection and `#98` Unix `SOCK_SEQPACKET`+memfd transport, 1-GOP fast catch-up, pixel/sec budget scheduler, dual-fence reclaim) have **not** yet been re-measured on the RK3566 board.
 
 Board: RK3566 (`rk356x`), Android 11 (API 30), kernel 4.19, 4 GB, connected over adb USB. Decoders: `OMX.rk.video_decoder.avc` / `.hevc` (hardware; no software fallback seen). Build: NDK r29, API 28, Release. Streams: `tools/gen-test-streams.sh` 30 s (closed GOP).
 
@@ -192,7 +194,9 @@ Findings:
 - Codec reopen (create + configure + start) takes 68–94 ms, and the first H.265 frame after a cold start adds ~100–130 ms on `OMX.rk.video_decoder.hevc`. H.264 stays inside 150 ms on an idle board; cold H.265 reopen does not.
 - Right after start or flush the decoder takes 7–12 ms to hand out the first input buffer and stalls 25–50 ms around the 8th. The 4 ms input timeout dropped the IRAP and cost another key-frame round trip, so input waits up to 50 ms during the first 32 AUs.
 
-### RK3566 HEVC short-grace warm retention A/B (2026-12-03, NDK r28)
+### RK3566 HEVC short-grace warm retention A/B (2026-12-03, NDK r28 — `v0.3.0` + PR #58 baseline)
+
+> **Baseline provenance:** Measured on `v0.3.0` + PR #58 (`9aef85c`), prior to `#87` and `#98`.
 
 Same RK3566 Android 11 (API 30) board, same closed-GOP 30 s bitstreams, and the same `lume-rtc-devbench` binary built with NDK r28 (`arm64-v8a`, API 28, Release), swapping only `liblume_rtc.so` between baseline (immediate destroy on hide) and short-grace warm retention (flushed via `AMediaCodec_flush` + `AImageReader` drained on hide, at most 1 warm hidden HEVC slot process-wide, 3 s grace timer, immediate reclamation when another tile activates or a second HEVC tile hides; H.264 unchanged).
 

@@ -488,10 +488,10 @@ static LumeQosActions decode_error(LumeDecodeIngress* in, bool rejected, bool re
     return act;
 }
 
-/* Output thread, io_mu held. Wait for any in-flight input before
- * flushing, suspending, or reopening the codec. */
+/* Output thread, io_mu held. Wait for any in-flight input or 1-GOP shadow
+ * catch-up before flushing, suspending, or reopening the codec. */
 static void recover_codec(LumeDecodeIngress* in) {
-    while (in->input_busy && !in->codec_switching) {
+    while ((in->input_busy || in->catchup_active) && !in->codec_switching) {
         pthread_cond_wait(&in->io_cv, &in->io_mu);
     }
     if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING ||
@@ -516,7 +516,7 @@ static void recover_codec(LumeDecodeIngress* in) {
         pthread_mutex_unlock(&in->io_mu);
         reclaim_warm(in);
         pthread_mutex_lock(&in->io_mu);
-        while (in->input_busy && !in->codec_switching) {
+        while ((in->input_busy || in->catchup_active) && !in->codec_switching) {
             pthread_cond_wait(&in->io_cv, &in->io_mu);
         }
         if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN || in->codec_state != CODEC_RECOVERING ||
@@ -953,6 +953,12 @@ static void run_shadow_catchup(LumeDecodeIngress* in, LumeGopShadowSnapshot* sna
                 pthread_mutex_unlock(&in->io_mu);
                 sleep_us(200);
                 pthread_mutex_lock(&in->io_mu);
+                if (atomic_load(&in->quit) || in->qos.vis == LUME_TILE_HIDDEN ||
+                    in->codec_state != CODEC_RUNNING || in->codec_switching || in->io_epoch != epoch) {
+                    pthread_cond_broadcast(&in->io_cv);
+                    completed = false;
+                    goto done;
+                }
                 continue;
             }
             break;

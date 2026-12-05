@@ -496,6 +496,13 @@ static int run_session(const SessionParams *sp) {
     }
 
     if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+        if (sp->launch_cfg->start_app && sp->launch_cfg->start_app[0] != '\0') {
+            rc = lume_scrcpy_adapter_start_app(&adapter, sp->launch_cfg->start_app);
+            if (rc != 0) {
+                fprintf(stderr, "lume-scrcpy: START_APP failed (%d)\n", rc);
+                goto cleanup;
+            }
+        }
         if (sp->uhid_enabled) {
             rc = lume_scrcpy_adapter_open_uhid(&adapter);
             if (rc != 0) {
@@ -727,6 +734,9 @@ static int run_session(const SessionParams *sp) {
                                      * orphan P-frames leak after consent approval. */
                                     gop_q.awaiting_irap = true;
                                     (void)lume_scrcpy_adapter_reset_video(&adapter);
+                                    if (sp->launch_cfg->start_app && sp->launch_cfg->start_app[0] != '\0') {
+                                        (void)lume_scrcpy_adapter_start_app(&adapter, sp->launch_cfg->start_app);
+                                    }
                                     if (sp->uhid_enabled) {
                                         (void)lume_scrcpy_adapter_open_uhid(&adapter);
                                     }

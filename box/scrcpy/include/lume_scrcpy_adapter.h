@@ -214,6 +214,9 @@ int lume_scrcpy_adapter_open_uhid(LumeScrcpyAdapter *adapter);
 /* Emits SET_DISPLAY_POWER(on). */
 int lume_scrcpy_adapter_set_display_power(LumeScrcpyAdapter *adapter, bool on);
 
+/* Emits SC_CONTROL_MSG_TYPE_START_APP (16) to launch package_name on the virtual display. */
+int lume_scrcpy_adapter_start_app(LumeScrcpyAdapter *adapter, const char *package_name);
+
 /* Emits SC_CONTROL_MSG_TYPE_RESET_VIDEO (17) to trigger an immediate IDR keyframe. */
 int lume_scrcpy_adapter_reset_video(LumeScrcpyAdapter *adapter);
 

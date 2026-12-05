@@ -2335,8 +2335,64 @@ func TestSetSlotLimitShrinkNeverExposesOverLimitOrOutOfRangeSlots(t *testing.T) 
 	if st, ok := srv.Tile(1); !ok || st.SlotIndex != 1 {
 		t.Fatalf("expected tile 1 in Center slot 1, got %+v", st)
 	}
+	stopPoll := make(chan struct{})
+	pollErr := make(chan error, 1)
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+			}
+			snap, tiles, _, _ := srv.OperatorStatusSnapshot()
+			onlineRemote := 0
+			for _, ts := range tiles {
+				if ts.Online && ts.Kind != TileKindLocal {
+					onlineRemote++
+					if ts.SlotIndex < 0 || ts.SlotIndex >= snap.SlotLimit {
+						pollErr <- fmt.Errorf("concurrent single-tile shrink saw tile %d slot %d >= limit %d",
+							ts.TileID, ts.SlotIndex, snap.SlotLimit)
+						return
+					}
+				}
+			}
+			if onlineRemote > snap.SlotLimit {
+				pollErr <- fmt.Errorf("concurrent single-tile shrink saw %d > limit %d", onlineRemote, snap.SlotLimit)
+				return
+			}
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		if err := srv.SetSlotLimitWithBaseRev(1, srv.StateRev()); err != nil {
+			close(stopPoll)
+			pollWG.Wait()
+			t.Fatalf("SetSlotLimitWithBaseRev(1) single-tile shrink round %d failed: %v", i, err)
+		}
+		if err := srv.SetSlotLimitWithBaseRev(3, srv.StateRev()); err != nil {
+			close(stopPoll)
+			pollWG.Wait()
+			t.Fatalf("SetSlotLimitWithBaseRev(3) grow round %d failed: %v", i, err)
+		}
+		srv.stateMu.Lock()
+		if ts := srv.tiles[1]; ts != nil {
+			ts.SlotIndex = 1 // re-place in Center slot before next 3 -> 1 shrink
+		}
+		srv.stateMu.Unlock()
+	}
 	if err := srv.SetSlotLimitWithBaseRev(1, srv.StateRev()); err != nil {
-		t.Fatalf("SetSlotLimitWithBaseRev(1) single-tile shrink failed: %v", err)
+		close(stopPoll)
+		pollWG.Wait()
+		t.Fatalf("SetSlotLimitWithBaseRev(1) final single-tile shrink failed: %v", err)
+	}
+	close(stopPoll)
+	pollWG.Wait()
+	select {
+	case err := <-pollErr:
+		t.Fatal(err)
+	default:
 	}
 	assertSnapshotInvariants("after single-tile shrink")
 	if st, ok := srv.Tile(1); !ok || st.SlotIndex != 0 {
@@ -2372,6 +2428,16 @@ func TestSetSlotLimitShrinkNeverExposesOverLimitOrOutOfRangeSlots(t *testing.T) 
 	assertRemoteErrorCode(t, srv.SetAudioRoute(AudioRoute{
 		Mode: AudioRouteModeMixAll, TileID: 0, BaseRev: baseRev,
 	}), ErrCodeStaleStateRev)
+	// A concurrent CAS write using the NEW state_rev observed mid-eviction must succeed cleanly.
+	midRev := srv.StateRev()
+	if midRev <= baseRev {
+		t.Fatalf("expected state_rev to advance before eviction loop: base=%d mid=%d", baseRev, midRev)
+	}
+	if err := srv.SetAudioRoute(AudioRoute{
+		Mode: AudioRouteModeMixAll, TileID: 0, BaseRev: midRev,
+	}); err != nil {
+		t.Fatalf("mid-eviction SetAudioRoute with fresh state_rev %d failed: %v", midRev, err)
+	}
 	close(a1.release)
 
 	select {
@@ -2493,4 +2559,132 @@ func TestRememberedPeerDuplicateReqIDRejectedWithoutForgedDecision(t *testing.T)
 		t.Fatalf("unexpected decisions after deny: %+v", decisions)
 	}
 	mu.Unlock()
+}
+
+// Regression test for unlocked auto-allow callback TOCTOU:
+// while a remembered cryptographic peer's auto-allow hooks are in-flight outside stateMu,
+// no concurrent caller may insert a pending request with the same req_id before OnSourceDecision
+// fires, and concurrent ForgetRememberedPeer linearizes cleanly for subsequent requests.
+func TestRememberedPeerInFlightAutoAllowBlocksCollidingReqID(t *testing.T) {
+	store := pairing.NewMemoryTrustStore()
+	enteredReq := make(chan SourceRequest, 1)
+	releaseReq := make(chan struct{})
+	var mu sync.Mutex
+	var decisions []SourceDecision
+	var gateActive atomic.Bool
+
+	srv, err := NewServer(store, Hooks{
+		OnSourceRequest: func(req SourceRequest) {
+			if gateActive.Load() && req.ReqID == "inflight-req" {
+				enteredReq <- req
+				<-releaseReq
+			}
+		},
+		OnSourceDecision: func(dec SourceDecision) {
+			mu.Lock()
+			decisions = append(decisions, dec)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Remember peer-trusted via cryptographic consent.
+	auto, err := srv.SubmitSourceRequest(SourceRequest{
+		ReqID:        "setup-remember",
+		Protocol:     ConsentProtocolAirPlay,
+		PeerID:       "peer-trusted",
+		Label:        "Trusted Phone",
+		AuthStrength: AuthStrengthCryptographic,
+	})
+	if err != nil || auto {
+		t.Fatalf("setup SubmitSourceRequest = (%v, %v), want (false, nil)", auto, err)
+	}
+	if err := srv.ResolveSourceDecision(SourceDecision{
+		ReqID:  "setup-remember",
+		Action: ConsentActionAllowRemember,
+	}); err != nil {
+		t.Fatalf("ResolveSourceDecision: %v", err)
+	}
+	mu.Lock()
+	decisions = nil
+	mu.Unlock()
+
+	// Launch remembered peer auto-allow and pause inside OnSourceRequest (BEFORE OnSourceDecision).
+	gateActive.Store(true)
+	autoDone := make(chan error, 1)
+	go func() {
+		ok, callErr := srv.SubmitSourceRequest(SourceRequest{
+			ReqID:        "inflight-req",
+			Protocol:     ConsentProtocolAirPlay,
+			PeerID:       "peer-trusted",
+			Label:        "Trusted Phone",
+			AuthStrength: AuthStrengthCryptographic,
+		})
+		if callErr != nil {
+			autoDone <- callErr
+			return
+		}
+		if !ok {
+			autoDone <- fmt.Errorf("expected autoAllowed=true for remembered peer")
+			return
+		}
+		autoDone <- nil
+	}()
+
+	select {
+	case <-enteredReq:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight remembered OnSourceRequest")
+	}
+
+	// While auto-allow is in-flight for "inflight-req", an untrusted peer submitting the same
+	// req_id MUST be rejected so it cannot enter pendingRequests before OnSourceDecision(allow).
+	untrustedAuto, untrustedErr := srv.SubmitSourceRequest(SourceRequest{
+		ReqID:        "inflight-req",
+		Protocol:     ConsentProtocolAirPlay,
+		PeerID:       "peer-untrusted",
+		Label:        "Untrusted",
+		AuthStrength: AuthStrengthNone,
+	})
+	if untrustedAuto {
+		t.Fatal("untrusted colliding req_id must never auto-allow")
+	}
+	assertRemoteErrorCode(t, untrustedErr, ErrCodeInvalidPayload)
+	if len(srv.PendingRequests()) != 0 {
+		t.Fatalf("colliding req_id must not enter pendingRequests, got %+v", srv.PendingRequests())
+	}
+
+	// Concurrently forgetting peer-trusted while auto-allow is in-flight linearizes cleanly:
+	// the already-admitted auto-allow finishes, and any subsequent request requires manual consent.
+	if err := srv.ForgetRememberedPeerWithBaseRev(ConsentProtocolAirPlay, "peer-trusted", srv.StateRev()); err != nil {
+		t.Fatalf("ForgetRememberedPeerWithBaseRev failed: %v", err)
+	}
+	close(releaseReq)
+	if err := <-autoDone; err != nil {
+		t.Fatalf("in-flight remembered SubmitSourceRequest failed: %v", err)
+	}
+	gateActive.Store(false)
+
+	mu.Lock()
+	if len(decisions) != 1 || decisions[0].ReqID != "inflight-req" || decisions[0].Action != ConsentActionAllow {
+		t.Fatalf("unexpected decisions after in-flight auto-allow: %+v", decisions)
+	}
+	mu.Unlock()
+
+	// After forget, peer-trusted is no longer auto-allowed and enters pendingRequests.
+	postForgetAuto, postForgetErr := srv.SubmitSourceRequest(SourceRequest{
+		ReqID:        "inflight-req",
+		Protocol:     ConsentProtocolAirPlay,
+		PeerID:       "peer-trusted",
+		Label:        "Trusted Phone",
+		AuthStrength: AuthStrengthCryptographic,
+	})
+	if postForgetErr != nil || postForgetAuto {
+		t.Fatalf("post-forget SubmitSourceRequest = (%v, %v), want (false, nil)", postForgetAuto, postForgetErr)
+	}
+	if len(srv.PendingRequests()) != 1 || srv.PendingRequests()[0].ReqID != "inflight-req" {
+		t.Fatalf("expected post-forget request to become pending, got %+v", srv.PendingRequests())
+	}
 }

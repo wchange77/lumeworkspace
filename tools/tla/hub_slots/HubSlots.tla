@@ -56,6 +56,7 @@ CONSTANTS
     \* Fault-injection / legacy-bug switches (all FALSE in the verified clean model):
     BugSetSlotLimitBeforeEvict,   \* Reproduces pre-fix slots.go:SetSlotLimitWithBaseRev (writes maxActiveSlots before eviction & compaction)
     BugAutoAllowSkipsDupReqCheck, \* Reproduces pre-fix slots.go:submitSourceRequest (auto-allows remembered peer before dup req_id check)
+    BugAutoAllowNoInFlightLock,   \* Reproduces unlocked auto-allow callback TOCTOU (no inFlightAutoReqs guard across OnSourceDecision)
     BugEvictBeforeRelease,        \* Reverses source.evict before input.release_all / source.reset
     BugEvictNewest,               \* Picks max(attachedSeq) instead of min(attachedSeq)
     BugIgnoreBaseRev,             \* Skips checkBaseRevLocked in CAS writes
@@ -73,6 +74,7 @@ SlotPreferenceOrder == <<1, 2, 0, 3, 4, 5>>
 
 \* Empty sentinels (uniform tuple shapes for TLC equality checks)
 NoReq == [active |-> FALSE, peer |-> 0, auth |-> "none", submitter |-> 0]
+NoAuto == [active |-> FALSE, peer |-> 0]
 NoOwner == <<"none", 0>>
 SetLimitOwner == <<"setlimit", 0>>
 IdleWorker == <<"idle", 0>>
@@ -113,13 +115,14 @@ VARIABLES
 
     \* --- Consent & remembered peers (slots.go:submitSourceRequest / ResolveSourceDecisionFor) ---
     pendingReq,             \* [ReqIDs -> [active: BOOLEAN, peer: 0 \cup Sources, auth: AuthStrengths, submitter: 0 \cup Sources]]
+    inFlightAuto,           \* [ReqIDs -> [active: BOOLEAN, peer: 0 \cup Sources]] (s.inFlightAutoReqs)
     rememberedPeers,        \* SUBSET Sources (remembered peers)
     rememberedAuth,         \* [Sources -> AuthStrengths] provenance of how peer entered rememberedPeers
     consentState,           \* [Sources -> "idle" | "pending" | "allowed" | "denied"]
 
     \* --- Contract 3 v0.3 CAS clients (base_rev / state_rev) ---
     clientBaseRev,          \* [CASClients -> Nat] (0 = no snapshot yet)
-    casWinsAtRev,           \* [1..(MaxOps + 20) -> Nat] count of CAS successes keyed by base_rev
+    casWinsAtRev,           \* [1..(4 * MaxOps + 20) -> Nat] count of CAS successes keyed by base_rev
 
     \* --- Dual-fence reclaim (rtc/src/tile_fence.c + rtc/src/rtc_android.c) ---
     handleAlloc,            \* [Sources -> BOOLEAN] native handle currently allocated
@@ -146,7 +149,7 @@ vars == <<
     setLimitPC, setLimitTarget,
     evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
     wireReleased, wireEvicted, hookReleased, hookEvicted,
-    pendingReq, rememberedPeers, rememberedAuth, consentState,
+    pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
     clientBaseRev, casWinsAtRev,
     handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
     reclaimCount, abortUsed, reclaimerPC,
@@ -275,11 +278,12 @@ Init ==
     /\ hookReleased = [t \in Sources |-> FALSE]
     /\ hookEvicted = [t \in Sources |-> FALSE]
     /\ pendingReq = [r \in ReqIDs |-> NoReq]
+    /\ inFlightAuto = [r \in ReqIDs |-> NoAuto]
     /\ rememberedPeers = {}
     /\ rememberedAuth = [t \in Sources |-> "none"]
     /\ consentState = [t \in Sources |-> IF RequireConsentForAttach THEN "idle" ELSE "allowed"]
     /\ clientBaseRev = [c \in CASClients |-> 0]
-    /\ casWinsAtRev = [r \in 1..(MaxOps + 20) |-> 0]
+    /\ casWinsAtRev = [r \in 1..(4 * MaxOps + 20) |-> 0]
     /\ handleAlloc = [t \in Sources |-> FALSE]
     /\ busEvicted = [t \in Sources |-> FALSE]
     /\ renderReleased = [t \in Sources |-> FALSE]
@@ -301,24 +305,27 @@ Init ==
 \* ResolveSourceDecisionFor (269-319), ForgetRememberedPeerWithBaseRev (368-381).
 
 \* Submit a source.request from peer t using request ID r and identity grade auth.
-\* When BugAutoAllowSkipsDupReqCheck = TRUE, mirrors pre-fix lines 217-238 where
-\* rememberedPeers auto-allow ran BEFORE checking duplicate pendingRequests[req_id].
+\* - BugAutoAllowSkipsDupReqCheck = TRUE reproduces pre-PR-#111 order where rememberedPeers
+\*   auto-allow ran BEFORE checking duplicate pendingRequests[req_id].
+\* - BugAutoAllowNoInFlightLock = TRUE reproduces the unlocked callback TOCTOU window
+\*   where pendingRequests[req_id] is checked first,
+\*   but req_id is NOT reserved in s.inFlightAutoReqs while OnSourceDecision runs outside stateMu.
 SubmitSourceRequest(t, r, auth) ==
     /\ EnableConsent
     /\ opCount < MaxOps
     /\ consentState[t] # "pending"
+    /\ ~\E r2 \in ReqIDs : inFlightAuto[r2].active /\ inFlightAuto[r2].peer = t
     /\ ~online[t]
     /\ ~attaching[t]
     /\ LET isRememberedAuto == (auth = "crypto" /\ t \in rememberedPeers)
-           isDupReq == pendingReq[r].active
+           isDupPending == pendingReq[r].active
+           isInFlight == inFlightAuto[r].active
        IN
        IF BugAutoAllowSkipsDupReqCheck THEN
            IF isRememberedAuto THEN
-               \* Pre-fix order: auto-allows BEFORE checking dup pendingReq[r]!
-               \* If pendingReq[r] is active for another peer, OnSourceDecision(r, allow)
-               \* collides with that unapproved pending request!
-               /\ consentState' = [consentState EXCEPT ![t] = "allowed"]
-               /\ forgedPendingDecision' = (forgedPendingDecision \/ isDupReq)
+               /\ ~isInFlight
+               /\ inFlightAuto' = [inFlightAuto EXCEPT ![r] = [active |-> TRUE, peer |-> t]]
+               /\ forgedPendingDecision' = (forgedPendingDecision \/ isDupPending)
                /\ opCount' = opCount + 1
                /\ UNCHANGED <<maxActiveSlots, stateRev, attachSeq, online, slotIndex, attachedSeq,
                               attaching, focusedTile, heldInput, audioMode,
@@ -326,19 +333,18 @@ SubmitSourceRequest(t, r, auth) ==
                               setLimitPC, setLimitTarget,
                               evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                               wireReleased, wireEvicted, hookReleased, hookEvicted,
-                              pendingReq, rememberedPeers, rememberedAuth,
+                              pendingReq, rememberedPeers, rememberedAuth, consentState,
                               clientBaseRev, casWinsAtRev,
                               handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                               reclaimCount, abortUsed, reclaimerPC,
                               evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
                               staleCASWon>>
            ELSE
-               /\ ~isDupReq
+               /\ ~isDupPending
                /\ pendingReq' = [pendingReq EXCEPT ![r] =
                     [active |-> TRUE, peer |-> t, auth |-> auth, submitter |-> t]]
                /\ consentState' = [consentState EXCEPT ![t] = "pending"]
                /\ stateRev' = stateRev + 1
-               \* submitSourceRequest calls ReleaseAll(0) after unlocking stateMu
                /\ heldInput' = IF focusedTile # 0 THEN [heldInput EXCEPT ![focusedTile] = FALSE] ELSE heldInput
                /\ opCount' = opCount + 1
                /\ UNCHANGED <<maxActiveSlots, attachSeq, online, slotIndex, attachedSeq,
@@ -347,17 +353,20 @@ SubmitSourceRequest(t, r, auth) ==
                               setLimitPC, setLimitTarget,
                               evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                               wireReleased, wireEvicted, hookReleased, hookEvicted,
-                              rememberedPeers, rememberedAuth,
+                              inFlightAuto, rememberedPeers, rememberedAuth,
                               clientBaseRev, casWinsAtRev,
                               handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                               reclaimCount, abortUsed, reclaimerPC,
                               evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
                               staleCASWon, forgedPendingDecision>>
        ELSE
-           \* Fixed order: reject duplicate pending req_id FIRST before rememberedPeers auto-allow.
-           /\ ~isDupReq
+           \* Reject duplicate pending req_id first; also reject in-flight auto-allow req_id
+           \* unless BugAutoAllowNoInFlightLock disables the inFlightAutoReqs guard.
+           /\ ~isDupPending
+           /\ (BugAutoAllowNoInFlightLock \/ ~isInFlight)
            /\ IF isRememberedAuto THEN
-                 /\ consentState' = [consentState EXCEPT ![t] = "allowed"]
+                 /\ ~isInFlight
+                 /\ inFlightAuto' = [inFlightAuto EXCEPT ![r] = [active |-> TRUE, peer |-> t]]
                  /\ opCount' = opCount + 1
                  /\ UNCHANGED <<maxActiveSlots, stateRev, attachSeq, online, slotIndex, attachedSeq,
                                 attaching, focusedTile, heldInput, audioMode,
@@ -365,7 +374,7 @@ SubmitSourceRequest(t, r, auth) ==
                                 setLimitPC, setLimitTarget,
                                 evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                                 wireReleased, wireEvicted, hookReleased, hookEvicted,
-                                pendingReq, rememberedPeers, rememberedAuth,
+                                pendingReq, rememberedPeers, rememberedAuth, consentState,
                                 clientBaseRev, casWinsAtRev,
                                 handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                                 reclaimCount, abortUsed, reclaimerPC,
@@ -384,12 +393,37 @@ SubmitSourceRequest(t, r, auth) ==
                                 setLimitPC, setLimitTarget,
                                 evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                                 wireReleased, wireEvicted, hookReleased, hookEvicted,
-                                rememberedPeers, rememberedAuth,
+                                inFlightAuto, rememberedPeers, rememberedAuth,
                                 clientBaseRev, casWinsAtRev,
                                 handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                                 reclaimCount, abortUsed, reclaimerPC,
                                 evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
                                 staleCASWon, forgedPendingDecision>>
+
+\* Step 2 of remembered auto-allow (slots.go:submitSourceRequest lines 242-261):
+\* Fires OnSourceRequest + OnSourceDecision(r, allow) outside stateMu, then deletes
+\* s.inFlightAutoReqs[r] under stateMu. If an unapproved pending request entered pendingReq[r]
+\* during the unlocked window, OnSourceDecision(r, allow) collides (forgedPendingDecision = TRUE).
+FinishAutoAllow(r) ==
+    /\ EnableConsent
+    /\ inFlightAuto[r].active
+    /\ LET peer == inFlightAuto[r].peer
+       IN
+       /\ consentState' = [consentState EXCEPT ![peer] = "allowed"]
+       /\ forgedPendingDecision' = (forgedPendingDecision \/ pendingReq[r].active)
+       /\ inFlightAuto' = [inFlightAuto EXCEPT ![r] = NoAuto]
+       /\ UNCHANGED <<maxActiveSlots, stateRev, attachSeq, online, slotIndex, attachedSeq,
+                      attaching, focusedTile, heldInput, audioMode,
+                      slotMuOwner, attachPC, attachReclaimedSlot, upsertPC, upsertReclaimedSlot,
+                      setLimitPC, setLimitTarget,
+                      evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
+                      wireReleased, wireEvicted, hookReleased, hookEvicted,
+                      pendingReq, rememberedPeers, rememberedAuth,
+                      clientBaseRev, casWinsAtRev,
+                      handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
+                      reclaimCount, abortUsed, reclaimerPC,
+                      evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
+                      staleCASWon, opCount>>
 
 \* Operator / HUD resolves a pending consent request (slots.go:ResolveSourceDecisionFor 269-319).
 \* baseRev = 0 skips CAS (v0.1/v0.2), baseRev > 0 enforces Contract 3 v0.3 CAS.
@@ -421,7 +455,7 @@ ResolveSourceDecision(r, action, baseRev) ==
                       setLimitPC, setLimitTarget,
                       evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                       wireReleased, wireEvicted, hookReleased, hookEvicted,
-                      clientBaseRev,
+                      inFlightAuto, clientBaseRev,
                       handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                       reclaimCount, abortUsed, reclaimerPC,
                       evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
@@ -443,7 +477,7 @@ ForgetRememberedPeer(t, baseRev) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedAuth, consentState,
                    clientBaseRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -476,7 +510,7 @@ AttachPhase1(t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -499,7 +533,7 @@ AttachAcquireSlotMu(t) ==
                    upsertPC, upsertReclaimedSlot, setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -521,7 +555,7 @@ AttachEvictDone(t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -567,7 +601,7 @@ AttachCommit(t) ==
        /\ UNCHANGED <<maxActiveSlots, focusedTile, heldInput, audioMode,
                       upsertPC, upsertReclaimedSlot, setLimitPC, setLimitTarget,
                       evictPC, evictVictim, evictCaller, evictExclude,
-                      pendingReq, rememberedPeers, rememberedAuth, consentState,
+                      pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                       clientBaseRev, casWinsAtRev, reclaimerPC,
                       evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
                       staleCASWon, forgedPendingDecision, opCount>>
@@ -596,7 +630,7 @@ UpsertOnlineStart(t) ==
                    attachPC, attachReclaimedSlot, setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -617,7 +651,7 @@ UpsertEvictDone(t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -660,7 +694,7 @@ UpsertOnlineCommit(t) ==
        /\ UNCHANGED <<maxActiveSlots, focusedTile, heldInput, audioMode,
                       attachPC, attachReclaimedSlot, setLimitPC, setLimitTarget,
                       evictPC, evictVictim, evictCaller, evictExclude,
-                      pendingReq, rememberedPeers, rememberedAuth, consentState,
+                      pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                       clientBaseRev, casWinsAtRev, reclaimerPC,
                       evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
                       staleCASWon, forgedPendingDecision, opCount>>
@@ -694,7 +728,7 @@ SetSlotLimitStart(limit, baseRev) ==
                           attachPC, attachReclaimedSlot, upsertPC, upsertReclaimedSlot,
                           evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                           wireReleased, wireEvicted, hookReleased, hookEvicted,
-                          pendingReq, rememberedPeers, rememberedAuth, consentState,
+                          pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                           clientBaseRev,
                           handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                           reclaimCount, abortUsed, reclaimerPC,
@@ -718,7 +752,7 @@ SetSlotLimitStart(limit, baseRev) ==
                           setLimitPC, setLimitTarget,
                           evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                           wireReleased, wireEvicted, hookReleased, hookEvicted,
-                          pendingReq, rememberedPeers, rememberedAuth, consentState,
+                          pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                           clientBaseRev,
                           handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                           reclaimCount, abortUsed, reclaimerPC,
@@ -739,7 +773,7 @@ SetSlotLimitStart(limit, baseRev) ==
                           attachPC, attachReclaimedSlot, upsertPC, upsertReclaimedSlot,
                           evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                           wireReleased, wireEvicted, hookReleased, hookEvicted,
-                          pendingReq, rememberedPeers, rememberedAuth, consentState,
+                          pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                           clientBaseRev,
                           handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                           reclaimCount, abortUsed, reclaimerPC,
@@ -772,7 +806,7 @@ SetSlotLimitFinish ==
                       setLimitTarget,
                       evictPC, evictVictim, evictCaller, evictExclude,
                       wireReleased, wireEvicted, hookReleased, hookEvicted,
-                      pendingReq, rememberedPeers, rememberedAuth, consentState,
+                      pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                       clientBaseRev, casWinsAtRev,
                       handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                       reclaimCount, abortUsed, reclaimerPC,
@@ -855,7 +889,7 @@ EvictSelectAndRelease ==
                    slotMuOwner, attachPC, attachReclaimedSlot, upsertPC, upsertReclaimedSlot,
                    setLimitPC, setLimitTarget, pendingNotices, dispatchQueue,
                    hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -903,7 +937,7 @@ EvictSendAndMarkOffline ==
        /\ UNCHANGED <<maxActiveSlots, attachSeq, attaching, audioMode,
                       slotMuOwner, attachPC, upsertPC, setLimitPC, setLimitTarget,
                       dispatchQueue, hookReleased, hookEvicted,
-                      pendingReq, rememberedPeers, rememberedAuth,
+                      pendingReq, inFlightAuto, rememberedPeers, rememberedAuth,
                       clientBaseRev, casWinsAtRev,
                       handleAlloc, renderReleased, fenceDestroyed, handleFreed,
                       reclaimCount, abortUsed, reclaimerPC,
@@ -931,7 +965,7 @@ DispatchNextEviction ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices,
                    wireReleased, wireEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -962,7 +996,7 @@ DetachTile(t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -986,7 +1020,7 @@ FocusAndHoldKey(t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -1005,7 +1039,7 @@ CASClientReadSnapshot(c) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -1029,7 +1063,7 @@ CASClientSetAudioRoute(c) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev,
                    handleAlloc, busEvicted, renderReleased, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -1053,7 +1087,7 @@ FenceMarkRenderReleased(t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, fenceDestroyed, handleFreed,
                    reclaimCount, abortUsed, reclaimerPC,
@@ -1077,7 +1111,7 @@ FenceClaimDestroy(w, t) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, handleFreed,
                    reclaimCount, abortUsed,
@@ -1101,7 +1135,7 @@ FenceAbortDestroy(w) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    handleAlloc, busEvicted, renderReleased, handleFreed, reclaimCount,
                    evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
@@ -1123,7 +1157,7 @@ FenceFinishDestroy(w) ==
                    setLimitPC, setLimitTarget,
                    evictPC, evictVictim, evictCaller, evictExclude, pendingNotices, dispatchQueue,
                    wireReleased, wireEvicted, hookReleased, hookEvicted,
-                   pendingReq, rememberedPeers, rememberedAuth, consentState,
+                   pendingReq, inFlightAuto, rememberedPeers, rememberedAuth, consentState,
                    clientBaseRev, casWinsAtRev,
                    busEvicted, renderReleased, fenceDestroyed, abortUsed,
                    evictionPickedOldest, releaseBeforeEvictWire, releaseBeforeEvictHook,
@@ -1141,7 +1175,7 @@ QuiescentDone ==
     /\ evictPC = "idle"
     /\ Len(pendingNotices) = 0
     /\ Len(dispatchQueue) = 0
-    /\ \A r \in ReqIDs : ~pendingReq[r].active
+    /\ \A r \in ReqIDs : ~pendingReq[r].active /\ ~inFlightAuto[r].active
     /\ \A w \in Reclaimers : reclaimerPC[w] = IdleWorker
     /\ \A t \in Sources : ~(handleAlloc[t] /\ busEvicted[t] /\ renderReleased[t] /\ ~handleFreed[t])
     /\ UNCHANGED vars
@@ -1151,6 +1185,7 @@ QuiescentDone ==
 
 Next ==
     \/ \E t \in Sources, r \in ReqIDs, auth \in AuthStrengths : SubmitSourceRequest(t, r, auth)
+    \/ \E r \in ReqIDs : FinishAutoAllow(r)
     \/ \E r \in ReqIDs, action \in ConsentActions : ResolveSourceDecision(r, action, 0)
     \/ \E c \in CASClients, r \in ReqIDs, action \in ConsentActions :
            EnableCASWriters /\ clientBaseRev[c] > 0 /\ ResolveSourceDecision(r, action, clientBaseRev[c])
@@ -1194,7 +1229,9 @@ Fairness ==
     /\ WF_vars(EvictSelectAndRelease)
     /\ WF_vars(EvictSendAndMarkOffline)
     /\ WF_vars(DispatchNextEviction)
-    /\ \A r \in ReqIDs : WF_vars(\E action \in ConsentActions : ResolveSourceDecision(r, action, 0))
+    /\ \A r \in ReqIDs :
+         /\ WF_vars(\E action \in ConsentActions : ResolveSourceDecision(r, action, 0))
+         /\ WF_vars(FinishAutoAllow(r))
     /\ \A w \in Reclaimers :
          /\ \A t \in Sources : WF_vars(FenceClaimDestroy(w, t))
          /\ WF_vars(FenceFinishDestroy(w))
@@ -1207,6 +1244,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ maxActiveSlots \in 1..MaxSlots
     /\ stateRev >= 1
+    /\ stateRev \in DOMAIN casWinsAtRev
     /\ attachSeq >= 0
     /\ \A t \in Sources : online[t] \in BOOLEAN
     /\ \A t \in Sources : slotIndex[t] \in (-1)..(MaxSlots - 1)

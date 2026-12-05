@@ -4,8 +4,9 @@
 Drift guard for the LumeWorkspace Hub slots/consent/CAS/dual-fence TLA+ model.
 
 Fingerprints the exact Go and C functions mirrored by tools/tla/hub_slots/HubSlots.tla
-and fails whenever any mirrored function changes without re-verifying the TLA+ spec
-and updating tools/tla/hub_slots/fingerprints.json.
+using token-aware brace-depth extraction and comment stripping (preserving string and
+raw-string literal whitespace verbatim) and fails whenever any mirrored function changes
+without re-verifying the TLA+ spec and updating tools/tla/hub_slots/fingerprints.json.
 
 Usage:
     python3 tools/tla/hub_slots/test_tla_drift.py            # verify fingerprints (exit 0/1)
@@ -65,118 +66,205 @@ COVERED_FUNCTIONS: List[Tuple[str, str, str]] = [
 ]
 
 
-def extract_go_function(lines: List[str], func_name: str) -> str:
-    """Extract a top-level Go function or method body from gofmt-formatted source."""
+def _extract_brace_block(src: str, start_offset: int, allow_raw_backtick: bool) -> str:
+    """
+    Extract from start_offset through the matching '}' of the first '{',
+    skipping comments (// and /* ... */) and string/char/raw-string literals
+    so a column-0 '}' inside a raw string literal never truncates extraction.
+    """
+    n = len(src)
+    i = start_offset
+    depth = 0
+    seen_open = False
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        if ch == '"' or ch == "'":
+            quote = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if allow_raw_backtick and ch == "`":
+            i += 1
+            while i < n and src[i] != "`":
+                i += 1
+            i = min(n, i + 1)
+            continue
+        if ch == "{":
+            depth += 1
+            seen_open = True
+        elif ch == "}":
+            if seen_open:
+                depth -= 1
+                if depth == 0:
+                    return src[start_offset : i + 1]
+        elif ch == ";" and not seen_open:
+            raise ValueError("encountered ';' before function body '{'")
+        i += 1
+    raise ValueError("unterminated function block")
+
+
+def extract_go_function(src: str, func_name: str) -> str:
+    """Extract a top-level Go function or method definition using brace-depth lexing."""
+    norm = src.replace("\r\n", "\n")
     pattern = re.compile(
-        r"^func\s+(?:\([^)]*\)\s+)?" + re.escape(func_name) + r"\s*\("
+        r"^func\s+(?:\([^)]*\)\s+)?" + re.escape(func_name) + r"\s*\(",
+        re.MULTILINE,
     )
-    start = None
-    for idx, line in enumerate(lines):
-        if pattern.match(line):
-            start = idx
-            break
-    if start is None:
+    match = pattern.search(norm)
+    if match is None:
         raise KeyError(f"Go function {func_name!r} not found")
-
-    # Find matching closing brace at column 0 (gofmt canonical top-level block end),
-    # handling single-line functions too.
-    if lines[start].rstrip().endswith("}") and "{" in lines[start]:
-        return lines[start]
-
-    for idx in range(start + 1, len(lines)):
-        if lines[idx].rstrip() == "}":
-            return "".join(lines[start : idx + 1])
-    raise ValueError(f"Unterminated Go function {func_name!r} starting at line {start + 1}")
+    return _extract_brace_block(norm, match.start(), allow_raw_backtick=True)
 
 
-def extract_c_function(lines: List[str], func_name: str) -> str:
-    """Extract a top-level C function definition by name."""
+def extract_c_function(src: str, func_name: str) -> str:
+    """Extract a top-level C function definition by name using brace-depth lexing."""
+    norm = src.replace("\r\n", "\n")
     pattern = re.compile(
-        r"^[A-Za-z_][A-Za-z0-9_\s\*]*\b" + re.escape(func_name) + r"\s*\("
+        r"^[A-Za-z_][A-Za-z0-9_\s\*]*\b" + re.escape(func_name) + r"\s*\(",
+        re.MULTILINE,
     )
-    start = None
-    for idx, line in enumerate(lines):
-        if line.startswith((" ", "\t", "/*", "*", "//", "#")):
+    for match in pattern.finditer(norm):
+        line_start = match.start()
+        prefix = norm[line_start : match.end()]
+        if prefix.startswith((" ", "\t", "/*", "*", "//", "#")):
             continue
-        if pattern.match(line):
-            # Skip forward declarations ending with ';' on the signature.
-            sig_end = idx
-            found_brace = False
-            while sig_end < len(lines):
-                stripped = lines[sig_end].strip()
-                if "{" in stripped:
-                    found_brace = True
-                    break
-                if stripped.endswith(";"):
-                    break
-                sig_end += 1
-            if found_brace:
-                start = idx
-                break
-    if start is None:
-        raise KeyError(f"C function {func_name!r} not found")
-
-    for idx in range(start + 1, len(lines)):
-        if lines[idx].rstrip() == "}":
-            return "".join(lines[start : idx + 1])
-    raise ValueError(f"Unterminated C function {func_name!r} starting at line {start + 1}")
+        try:
+            return _extract_brace_block(norm, line_start, allow_raw_backtick=False)
+        except ValueError:
+            # Skip forward declarations ending in ';'
+            continue
+    raise KeyError(f"C function {func_name!r} not found")
 
 
-def canonicalize_source(src: str) -> str:
+def canonicalize_source(src: str, allow_raw_backtick: bool = True) -> str:
     """
-    Canonicalize extracted function source identically to hub/internal/bus/tla_drift_test.go:
-    - Split into lines
-    - Strip leading/trailing whitespace on each line
-    - Drop blank lines and full-line comments (//, /*...*/, *)
-    - Join with '\\n'
-    Any semantic code edit (statement, guard, lock/unlock, ordering) changes the hash,
-    while comment-only prose tweaks do not cause spurious drift.
+    Token-aware canonicalization shared identically with hub/internal/bus/tla_drift_test.go:
+    - Strips // line comments and /* ... */ block comments OUTSIDE string/char/raw-string literals.
+    - Preserves string, char, and raw-string literals verbatim (including internal whitespace
+      and comment-like sequences such as "http://..." or multi-line raw string indentation).
+    - Trims leading/trailing whitespace on non-raw-string lines and drops empty lines.
     """
-    out: List[str] = []
-    in_block_comment = False
-    for raw in src.splitlines():
-        line = raw.strip()
-        if not line:
+    norm = src.replace("\r\n", "\n")
+    n = len(norm)
+    i = 0
+    lines: List[str] = []
+    cur: List[str] = []
+    line_has_raw = False
+
+    def flush_line() -> None:
+        nonlocal cur, line_has_raw
+        s = "".join(cur)
+        if line_has_raw:
+            lines.append(s)
+        else:
+            trimmed = s.strip(" \t")
+            if trimmed:
+                lines.append(trimmed)
+        cur = []
+        line_has_raw = False
+
+    while i < n:
+        ch = norm[i]
+        nxt = norm[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and norm[i] != "\n":
+                i += 1
             continue
-        if in_block_comment:
-            if "*/" in line:
-                after = line.split("*/", 1)[1].strip()
-                in_block_comment = False
-                if after and not after.startswith("//"):
-                    out.append(after)
-            continue
-        if line.startswith("//"):
-            continue
-        if line.startswith("/*"):
-            if "*/" in line:
-                after = line.split("*/", 1)[1].strip()
-                if after and not after.startswith("//"):
-                    out.append(after)
+        if ch == "/" and nxt == "*":
+            i += 2
+            saw_nl = False
+            while i + 1 < n and not (norm[i] == "*" and norm[i + 1] == "/"):
+                if norm[i] == "\n":
+                    saw_nl = True
+                i += 1
+            i = min(n, i + 2)
+            if saw_nl:
+                flush_line()
             else:
-                in_block_comment = True
+                cur.append(" ")
             continue
-        out.append(line)
-    return "\n".join(out)
+        if ch == '"' or ch == "'":
+            quote = ch
+            cur.append(ch)
+            i += 1
+            while i < n:
+                c = norm[i]
+                cur.append(c)
+                if c == "\\" and i + 1 < n:
+                    cur.append(norm[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if allow_raw_backtick and ch == "`":
+            line_has_raw = True
+            cur.append(ch)
+            i += 1
+            while i < n:
+                c = norm[i]
+                if c == "\n":
+                    flush_line()
+                    line_has_raw = True
+                    i += 1
+                    continue
+                cur.append(c)
+                i += 1
+                if c == "`":
+                    break
+            continue
+        if ch == "\n":
+            flush_line()
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+
+    if cur:
+        flush_line()
+    return "\n".join(lines)
 
 
 def compute_fingerprints(repo_root: Path = REPO_ROOT) -> Dict[str, str]:
     """Compute SHA-256 fingerprints for all covered Go and C functions."""
-    cache: Dict[str, List[str]] = {}
+    cache: Dict[str, str] = {}
     fingerprints: Dict[str, str] = {}
     for rel_path, lang, func_name in COVERED_FUNCTIONS:
         if rel_path not in cache:
             full_path = repo_root / rel_path
             if not full_path.is_file():
                 raise FileNotFoundError(f"Covered source file missing: {rel_path}")
-            cache[rel_path] = full_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        lines = cache[rel_path]
+            cache[rel_path] = full_path.read_text(encoding="utf-8")
+        src = cache[rel_path]
         if lang == "go":
-            raw = extract_go_function(lines, func_name)
+            raw = extract_go_function(src, func_name)
+            canonical = canonicalize_source(raw, allow_raw_backtick=True)
         elif lang == "c":
-            raw = extract_c_function(lines, func_name)
+            raw = extract_c_function(src, func_name)
+            canonical = canonicalize_source(raw, allow_raw_backtick=False)
         else:
             raise ValueError(f"Unsupported language {lang!r}")
-        canonical = canonicalize_source(raw)
         if not canonical:
             raise ValueError(f"Empty canonical body for {rel_path}:{func_name}")
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -213,7 +301,7 @@ def write_fingerprints(repo_root: Path = REPO_ROOT, fp_path: Path = FINGERPRINT_
     actual = compute_fingerprints(repo_root)
     payload = {
         "spec": "tools/tla/hub_slots/HubSlots.tla",
-        "normalization": "strip_blank_and_full_line_comments_sha256",
+        "normalization": "token_aware_strip_comments_preserve_literals_sha256",
         "functions": actual,
     }
     fp_path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
@@ -234,13 +322,34 @@ class TestTLADrift(unittest.TestCase):
             )
             self.fail(msg)
 
-    def test_drift_guard_detects_mutation(self) -> None:
-        """Self-test in memory: mutating a covered function body MUST change its fingerprint."""
-        sample = "func Foo() {\n\t// comment\n\tx := 1\n\ty := 2\n}\n"
-        mutated = "func Foo() {\n\t// comment\n\ty := 2\n\tx := 1\n}\n"
-        h1 = hashlib.sha256(canonicalize_source(sample).encode("utf-8")).hexdigest()
-        h2 = hashlib.sha256(canonicalize_source(mutated).encode("utf-8")).hexdigest()
-        self.assertNotEqual(h1, h2)
+    def test_drift_guard_edge_cases(self) -> None:
+        """Shared edge cases verified identically in Go (hub/internal/bus/tla_drift_test.go)."""
+        # 1. Column-0 '}' inside a Go raw string literal must NOT truncate extraction.
+        raw_brace_a = 'func Foo() string {\n\ts := `line1\n}\nline2`\n\treturn s + "a"\n}\n'
+        raw_brace_b = 'func Foo() string {\n\ts := `line1\n}\nline2`\n\treturn s + "b"\n}\n'
+        body_a = extract_go_function(raw_brace_a, "Foo")
+        body_b = extract_go_function(raw_brace_b, "Foo")
+        self.assertIn('return s + "a"', body_a)
+        self.assertNotEqual(
+            canonicalize_source(body_a, True),
+            canonicalize_source(body_b, True),
+        )
+
+        # 2. Meaningful whitespace inside string/raw literals must change the fingerprint.
+        ws_a = 'func Bar() string {\n\treturn "a  b"\n}\n'
+        ws_b = 'func Bar() string {\n\treturn "a b"\n}\n'
+        self.assertNotEqual(
+            canonicalize_source(extract_go_function(ws_a, "Bar"), True),
+            canonicalize_source(extract_go_function(ws_b, "Bar"), True),
+        )
+
+        # 3. Trailing inline comments must NOT cause false-positive drift, while URLs in strings stay intact.
+        c_plain = 'func Baz() string {\n\tx := "http://example.invalid"\n\treturn x\n}\n'
+        c_comment = 'func Baz() string {\n\tx := "http://example.invalid" // trailing note\n\treturn x /* block */\n}\n'
+        self.assertEqual(
+            canonicalize_source(extract_go_function(c_plain, "Baz"), True),
+            canonicalize_source(extract_go_function(c_comment, "Baz"), True),
+        )
 
 
 def main(argv: List[str]) -> int:

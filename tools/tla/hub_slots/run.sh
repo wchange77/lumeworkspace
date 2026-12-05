@@ -148,6 +148,7 @@ run_positive() {
 # 1. Negative checks (must ALL fail with counterexamples — includes both real pre-fix bugs)
 run_negative "HubSlots_BugSetSlotLimitBeforeEvict" "MaxActiveSlotsBound"
 run_negative "HubSlots_BugAutoAllowDupReq"         "DeniedPeerNeverGetsSlot"
+run_negative "HubSlots_BugAutoAllowInFlightRace"   "DeniedPeerNeverGetsSlot"
 run_negative "HubSlots_BugEvictBeforeRelease"      "ReleaseAllPrecedesEvict"
 run_negative "HubSlots_BugEvictNewest"             "EvictionPicksOldest"
 run_negative "HubSlots_BugIgnoreBaseRev"           "StaleBaseRevNeverWins"

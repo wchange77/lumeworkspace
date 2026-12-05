@@ -34,10 +34,10 @@ Running TLC against the pre-fix Go code uncovered **two real bugs**, both reprod
    - **Fix**: Under `slotMu`, when `activeCount <= limit`, update `maxActiveSlots`, run `compactSlotsLocked()`, and bump `stateRev` atomically under one `stateMu.Lock()`. When `activeCount > limit`, consume `baseRev` atomically (`bumpStateRevLocked()`) under the first `stateMu.Lock()` while keeping `maxActiveSlots` at the prior cap during FIFO eviction, then atomically lower `maxActiveSlots = limit` and run `compactSlotsLocked()` under one final `stateMu.Lock()`.
    - **Regression test**: `TestSetSlotLimitShrinkNeverExposesOverLimitOrOutOfRangeSlots` in `hub/internal/bus/slots_test.go`.
 
-2. **`HubSlots_BugAutoAllowDupReq` (`hub/internal/bus/slots.go:submitSourceRequest`)**
-   - **Counterexample (5 states, `DeniedPeerNeverGetsSlot` violated)**: `submitSourceRequest` checked `s.rememberedPeers` auto-allow *before* rejecting duplicate `req_id` values in `s.pendingRequests`. If an unapproved pending request existed under `req_id = R` (e.g., `auth_strength = "none"`) and a remembered cryptographic peer submitted a request with the same `req_id = R`, `submitSourceRequest` returned `autoAllowed = true` and emitted `OnSourceDecision{ReqID: R, Action: "allow"}` colliding with the unapproved pending request.
-   - **Fix**: Check `if _, dup := s.pendingRequests[req.ReqID]; dup` **before** the `rememberedPeers` auto-allow path.
-   - **Regression test**: `TestRememberedPeerDuplicateReqIDRejectedWithoutForgedDecision` in `hub/internal/bus/slots_test.go`.
+2. **`HubSlots_BugAutoAllowDupReq` & `HubSlots_BugAutoAllowInFlightRace` (`hub/internal/bus/slots.go:submitSourceRequest`)**
+   - **Counterexamples (5–6 states, `DeniedPeerNeverGetsSlot` violated)**: (a) `submitSourceRequest` originally checked `s.rememberedPeers` auto-allow *before* rejecting duplicate `req_id` in `s.pendingRequests`; (b) even after checking `pendingRequests` first, unlocking `stateMu` before invoking `OnSourceRequest`/`OnSourceDecision` left an unlocked window where an untrusted peer could insert the same `req_id` into `pendingRequests` before the synthetic `OnSourceDecision{ReqID, Action: "allow"}` callback ran.
+   - **Fix**: Check both `s.pendingRequests[req.ReqID]` and `s.inFlightAutoReqs[req.ReqID]` before the `rememberedPeers` auto-allow path, reserve `s.inFlightAutoReqs[req.ReqID]` under `stateMu.Lock()` before unlocking for callbacks, and release it via `defer` after callbacks return. Also hardened `SetSlotLimitWithBaseRev` with a no-progress break guard and a final `activeCount <= limit` check under `stateMu.Lock()`.
+   - **Regression tests**: `TestRememberedPeerDuplicateReqIDRejectedWithoutForgedDecision` and `TestRememberedPeerInFlightAutoAllowBlocksCollidingReqID` in `hub/internal/bus/slots_test.go`.
 
 ## Mirrored Source Functions (Drift-Guarded)
 
@@ -60,7 +60,7 @@ python3 tools/tla/hub_slots/test_tla_drift.py
 #    Set TLA2TOOLS or TLA_HOME if tla2tools.jar is not in ../lumeworkspace-tla-tools/
 TLA2TOOLS=/path/to/tla2tools.jar bash tools/tla/hub_slots/run.sh
 
-# 3. Quick subset (~35s: drift guard + all 8 negative configs + SlotsFifo + DualFence)
+# 3. Quick subset (~35s: drift guard + all 9 negative configs + SlotsFifo + DualFence)
 TLA2TOOLS=/path/to/tla2tools.jar bash tools/tla/hub_slots/run.sh --quick
 
 # 4. After updating HubSlots.tla and confirming run.sh passes for an intentional code change:
@@ -71,11 +71,11 @@ python3 tools/tla/hub_slots/test_tla_drift.py --update
 
 | Config | Bounds / Scope | States Generated | Distinct States | Max Depth | Time | Result |
 |---|---|---:|---:|---:|---:|---|
-| `HubSlots_SlotsFifo` | 3 slots (`1..3`), 4 sources, `attach` + `upsert` + `SetSlotLimit` + `detach` + `FocusAndHoldKey`, `MaxOps=5` | 136,173 | 56,088 | 28 | 5s | PASS (safety + deadlock + liveness) |
-| `HubSlots_DualFence` | 3 slots, 4 sources, FIFO + `detach` + 2 reclaimers + `abort_destroy`, `MaxOps=5` | 716,857 | 199,862 | 38 | 31s | PASS (safety + deadlock + liveness) |
-| `HubSlots_ConsentCAS` | 2 slots, 2 sources, 2 `ReqIDs`, 3 `auth_strength` tiers, 2 CAS clients, `MaxOps=4` | 3,678,453 | 999,750 | 17 | 63s | PASS (safety + deadlock + liveness) |
-| `HubSlots_Full` | All subsystems coupled (1 <-> 2 slots, 2 sources, consent + FIFO + `SetSlotLimit` + CAS + dual-fence), `MaxOps=5` | 1,431,341 | 537,914 | 28 | 49s | PASS (safety + deadlock + liveness) |
-| 8 × `HubSlots_Bug*.cfg` | 2 real pre-fix Go bugs + 6 fault-injection configs | 45–4,537 each | 27–1,214 each | 4–17 | <1s each | PASS (expected counterexample confirmed) |
+| `HubSlots_SlotsFifo` | 3 slots (`1..3`), 4 sources, `attach` + `upsert` + `SetSlotLimit` + `detach` + `FocusAndHoldKey`, `MaxOps=5` | 136,173 | 56,088 | 27 | 5s | PASS (safety + deadlock + liveness) |
+| `HubSlots_DualFence` | 3 slots, 4 sources, FIFO + `detach` + 2 reclaimers + `abort_destroy`, `MaxOps=5` | 716,857 | 199,862 | 38 | 30s | PASS (safety + deadlock + liveness) |
+| `HubSlots_ConsentCAS` | 2 slots, 2 sources, 2 `ReqIDs`, 3 `auth_strength` tiers, 2 CAS clients, two-step `inFlightAuto`, `MaxOps=4` | 3,921,101 | 1,105,548 | 17 | 73s | PASS (safety + deadlock + liveness) |
+| `HubSlots_Full` | All subsystems coupled (1 <-> 2 slots, 2 sources, consent + FIFO + `SetSlotLimit` + CAS + dual-fence), `MaxOps=5` | 1,531,161 | 585,286 | 28 | 51s | PASS (safety + deadlock + liveness) |
+| 9 × `HubSlots_Bug*.cfg` | 3 real pre-fix Go bugs + 6 fault-injection configs | 46–4,671 each | 28–1,251 each | 4–17 | <1s each | PASS (expected counterexample confirmed) |
 
 - **Not covered by this model**:
   - NDJSON framing/decoding, Ed25519 challenge-response cryptography, and TLS transport handshakes (covered by unit/fuzz tests).

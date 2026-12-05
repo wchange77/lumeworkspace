@@ -993,7 +993,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             mesa-vulkan-drivers vulkan-tools glslang-tools spirv-tools \
-            dnsmasq avahi-utils hostapd iw iproute2 ffmpeg \
+            dnsmasq avahi-utils hostapd iw iproute2 ffmpeg wireless-regdb \
             cmake pkg-config libv4l-dev
           for svc in dnsmasq hostapd; do
             if systemctl is-active --quiet "$svc"; then
@@ -1029,7 +1029,21 @@ jobs:
           # 3. Load each optional virtual-hardware module cleanly when present, or emit an explicit [SKIP].
           if modinfo vkms >/dev/null 2>&1; then
             sudo modprobe vkms
-            echo "[OK] loaded kernel module vkms"
+            VKMS_CARDS=0
+            for uevent in /sys/class/drm/card*/device/uevent; do
+              [[ -f "$uevent" ]] || continue
+              if grep -q '^DRIVER=vkms$' "$uevent"; then
+                card="$(basename "$(dirname "$(dirname "$uevent")")")"
+                sudo chmod 0666 "/dev/dri/${card}"
+                test -r "/dev/dri/${card}"
+                echo "[OK] loaded kernel module vkms on /dev/dri/${card}"
+                VKMS_CARDS=$((VKMS_CARDS + 1))
+              fi
+            done
+            if [[ "$VKMS_CARDS" -eq 0 ]]; then
+              echo "ERROR: modprobe vkms succeeded but no DRIVER=vkms DRM card appeared" >&2
+              exit 1
+            fi
           else
             echo "[SKIP] kernel module vkms unavailable on ${KVER} (hosted kernel)"
           fi
@@ -1046,10 +1060,10 @@ jobs:
           fi
 
           if modinfo v4l2loopback >/dev/null 2>&1; then
-            sudo modprobe v4l2loopback video_nr=42 exclusive_caps=0 max_buffers=4 card_label="lume-virt"
+            sudo modprobe v4l2loopback video_nr=42 exclusive_caps=1 max_buffers=4 card_label="lume-virt"
             sudo chmod 0666 /dev/video42
             test -r /dev/video42 -a -w /dev/video42
-            echo "[OK] loaded kernel module v4l2loopback on /dev/video42"
+            echo "[OK] loaded kernel module v4l2loopback on /dev/video42 (exclusive_caps=1)"
           else
             echo "[SKIP] kernel module v4l2loopback unavailable on ${KVER} (hosted kernel)"
           fi
@@ -1072,7 +1086,7 @@ jobs:
         run: |
           set -euo pipefail
           if grep -q '^mac80211_hwsim ' /proc/modules; then
-            sudo -E bash tools/virt/virt_netmode_offline.sh --work-dir "$RUNNER_TEMP/virt-net-root"
+            sudo -E env "PATH=$PATH" bash tools/virt/virt_netmode_offline.sh --work-dir "$RUNNER_TEMP/virt-net-root"
           else
             echo "[SKIP] live hostapd AP-ENABLED — mac80211_hwsim not loaded on $(uname -r)"
           fi

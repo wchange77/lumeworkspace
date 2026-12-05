@@ -135,18 +135,15 @@ run_one() {
 
 FAILS=0
 PIDS=()
-NAMES=()
 
 for t in "${SELECTED[@]}"; do
   run_one "$t" &
   PIDS+=("$!")
-  NAMES+=("$t")
   while (( ${#PIDS[@]} >= PARALLEL )); do
     if ! wait "${PIDS[0]}"; then
       FAILS=$((FAILS + 1))
     fi
     PIDS=("${PIDS[@]:1}")
-    NAMES=("${NAMES[@]:1}")
   done
 done
 

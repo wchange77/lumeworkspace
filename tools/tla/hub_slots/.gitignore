@@ -1,0 +1,4 @@
+build/
+.tlc-states/
+states/
+*.out

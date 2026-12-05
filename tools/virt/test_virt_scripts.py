@@ -52,6 +52,19 @@ class VirtScriptsTest(unittest.TestCase):
         bad_suite = _run([str(VIRT_DIR / "run_linux_virt_suite.sh"), "--suite", "invalid"])
         self.assertNotEqual(bad_suite.returncode, 0)
 
+        bad_hapd = _run([str(VIRT_DIR / "virt_netmode_offline.sh"), "--hostapd-only"])
+        self.assertNotEqual(bad_hapd.returncode, 0)
+
+        hapd_dr = _run([
+            str(VIRT_DIR / "virt_netmode_offline.sh"),
+            "--hostapd-only",
+            "--hostapd-conf",
+            "/tmp/fake_hostapd.conf",
+            "--dry-run",
+        ])
+        self.assertEqual(hapd_dr.returncode, 0, hapd_dr.stderr)
+        self.assertIn("--hostapd-only", hapd_dr.stdout)
+
     def test_all_script_self_tests_pass_in_ephemeral_mktemp(self) -> None:
         res = _run([str(VIRT_DIR / "run_linux_virt_suite.sh"), "--self-test"])
         self.assertEqual(res.returncode, 0, f"suite --self-test failed:\n{res.stdout}\n{res.stderr}")

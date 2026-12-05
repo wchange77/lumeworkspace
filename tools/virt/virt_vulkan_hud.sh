@@ -12,6 +12,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DRY_RUN=0
 SELF_TEST=0
 STRICT_PRIV=0
+DETECT_VKMS=0
 WORK_DIR=""
 
 usage() {
@@ -25,6 +26,7 @@ probes.
 
 Options:
   --work-dir DIR   Scratch/build directory (default: ephemeral mktemp dir)
+  --detect-vkms    Print detected vkms /dev/dri/card* node and exit (0 if found, 1 if absent)
   --dry-run        Print planned commands without executing builds or Vulkan
   --self-test      Run offline self-tests (mktemp only, no Vulkan driver needed)
   --strict-priv    Fail instead of SKIP when optional root capabilities (vkms/uinput) are absent
@@ -39,6 +41,7 @@ while [[ $# -gt 0 ]]; do
       WORK_DIR="$2"
       shift 2
       ;;
+    --detect-vkms) DETECT_VKMS=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --self-test) SELF_TEST=1; shift ;;
     --strict-priv) STRICT_PRIV=1; shift ;;
@@ -63,17 +66,26 @@ find_lavapipe_icd() {
 }
 
 detect_vkms_card() {
-  local uevent card
-  for uevent in /sys/class/drm/card*/device/uevent; do
-    [[ -f "$uevent" ]] || continue
-    if grep -q '^DRIVER=vkms$' "$uevent" 2>/dev/null; then
-      card="$(basename "$(dirname "$(dirname "$uevent")")")"
-      printf '/dev/dri/%s\n' "$card"
+  local sys_drm="${1:-/sys/class/drm}"
+  local dev_root="${2:-/dev/dri}"
+  local card_dir card dev_path
+  for card_dir in "$sys_drm"/card[0-9]*; do
+    [[ -d "$card_dir" ]] || continue
+    card="$(basename "$card_dir")"
+    [[ "$card" != *-* ]] || continue
+    dev_path="$(readlink -f "$card_dir/device" 2>/dev/null || true)"
+    if grep -q '^DRIVER=vkms$' "$card_dir/device/uevent" 2>/dev/null || { [[ -n "$dev_path" ]] && [[ "$(basename "$dev_path")" == vkms* ]]; }; then
+      printf '%s/%s\n' "$dev_root" "$card"
       return 0
     fi
   done
   return 1
 }
+
+if [[ "$DETECT_VKMS" -eq 1 ]]; then
+  detect_vkms_card
+  exit $?
+fi
 
 generate_evdev_stream_file() {
   local out_path="$1"
@@ -114,15 +126,46 @@ if [[ "$SELF_TEST" -eq 1 ]]; then
   TMP_ST="$(mktemp -d "${TMPDIR:-/tmp}/lume-virt-vk-st.XXXXXX")"
   trap 'rm -rf "$TMP_ST"' EXIT
   generate_evdev_stream_file "$TMP_ST/evdev.bin"
+
+  # 1. Legacy platform_device (DRIVER=vkms in device/uevent)
+  mkdir -p "$TMP_ST/drm-legacy/card0/device"
+  printf 'DRIVER=vkms\n' >"$TMP_ST/drm-legacy/card0/device/uevent"
+  GOT_LEGACY="$(detect_vkms_card "$TMP_ST/drm-legacy" "$TMP_ST/dev")"
+  [[ "$GOT_LEGACY" == "$TMP_ST/dev/card0" ]] || { echo "expected legacy card0, got $GOT_LEGACY" >&2; exit 1; }
+
+  # 2. Linux 6.16+/7.0 faux_device (device symlink -> .../faux/vkms, no DRIVER=vkms)
+  mkdir -p "$TMP_ST/faux/vkms" "$TMP_ST/drm-faux/card1"
+  printf 'SUBSYSTEM=faux\n' >"$TMP_ST/faux/vkms/uevent"
+  ln -s "$TMP_ST/faux/vkms" "$TMP_ST/drm-faux/card1/device"
+  GOT_FAUX="$(detect_vkms_card "$TMP_ST/drm-faux" "$TMP_ST/dev")"
+  [[ "$GOT_FAUX" == "$TMP_ST/dev/card1" ]] || { echo "expected faux card1, got $GOT_FAUX" >&2; exit 1; }
+
+  # 3. Non-vkms hardware card must be rejected
+  mkdir -p "$TMP_ST/pci/0000:01:00.0" "$TMP_ST/drm-other/card0"
+  printf 'DRIVER=i915\n' >"$TMP_ST/pci/0000:01:00.0/uevent"
+  ln -s "$TMP_ST/pci/0000:01:00.0" "$TMP_ST/drm-other/card0/device"
+  if detect_vkms_card "$TMP_ST/drm-other" "$TMP_ST/dev" >/dev/null 2>&1; then
+    echo "unexpectedly matched non-vkms card" >&2
+    exit 1
+  fi
+
+  # 4. DRM connector directories (card0-Virtual-1) must be excluded
+  mkdir -p "$TMP_ST/drm-conn/card0-Virtual-1/device"
+  printf 'DRIVER=vkms\n' >"$TMP_ST/drm-conn/card0-Virtual-1/device/uevent"
+  if detect_vkms_card "$TMP_ST/drm-conn" "$TMP_ST/dev" >/dev/null 2>&1; then
+    echo "unexpectedly matched connector dir card0-Virtual-1" >&2
+    exit 1
+  fi
+
   python3 - "$TMP_ST/evdev.bin" <<'PY'
-import json, os, struct, sys
+import json, struct, sys
 
 p = sys.argv[1]
 data = open(p, "rb").read()
 assert len(data) == 31 * 24, f"unexpected evdev byte len {len(data)}"
 sec, usec, etype, code, val = struct.unpack("<qqHHi", data[:24])
 assert (sec, usec, etype, code, val) == (0, 100000, 1, 106, 1)
-print(json.dumps({"self_test": "PASS", "evdev_events": len(data) // 24, "record_bytes": 24}))
+print(json.dumps({"self_test": "PASS", "evdev_events": len(data) // 24, "record_bytes": 24, "vkms_detector_tests": 4}))
 PY
   exit 0
 fi
@@ -140,10 +183,8 @@ EOF
   exit 0
 fi
 
-OWN_TMP=0
 if [[ -z "$WORK_DIR" ]]; then
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lume-virt-vk.XXXXXX")"
-  OWN_TMP=1
   trap 'rm -rf "$WORK_DIR"' EXIT
 else
   mkdir -p "$WORK_DIR"

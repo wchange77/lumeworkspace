@@ -13,7 +13,11 @@ export PATH="$PATH:/usr/sbin:/sbin"
 DRY_RUN=0
 SELF_TEST=0
 STRICT_PRIV=0
+HOSTAPD_ONLY=0
+HOSTAPD_CONF=""
 WORK_DIR=""
+OWN_TMP=0
+HPID=""
 UNSHARE_BIN="${LUME_UNSHARE_BIN:-unshare}"
 
 usage() {
@@ -26,11 +30,13 @@ namespaces (via LUME_UNSHARE_BIN or `unshare -rn`), and read-only mac80211_hwsim
 nl80211 radio discovery.
 
 Options:
-  --work-dir DIR   Scratch/build directory (default: ephemeral mktemp dir)
-  --dry-run        Print planned commands without executing them
-  --self-test      Run offline self-tests (XML/config validator in mktemp dir)
-  --strict-priv    Fail instead of SKIP when optional netns/hwsim capabilities are absent
-  -h, --help       Show this help text
+  --work-dir DIR         Scratch/build directory (default: ephemeral mktemp dir)
+  --hostapd-only         Run ONLY the live root hostapd 5 GHz AP-ENABLED check on mac80211_hwsim
+  --hostapd-conf FILE    Rendered hostapd.conf input (required with --hostapd-only)
+  --dry-run              Print planned commands without executing them
+  --self-test            Run offline self-tests (XML/config validator in mktemp dir)
+  --strict-priv          Fail instead of SKIP when optional non-root netns/hwsim capabilities are absent
+  -h, --help             Show this help text
 EOF
 }
 
@@ -41,6 +47,12 @@ while [[ $# -gt 0 ]]; do
       WORK_DIR="$2"
       shift 2
       ;;
+    --hostapd-only) HOSTAPD_ONLY=1; shift ;;
+    --hostapd-conf)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "virt_netmode_offline: --hostapd-conf requires a value" >&2; exit 2; }
+      HOSTAPD_CONF="$2"
+      shift 2
+      ;;
     --dry-run) DRY_RUN=1; shift ;;
     --self-test) SELF_TEST=1; shift ;;
     --strict-priv) STRICT_PRIV=1; shift ;;
@@ -48,6 +60,104 @@ while [[ $# -gt 0 ]]; do
     *) echo "virt_netmode_offline: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "$HOSTAPD_ONLY" -eq 1 && -z "$HOSTAPD_CONF" ]]; then
+  echo "virt_netmode_offline: --hostapd-only requires --hostapd-conf FILE" >&2
+  exit 2
+fi
+
+find_sbin_bin() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return 0
+  fi
+  if [[ -x "/usr/sbin/$name" ]]; then
+    printf '/usr/sbin/%s\n' "$name"
+    return 0
+  fi
+  return 1
+}
+
+cleanup_net() {
+  if [[ -n "$HPID" ]]; then
+    kill "$HPID" 2>/dev/null || true
+    wait "$HPID" 2>/dev/null || true
+    HPID=""
+  fi
+  if [[ "$OWN_TMP" -eq 1 && -n "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR"
+  fi
+}
+
+run_hostapd_live_check() {
+  local base_conf="$1"
+  local strict_required="$2"
+  local hostapd_bin hwsim_iface hapd_conf hapd_log ok_ap
+
+  hostapd_bin="$(find_sbin_bin hostapd || true)"
+
+  if [[ "$HOSTAPD_ONLY" -eq 1 ]]; then
+    [[ "$(id -u)" -eq 0 ]] || { echo "[FAIL] --hostapd-only requires root (CAP_NET_ADMIN)" >&2; exit 1; }
+    [[ -r "$base_conf" ]] || { echo "[FAIL] --hostapd-conf not readable: $base_conf" >&2; exit 1; }
+    [[ -n "$hostapd_bin" ]] || { echo "[FAIL] hostapd binary not installed" >&2; exit 1; }
+    grep -q '^mac80211_hwsim ' /proc/modules 2>/dev/null || { echo "[FAIL] mac80211_hwsim kernel module not loaded" >&2; exit 1; }
+  else
+    if [[ "$(id -u)" -ne 0 ]]; then
+      echo "[SKIP] live hostapd AP-ENABLED on mac80211_hwsim — requires root CAP_NET_ADMIN (run --hostapd-only as root; hostapd.conf + hwsim nl80211 probe already verified)"
+      return 0
+    fi
+    if [[ -z "$hostapd_bin" ]] || ! grep -q '^mac80211_hwsim ' /proc/modules 2>/dev/null; then
+      echo "[SKIP] live hostapd AP-ENABLED on mac80211_hwsim — hostapd missing or mac80211_hwsim not loaded"
+      [[ "$strict_required" -eq 0 ]] || exit 1
+      return 0
+    fi
+  fi
+
+  hwsim_iface="$(python3 - <<'PY'
+import os
+for name in sorted(os.listdir("/sys/class/net")):
+    drv = f"/sys/class/net/{name}/device/driver"
+    if os.path.islink(drv) and os.path.basename(os.readlink(drv)) == "mac80211_hwsim":
+        print(name)
+        break
+PY
+)"
+  if [[ -z "$hwsim_iface" ]]; then
+    if [[ "$HOSTAPD_ONLY" -eq 1 || "$strict_required" -eq 1 ]]; then
+      echo "[FAIL] mac80211_hwsim is loaded but no mac80211_hwsim netdev found in /sys/class/net" >&2
+      exit 1
+    fi
+    echo "[SKIP] live hostapd AP-ENABLED — mac80211_hwsim loaded but no hwsim netdev present in /sys/class/net"
+    return 0
+  fi
+
+  hapd_conf="$WORK_DIR/hostapd_live.conf"
+  hapd_log="$WORK_DIR/hostapd.log"
+  sed "s/^interface=.*/interface=${hwsim_iface}/" "$base_conf" >"$hapd_conf"
+  chmod 600 "$hapd_conf"
+  "$hostapd_bin" -d "$hapd_conf" >"$hapd_log" 2>&1 &
+  HPID=$!
+  ok_ap=0
+  for _ in $(seq 1 30); do
+    if grep -q "AP-ENABLED" "$hapd_log" 2>/dev/null && kill -0 "$HPID" 2>/dev/null; then
+      ok_ap=1
+      break
+    fi
+    if ! kill -0 "$HPID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+  kill "$HPID" 2>/dev/null || true
+  wait "$HPID" 2>/dev/null || true
+  HPID=""
+  if [[ "$ok_ap" -ne 1 ]]; then
+    cat "$hapd_log" >&2
+    exit 1
+  fi
+  echo "[PASS] Live hostapd 5 GHz AP-ENABLED verified on mac80211_hwsim interface $hwsim_iface"
+}
 
 validate_avahi_service_xml() {
   local xml_file="$1"
@@ -92,6 +202,14 @@ XML
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  if [[ "$HOSTAPD_ONLY" -eq 1 ]]; then
+    cat <<EOF
+[dry-run] Track 2 (--hostapd-only): live root hostapd 5 GHz AP-ENABLED probe on mac80211_hwsim
+  1. Reuse rendered hostapd.conf: $HOSTAPD_CONF
+  2. Discover mac80211_hwsim netdev (never host Wi-Fi) and verify hostapd reaches AP-ENABLED while alive
+EOF
+    exit 0
+  fi
   cat <<EOF
 [dry-run] Track 2: hub/netmode + isolated veth netns IPv4LL/mDNS + mac80211_hwsim probe
   1. Run tools/virt/netmode-harness --run-matrix --out-dir <tmp>/softap
@@ -105,9 +223,15 @@ fi
 
 if [[ -z "$WORK_DIR" ]]; then
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lume-virt-net.XXXXXX")"
-  trap 'rm -rf "$WORK_DIR"' EXIT
+  OWN_TMP=1
 else
   mkdir -p "$WORK_DIR"
+fi
+trap cleanup_net EXIT INT TERM
+
+if [[ "$HOSTAPD_ONLY" -eq 1 ]]; then
+  run_hostapd_live_check "$HOSTAPD_CONF" 1
+  exit 0
 fi
 
 SOFTAP_DIR="$WORK_DIR/softap"
@@ -126,7 +250,7 @@ grep -q '^wpa_key_mgmt=WPA-PSK$' "$SOFTAP_DIR/hostapd.conf"
 validate_avahi_service_xml "$SOFTAP_DIR/lumeworkspace.service"
 validate_avahi_service_xml "$SOFTAP_DIR/lume-airplay.service"
 
-DNSMASQ_BIN="$(command -v dnsmasq 2>/dev/null || ls /usr/sbin/dnsmasq 2>/dev/null || true)"
+DNSMASQ_BIN="$(find_sbin_bin dnsmasq || true)"
 if [[ -n "$DNSMASQ_BIN" ]]; then
   "$DNSMASQ_BIN" --test -C "$SOFTAP_DIR/dnsmasq.conf"
   echo "[PASS] Real dnsmasq --test validated hub/netmode generated dnsmasq.conf"
@@ -224,6 +348,7 @@ pid-file=$WORK_DIR/dnsmasq.pid
 dhcp-leasefile=$WORK_DIR/dnsmasq.leases
 EOF
 
+  # shellcheck disable=SC2016
   "$UNSHARE_BIN" -rn bash --norc --noprofile -euo pipefail -c '
     MDNS_BIN="$1"
     DNSMASQ_BIN="$2"
@@ -329,41 +454,5 @@ else
   [[ "$STRICT_PRIV" -eq 0 ]] || exit 1
 fi
 
-# 5. Live hostapd SoftAP daemon check (requires root CAP_NET_ADMIN; run in CI / root-only mode)
-if [[ "$(id -u)" -eq 0 && -n "$(command -v hostapd 2>/dev/null || ls /usr/sbin/hostapd 2>/dev/null || true)" ]] && grep -q '^mac80211_hwsim ' /proc/modules 2>/dev/null; then
-  HWSIM_IFACE="$(python3 - <<'PY'
-import os
-for name in sorted(os.listdir("/sys/class/net")):
-    drv = f"/sys/class/net/{name}/device/driver"
-    if os.path.islink(drv) and os.path.basename(os.readlink(drv)) == "mac80211_hwsim":
-        print(name)
-        break
-PY
-)"
-  if [[ -n "$HWSIM_IFACE" ]]; then
-    HOSTAPD_BIN="$(command -v hostapd 2>/dev/null || ls /usr/sbin/hostapd)"
-    HAPD_CONF="$WORK_DIR/hostapd_live.conf"
-    sed "s/^interface=.*/interface=${HWSIM_IFACE}/" "$SOFTAP_DIR/hostapd.conf" >"$HAPD_CONF"
-    chmod 600 "$HAPD_CONF"
-    "$HOSTAPD_BIN" -dd "$HAPD_CONF" >"$WORK_DIR/hostapd.log" 2>&1 &
-    HPID=$!
-    OK_AP=0
-    for _ in $(seq 1 30); do
-      if grep -q "AP-ENABLED" "$WORK_DIR/hostapd.log" 2>/dev/null; then
-        OK_AP=1
-        break
-      fi
-      sleep 0.2
-    done
-    kill "$HPID" 2>/dev/null || true
-    wait "$HPID" 2>/dev/null || true
-    if [[ "$OK_AP" -ne 1 ]]; then
-      tail -n 30 "$WORK_DIR/hostapd.log" >&2
-      exit 1
-    fi
-    echo "[PASS] Live hostapd 5 GHz AP-ENABLED verified on mac80211_hwsim interface $HWSIM_IFACE"
-  fi
-else
-  echo "[SKIP] live hostapd AP-ENABLED on mac80211_hwsim — requires root CAP_NET_ADMIN (CI-only; hostapd.conf + hwsim nl80211 probe already verified)"
-  [[ "$STRICT_PRIV" -eq 0 ]] || exit 1
-fi
+# 5. Live hostapd SoftAP daemon check (requires root CAP_NET_ADMIN; run --hostapd-only as root in CI)
+run_hostapd_live_check "$SOFTAP_DIR/hostapd.conf" "$STRICT_PRIV"

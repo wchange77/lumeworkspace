@@ -60,11 +60,9 @@ EXTRA_ARGS=()
 [[ "$SELF_TEST" -eq 1 ]] && EXTRA_ARGS+=(--self-test)
 [[ "$STRICT_PRIV" -eq 1 ]] && EXTRA_ARGS+=(--strict-priv)
 
-OWN_TMP=0
 if [[ "$DRY_RUN" -eq 0 && "$SELF_TEST" -eq 0 ]]; then
   if [[ -z "$WORK_DIR" ]]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lume-virt-suite.XXXXXX")"
-    OWN_TMP=1
     trap 'rm -rf "$WORK_DIR"' EXIT
   else
     mkdir -p "$WORK_DIR"

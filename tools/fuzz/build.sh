@@ -108,7 +108,7 @@ COMMON_CFLAGS=(
   -Wall
   -Wextra
   -Werror
-  -fsanitize=fuzzer,address,undefined
+  "-fsanitize=fuzzer,address,undefined"
   -fno-sanitize-recover=all
 )
 

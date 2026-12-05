@@ -407,19 +407,37 @@ jobs:
       - name: Run real-process cross-language headless E2E suite (6 loops)
         run: python3 tools/e2e/run_e2e.py --ci
 
-      - name: Lint and verify HIL scripts (tools/hil/)
+      - name: Lint and verify HIL, virt, and fuzz scripts (tools/{hil,virt,fuzz}/)
         run: |
           set -euo pipefail
           bash -n tools/hil/rk3566_persist_adb.sh
           bash -n tools/hil/board_smoke.sh
-          shellcheck tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh
+          bash -n tools/hil/emu_smoke.sh
+          bash -n tools/hil/emu_scrcpy_gate.sh
+          bash -n tools/virt/run_linux_virt_suite.sh
+          bash -n tools/virt/virt_vulkan_hud.sh
+          bash -n tools/virt/virt_netmode_offline.sh
+          bash -n tools/virt/virt_capture_pipeline.sh
+          bash -n tools/fuzz/build.sh
+          bash -n tools/fuzz/run.sh
+          shellcheck \
+            tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh \
+            tools/hil/emu_smoke.sh tools/hil/emu_scrcpy_gate.sh \
+            tools/virt/run_linux_virt_suite.sh tools/virt/virt_vulkan_hud.sh \
+            tools/virt/virt_netmode_offline.sh tools/virt/virt_capture_pipeline.sh \
+            tools/fuzz/build.sh tools/fuzz/run.sh
           TMP_HIL="$(mktemp -d)"
           trap 'rm -rf "$TMP_HIL"' EXIT
           printf 'QAAAALumeCiTestKey0123456789abcdefghijklmnopqrstuvwxyz= ci@runner\n' > "$TMP_HIL/adbkey.pub"
           printf 'PK\x03\x04ci-dry-run-apk' > "$TMP_HIL/box.apk"
+          printf '#!/bin/sh\nexit 0\n' > "$TMP_HIL/lume-scrcpy" && chmod +x "$TMP_HIL/lume-scrcpy"
+          printf 'ci-dry-run-jar' > "$TMP_HIL/scrcpy-server"
           tools/hil/rk3566_persist_adb.sh --dry-run --serial CI-TEST-SERIAL --pubkey "$TMP_HIL/adbkey.pub"
           tools/hil/board_smoke.sh --dry-run --serial CI-TEST-SERIAL --apk "$TMP_HIL/box.apk"
           tools/hil/board_smoke.sh --self-test
+          tools/hil/emu_smoke.sh --dry-run --apk "$TMP_HIL/box.apk" --create-avd
+          tools/hil/emu_scrcpy_gate.sh --self-test
+          tools/hil/emu_scrcpy_gate.sh --dry-run --scrcpy-bin "$TMP_HIL/lume-scrcpy" --scrcpy-server "$TMP_HIL/scrcpy-server"
           python3 -m unittest discover -s tools/hil -p 'test_*.py' -v
 
   changes:
@@ -431,6 +449,9 @@ jobs:
       mobile_android: ${{ steps.filter.outputs.mobile_android }}
       ios_cast: ${{ steps.filter.outputs.ios_cast }}
       direct_macos: ${{ steps.filter.outputs.direct_macos }}
+      android_emu_hil: ${{ steps.filter.outputs.android_emu_hil }}
+      linux_virt_hw: ${{ steps.filter.outputs.linux_virt_hw }}
+      fuzz_parsers: ${{ steps.filter.outputs.fuzz_parsers }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -504,6 +525,9 @@ jobs:
               mobile_android = True
               ios_cast = True
               direct_macos = True
+              android_emu_hil = True
+              linux_virt_hw = True
+              fuzz_parsers = True
           else:
               box_android = any_match(
                   changed,
@@ -525,12 +549,39 @@ jobs:
                   prefixes=("direct/",),
                   exact=("rtc/include/lume_frame_ingress.h", "rtc/src/frame_pool.c", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
               )
+              android_emu_hil = any_match(
+                  changed,
+                  prefixes=("box/", "rtc/", "hub/", "tools/hil/", "tools/interop/"),
+                  exact=("docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              linux_virt_hw = any_match(
+                  changed,
+                  prefixes=("tools/virt/", "box/linux/", "box/crates/", "box/capture/", "hub/netmode/", "rtc/", "hw/esp-hid/"),
+                  exact=("box/Cargo.toml", "box/Cargo.lock", "hub/go.mod", "hub/go.sum", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              fuzz_parsers = any_match(
+                  changed,
+                  prefixes=(
+                      "tools/fuzz/",
+                      "rtc/",
+                      "box/miracast/",
+                      "box/stream/",
+                      "box/airplay/",
+                      "box/audio/",
+                      "box/capture/",
+                      "box/moonlight/",
+                  ),
+                  exact=(".github/workflows/ci.yml",),
+              )
 
           results = {
               "box_android": "true" if box_android else "false",
               "mobile_android": "true" if mobile_android else "false",
               "ios_cast": "true" if ios_cast else "false",
               "direct_macos": "true" if direct_macos else "false",
+              "android_emu_hil": "true" if android_emu_hil else "false",
+              "linux_virt_hw": "true" if linux_virt_hw else "false",
+              "fuzz_parsers": "true" if fuzz_parsers else "false",
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
               for key, val in results.items():
@@ -817,3 +868,441 @@ jobs:
       - name: Build and self-test lume-direct-macos
         shell: bash
         run: bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"
+
+  android-emulator-hil:
+    name: Headless Android Emulator HIL (Box APK + Phase 2 scrcpy Gate)
+    needs: changes
+    if: needs.changes.outputs.android_emu_hil == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prove KVM hardware virtualization is present and accessible
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo "ERROR: /dev/kvm is absent — KVM hardware virtualization is required on this runner" >&2
+            exit 1
+          fi
+          KVM_GROUP="$(stat -c '%G' /dev/kvm)"
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            KVM_GROUP="$(id -gn)"
+          else
+            [[ -n "$KVM_GROUP" && "$KVM_GROUP" != "root" ]] && getent group "$KVM_GROUP" >/dev/null 2>&1 || {
+              echo "ERROR: unexpected /dev/kvm group '${KVM_GROUP}' (cannot grant least-privilege group access)" >&2
+              exit 1
+            }
+            sudo usermod -aG "$KVM_GROUP" "$(id -un)"
+          fi
+          echo "KVM_GROUP=$KVM_GROUP" >> "$GITHUB_ENV"
+          cat <<'EOF' > "$RUNNER_TEMP/prove-kvm.sh"
+          ls -l /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          python3 - <<'PY'
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          fd = os.open("/dev/kvm", os.O_RDWR)
+          try:
+              ver = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+          finally:
+              os.close(fd)
+          print(f"[kvm] KVM_GET_API_VERSION={ver}")
+          assert ver == 12, f"unexpected KVM API version: {ver}"
+          PY
+          EOF
+          PROVE_KVM_SCRIPT="$RUNNER_TEMP/prove-kvm.sh" \
+            /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$PROVE_KVM_SCRIPT" </dev/null'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Rust stable toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and Android arm64 build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            box/android/build/native/cargo-target/
+          key: ${{ runner.os }}-emu-hil-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-emu-hil-cargo-
+
+      - name: Install CMake, Ninja, and ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build ffmpeg
+
+      - name: Install Android SDK components (NDK 26.3, API 34 build tools, emulator + API 32 x86_64 image)
+        run: |
+          set -euo pipefail
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || { echo "ERROR: sdkmanager not found under $ANDROID_ROOT" >&2; exit 1; }
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          PKGS=()
+          [[ -x "$ANDROID_ROOT/platform-tools/adb" ]] || PKGS+=('platform-tools')
+          [[ -x "$ANDROID_ROOT/emulator/emulator" ]] || PKGS+=('emulator')
+          [[ -d "$ANDROID_ROOT/platforms/android-34" ]] || PKGS+=('platforms;android-34')
+          [[ -d "$ANDROID_ROOT/build-tools/34.0.0" ]] || PKGS+=('build-tools;34.0.0')
+          [[ -d "$ANDROID_ROOT/ndk/26.3.11579264" ]] || PKGS+=('ndk;26.3.11579264')
+          [[ -d "$ANDROID_ROOT/system-images/android-32/google_apis/x86_64" ]] || PKGS+=('system-images;android-32;google_apis;x86_64')
+          if [[ ${#PKGS[@]} -gt 0 ]]; then
+            "$SDKMANAGER" "${PKGS[@]}"
+          fi
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Build box arm64 APK and host lume-scrcpy
+        run: |
+          set -euo pipefail
+          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --apk
+          cmake -S box/scrcpy -B "$RUNNER_TEMP/build-scrcpy" -G Ninja
+          cmake --build "$RUNNER_TEMP/build-scrcpy"
+
+      - name: Fetch and verify pinned scrcpy-server
+        run: |
+          set -euo pipefail
+          source box/scrcpy/SCRCPY_SERVER_PIN.txt
+          curl -fsSL \
+            --retry 3 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 15 --max-time 120 \
+            -o "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" "$SCRCPY_SERVER_URL"
+          printf '%s  %s\n' "$SCRCPY_SERVER_SHA256" "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" | sha256sum -c -
+
+      - name: Run headless emulator box smoke & Phase 2 scrcpy gate
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/run-emu-hil.sh"
+          tools/hil/emu_smoke.sh \
+            --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
+            --avd ci-box-api32 --create-avd \
+            --apk box/android/build/lumebox-android-arm64.apk \
+            --port 5560 --cores 2
+          source box/scrcpy/SCRCPY_SERVER_PIN.txt
+          tools/hil/emu_scrcpy_gate.sh \
+            --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
+            --phone-avd ci-phone-api32 --create-avd \
+            --scrcpy-bin "$RUNNER_TEMP/build-scrcpy/lume-scrcpy" \
+            --scrcpy-server "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" \
+            --start-app com.android.settings --new-display 1280x720/240 \
+            --lock-mode sleep --cores 2
+          EOF
+          EMU_HIL_SCRIPT="$RUNNER_TEMP/run-emu-hil.sh" \
+            /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$EMU_HIL_SCRIPT" </dev/null'
+
+  linux-virt-hw:
+    name: Linux Virtual Hardware Suite (lavapipe + netns/hwsim + V4L2/ffmpeg)
+    needs: changes
+    if: needs.changes.outputs.linux_virt_hw == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and lavapipe-box build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/virt-cargo-target/
+          key: ${{ runner.os }}-virt-hw-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock', 'tools/virt/lavapipe-box/Cargo.toml', 'tools/virt/lavapipe-box/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-virt-hw-cargo-
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Mesa lavapipe, shader tools, networking and capture dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            mesa-vulkan-drivers vulkan-tools glslang-tools spirv-tools \
+            dnsmasq avahi-utils hostapd iw iproute2 ffmpeg wireless-regdb \
+            cmake pkg-config libv4l-dev
+          for svc in dnsmasq hostapd; do
+            if systemctl is-active --quiet "$svc"; then
+              sudo systemctl stop "$svc"
+            fi
+          done
+
+      - name: Enable unprivileged userns and probe/load virtual-hardware kernel modules
+        id: virt_caps
+        run: |
+          set -euo pipefail
+          KVER="$(uname -r)"
+          echo "[virt-ci] kernel: $KVER"
+          echo "### Linux Virtual Hardware Kernel Capabilities (\`${KVER}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+          grant_dev_access() {
+            local dev="$1" mode="$2"
+            if [[ "$mode" == "r" && -r "$dev" ]]; then
+              return 0
+            fi
+            if [[ "$mode" == "rw" && -r "$dev" && -w "$dev" ]]; then
+              return 0
+            fi
+            if command -v setfacl >/dev/null 2>&1; then
+              sudo setfacl -m "u:$(id -un):${mode}" "$dev"
+            else
+              sudo chown "root:$(id -gn)" "$dev"
+              if [[ "$mode" == "r" ]]; then
+                sudo chmod 0640 "$dev"
+              else
+                sudo chmod 0660 "$dev"
+              fi
+            fi
+          }
+
+          record_skip() {
+            local msg="$1"
+            echo "::warning::[SKIP] $msg"
+            echo "- [SKIP] $msg" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          # 1. Unprivileged network/user namespaces are required for dual-netns veth IPv4LL/mDNS + live dnsmasq.
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+          echo "[OK] unshare -rn enabled and verified"
+
+          # 2. Install extra kernel modules / v4l2loopback DKMS only when apt packages exist for this kernel.
+          if apt-cache show "linux-modules-extra-${KVER}" >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "linux-modules-extra-${KVER}"
+          else
+            echo "[SKIP] linux-modules-extra-${KVER} not available in apt for hosted kernel"
+          fi
+          if apt-cache show "linux-headers-${KVER}" >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "linux-headers-${KVER}" v4l2loopback-dkms
+          else
+            record_skip "linux-headers-${KVER} not available in apt — skipping v4l2loopback-dkms"
+          fi
+
+          # 3. Load each optional virtual-hardware module cleanly when present, or emit an explicit warning + summary [SKIP].
+          VKMS_OK=0
+          UINPUT_OK=0
+          V4L2_OK=0
+          HWSIM_OK=0
+
+          if modinfo vkms >/dev/null 2>&1; then
+            if modinfo -p vkms 2>/dev/null | grep -q '^create_default_dev:'; then
+              sudo modprobe vkms create_default_dev=1
+            else
+              sudo modprobe vkms
+            fi
+            if ! sudo udevadm settle --timeout=5; then
+              echo "::warning::udevadm settle timed out after modprobe vkms; continuing with sysfs check"
+            fi
+            VKMS_DEV="$(bash tools/virt/virt_vulkan_hud.sh --detect-vkms || true)"
+            if [[ -n "$VKMS_DEV" ]]; then
+              grant_dev_access "$VKMS_DEV" r
+              test -r "$VKMS_DEV"
+              echo "[OK] loaded kernel module vkms on ${VKMS_DEV}"
+              echo "- [OK] \`vkms\` on \`${VKMS_DEV}\`" >> "$GITHUB_STEP_SUMMARY"
+              VKMS_OK=1
+            else
+              record_skip "vkms loaded on ${KVER} but created no DRM card (sysfs: $(ls -1 /sys/class/drm 2>/dev/null | tr '\n' ' '))"
+            fi
+          else
+            record_skip "kernel module vkms unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo uinput >/dev/null 2>&1 || [[ -c /dev/uinput ]]; then
+            if [[ ! -c /dev/uinput ]]; then
+              sudo modprobe uinput
+            fi
+            grant_dev_access /dev/uinput rw
+            test -r /dev/uinput -a -w /dev/uinput
+            echo "[OK] /dev/uinput ready"
+            echo "- [OK] \`/dev/uinput\` ready" >> "$GITHUB_STEP_SUMMARY"
+            UINPUT_OK=1
+          else
+            record_skip "kernel module uinput unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo v4l2loopback >/dev/null 2>&1; then
+            if grep -q '^v4l2loopback ' /proc/modules && [[ ! -c /dev/video42 ]]; then
+              sudo modprobe -r v4l2loopback
+            fi
+            sudo modprobe v4l2loopback video_nr=42 exclusive_caps=1 max_buffers=4 card_label="lume-virt"
+            grant_dev_access /dev/video42 rw
+            test -r /dev/video42 -a -w /dev/video42
+            echo "[OK] loaded kernel module v4l2loopback on /dev/video42 (exclusive_caps=1)"
+            echo "- [OK] \`v4l2loopback\` on \`/dev/video42\` (\`exclusive_caps=1\`)" >> "$GITHUB_STEP_SUMMARY"
+            V4L2_OK=1
+          else
+            record_skip "kernel module v4l2loopback unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo mac80211_hwsim >/dev/null 2>&1; then
+            if grep -q '^mac80211_hwsim ' /proc/modules; then
+              CUR_REGTEST="$(cat /sys/module/mac80211_hwsim/parameters/regtest 2>/dev/null || echo 0)"
+              if [[ "$CUR_REGTEST" != "5" ]]; then
+                sudo modprobe -r mac80211_hwsim
+              fi
+            fi
+            if ! grep -q '^cfg80211 ' /proc/modules; then
+              sudo modprobe cfg80211 ieee80211_regdom=US
+            fi
+            # regtest=5 (HWSIM_REGTEST_CUSTOM_WORLD) applies hwsim_world_regdom_custom_01
+            # so 5 GHz UNII-1 ch 36 (5180 MHz) is allowed for AP mode even if hosted VM
+            # kernels keep global country 00 NO-IR without signed regulatory.db.
+            sudo modprobe mac80211_hwsim radios=2 regtest=5
+            grep -q '^mac80211_hwsim ' /proc/modules
+            echo "[OK] loaded kernel module mac80211_hwsim (radios=2 regtest=5)"
+            echo "- [OK] \`mac80211_hwsim\` (\`radios=2 regtest=5\`)" >> "$GITHUB_STEP_SUMMARY"
+            HWSIM_OK=1
+          else
+            record_skip "kernel module mac80211_hwsim unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if [[ "$VKMS_OK" -eq 1 && "$UINPUT_OK" -eq 1 && "$V4L2_OK" -eq 1 && "$HWSIM_OK" -eq 1 ]]; then
+            echo "all_priv_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "all_priv_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run all 3 Linux virtual-hardware tracks (Vulkan lavapipe, netmode/netns, V4L2/ffmpeg capture)
+        env:
+          CARGO_BUILD_JOBS: "4"
+          LUME_BUILD_JOBS: "4"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/virt-cargo-target
+          ALL_PRIV_READY: ${{ steps.virt_caps.outputs.all_priv_ready }}
+        run: |
+          set -euo pipefail
+          if [[ "$ALL_PRIV_READY" == "true" ]]; then
+            bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work" --strict-priv
+          else
+            bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work"
+          fi
+
+      - name: Verify live hostapd AP-ENABLED on mac80211_hwsim (when module is loaded)
+        run: |
+          set -euo pipefail
+          if grep -q '^mac80211_hwsim ' /proc/modules; then
+            HWSIM_PHY="$(python3 - <<'PY'
+          import os
+          from pathlib import Path
+          for name in sorted(os.listdir("/sys/class/net")):
+              drv = Path(f"/sys/class/net/{name}/device/driver")
+              if drv.is_symlink() and drv.resolve().name == "mac80211_hwsim":
+                  phy = Path(f"/sys/class/net/{name}/phy80211/name")
+                  if phy.is_file():
+                      print(phy.read_text(encoding="utf-8").strip())
+                      break
+          PY
+          )"
+            [[ -n "$HWSIM_PHY" ]] || { echo "ERROR: mac80211_hwsim loaded but no hwsim phy found in /sys/class/net" >&2; exit 1; }
+            iw phy "$HWSIM_PHY" channels | grep -A3 "5180 MHz"
+            sudo bash tools/virt/virt_netmode_offline.sh \
+              --hostapd-only \
+              --hostapd-conf "$RUNNER_TEMP/virt-work/net/softap/hostapd.conf"
+          else
+            MSG="live hostapd AP-ENABLED — mac80211_hwsim not loaded on $(uname -r)"
+            echo "::warning::[SKIP] $MSG"
+            echo "- [SKIP] $MSG" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  fuzz-network-parsers:
+    name: Network C Parsers Fuzz Smoke (libFuzzer + ASan/UBSan)
+    needs: changes
+    if: needs.changes.outputs.fuzz_parsers == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure clang with libFuzzer + ASan/UBSan runtime
+        run: |
+          set -euo pipefail
+          probe_fuzzer() {
+            local probe_bin="$RUNNER_TEMP/.probe_fuzzer"
+            if command -v clang >/dev/null 2>&1 && clang -x c -fsanitize=fuzzer,address,undefined - -o "$probe_bin" >/dev/null 2>&1 <<'EOF'
+          #include <stddef.h>
+          #include <stdint.h>
+          int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) { (void)d; (void)s; return 0; }
+          EOF
+            then
+              rm -f "$probe_bin"
+              return 0
+            fi
+            rm -f "$probe_bin"
+            return 1
+          }
+          if ! probe_fuzzer; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y clang
+            probe_fuzzer || { echo "ERROR: clang still cannot link -fsanitize=fuzzer,address,undefined" >&2; exit 1; }
+          fi
+          clang --version
+
+      - name: Build all 8 ASan+UBSan libFuzzer harnesses
+        run: bash tools/fuzz/build.sh --out "$RUNNER_TEMP/fuzz"
+
+      - name: Run bounded libFuzzer smoke pass
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          secs=30
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            secs=120
+          fi
+          bash tools/fuzz/run.sh --bin-dir "$RUNNER_TEMP/fuzz" --work "$RUNNER_TEMP/fuzz-work" --seconds "$secs" --parallel 4
+
+      - name: Upload fuzz failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-network-parsers-failures
+          path: |
+            ${{ runner.temp }}/fuzz-work/*/artifacts
+            ${{ runner.temp }}/fuzz-work/*/fuzz.log
+          retention-days: 14

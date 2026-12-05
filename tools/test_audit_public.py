@@ -5,11 +5,18 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from test_verify_supply_chain import clone_supply_chain_fixture  # noqa: E402
+
 AUDIT_SCRIPT = REPO_ROOT / "tools/audit-public.sh"
 
 
@@ -119,6 +126,26 @@ class AuditPublicTest(unittest.TestCase):
             (root / "sub/.build-check/out.txt").write_text(f"{leaked_ip}\n", encoding="utf-8")
             res = _run_audit(root)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("[SKIP] supply-chain check", res.stdout)
+
+    def test_invokes_supply_chain_verifier_when_present(self) -> None:
+        self.assertTrue((REPO_ROOT / "tools/verify_supply_chain.py").is_file())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_fixture(root)
+            shutil.copy2(REPO_ROOT / "tools/verify_supply_chain.py", root / "tools/verify_supply_chain.py")
+            clone_supply_chain_fixture(root, REPO_ROOT)
+
+            ok_res = _run_audit(root)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+            self.assertIn("[supply-chain] OK", ok_res.stdout)
+
+            # Drift a pinned version in MEDIAMTX_PIN.txt without updating THIRD_PARTY_NOTICES.md.
+            pin = root / "box/stream/MEDIAMTX_PIN.txt"
+            pin.write_text(pin.read_text(encoding="utf-8").replace("1.22.1", "1.22.2"), encoding="utf-8")
+            fail_res = _run_audit(root)
+            self.assertNotEqual(fail_res.returncode, 0, fail_res.stdout)
+            self.assertIn("FAIL: supply-chain pin/lockfile/notice verification failed", fail_res.stdout)
 
 
 if __name__ == "__main__":

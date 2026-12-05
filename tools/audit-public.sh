@@ -161,6 +161,17 @@ if [[ -f "./tools/verify_contracts.py" ]]; then
   fi
 fi
 
+# 8. Supply-chain pin, lockfile, and third-party notice verification
+if [[ -f "./tools/verify_supply_chain.py" ]]; then
+  echo "[audit] Running supply-chain pin, lockfile, and notice checks..."
+  if ! python3 ./tools/verify_supply_chain.py --root "$ROOT"; then
+    echo "  FAIL: supply-chain pin/lockfile/notice verification failed"
+    FAIL=1
+  fi
+else
+  echo "[SKIP] supply-chain check — ./tools/verify_supply_chain.py not present"
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   echo "[audit] FAILED — fix issues above before pushing publicly."
   exit 1

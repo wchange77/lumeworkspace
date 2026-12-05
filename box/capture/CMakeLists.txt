@@ -63,9 +63,24 @@ if(LUME_CAPTURE_MATH_LIB)
 endif()
 target_compile_options(lume_capture PRIVATE ${LUME_CAPTURE_WARNINGS})
 
+add_library(lume_adapter_sandbox STATIC
+    ${LUME_REPO_ROOT}/box/sandbox/src/lume_adapter_sandbox.c
+)
+target_include_directories(lume_adapter_sandbox
+    PUBLIC
+        $<BUILD_INTERFACE:${LUME_REPO_ROOT}/box/include>
+)
+target_compile_options(lume_adapter_sandbox PRIVATE ${LUME_CAPTURE_WARNINGS})
+
+add_executable(lume-sandbox-exec
+    ${LUME_REPO_ROOT}/box/sandbox/src/lume_sandbox_exec.c
+)
+target_link_libraries(lume-sandbox-exec PRIVATE lume_adapter_sandbox)
+target_compile_options(lume-sandbox-exec PRIVATE ${LUME_CAPTURE_WARNINGS})
+
 add_executable(lume-capture src/main_capture.c)
 target_include_directories(lume-capture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(lume-capture PRIVATE lume_capture)
+target_link_libraries(lume-capture PRIVATE lume_capture lume_adapter_sandbox)
 target_compile_options(lume-capture PRIVATE ${LUME_CAPTURE_WARNINGS})
 
 add_executable(lume-offline-net offline/main_offline_net.c)
@@ -107,4 +122,31 @@ if(LUME_CAPTURE_BUILD_TESTS AND NOT ANDROID)
     target_compile_options(test_offline_net PRIVATE ${LUME_CAPTURE_WARNINGS})
     add_test(NAME offline_net COMMAND test_offline_net)
     set_tests_properties(offline_net PROPERTIES TIMEOUT 30)
+
+    add_executable(test_sandbox_security
+        ${LUME_REPO_ROOT}/box/sandbox/tests/test_sandbox_security.c
+    )
+    target_link_libraries(test_sandbox_security PRIVATE lume_adapter_sandbox)
+    target_compile_options(test_sandbox_security PRIVATE ${LUME_CAPTURE_WARNINGS})
+    target_compile_definitions(test_sandbox_security PRIVATE
+        LUME_SANDBOX_EXEC_BIN="$<TARGET_FILE:lume-sandbox-exec>"
+    )
+    add_test(NAME sandbox_security COMMAND test_sandbox_security)
+    set_tests_properties(sandbox_security PROPERTIES TIMEOUT 60)
+
+    add_executable(test_sandbox_capture_e2e
+        ${LUME_REPO_ROOT}/box/sandbox/tests/test_sandbox_capture_e2e.c
+    )
+    target_include_directories(test_sandbox_capture_e2e PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${LUME_REPO_ROOT}/rtc/src)
+    target_link_libraries(test_sandbox_capture_e2e PRIVATE
+        lume_capture lume_adapter_sandbox Threads::Threads)
+    target_compile_options(test_sandbox_capture_e2e PRIVATE ${LUME_CAPTURE_WARNINGS})
+    target_compile_definitions(test_sandbox_capture_e2e PRIVATE
+        LUME_SANDBOX_EXEC_BIN="$<TARGET_FILE:lume-sandbox-exec>"
+        LUME_CAPTURE_BIN="$<TARGET_FILE:lume-capture>"
+    )
+    add_test(NAME sandbox_capture_e2e COMMAND test_sandbox_capture_e2e)
+    set_tests_properties(sandbox_capture_e2e PROPERTIES TIMEOUT 60)
 endif()

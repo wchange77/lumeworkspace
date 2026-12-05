@@ -412,14 +412,21 @@ jobs:
           set -euo pipefail
           bash -n tools/hil/rk3566_persist_adb.sh
           bash -n tools/hil/board_smoke.sh
-          shellcheck tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh
+          bash -n tools/hil/emu_smoke.sh
+          bash -n tools/hil/emu_scrcpy_gate.sh
+          shellcheck tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh tools/hil/emu_smoke.sh tools/hil/emu_scrcpy_gate.sh
           TMP_HIL="$(mktemp -d)"
           trap 'rm -rf "$TMP_HIL"' EXIT
           printf 'QAAAALumeCiTestKey0123456789abcdefghijklmnopqrstuvwxyz= ci@runner\n' > "$TMP_HIL/adbkey.pub"
           printf 'PK\x03\x04ci-dry-run-apk' > "$TMP_HIL/box.apk"
+          printf '#!/bin/sh\nexit 0\n' > "$TMP_HIL/lume-scrcpy" && chmod +x "$TMP_HIL/lume-scrcpy"
+          printf 'ci-dry-run-jar' > "$TMP_HIL/scrcpy-server"
           tools/hil/rk3566_persist_adb.sh --dry-run --serial CI-TEST-SERIAL --pubkey "$TMP_HIL/adbkey.pub"
           tools/hil/board_smoke.sh --dry-run --serial CI-TEST-SERIAL --apk "$TMP_HIL/box.apk"
           tools/hil/board_smoke.sh --self-test
+          tools/hil/emu_smoke.sh --dry-run --apk "$TMP_HIL/box.apk" --create-avd
+          tools/hil/emu_scrcpy_gate.sh --self-test
+          tools/hil/emu_scrcpy_gate.sh --dry-run --scrcpy-bin "$TMP_HIL/lume-scrcpy" --scrcpy-server "$TMP_HIL/scrcpy-server"
           python3 -m unittest discover -s tools/hil -p 'test_*.py' -v
 
   changes:
@@ -431,6 +438,9 @@ jobs:
       mobile_android: ${{ steps.filter.outputs.mobile_android }}
       ios_cast: ${{ steps.filter.outputs.ios_cast }}
       direct_macos: ${{ steps.filter.outputs.direct_macos }}
+      android_emu_hil: ${{ steps.filter.outputs.android_emu_hil }}
+      linux_virt_hw: ${{ steps.filter.outputs.linux_virt_hw }}
+      fuzz_parsers: ${{ steps.filter.outputs.fuzz_parsers }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -504,6 +514,9 @@ jobs:
               mobile_android = True
               ios_cast = True
               direct_macos = True
+              android_emu_hil = True
+              linux_virt_hw = True
+              fuzz_parsers = True
           else:
               box_android = any_match(
                   changed,
@@ -525,12 +538,39 @@ jobs:
                   prefixes=("direct/",),
                   exact=("rtc/include/lume_frame_ingress.h", "rtc/src/frame_pool.c", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
               )
+              android_emu_hil = any_match(
+                  changed,
+                  prefixes=("box/", "rtc/android/", "tools/hil/", "tools/interop/"),
+                  exact=("docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              linux_virt_hw = any_match(
+                  changed,
+                  prefixes=("tools/virt/", "box/linux/", "box/crates/render/", "box/crates/hud/", "box/capture/", "hub/netmode/"),
+                  exact=("docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              fuzz_parsers = any_match(
+                  changed,
+                  prefixes=(
+                      "tools/fuzz/",
+                      "rtc/",
+                      "box/miracast/",
+                      "box/stream/",
+                      "box/airplay/",
+                      "box/audio/",
+                      "box/capture/",
+                      "box/moonlight/",
+                  ),
+                  exact=(".github/workflows/ci.yml",),
+              )
 
           results = {
               "box_android": "true" if box_android else "false",
               "mobile_android": "true" if mobile_android else "false",
               "ios_cast": "true" if ios_cast else "false",
               "direct_macos": "true" if direct_macos else "false",
+              "android_emu_hil": "true" if android_emu_hil else "false",
+              "linux_virt_hw": "true" if linux_virt_hw else "false",
+              "fuzz_parsers": "true" if fuzz_parsers else "false",
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
               for key, val in results.items():
@@ -817,3 +857,263 @@ jobs:
       - name: Build and self-test lume-direct-macos
         shell: bash
         run: bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"
+
+  android-emulator-hil:
+    name: Headless Android Emulator HIL (Box APK + Phase 2 scrcpy Gate)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.android_emu_hil == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prove KVM hardware virtualization is present and accessible
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo "ERROR: /dev/kvm is absent — KVM hardware virtualization is required on this runner" >&2
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chmod 0666 /dev/kvm
+          fi
+          ls -l /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          python3 - <<'PY'
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          fd = os.open("/dev/kvm", os.O_RDWR)
+          try:
+              ver = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+          finally:
+              os.close(fd)
+          print(f"[kvm] KVM_GET_API_VERSION={ver}")
+          assert ver == 12, f"unexpected KVM API version: {ver}"
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Rust stable toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install CMake, Ninja, and ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ffmpeg
+
+      - name: Install Android SDK components (NDK 26.3, API 34 build tools, emulator + API 32 x86_64 image)
+        run: |
+          set -euo pipefail
+          printf 'y\n%.0s' {1..64} | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platform-tools' 'emulator' 'platforms;android-34' 'build-tools;34.0.0' \
+            'ndk;26.3.11579264' 'system-images;android-32;google_apis;x86_64'
+
+      - name: Build box arm64 APK and host lume-scrcpy
+        run: |
+          set -euo pipefail
+          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --apk
+          cmake -S box/scrcpy -B "$RUNNER_TEMP/build-scrcpy" -G Ninja
+          cmake --build "$RUNNER_TEMP/build-scrcpy"
+
+      - name: Fetch and verify pinned scrcpy-server
+        run: |
+          set -euo pipefail
+          source box/scrcpy/SCRCPY_SERVER_PIN.txt
+          curl -fsSL -o "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" "$SCRCPY_SERVER_URL"
+          printf '%s  %s\n' "$SCRCPY_SERVER_SHA256" "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" | sha256sum -c -
+
+      - name: Run headless emulator box smoke & Phase 2 scrcpy gate
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
+        run: |
+          set -euo pipefail
+          tools/hil/emu_smoke.sh \
+            --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
+            --avd ci-box-api32 --create-avd \
+            --apk box/android/build/lumebox-android-arm64.apk \
+            --port 5560 --cores 2
+          source box/scrcpy/SCRCPY_SERVER_PIN.txt
+          tools/hil/emu_scrcpy_gate.sh \
+            --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
+            --phone-avd ci-phone-api32 --create-avd \
+            --scrcpy-bin "$RUNNER_TEMP/build-scrcpy/lume-scrcpy" \
+            --scrcpy-server "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" \
+            --start-app com.android.settings --new-display 1280x720/240 \
+            --lock-mode pin --cores 2
+
+  linux-virt-hw:
+    name: Linux Virtual Hardware Suite (lavapipe + netns/hwsim + V4L2/ffmpeg)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.linux_virt_hw == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Mesa lavapipe, shader tools, networking and capture dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers vulkan-tools glslang-tools spirv-tools \
+            dnsmasq avahi-utils hostapd iw iproute2 ffmpeg \
+            cmake pkg-config libv4l-dev
+          for svc in dnsmasq hostapd; do
+            if systemctl is-active --quiet "$svc"; then
+              sudo systemctl stop "$svc"
+            fi
+          done
+
+      - name: Enable unprivileged userns and probe/load virtual-hardware kernel modules
+        run: |
+          set -euo pipefail
+          KVER="$(uname -r)"
+          echo "[virt-ci] kernel: $KVER"
+
+          # 1. Unprivileged network/user namespaces are required for dual-netns veth IPv4LL/mDNS + live dnsmasq.
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+          echo "[OK] unshare -rn enabled and verified"
+
+          # 2. Install extra kernel modules / v4l2loopback DKMS only when apt packages exist for this kernel.
+          if apt-cache show "linux-modules-extra-${KVER}" >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-${KVER}"
+          else
+            echo "[SKIP] linux-modules-extra-${KVER} not available in apt for hosted kernel"
+          fi
+          if apt-cache show "linux-headers-${KVER}" >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends "linux-headers-${KVER}" v4l2loopback-dkms
+          else
+            echo "[SKIP] linux-headers-${KVER} not available in apt — skipping v4l2loopback-dkms"
+          fi
+
+          # 3. Load each optional virtual-hardware module cleanly when present, or emit an explicit [SKIP].
+          if modinfo vkms >/dev/null 2>&1; then
+            sudo modprobe vkms
+            echo "[OK] loaded kernel module vkms"
+          else
+            echo "[SKIP] kernel module vkms unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo uinput >/dev/null 2>&1 || [[ -c /dev/uinput ]]; then
+            if [[ ! -c /dev/uinput ]]; then
+              sudo modprobe uinput
+            fi
+            sudo chmod 0666 /dev/uinput
+            test -r /dev/uinput -a -w /dev/uinput
+            echo "[OK] /dev/uinput ready"
+          else
+            echo "[SKIP] kernel module uinput unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo v4l2loopback >/dev/null 2>&1; then
+            sudo modprobe v4l2loopback video_nr=42 exclusive_caps=0 max_buffers=4 card_label="lume-virt"
+            sudo chmod 0666 /dev/video42
+            test -r /dev/video42 -a -w /dev/video42
+            echo "[OK] loaded kernel module v4l2loopback on /dev/video42"
+          else
+            echo "[SKIP] kernel module v4l2loopback unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo mac80211_hwsim >/dev/null 2>&1; then
+            sudo modprobe mac80211_hwsim radios=2
+            grep -q '^mac80211_hwsim ' /proc/modules
+            echo "[OK] loaded kernel module mac80211_hwsim (radios=2)"
+          else
+            echo "[SKIP] kernel module mac80211_hwsim unavailable on ${KVER} (hosted kernel)"
+          fi
+
+      - name: Run all 3 Linux virtual-hardware tracks (Vulkan lavapipe, netmode/netns, V4L2/ffmpeg capture)
+        env:
+          CARGO_BUILD_JOBS: "4"
+          LUME_BUILD_JOBS: "4"
+        run: bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work"
+
+      - name: Verify live hostapd AP-ENABLED on mac80211_hwsim (when module is loaded)
+        run: |
+          set -euo pipefail
+          if grep -q '^mac80211_hwsim ' /proc/modules; then
+            sudo -E bash tools/virt/virt_netmode_offline.sh --work-dir "$RUNNER_TEMP/virt-net-root"
+          else
+            echo "[SKIP] live hostapd AP-ENABLED — mac80211_hwsim not loaded on $(uname -r)"
+          fi
+
+  fuzz-network-parsers:
+    name: Network C Parsers Fuzz Smoke (libFuzzer + ASan/UBSan)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.fuzz_parsers == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure clang with libFuzzer runtime
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+
+      - name: Build all 8 ASan+UBSan libFuzzer harnesses
+        run: bash tools/fuzz/build.sh --out "$RUNNER_TEMP/fuzz"
+
+      - name: Run bounded libFuzzer smoke pass
+        run: |
+          set -euo pipefail
+          secs=30
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            secs=120
+          fi
+          bash tools/fuzz/run.sh --bin-dir "$RUNNER_TEMP/fuzz" --work "$RUNNER_TEMP/fuzz-work" --seconds "$secs" --parallel 4
+
+      - name: Upload fuzz failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-network-parsers-failures
+          path: ${{ runner.temp }}/fuzz-work
+          retention-days: 14

@@ -486,8 +486,16 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--expect-ip") == 0 && i + 1 < argc) {
             expect_ip = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            unsigned long p = strtoul(argv[++i], NULL, 10);
-            if (p == 0u || p > 65535u) {
+            const char* arg = argv[++i];
+            if (arg[0] == '\0' || arg[0] < '0' || arg[0] > '9') {
+                fprintf(stderr, "invalid --port %s (expected 0..65535)\n", arg);
+                return 2;
+            }
+            errno = 0;
+            char* endptr = NULL;
+            unsigned long p = strtoul(arg, &endptr, 10);
+            if (errno != 0 || endptr == arg || *endptr != '\0' || p > 65535u) {
+                fprintf(stderr, "invalid --port %s (expected 0..65535)\n", arg);
                 return 2;
             }
             port = (uint16_t)p;
@@ -501,6 +509,10 @@ int main(int argc, char** argv) {
         return run_ipv4ll_sim();
     }
     if (role) {
+        if (port == 0u) {
+            fprintf(stderr, "invalid --port 0 for --role %s (expected 1..65535)\n", role);
+            return 2;
+        }
         if (strcmp(role, "box") == 0) {
             return run_mdns_role_box(bind_ip, port);
         }
@@ -511,6 +523,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (do_mdns) {
+        if (multicast && port == 0u) {
+            fprintf(stderr, "invalid --port 0 for --multicast (expected 1..65535)\n");
+            return 2;
+        }
         return run_mdns_exchange(bind_ip, peer_ip, port, multicast);
     }
     fprintf(stderr, "Expected --ipv4ll-sim, --mdns-exchange, or --role box|peer\n");

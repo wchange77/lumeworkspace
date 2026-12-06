@@ -46,9 +46,16 @@ Applied in order to the pinned UxPlay checkout by both build scripts.
     4 s, ... up to one hour); requests that never had a PIN to be checked against are not counted. The
     count lives in memory: restarting the receiver resets it.
   - One client slot (without `nohold`, i.e. with consent on): a connection that has reached `SETUP` can be
-    replaced only from its own address, and a client in the middle of PIN pairing keeps the slot for 60 s;
-    everybody else is answered 409. `REJECT` on stdin closes the refused client's connections, which frees
-    the slot. A second first `SETUP` on one connection is refused.
+    replaced only from its own address; everybody else is answered 409. `REJECT` on stdin closes the
+    refused client's connections, which frees the slot. A second first `SETUP` on one connection is refused.
+  - Pairing hold (PIN mode only): the address a PIN was shown to also keeps the slot, for 60 s from that
+    moment, so that a client whose user is typing the PIN is not thrown out by another host. There is one
+    hold for the whole receiver. Nothing restarts, extends or moves a running hold: not a new connection,
+    not another `/pair-pin-start`, from any address. After a hold that ended without a pairing nobody gets
+    a hold for a cool-down: 60 s, twice as long after each further such hold, up to one hour; a correct
+    PIN ends the counting. During a cool-down pairing still works, the client is just not protected from
+    being replaced. So hosts that cannot pair, however many addresses they use, keep the others out for 60 s
+    at a time, with growing gaps (in the long run 60 s per hour), and a remembered phone gets in between.
 
 ## Android ARM64 PIE Build
 ```bash

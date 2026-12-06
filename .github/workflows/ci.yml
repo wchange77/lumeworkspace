@@ -1011,7 +1011,9 @@ jobs:
       - name: Build box arm64 APK and host lume-scrcpy
         run: |
           set -euo pipefail
-          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --apk
+          # The release variant (throwaway signature here): the emulator installs and starts
+          # the same kind of package that a release publishes, not the debug build.
+          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --apk --release
           cmake -S box/scrcpy -B "$RUNNER_TEMP/build-scrcpy" -G Ninja
           cmake --build "$RUNNER_TEMP/build-scrcpy"
 

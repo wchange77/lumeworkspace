@@ -677,17 +677,74 @@ jobs:
             -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
           "$RUNNER_TEMP/test_lau1_frame"
 
-      - name: Stage native ARM64 libraries and build LumeBox APK
+      - name: Stage native ARM64 libraries and build the LumeBox release APK
         env:
-          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           LUME_BUILD_AIRPLAY: "1"
+          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
-          bash box/android/scripts/stage_native.sh --apk --ndk "$ANDROID_HOME/ndk/26.3.11579264"
+          bash box/android/scripts/stage_native.sh --apk --release --ndk "$ANDROID_HOME/ndk/26.3.11579264"
+
+      # The release key exists only in this step, which runs nothing but the signing
+      # script: the build above (Gradle and its plugins, cargo, CMake, the NDK) never sees
+      # the keystore or its passwords. Branch dry runs skip it and keep the throwaway key.
+      - name: Sign the LumeBox APK with the release key (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          # Repository variable: the SHA-256 digest of the release certificate. The step
+          # fails unless the package it signed carries exactly this certificate.
+          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          LUME_REQUIRE_RELEASE_KEY: "1"
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+            exit 1
+          fi
+          umask 077
+          keystore="$RUNNER_TEMP/android-release.keystore"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          LUME_RELEASE_KEYSTORE="$keystore" bash box/android/scripts/sign_apk.sh \
+            --in box/android/build/lumebox-android-arm64-unsigned.apk --out box/android/build/lumebox-android-arm64.apk --min-sdk 28 --sdk "$ANDROID_HOME"
+
+      - name: Say that this run is not a release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::warning::Not a release tag: the LumeBox APK of this dry run is signed with a throwaway key and is not a release artifact."
+
+      - name: Check and collect the LumeBox APK
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
           out="$RUNNER_TEMP/box-apk-dist"
           mkdir -p "$out"
           apk="$out/lumebox-android-arm64-${RELEASE_VERSION}.apk"
           install -m 0644 box/android/build/lumebox-android-arm64.apk "$apk"
+          # The published package must be the release variant and report this release's version.
+          aapt2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
+          badging="$("$aapt2" dump badging "$apk")"
+          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
+            echo "::error::$apk does not report version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          if grep -q '^application-debuggable' <<<"$badging"; then
+            echo "::error::$apk is debuggable"
+            exit 1
+          fi
+          # A tag must never publish the throwaway signature, whatever happened above.
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n1)"
+          certs="$("$apksigner" verify --print-certs "$apk")"
+          if [[ "$IS_RELEASE_TAG" == "true" ]] && grep -q 'NOT FOR RELEASE' <<<"$certs"; then
+            echo "::error::$apk carries the throwaway signature"
+            exit 1
+          fi
           python3 - "$apk" <<'PY'
           import sys
           import zipfile
@@ -773,16 +830,73 @@ jobs:
 
       - name: Build and verify LumeCast Android APKs
         env:
-          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           ANDROID_NDK_VERSION: "28.2.13676358"
           ANDROID_CMAKE_VERSION: "3.22.1"
+          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
           bash mobile/android/scripts/build_apk.sh
+
+      # The release key exists only in this step, which runs nothing but the signing
+      # script: the build above (Gradle and its plugins, cargo, CMake, the NDK) never sees
+      # the keystore or its passwords. Branch dry runs skip it and keep the throwaway key.
+      - name: Sign the LumeCast APK with the release key (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          # Repository variable: the SHA-256 digest of the release certificate. The step
+          # fails unless the package it signed carries exactly this certificate.
+          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          LUME_REQUIRE_RELEASE_KEY: "1"
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+            exit 1
+          fi
+          umask 077
+          keystore="$RUNNER_TEMP/android-release.keystore"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          LUME_RELEASE_KEYSTORE="$keystore" bash box/android/scripts/sign_apk.sh \
+            --in mobile/android/dist/lumecast-android-release-unsigned.apk --out mobile/android/dist/lumecast-android-release.apk --min-sdk 33 --sdk "$ANDROID_HOME"
+
+      - name: Say that this run is not a release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::warning::Not a release tag: the LumeCast APK of this dry run is signed with a throwaway key and is not a release artifact."
+
+      - name: Check and collect the LumeCast APK
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
           out="$RUNNER_TEMP/mobile-apk-dist"
           mkdir -p "$out"
-          install -m 0644 mobile/android/dist/lumecast-android-debug.apk \
-            "$out/lumecast-android-${RELEASE_VERSION}.apk"
+          apk="$out/lumecast-android-${RELEASE_VERSION}.apk"
+          install -m 0644 mobile/android/dist/lumecast-android-release.apk "$apk"
+          # The published package must be the release variant and report this release's version.
+          aapt2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
+          badging="$("$aapt2" dump badging "$apk")"
+          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
+            echo "::error::$apk does not report version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          if grep -q '^application-debuggable' <<<"$badging"; then
+            echo "::error::$apk is debuggable"
+            exit 1
+          fi
+          # A tag must never publish the throwaway signature, whatever happened above.
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n1)"
+          certs="$("$apksigner" verify --print-certs "$apk")"
+          if [[ "$IS_RELEASE_TAG" == "true" ]] && grep -q 'NOT FOR RELEASE' <<<"$certs"; then
+            echo "::error::$apk carries the throwaway signature"
+            exit 1
+          fi
           install -m 0644 mobile/android/dist/lumecast-android-release-unsigned.apk \
             "$out/lumecast-android-${RELEASE_VERSION}-release-unsigned.apk"
           (

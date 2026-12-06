@@ -4,6 +4,15 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// The release build passes -PlumeVersionName=major.minor.patch; the version code follows from it.
+val lumeVersionName = providers.gradleProperty("lumeVersionName").orNull
+fun lumeVersionCode(name: String): Int {
+    val (major, minor, patch) = name.split(".").map(String::toInt)
+    // Two digits each for minor and patch: beyond that 0.5.100 would equal 0.6.0.
+    require(minor in 0..99 && patch in 0..99) { "lumeVersionName $name: minor and patch must be 0..99" }
+    return major * 10000 + minor * 100 + patch
+}
+
 android {
     namespace = "org.lumeworkspace.cast"
     compileSdk = 35
@@ -18,8 +27,8 @@ android {
         applicationId = "org.lumeworkspace.cast"
         minSdk = 33
         targetSdk = 35
-        versionCode = 500
-        versionName = "0.5.0"
+        versionCode = lumeVersionName?.let(::lumeVersionCode) ?: 500
+        versionName = lumeVersionName ?: "0.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

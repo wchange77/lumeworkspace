@@ -534,6 +534,7 @@ static int run_session(const SessionParams *sp) {
     size_t stdin_used = 0u;
     bool stdin_discard_until_nl = false;
     bool stdin_open = !isatty(STDIN_FILENO);
+    bool bus_lost = false; /* a hub bus was attached on stdin and has gone away */
     uint64_t last_activity_ms = lume_scrcpy_monotonic_ms();
     uint64_t last_heartbeat_ms = last_activity_ms;
     if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
@@ -544,6 +545,14 @@ static int run_session(const SessionParams *sp) {
            (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE ||
             adapter.state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING)) {
         uint64_t loop_now = lume_scrcpy_monotonic_ms();
+        /* Contract 6 reclaims an idle adapter, i.e. one with no active tile. A tile
+         * that is on screen is not idle just because the phone shows a static picture
+         * (no video packets) and nobody sends input. Once the hub bus is lost nobody
+         * can evict the tile any more, so from then on it is reclaimed like an idle
+         * adapter. A launch from a terminal never had a bus to lose. */
+        if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE && !bus_lost) {
+            last_activity_ms = loop_now;
+        }
         uint64_t idle_elapsed = (loop_now >= last_activity_ms) ? (loop_now - last_activity_ms) : 0u;
         if (sp->idle_timeout_ms > 0u && idle_elapsed >= (uint64_t)sp->idle_timeout_ms) {
             emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_IDLE, idle_elapsed, 0u);
@@ -695,6 +704,7 @@ static int run_session(const SessionParams *sp) {
         if (idx_stdin >= 0) {
             if ((pfds[idx_stdin].revents & (POLLERR | POLLNVAL)) != 0) {
                 stdin_open = false;
+                bus_lost = true;
             } else if ((pfds[idx_stdin].revents & (POLLIN | POLLHUP)) != 0) {
                 ssize_t got;
                 do {
@@ -706,6 +716,7 @@ static int run_session(const SessionParams *sp) {
                 if (got <= 0) {
                     if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
                         stdin_open = false;
+                        bus_lost = true;
                     }
                 } else {
                     last_activity_ms = lume_scrcpy_monotonic_ms();

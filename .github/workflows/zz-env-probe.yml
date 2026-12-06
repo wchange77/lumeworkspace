@@ -24,3 +24,12 @@ jobs:
     environment: android-release
     steps:
       - run: echo "this job must not run, the environment admits v* tags only"
+
+  named-without-deployment-from-a-branch:
+    name: android-release with deployment false, from a branch (must be refused too)
+    runs-on: ubuntu-24.04
+    environment:
+      name: android-release
+      deployment: false
+    steps:
+      - run: echo "this job must not run, the environment admits v* tags only"

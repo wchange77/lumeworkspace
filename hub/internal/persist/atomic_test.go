@@ -183,6 +183,19 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 		t.Fatalf("CleanupStaleTemps under symlinked ancestor = %d, %v", n, err)
 	}
 
+	// Without the owner-only requirement nothing vouches for the directory (netmode
+	// writes its output directory this way, possibly as root): a symlinked ancestor
+	// is refused and nothing is created through it.
+	if err := EnsureDir(filepath.Join(dirLink, "loose"), 0o755, false); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("non-private EnsureDir under symlinked ancestor err = %v, want ErrSymlink", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(dirLink, "loose", "file.json"), []byte("l"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("non-private WriteFileAtomic under symlinked ancestor err = %v, want ErrSymlink", err)
+	}
+	if _, err := os.Lstat(filepath.Join(realSub, "loose")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("non-private directory was created through a symlinked ancestor: %v", err)
+	}
+
 	// An ancestor that does not resolve to a directory is still refused, and nothing
 	// is created through it.
 	danglingDir := filepath.Join(dir, "danglingdir")

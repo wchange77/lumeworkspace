@@ -18,7 +18,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -26,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -310,6 +313,73 @@ func TestOpenTrustStoreStartsWhenBackupMirrorCannotBeWritten(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(trustBackupPath(path)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("stale .bak must be removed when it cannot be refreshed: %v", statErr)
+	}
+}
+
+// A store this account can never write must not open. The hub would serve every
+// paired device and then fail every Revoke, leaving no way to cut a device off.
+func TestOpenTrustStoreRefusesAStoreItCanNeverWrite(t *testing.T) {
+	t.Cleanup(func() { testBeforeBackupMirror = nil })
+	for _, permanent := range []error{persist.ErrPermission, persist.ErrSymlink, fs.ErrPermission, syscall.EROFS} {
+		path, _, _, _ := setupSeededTrustStore(t)
+		// A primary written by v0.5 differs from .bak, so opening must refresh the mirror.
+		devices := decodeAsV05(t, path)
+		pubNew, _ := mustKeypair(t)
+		devices = append(devices, Device{ID: KeyID(pubNew), Label: "Newer", Kind: "desktop", PublicKey: pubNew, AddedAt: time.Now().UTC()})
+		writeAsV05(t, path, devices)
+		testBeforeBackupMirror = func(string) error { return fmt.Errorf("simulated: %w", permanent) }
+
+		_, err := OpenTrustStore(path)
+		testBeforeBackupMirror = nil
+		var corrupt *CorruptionError
+		if !errors.As(err, &corrupt) || corrupt.Reason != CorruptionReasonPermission {
+			t.Fatalf("OpenTrustStore on a store that fails with %v = %v, want CorruptionError(permission)", permanent, err)
+		}
+	}
+}
+
+// A symlink that appears at .bak while the hub runs must not block a revocation.
+// The mirror refuses to write through it; the primary commit is what counts.
+func TestTrustStoreRevokeCommitsWhenBackupIsASymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+	path, pubActive, _, _ := setupSeededTrustStore(t)
+	activeID := KeyID(pubActive)
+	store, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(t.TempDir(), "decoy")
+	if err := os.WriteFile(decoy, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bak := trustBackupPath(path)
+	if err := os.Remove(bak); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, bak); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Revoke(activeID); err != nil {
+		t.Fatalf("a symlink at .bak blocked a revocation: %v", err)
+	}
+	if store.IsAuthorized(activeID) {
+		t.Fatal("revoked device must be unauthorized immediately")
+	}
+	for _, dev := range decodeAsV05(t, path) {
+		if dev.ID == activeID && !dev.Revoked {
+			t.Fatal("revocation is not durable in the primary")
+		}
+	}
+	if got, err := os.ReadFile(decoy); err != nil || string(got) != "untouched" {
+		t.Fatalf("the mirror wrote through the .bak symlink: %q (%v)", got, err)
+	}
+	// Reopening still treats a symlinked .bak as tampering.
+	var corrupt *CorruptionError
+	if _, err := OpenTrustStore(path); !errors.As(err, &corrupt) || corrupt.Reason != CorruptionReasonSymlink {
+		t.Fatalf("OpenTrustStore with a symlinked .bak = %v, want CorruptionError(symlink)", err)
 	}
 }
 

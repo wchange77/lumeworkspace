@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math/big"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/persist"
@@ -286,15 +288,25 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 		if symErr := persist.RefuseSymlink(bakPath); symErr != nil {
 			return nil, &CorruptionError{Path: bakPath, Reason: CorruptionReasonSymlink, Err: symErr}
 		}
-		// Housekeeping is best effort: a mirror that cannot be written must not keep
-		// the hub from starting with a readable primary.
+		// Housekeeping is best effort for passing faults (disk full, I/O error, a
+		// sharing violation): those must not keep the hub from starting with a
+		// readable primary. A store this account can never write is different: every
+		// later Add or Revoke would fail, so a device could not be revoked. Refuse to
+		// start on that, as releases before this one did.
 		if !plain {
 			// Written by a pre-release v0.6 build; drop the digest so v0.5 can read it.
-			_ = persistTrustFile(cleanPath, view, false)
+			if err := persistTrustFile(cleanPath, view, false); isPermanentWriteError(err) {
+				return nil, &CorruptionError{Path: cleanPath, Reason: CorruptionReasonPermission, Err: err}
+			}
 		}
 		if !hasVerifiedBak || bakDigest != primaryDigest {
-			s.backupDirty = !mirrorTrustBackup(cleanPath, view)
-			s.recovery.BackupStale = s.backupDirty
+			if err := mirrorTrustBackup(cleanPath, view); err != nil {
+				if isPermanentWriteError(err) {
+					return nil, &CorruptionError{Path: bakPath, Reason: CorruptionReasonPermission, Err: err}
+				}
+				s.backupDirty = true
+				s.recovery.BackupStale = true
+			}
 		}
 		return s, nil
 	}
@@ -405,7 +417,7 @@ func (s *TrustStore) Revoke(deviceID string) error {
 	}
 	if dev.Revoked {
 		if s.backupDirty && s.path != "" {
-			s.backupDirty = !mirrorTrustBackup(s.path, s.view.Load())
+			s.backupDirty = mirrorTrustBackup(s.path, s.view.Load()) != nil
 		}
 		return nil
 	}
@@ -628,7 +640,7 @@ func (s *TrustStore) commit(devices map[string]Device) error {
 		// The change is durable once the primary is replaced. Callers act on a nil
 		// result (a revocation disconnects the device), so a failed mirror must not
 		// turn a committed change into an error.
-		s.backupDirty = !mirrorTrustBackup(s.path, view)
+		s.backupDirty = mirrorTrustBackup(s.path, view) != nil
 	}
 	s.view.Store(view)
 	return nil
@@ -662,7 +674,6 @@ func persistTrustPrimary(path string, v *trustView) error {
 		return errors.New("pairing: a trust registry path is required")
 	}
 	cleanPath := filepath.Clean(path)
-	bakPath := trustBackupPath(cleanPath)
 
 	if err := persist.EnsureDir(filepath.Dir(cleanPath), 0o700, true); err != nil {
 		return fmt.Errorf("pairing: ensure trust store dir: %w", err)
@@ -670,19 +681,26 @@ func persistTrustPrimary(path string, v *trustView) error {
 	if err := persist.RefuseSymlink(cleanPath); err != nil {
 		return fmt.Errorf("pairing: refuse primary trust store symlink: %w", err)
 	}
-	if err := persist.RefuseSymlink(bakPath); err != nil {
-		return fmt.Errorf("pairing: refuse backup trust store symlink: %w", err)
-	}
+	// A symlink at .bak is not checked here: it must not keep a revocation from
+	// being committed. mirrorTrustBackup refuses to write through it.
 	return persistTrustFile(cleanPath, v, false)
 }
 
+// isPermanentWriteError reports whether err means this account cannot write the
+// trust store at all (wrong owner or mode, a symlink in the way, a read-only
+// filesystem), as opposed to a fault that can pass.
+func isPermanentWriteError(err error) bool {
+	return errors.Is(err, persist.ErrPermission) || errors.Is(err, persist.ErrSymlink) ||
+		errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
 // mirrorTrustBackup refreshes the digest-carrying .bak mirror of the primary at
-// primaryPath and reports whether .bak now matches v. The mirror is redundancy for
+// primaryPath; a nil result means .bak now matches v. The mirror is redundancy for
 // a primary that later becomes unreadable, so failing to write it never fails the
 // operation that committed the primary. A mirror that could not be refreshed is
 // removed: a stale .bak must never "recover" an unreadable primary to an older
 // generation, for example one in which a since-revoked device is still trusted.
-func mirrorTrustBackup(primaryPath string, v *trustView) bool {
+func mirrorTrustBackup(primaryPath string, v *trustView) error {
 	bakPath := trustBackupPath(filepath.Clean(primaryPath))
 	var err error
 	if hook := testBeforeBackupMirror; hook != nil {
@@ -695,14 +713,14 @@ func mirrorTrustBackup(primaryPath string, v *trustView) bool {
 		}
 	}
 	if err == nil {
-		return true
+		return nil
 	}
 	if persist.RefuseSymlink(bakPath) == nil {
 		if rmErr := os.Remove(bakPath); rmErr == nil {
 			_ = persist.SyncDir(filepath.Dir(bakPath))
 		}
 	}
-	return false
+	return err
 }
 
 // persistTrustFile writes v in the digest-free layout that every release reads.

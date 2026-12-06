@@ -98,6 +98,9 @@ func RefuseSymlink(path string) error {
 // a symlink in an ancestor can just as well plant a real directory there, so the
 // refusal bought nothing: what protects the files is the ownership and mode
 // check on dir itself and the no-follow opens of the files inside it.
+//
+// That argument needs the ownership check. EnsureDir and WriteFileAtomic callers
+// that do not ask for an owner-only directory also get refuseAncestorSymlinks.
 func RefuseDirSymlinks(dir string) error {
 	clean := filepath.Clean(dir)
 	if clean == "" || clean == "." {
@@ -146,6 +149,36 @@ func nearestExistingDir(dir string) (string, error) {
 	}
 }
 
+// refuseAncestorSymlinks refuses a symlink anywhere above dir (the OS mount links
+// stay exempt). It applies to directories whose ownership this package is not
+// asked to check: nothing vouches for such a directory, and a privileged writer,
+// for example `lumehub netmode --out-dir` run as root, must not be steered by a
+// link planted in a parent that another account can write.
+func refuseAncestorSymlinks(dir string) error {
+	cur := dir
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+		st, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			if !isSystemMountSymlink(cur, st) {
+				return fmt.Errorf("%w: %s", ErrSymlink, cur)
+			}
+		} else if !st.IsDir() {
+			return fmt.Errorf("%w: %s", ErrSymlink, cur)
+		}
+	}
+}
+
 // EnsureDir verifies that dir (and existing ancestor segments) are real directories,
 // creating missing segments with dirPerm and syncing the parent directory for newly
 // created segments. When restrictPrivate is true and dirPerm&0o077 == 0, owner-only
@@ -168,6 +201,11 @@ func ensureDir(dir string, dirPerm os.FileMode, restrictPrivate, restrictPrivate
 
 	if err := RefuseDirSymlinks(clean); err != nil {
 		return err
+	}
+	if !restrictPrivate {
+		if err := refuseAncestorSymlinks(clean); err != nil {
+			return err
+		}
 	}
 
 	info, err := os.Lstat(clean)

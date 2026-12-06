@@ -390,6 +390,28 @@ class AirPlayProtocolTest {
         }
     }
 
+    @Test fun restartBackoffDoublesIsBoundedAndResetsAfterStableRun() {
+        var failures = 0
+        val delays = (1..8).map {
+            val plan = airPlayRestartPlan(failures, ranMs = 500L)
+            failures = plan.failures
+            plan.delayMs
+        }
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L, 30_000L), delays)
+        assertEquals(8, failures)
+
+        // A process that ran long enough was healthy: its exit starts over at the shortest delay.
+        assertEquals(AirPlayRestartPlan(1, 1_000L), airPlayRestartPlan(failures, AIRPLAY_RESTART_STABLE_MS))
+        assertEquals(
+            AirPlayRestartPlan(9, 30_000L),
+            airPlayRestartPlan(failures, AIRPLAY_RESTART_STABLE_MS - 1),
+        )
+
+        // Out-of-range counts neither overflow the shift nor go below the base delay.
+        assertEquals(AIRPLAY_RESTART_MAX_DELAY_MS, airPlayRestartPlan(Int.MAX_VALUE, ranMs = 0L).delayMs)
+        assertEquals(AIRPLAY_RESTART_BASE_DELAY_MS, airPlayRestartPlan(-5, ranMs = 0L).delayMs)
+    }
+
     @Test fun formatsLocallyAdministeredUnicastMacAddress() {
         val mac = formatLocallyAdministeredMac(byteArrayOf(0x01, 0x4C, 0x55, 0x4D, 0x45, 0x09))
         assertEquals("02:4C:55:4D:45:09", mac)

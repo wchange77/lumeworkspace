@@ -46,3 +46,6 @@
 2026-12-07 00:36	mac·claude	design	A 线不加单调代数计数器，改为三条规则：主文件可读即为准、.bak 刷不上就删、从 .bak 恢复一律上报	代数放不进 v0.5 可读的主文件（未知字段被拒），放在别处又分不清主文件不可读时谁更新；代价是无摘要主文件里仍合法的位翻转不再自愈（不会复活设备，只会失败关闭）	PR #132 提交说明；TestTrustStoreRollbackRoundTripKeepsRevocationsAndNewPairings；真实 v0.5.0 往返	已实现，待互审
 2026-12-07 00:36	mac·claude	design	状态目录的祖先软链一律放行，只要求目录本身是真目录	能在祖先处放软链的人同样能放真目录，旧检查不是安全边界；Android ≤10 的 /data/user/0 与 /home 软链主机因此起不来	PR #132 commit 120142e；atomic_test.go 新旧代码对照	已实现，待互审；Android 9/10 未上真机
 2026-12-07 00:36	mac·claude	process	E 线（流水线）由主会话串行做，不派子代理	启动 E 线子代理被权限分类器拒绝，不绕过	会话记录	E 线排在 A 之后
+2026-12-07 00:57	mac·claude	process	合入顺序改为 B1 → A → C → D → B2 → E（A 提到 D 前面）	D 新加的 Hub 存活检查在模拟器上失败；若先合 D，集成分支的模拟器 job 会一直红到 A 合入	PR #135 模拟器 job（run 47674351140）：Hub process liblumehub.so is not running after app start	待 verify/d-plus-a-emulator 的 CI 结果确认
+2026-12-07 00:57	mac·claude	design	E 线拆成两份 PR：#136 门禁 + 钉 action，#137 新增三个真跑的 job	新 job 第一次在托管机上跑可能要调，不该拖住门禁本身	PR #136、#137；TLC 全量本机 2 分 43 秒通过	已开，#137 为草稿
+2026-12-07 00:57	mac·claude	verify	ubuntu 上真实 e2e 没跑通，原因是环境而非产品	该机不允许无特权 user namespace，测试退回主机网络，MediaMTX 固定 HLS 端口被占	手动起 mediamtx：listen tcp 127.0.0.1:18888: bind: address already in use	CI job 强制 netns 并断言没有回退；首次真跑以 #137 的 CI 为准

@@ -24,6 +24,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* v0.6.0: receiving a Miracast session is not enabled. run_serve_loop() only answers the
+ * [MS-MICE] handshake on 127.0.0.1 and prints a source.request; no RTSP session, consent
+ * decision or media egress follows, so a real Windows PC can neither reach it nor cast to
+ * it. --serve therefore refuses to start. Set this to 1 only together with wiring those. */
+#define LUME_MIRACAST_SERVE_ENABLED 0
+#define LUME_MIRACAST_EXIT_NOT_ENABLED 3
+
 static volatile sig_atomic_t g_stop = 0;
 
 static void on_sig(int sig) {
@@ -81,6 +88,9 @@ static bool valid_pin_string(const char *pin) {
 
 static void print_usage(FILE *out) {
     fprintf(out,
+            "Receiving a Miracast session is not enabled in v0.6.0: --serve exits with status 3.\n"
+            "The protocol code is exercised by --self-test and the unit tests only.\n"
+            "\n"
             "Usage (Tier 2 experimental separate-process Miracast / [MS-MICE] adapter):\n"
             "  lume-miracast --self-test\n"
             "  lume-miracast --print-wfd-caps [--profile 720p30|1080p]\n"
@@ -521,6 +531,14 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     if (do_serve) {
+        if (!LUME_MIRACAST_SERVE_ENABLED) {
+            fprintf(stderr,
+                    "lume-miracast: receiving a Miracast session is not enabled in v0.6.0.\n"
+                    "  --serve would only answer the [MS-MICE] handshake on 127.0.0.1; no RTSP\n"
+                    "  session, consent or video follows, so a Windows PC cannot cast to this box.\n");
+            exit_code = LUME_MIRACAST_EXIT_NOT_ENABLED;
+            goto cleanup;
+        }
         if (pin_required_flag && configured_pin[0] == '\0') {
             fprintf(stderr, "lume-miracast: --serve requires --pin <PIN> when PIN auth is requested\n");
             exit_code = 2;

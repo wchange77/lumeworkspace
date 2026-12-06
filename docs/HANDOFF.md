@@ -5,11 +5,11 @@
 - `integration/wave3-4-pre-hil` 已合入第 1–3 轮共 19 个加固 PR（明细见 `docs/log.tsv` 12-06 各行）；`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
 - 12-06 独立只读审查结论：**暂不合 `main`**。2 个 P0（`trust.json` 回滚陷阱、AirPlay 视频 URL 借别人的批准）+ 11 组 P1（认证前崩溃 / 踢人 / PIN、Hub 在软链目录下不启动、撤销不踢人、卡键、scrcpy 30 秒自杀、6 处“报成功但没接线”、CI 假绿、发布包 debug 签名等）。
 - 用户 12-07 定：五项待定全选推荐项（见 log）。修复分 7 条线，各自独立分支 + PR，双模型互审后按 B1 → A → C → D → B2 → E 的顺序 squash 合入本分支（A 提到 D 前面，原因见 log）：
-  - B1 `#131`（已开，CI 绿）：Android 启动器固定带 `--no-video-url`。
-  - A `#132`（已开）：`trust.json` 保持 v0.5 可读、只有 `.bak` 带摘要、主文件可读就以它为准；`.bak` 写失败不再算操作失败；状态目录祖先软链放行；Hub stderr 进 logcat。已用真实 v0.5.0 代码往返验证。
-  - C `#133`（已开）：Hub 断开立即松键并停心跳；scrcpy 活跃瓦片不再被空闲回收。
+  - B1 `#131`（**已合入** `98609ba`，两位审查者放行）：Android 启动器固定带 `--no-video-url`。
+  - A `#132`（已开，两位审查者放行，按意见补了三处）：`trust.json` 保持 v0.5 可读、只有 `.bak` 带摘要、主文件可读就以它为准；`.bak` 写失败不再算操作失败，但目录永久不可写时仍拒绝启动；私有状态目录的祖先软链放行（非私有目录照旧严格）；Hub stderr 进 logcat。已用真实 v0.5.0 代码往返验证。
+  - C `#133`（已开，按两位审查者的同一条意见改完）：Hub 断开立即松键并停心跳；scrcpy 活跃瓦片不再被空闲回收，总线断了之后恢复回收。
   - B2（进行中）：AirPlay 认证前加固（assert 崩溃、空连接踢人、PIN 0000、关通道后 URL 处理器仍可达、崩溃自启）。
-  - D `#135`（已开）：`audit-public.sh` 私钥检查失效、`board_smoke.sh` PID / Hub 存活、`verify_contracts.py` 文件缺失即过、TLA 漂移脚本未被发现。它新加的 Hub 存活检查在 API 32 模拟器上报「Hub 没起来」，疑为 A 线修的祖先软链拒启动（那就是所有 Android 版本都中），正用临时分支 `verify/d-plus-a-emulator` 验证。
+  - D `#135`（已开，在补一处）：`audit-public.sh` 私钥检查失效、`board_smoke.sh` PID / Hub 存活、`verify_contracts.py` 文件缺失即过、TLA 漂移脚本未被发现。新的 Hub 存活检查查出：CI 的 x86 模拟器上 arm64 的 Hub 经指令翻译层一启动就段错误（已用 D+A 合并分支验证，与软链无关），**模拟器这关从来没有过活着的 Hub**。D 改成在这种模拟器上明示「Hub 未检查」，真机和 arm64 模拟器照旧严格。
   - E `#136`（已开）：发版先跑完整 CI、tag 必须在 `main` 上、汇总门 `ci-gate`、四处静默降级改成失败、action 全部钉 commit。`#137`（草稿，叠在 `#136` 上）：真实 e2e / TLC / Windows 三个新 job + 手动 soak。
   - F / H / G（未开始）：四个没接线功能标成未启用；Android release 签名接线；真机清单第二版 + NOTICES + 措辞降级。
 
@@ -24,7 +24,7 @@
 
 ## 要你动手的事（不阻塞，回来一起做）
 - 生成一把固定的 Android 发布密钥并放进仓库 Actions secrets（决定 3a）；H 线只接线，不碰密钥内容。接线完成后在这里补 secrets 名字。
-- 真机 RK3566 盒子恢复 ADB。
+- 真机 RK3566 盒子恢复 ADB。恢复后第一件事：装包后看 Hub 进程是否活着并完成一次配对（模拟器验不了这一条，目前没有任何一关覆盖）。
 
 ## 卡点
 - 真机 HIL 仍被 ADB 卡住；修复 PR 不依赖真机。

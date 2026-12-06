@@ -5,7 +5,7 @@
 - 12-06 独立审查结论是**暂不合 `main`**（2 个 P0 + 11 组 P1）。用户 12-07 对五项待定全选推荐项，修复分线做、每条双模型（opus + sonnet）互审后 squash 合入 `integration/wave3-4-pre-hil`。`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
 - **已合入**：B1 `#131`（AirPlay 视频 URL 通道固定关闭）、A `#132`（`trust.json` 回滚安全）、C `#133`（Hub 断开立即松键、scrcpy 不再 30 秒自杀）、D `#135`（四处假绿门）。
 - **待合入，按此顺序**：
-  - B2 `#138` AirPlay 认证前加固：第三轮两位审查者都要求修改（不配对就能让接收端崩的请求、PIN 防猜漏洞等 10 条），修复中。
+  - B2 `#138` AirPlay 认证前加固：第三轮的 10 条意见已修并经两位审查者确认；确认审查又要求两处：开 PIN 时「配对中保留位置」能被反复续期占位（这次修复带进来的），以及一条只发不收的连接能卡死整个接收端（老问题）。修复中。
   - E `#136` 发版门，`#137`（叠在 `#136` 上）真实 e2e / TLC / Windows 三个 job：两轮意见已改完。
   - F `#139`：五个没接线的功能如实标成未启用（DLNA、AirPlay 视频 URL、Miracast、Moonlight、盒上「流收藏」）。两位审查者放行。
   - H `#140`（叠在 `#136` 上）Android 发布签名：只有打 tag 才碰真密钥，签名单独一步，核对证书指纹。真密钥这条路还没跑过。
@@ -20,6 +20,7 @@
 1. **默认 APK 里的 FairPlay 握手代码**（UxPlay 的 `lib/playfair` GPL-3.0 与 `lib/fairplay_v2`，AirPlay 镜像必须用）：a) 保持现状、NOTICES 如实披露（**推荐**：镜像是主功能，披露已补全；但这是法律判断，我下不了结论）；b) 默认包不带 AirPlay，另出一个带的；c) 公开发二进制前先问法律意见。
 2. **二维码编码器署名**：我比对后认定 `QrCode.kt` 的公式与 Nayuki 的 MIT 库一致，已自行补了 MIT 署名。a) 接受（**推荐**：零成本、消除许可证风险）；b) 改成重写或直接依赖该库。
 3. **发布 tag 的保护**：工作流里的「tag 必须在 `main` 上」只能防手滑。a) 在仓库设置里加 tag ruleset，并把签名 secrets 放进只允许 `v*` tag 的 Environment（**推荐**：这才是真正的闸）；b) 先不做，v0.6.0 只靠维护者自律。
+4. **AirPlay PIN 输错后的等待是全局的**（只影响开了 PIN 的用户，PIN 默认关）：一台机器故意输错，所有新设备的 PIN 配对都要等，最长 1 小时。a) v0.6.0 保持现状并写进已知限制，v0.6.1 改成按地址计数加较小的全局上限（**推荐**：防猜最强，不再给这块第三方补丁加码）；b) 现在把上限降到约 1 分钟；c) 现在就做按地址计数（要再走一轮修复和互审）。
 
 ## 要你动手的事（不阻塞，回来一起做）
 - 生成一把固定的 Android 发布密钥，建仓库 secrets：`ANDROID_RELEASE_KEYSTORE_BASE64`（密钥库文件的 base64）、`ANDROID_RELEASE_KEYSTORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`、可选 `ANDROID_RELEASE_KEY_PASSWORD`；再建仓库变量 `ANDROID_RELEASE_CERT_SHA256`，值取 `keytool -list -v -keystore <文件> -alias <别名>` 输出里的 `SHA256:` 那一行（冒号和大小写随意）。没有它们时打 tag 的发版会明确失败，分支演练照常用一次性密钥。

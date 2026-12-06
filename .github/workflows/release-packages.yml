@@ -98,6 +98,11 @@ jobs:
                   )
               return ver
 
+          # GitHub's startsWith() ignores case, so the jobs below would take refs/tags/V1.2.3
+          # for a release tag while this script took it for a branch dry run.
+          if ref_full.lower().startswith("refs/tags/v") and not ref_full.startswith("refs/tags/v"):
+              raise SystemExit(f"Refusing tag {ref_name!r}: a release tag starts with a lower-case v")
+
           if ref_full.startswith("refs/tags/v"):
               tag_version = normalize(ref_name)
               if input_version:
@@ -618,6 +623,8 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 60
+    outputs:
+      unsigned_sha256: ${{ steps.unsigned.outputs.sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -702,6 +709,12 @@ jobs:
 
       # This job runs the build tools and never holds the release key: it hands the
       # unsigned package to android-box-sign.
+      - name: Record the digest of the unsigned LumeBox APK
+        id: unsigned
+        run: |
+          set -euo pipefail
+          echo "sha256=$(sha256sum box/android/build/lumebox-android-arm64-unsigned.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Upload the unsigned LumeBox APK for the signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -747,6 +760,19 @@ jobs:
         with:
           name: unsigned-android-box-apk
           path: ${{ runner.temp }}/unsigned
+
+      # Every job of a run can upload artifacts. The digest comes through the build job's
+      # output, which no other job can set.
+      - name: Check that the package is the one the build job made
+        env:
+          EXPECTED_SHA256: ${{ needs.android-box-apk.outputs.unsigned_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the build job reported no digest for the unsigned LumeBox APK"
+            exit 1
+          fi
+          echo "$EXPECTED_SHA256  $RUNNER_TEMP/unsigned/lumebox-android-arm64-unsigned.apk" | sha256sum -c -
 
       - name: Sign the LumeBox APK with the release key (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -856,6 +882,8 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 45
+    outputs:
+      unsigned_sha256: ${{ steps.unsigned.outputs.sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -910,6 +938,12 @@ jobs:
 
       # This job runs the build tools and never holds the release key: it hands the
       # unsigned package to android-mobile-sign.
+      - name: Record the digest of the unsigned LumeCast APK
+        id: unsigned
+        run: |
+          set -euo pipefail
+          echo "sha256=$(sha256sum mobile/android/dist/lumecast-android-release-unsigned.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Upload the unsigned LumeCast APK for the signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -955,6 +989,19 @@ jobs:
         with:
           name: unsigned-android-mobile-apk
           path: ${{ runner.temp }}/unsigned
+
+      # Every job of a run can upload artifacts. The digest comes through the build job's
+      # output, which no other job can set.
+      - name: Check that the package is the one the build job made
+        env:
+          EXPECTED_SHA256: ${{ needs.android-mobile-apk.outputs.unsigned_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the build job reported no digest for the unsigned LumeCast APK"
+            exit 1
+          fi
+          echo "$EXPECTED_SHA256  $RUNNER_TEMP/unsigned/lumecast-android-release-unsigned.apk" | sha256sum -c -
 
       - name: Sign the LumeCast APK with the release key (tags only)
         if: startsWith(github.ref, 'refs/tags/v')

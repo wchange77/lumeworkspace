@@ -5,7 +5,7 @@
 - 12-06 独立审查结论是**暂不合 `main`**（2 个 P0 + 11 组 P1）。修复已全部 squash 合入 `integration/wave3-4-pre-hil`（`117b2ea`）：`#131`–`#142` 共 12 个 PR，每条修复线都过了双模型（opus + sonnet）互审，`#142` 只改测试、自审。`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
 - 在 `117b2ea` 上：集成分支完整 CI 全绿；`Release Packages` `v0.6.0` 演练成功（run 47705356047；Windows 桌面包第一次因 Chocolatey 源 503 失败，只重跑那一个任务后通过）。
 - 用户 12-07 定：FairPlay 握手代码保持现状并如实披露；二维码 MIT 署名接受；发布 tag 保护照推荐做；AirPlay PIN 全局等待 v0.6.0 保持并写明，v0.6.1 改。
-- **发布 tag 保护**（`#143`，本文件所在分支，互审中）：仓库设置已建 tag 规则 `Protect release tags (v*)`（只有仓库管理员能建、改、删 `v*` / `V*` tag）和 Environment `android-release`（只放行 `v*` tag，目前是空的）；工作流把两个 Android 包的签名拆成独立任务，只有这两个任务能拿到密钥，仓库级一旦出现同名 secret 发版直接失败。
+- **发布 tag 保护**（`#143`，本文件所在分支，互审中）：仓库设置已建 tag 规则 `Protect release tags (v*)`（只有仓库管理员能建、改、删 `v*` / `V*` tag）和 Environment `android-release`（只放行 `v*` tag，目前是空的）；工作流把两个 Android 包的签名拆成独立任务，只有这两个任务能拿到密钥，仓库级一旦出现同名 secret，发版和演练都会直接失败。
 - **真机**：RK3566 盒子 ADB 已恢复（Android 11，装着 12-04 的 v0.5.0 调试包，信任名单 8 台、其中 2 台已撤销）。正在测，结果另记。
 
 ## 下一步

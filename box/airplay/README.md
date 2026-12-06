@@ -61,6 +61,22 @@ Applied in order to the pinned UxPlay checkout by both build scripts.
   - A client that does not read its replies is disconnected when a reply has waited 1 s. The server has
     one thread and sends with a blocking `send()`: it used to wait there, answering nobody else, for as
     long as that client stayed connected.
+  - Known limits:
+    - The PIN back-off is one count for the whole receiver: wrong PINs from one host delay PIN pairing for
+      every new device, and about one wrong PIN per hour keeps it at the one-hour ceiling (remembered
+      phones need no PIN and are not affected). Accepted for v0.6.0; a count per address with a small
+      global ceiling is the planned replacement.
+    - The PIN belongs to the exact source address of `/pair-pin-start`. Whether a real iPhone always sends
+      `/pair-setup-pin` from that same address (IPv4 or IPv6, or another of its IPv6 addresses) has not
+      been verified: if PIN pairing fails with 470 right after the PIN is shown, look here first.
+    - The hold (60 s) is shorter than the PIN's life (120 s): a client that enters the PIN in the second
+      minute can still pair, but another host's request can replace it meanwhile.
+    - Twelve connections fill the connection table (a connection that was answered 409 stays open and
+      counts), and then nobody else can connect until one of them closes or has been idle for 60 s.
+    - `REJECT` is not tied to a particular client: one that arrives late closes whoever holds the slot at
+      that moment (the Android app restarts the receiver after `REJECT` anyway).
+    - The 1 s send time-out bounds each wait, not their sum: a host that connects again and again and
+      never reads can still make the server wait about 1 s per connection.
 
 ## Android ARM64 PIE Build
 ```bash

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math/big"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/persist"
@@ -105,7 +107,8 @@ type RecoveryReport struct {
 	RecoveredFromBackup bool             `json:"recovered_from_backup"`
 	PrimaryReason       CorruptionReason `json:"primary_reason,omitempty"`
 	CleanedTempFiles    int              `json:"cleaned_temp_files"`
-	LegacyFormat        bool             `json:"legacy_format,omitempty"`
+	// BackupStale reports that the .bak mirror could not be refreshed while opening.
+	BackupStale bool `json:"backup_stale,omitempty"`
 }
 
 // Clock supplies the current time and can be injected for deterministic testing.
@@ -143,6 +146,10 @@ func (d Device) clone() Device {
 	return out
 }
 
+// trustStoreFile is the on-disk layout. trust.json is written without SHA256, the
+// layout every release since v0.4 reads: v0.5 rejects unknown fields, so a digest
+// in the primary would make a rollback impossible. Only the .bak mirror carries
+// the digest, and no older release reads that file.
 type trustStoreFile struct {
 	Version int      `json:"version"`
 	Devices []Device `json:"devices"`
@@ -190,7 +197,7 @@ type TrustStore struct {
 	now         Clock
 	view        atomic.Pointer[trustView]
 	recovery    RecoveryReport
-	backupDirty bool // true if primary committed but mirroring .bak failed
+	backupDirty bool // true if the primary is committed but .bak could not be refreshed
 }
 
 type trustView struct {
@@ -241,10 +248,13 @@ func NewMemoryTrustStore(opts ...TrustStoreOption) *TrustStore {
 
 // OpenTrustStore loads an existing trust store from path, or initializes an empty
 // store that will persist to path on mutation. Leftover .tmp-* siblings from a
-// mid-write power loss are cleaned up automatically. When primary path is empty,
-// truncated, or fails cryptographic integrity while a verified .bak generation
-// exists, OpenTrustStore deterministically recovers from .bak and heals primary.
-// Symlink attacks and unsupported schema versions always fail closed.
+// mid-write power loss are cleaned up automatically.
+//
+// A primary that parses and validates is always authoritative. The digest-carrying
+// .bak mirror is consulted only when the primary is missing, empty, truncated or
+// otherwise unreadable; then the store recovers from a verified .bak and heals the
+// primary. Symlink tampering, loose permissions and unsupported schema versions
+// always fail closed.
 func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("pairing: trust store path must not be empty")
@@ -265,42 +275,37 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 	}
 	s.recovery.CleanedTempFiles = cleaned
 
-	// Probe .bak first so a verified checksummed .bak prevents stripped-sha256
-	// downgrade tampering on primary trust.json.
-	_, bakPreView, bakPreDigest, _, bakPreReason, bakPreErr := readAndVerifyRegistry(bakPath, true, true)
-	hasVerifiedBak := bakPreErr == nil
+	_, bakView, bakDigest, _, bakReason, bakErr := readAndVerifyRegistry(bakPath, true, true)
+	hasVerifiedBak := bakErr == nil
 
-	_, view, primaryDigest, legacy, reason, err := readAndVerifyRegistry(cleanPath, true, hasVerifiedBak)
+	_, view, primaryDigest, plain, reason, err := readAndVerifyRegistry(cleanPath, true, false)
 	if err == nil {
+		// The primary wins even over a verified .bak with different content: every
+		// commit replaces the primary first, and after a rollback an older hub keeps
+		// writing the primary while .bak stays behind. Preferring .bak here brought
+		// revoked devices back after a v0.6 -> v0.5 -> v0.6 round trip.
 		s.view.Store(view)
-		s.recovery.LegacyFormat = legacy
 		if symErr := persist.RefuseSymlink(bakPath); symErr != nil {
 			return nil, &CorruptionError{Path: bakPath, Reason: CorruptionReasonSymlink, Err: symErr}
 		}
-		if !hasVerifiedBak || bakPreDigest != primaryDigest {
-			if syncErr := persistTrustFile(bakPath, view, false); syncErr != nil {
-				bakReason := CorruptionReasonIO
-				switch {
-				case errors.Is(syncErr, persist.ErrSymlink):
-					bakReason = CorruptionReasonSymlink
-				case errors.Is(syncErr, persist.ErrPermission):
-					bakReason = CorruptionReasonPermission
-				}
-				return nil, &CorruptionError{Path: bakPath, Reason: bakReason, Err: syncErr}
+		// Housekeeping is best effort for passing faults (disk full, I/O error, a
+		// sharing violation): those must not keep the hub from starting with a
+		// readable primary. A store this account can never write is different: every
+		// later Add or Revoke would fail, so a device could not be revoked. Refuse to
+		// start on that, as releases before this one did.
+		if !plain {
+			// Written by a pre-release v0.6 build; drop the digest so v0.5 can read it.
+			if err := persistTrustFile(cleanPath, view, false); isPermanentWriteError(err) {
+				return nil, &CorruptionError{Path: cleanPath, Reason: CorruptionReasonPermission, Err: err}
 			}
 		}
-		// Immediately upgrade a legacy v0.4/v0.5 primary store to carry sha256 once
-		// verified .bak is safely persisted, while preserving LegacyFormat=true.
-		if legacy && !hasVerifiedBak {
-			if upgradeErr := persistTrustFile(cleanPath, view, false); upgradeErr != nil {
-				upReason := CorruptionReasonIO
-				switch {
-				case errors.Is(upgradeErr, persist.ErrSymlink):
-					upReason = CorruptionReasonSymlink
-				case errors.Is(upgradeErr, persist.ErrPermission):
-					upReason = CorruptionReasonPermission
+		if !hasVerifiedBak || bakDigest != primaryDigest {
+			if err := mirrorTrustBackup(cleanPath, view); err != nil {
+				if isPermanentWriteError(err) {
+					return nil, &CorruptionError{Path: bakPath, Reason: CorruptionReasonPermission, Err: err}
 				}
-				return nil, &CorruptionError{Path: cleanPath, Reason: upReason, Err: upgradeErr}
+				s.backupDirty = true
+				s.recovery.BackupStale = true
 			}
 		}
 		return s, nil
@@ -323,11 +328,11 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 		return nil, &CorruptionError{
 			Path:      cleanPath,
 			Reason:    reason,
-			BackupErr: fmt.Sprintf("%s: %v", bakPreReason, bakPreErr),
+			BackupErr: fmt.Sprintf("%s: %v", bakReason, bakErr),
 			Err:       err,
 		}
 	}
-	if healErr := persistTrustFile(cleanPath, bakPreView, false); healErr != nil {
+	if healErr := persistTrustFile(cleanPath, bakView, false); healErr != nil {
 		return nil, &CorruptionError{
 			Path:      cleanPath,
 			Reason:    reason,
@@ -335,7 +340,7 @@ func OpenTrustStore(path string, opts ...TrustStoreOption) (*TrustStore, error) 
 			Err:       err,
 		}
 	}
-	s.view.Store(bakPreView)
+	s.view.Store(bakView)
 	s.recovery.RecoveredFromBackup = true
 	s.recovery.PrimaryReason = reason
 	return s, nil
@@ -412,10 +417,7 @@ func (s *TrustStore) Revoke(deviceID string) error {
 	}
 	if dev.Revoked {
 		if s.backupDirty && s.path != "" {
-			if err := persistTrustFile(trustBackupPath(s.path), s.view.Load(), false); err != nil {
-				return err
-			}
-			s.backupDirty = false
+			s.backupDirty = mirrorTrustBackup(s.path, s.view.Load()) != nil
 		}
 		return nil
 	}
@@ -500,7 +502,7 @@ func readAndVerifyRegistry(path string, requirePrivatePerm, requireDigest bool) 
 	loaded map[string]Device,
 	view *trustView,
 	digest string,
-	legacy bool,
+	plain bool,
 	reason CorruptionReason,
 	err error,
 ) {
@@ -543,7 +545,7 @@ func parseRegistryBytes(data []byte, requireDigest bool) (
 	loaded map[string]Device,
 	view *trustView,
 	digest string,
-	legacy bool,
+	plain bool,
 	reason CorruptionReason,
 	err error,
 ) {
@@ -564,9 +566,9 @@ func parseRegistryBytes(data []byte, requireDigest bool) (
 	}
 
 	if payload.SHA256 != "" {
-		// Verify cryptographic SHA-256 digest BEFORE version checks so a bit-flip in the
-		// version field of a checksummed v0.6+ store is detected as checksum_mismatch rather
-		// than misclassified as an intentional future schema version.
+		// Verify the SHA-256 digest BEFORE version checks so a bit-flip in the version
+		// field of a digest-carrying file is detected as checksum_mismatch rather than
+		// misclassified as an intentional future schema version.
 		computed, err := trustStoreDigest(payload.Version, payload.Devices)
 		if err != nil {
 			return nil, nil, "", false, CorruptionReasonMalformedJSON, fmt.Errorf("pairing: digest trust registry: %w", err)
@@ -590,7 +592,7 @@ func parseRegistryBytes(data []byte, requireDigest bool) (
 		if requireDigest {
 			return nil, nil, "", false, CorruptionReasonChecksumMismatch, fmt.Errorf("%w: missing integrity digest", ErrChecksumMismatch)
 		}
-		legacy = true
+		plain = true
 	}
 
 	if payload.Version != trustStoreVersion {
@@ -618,22 +620,12 @@ func parseRegistryBytes(data []byte, requireDigest bool) (
 	if err != nil {
 		return nil, nil, "", false, CorruptionReasonIO, err
 	}
-	return loaded, view, canonicalDigest, legacy, "", nil
+	return loaded, view, canonicalDigest, plain, "", nil
 }
 
-type backupMirrorError struct {
-	err error
-}
-
-func (e *backupMirrorError) Error() string {
-	return fmt.Sprintf("pairing: primary committed, backup mirror failed: %v", e.err)
-}
-
-func (e *backupMirrorError) Unwrap() error { return e.err }
-
-// testBeforeBackupMirror is an unexported test seam injected right after primary
-// commits and before mirroring .bak so fault-injection tests can deterministically
-// exercise backupMirrorError without OS-level disk-full faults.
+// testBeforeBackupMirror is an unexported test seam invoked right after the primary
+// commits and before .bak is mirrored, so fault-injection tests can exercise a
+// failing mirror without OS-level disk-full faults.
 var testBeforeBackupMirror func(bakPath string) error
 
 func (s *TrustStore) commit(devices map[string]Device) error {
@@ -642,30 +634,26 @@ func (s *TrustStore) commit(devices map[string]Device) error {
 		return err
 	}
 	if s.path != "" {
-		if err := persistTrustPair(s.path, view); err != nil {
-			var bakErr *backupMirrorError
-			if errors.As(err, &bakErr) {
-				s.backupDirty = true
-				s.view.Store(view)
-			}
+		if err := persistTrustPrimary(s.path, view); err != nil {
 			return err
 		}
-		s.backupDirty = false
+		// The change is durable once the primary is replaced. Callers act on a nil
+		// result (a revocation disconnects the device), so a failed mirror must not
+		// turn a committed change into an error.
+		s.backupDirty = mirrorTrustBackup(s.path, view) != nil
 	}
 	s.view.Store(view)
 	return nil
 }
 
-func encodeTrustView(v *trustView) ([]byte, error) {
-	devices := v.list(true)
-	digest, err := trustStoreDigest(trustStoreVersion, devices)
-	if err != nil {
-		return nil, fmt.Errorf("pairing: compute trust digest: %w", err)
-	}
-	payload := trustStoreFile{
-		Version: trustStoreVersion,
-		Devices: devices,
-		SHA256:  digest,
+func encodeTrustView(v *trustView, withDigest bool) ([]byte, error) {
+	payload := trustStoreFile{Version: trustStoreVersion, Devices: v.list(true)}
+	if withDigest {
+		digest, err := trustStoreDigest(trustStoreVersion, payload.Devices)
+		if err != nil {
+			return nil, fmt.Errorf("pairing: compute trust digest: %w", err)
+		}
+		payload.SHA256 = digest
 	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil || len(encoded) >= maxRegistryBytes {
@@ -674,85 +662,78 @@ func encodeTrustView(v *trustView) ([]byte, error) {
 	return append(encoded, '\n'), nil
 }
 
-func persistTrustPair(path string, v *trustView) error {
+var trustWriteOptions = persist.WriteOptions{
+	Perm:               0o600,
+	DirPerm:            0o700,
+	RestrictPrivate:    true,
+	RestrictPrivateDir: true,
+}
+
+func persistTrustPrimary(path string, v *trustView) error {
 	if path == "" {
 		return errors.New("pairing: a trust registry path is required")
 	}
 	cleanPath := filepath.Clean(path)
-	bakPath := trustBackupPath(cleanPath)
-	dir := filepath.Dir(cleanPath)
 
-	if err := persist.EnsureDir(dir, 0o700, true); err != nil {
+	if err := persist.EnsureDir(filepath.Dir(cleanPath), 0o700, true); err != nil {
 		return fmt.Errorf("pairing: ensure trust store dir: %w", err)
 	}
 	if err := persist.RefuseSymlink(cleanPath); err != nil {
 		return fmt.Errorf("pairing: refuse primary trust store symlink: %w", err)
 	}
-	if err := persist.RefuseSymlink(bakPath); err != nil {
-		return fmt.Errorf("pairing: refuse backup trust store symlink: %w", err)
-	}
-
-	// If primary already exists without a .bak sibling, snapshot the previous-valid
-	// generation into .bak before replacing primary.
-	if _, primaryStatErr := os.Lstat(cleanPath); primaryStatErr == nil {
-		if _, bakStatErr := os.Lstat(bakPath); errors.Is(bakStatErr, os.ErrNotExist) {
-			if _, prevView, _, _, _, prevErr := readAndVerifyRegistry(cleanPath, true, false); prevErr == nil {
-				if err := persistTrustFile(bakPath, prevView, false); err != nil {
-					return fmt.Errorf("pairing: snapshot previous trust store: %w", err)
-				}
-			}
-		}
-	}
-
-	encoded, err := encodeTrustView(v)
-	if err != nil {
-		return err
-	}
-	writeOpts := persist.WriteOptions{
-		Perm:               0o600,
-		DirPerm:            0o700,
-		RestrictPrivate:    true,
-		RestrictPrivateDir: true,
-	}
-	if err := persist.WriteFileAtomic(cleanPath, encoded, writeOpts); err != nil {
-		return fmt.Errorf("pairing: persist trust store: %w", err)
-	}
-
-	var mirrorErr error
-	if hook := testBeforeBackupMirror; hook != nil {
-		mirrorErr = hook(bakPath)
-	}
-	if mirrorErr == nil {
-		mirrorErr = persist.WriteFileAtomic(bakPath, encoded, writeOpts)
-	}
-	if mirrorErr != nil {
-		// Best-effort unlink stale N-1 regular .bak so a later primary truncation can
-		// never roll back a committed revocation or key rotation.
-		if persist.RefuseSymlink(bakPath) == nil {
-			if rmErr := os.Remove(bakPath); rmErr == nil {
-				_ = persist.SyncDir(dir)
-			}
-		}
-		return &backupMirrorError{err: mirrorErr}
-	}
-	return nil
+	// A symlink at .bak is not checked here: it must not keep a revocation from
+	// being committed. mirrorTrustBackup refuses to write through it.
+	return persistTrustFile(cleanPath, v, false)
 }
 
+// isPermanentWriteError reports whether err means this account cannot write the
+// trust store at all (wrong owner or mode, a symlink in the way, a read-only
+// filesystem), as opposed to a fault that can pass.
+func isPermanentWriteError(err error) bool {
+	return errors.Is(err, persist.ErrPermission) || errors.Is(err, persist.ErrSymlink) ||
+		errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
+// mirrorTrustBackup refreshes the digest-carrying .bak mirror of the primary at
+// primaryPath; a nil result means .bak now matches v. The mirror is redundancy for
+// a primary that later becomes unreadable, so failing to write it never fails the
+// operation that committed the primary. A mirror that could not be refreshed is
+// removed: a stale .bak must never "recover" an unreadable primary to an older
+// generation, for example one in which a since-revoked device is still trusted.
+func mirrorTrustBackup(primaryPath string, v *trustView) error {
+	bakPath := trustBackupPath(filepath.Clean(primaryPath))
+	var err error
+	if hook := testBeforeBackupMirror; hook != nil {
+		err = hook(bakPath)
+	}
+	if err == nil {
+		var encoded []byte
+		if encoded, err = encodeTrustView(v, true); err == nil {
+			err = persist.WriteFileAtomic(bakPath, encoded, trustWriteOptions)
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	if persist.RefuseSymlink(bakPath) == nil {
+		if rmErr := os.Remove(bakPath); rmErr == nil {
+			_ = persist.SyncDir(filepath.Dir(bakPath))
+		}
+	}
+	return err
+}
+
+// persistTrustFile writes v in the digest-free layout that every release reads.
 func persistTrustFile(path string, v *trustView, exclusive bool) error {
 	if path == "" {
 		return errors.New("pairing: a trust registry path is required")
 	}
-	encoded, err := encodeTrustView(v)
+	encoded, err := encodeTrustView(v, false)
 	if err != nil {
 		return err
 	}
-	opts := persist.WriteOptions{
-		Perm:               0o600,
-		DirPerm:            0o700,
-		RestrictPrivate:    true,
-		RestrictPrivateDir: true,
-		Exclusive:          exclusive,
-	}
+	opts := trustWriteOptions
+	opts.Exclusive = exclusive
 	if err := persist.WriteFileAtomic(path, encoded, opts); err != nil {
 		if exclusive {
 			return fmt.Errorf("pairing: create trust backup: %w", err)

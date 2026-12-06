@@ -677,41 +677,52 @@ jobs:
             -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
           "$RUNNER_TEMP/test_lau1_frame"
 
-      - name: Prepare the Android release signing key
+      - name: Stage native ARM64 libraries and build the LumeBox release APK
         env:
-          # The release key is handed to tag builds only. A dry run on a branch never
-          # sees it, whether or not the secrets exist.
-          KEYSTORE_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_BASE64 || '' }}
-          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          LUME_BUILD_AIRPLAY: "1"
+          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
-          if [[ "$IS_RELEASE_TAG" != "true" ]]; then
-            echo "::warning::Not a release tag: this dry run signs with a throwaway key. Its APKs are not release artifacts."
-            exit 0
-          fi
+          bash box/android/scripts/stage_native.sh --apk --release --ndk "$ANDROID_HOME/ndk/26.3.11579264"
+
+      # The release key exists only in this step, which runs nothing but the signing
+      # script: the build above (Gradle and its plugins, cargo, CMake, the NDK) never sees
+      # the keystore or its passwords. Branch dry runs skip it and keep the throwaway key.
+      - name: Sign the LumeBox APK with the release key (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          # Repository variable: the SHA-256 digest of the release certificate. The step
+          # fails unless the package it signed carries exactly this certificate.
+          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          LUME_REQUIRE_RELEASE_KEY: "1"
+        run: |
+          set -euo pipefail
           if [[ -z "$KEYSTORE_BASE64" ]]; then
             echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
             exit 1
           fi
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.keystore"
-          echo "LUME_RELEASE_KEYSTORE=$RUNNER_TEMP/android-release.keystore" >> "$GITHUB_ENV"
+          keystore="$RUNNER_TEMP/android-release.keystore"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          LUME_RELEASE_KEYSTORE="$keystore" bash box/android/scripts/sign_apk.sh \
+            --in box/android/build/lumebox-android-arm64-unsigned.apk --out box/android/build/lumebox-android-arm64.apk --min-sdk 28 --sdk "$ANDROID_HOME"
 
-      - name: Stage native ARM64 libraries and build the signed LumeBox release APK
+      - name: Say that this run is not a release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::warning::Not a release tag: the LumeBox APK of this dry run is signed with a throwaway key and is not a release artifact."
+
+      - name: Check and collect the LumeBox APK
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
-          LUME_BUILD_AIRPLAY: "1"
-          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
-          LUME_RELEASE_KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_ALIAS || '' }}
-          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
-          LUME_RELEASE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_PASSWORD || '' }}
-          # Repository variable: the SHA-256 digest of the release certificate. A tag build
-          # fails unless the package it signed carries exactly this certificate.
-          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
-          LUME_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          bash box/android/scripts/stage_native.sh --apk --release --ndk "$ANDROID_HOME/ndk/26.3.11579264"
           out="$RUNNER_TEMP/box-apk-dist"
           mkdir -p "$out"
           apk="$out/lumebox-android-arm64-${RELEASE_VERSION}.apk"
@@ -725,6 +736,13 @@ jobs:
           fi
           if grep -q '^application-debuggable' <<<"$badging"; then
             echo "::error::$apk is debuggable"
+            exit 1
+          fi
+          # A tag must never publish the throwaway signature, whatever happened above.
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n1)"
+          certs="$("$apksigner" verify --print-certs "$apk")"
+          if [[ "$IS_RELEASE_TAG" == "true" ]] && grep -q 'NOT FOR RELEASE' <<<"$certs"; then
+            echo "::error::$apk carries the throwaway signature"
             exit 1
           fi
           python3 - "$apk" <<'PY'
@@ -752,10 +770,6 @@ jobs:
             LC_ALL=C sha256sum -- "lumebox-android-arm64-${RELEASE_VERSION}.apk" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
-
-      - name: Remove the signing key from the runner
-        if: always()
-        run: rm -f "$RUNNER_TEMP/android-release.keystore"
 
       - name: Upload Android AR Box APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -814,42 +828,53 @@ jobs:
           cmake --build "$RUNNER_TEMP/mobile-host-jni"
           ctest --test-dir "$RUNNER_TEMP/mobile-host-jni" --output-on-failure -V
 
-      - name: Prepare the Android release signing key
+      - name: Build and verify LumeCast Android APKs
         env:
-          # The release key is handed to tag builds only. A dry run on a branch never
-          # sees it, whether or not the secrets exist.
-          KEYSTORE_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_BASE64 || '' }}
-          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          ANDROID_NDK_VERSION: "28.2.13676358"
+          ANDROID_CMAKE_VERSION: "3.22.1"
+          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
-          if [[ "$IS_RELEASE_TAG" != "true" ]]; then
-            echo "::warning::Not a release tag: this dry run signs with a throwaway key. Its APKs are not release artifacts."
-            exit 0
-          fi
+          bash mobile/android/scripts/build_apk.sh
+
+      # The release key exists only in this step, which runs nothing but the signing
+      # script: the build above (Gradle and its plugins, cargo, CMake, the NDK) never sees
+      # the keystore or its passwords. Branch dry runs skip it and keep the throwaway key.
+      - name: Sign the LumeCast APK with the release key (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          # Repository variable: the SHA-256 digest of the release certificate. The step
+          # fails unless the package it signed carries exactly this certificate.
+          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          LUME_REQUIRE_RELEASE_KEY: "1"
+        run: |
+          set -euo pipefail
           if [[ -z "$KEYSTORE_BASE64" ]]; then
             echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
             exit 1
           fi
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.keystore"
-          echo "LUME_RELEASE_KEYSTORE=$RUNNER_TEMP/android-release.keystore" >> "$GITHUB_ENV"
+          keystore="$RUNNER_TEMP/android-release.keystore"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          LUME_RELEASE_KEYSTORE="$keystore" bash box/android/scripts/sign_apk.sh \
+            --in mobile/android/dist/lumecast-android-release-unsigned.apk --out mobile/android/dist/lumecast-android-release.apk --min-sdk 33 --sdk "$ANDROID_HOME"
 
-      - name: Build, sign and verify LumeCast Android APKs
+      - name: Say that this run is not a release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::warning::Not a release tag: the LumeCast APK of this dry run is signed with a throwaway key and is not a release artifact."
+
+      - name: Check and collect the LumeCast APK
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
-          ANDROID_NDK_VERSION: "28.2.13676358"
-          ANDROID_CMAKE_VERSION: "3.22.1"
-          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
-          LUME_RELEASE_KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_ALIAS || '' }}
-          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
-          LUME_RELEASE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_PASSWORD || '' }}
-          # Repository variable: the SHA-256 digest of the release certificate. A tag build
-          # fails unless the package it signed carries exactly this certificate.
-          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
-          LUME_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          bash mobile/android/scripts/build_apk.sh
           out="$RUNNER_TEMP/mobile-apk-dist"
           mkdir -p "$out"
           apk="$out/lumecast-android-${RELEASE_VERSION}.apk"
@@ -865,6 +890,13 @@ jobs:
             echo "::error::$apk is debuggable"
             exit 1
           fi
+          # A tag must never publish the throwaway signature, whatever happened above.
+          apksigner="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n1)"
+          certs="$("$apksigner" verify --print-certs "$apk")"
+          if [[ "$IS_RELEASE_TAG" == "true" ]] && grep -q 'NOT FOR RELEASE' <<<"$certs"; then
+            echo "::error::$apk carries the throwaway signature"
+            exit 1
+          fi
           install -m 0644 mobile/android/dist/lumecast-android-release-unsigned.apk \
             "$out/lumecast-android-${RELEASE_VERSION}-release-unsigned.apk"
           (
@@ -875,10 +907,6 @@ jobs:
               | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
-
-      - name: Remove the signing key from the runner
-        if: always()
-        run: rm -f "$RUNNER_TEMP/android-release.keystore"
 
       - name: Upload Android Mobile Cast APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -5,6 +5,7 @@
 #   first-frame non-green & non-black PNG check -> AAudio latency/timestamp check ->
 #   raw evdev sendevent key sequence (nav, zoom, select, menu, back long-press) ->
 #   app and Hub still the same PIDs + no crash/ANR of the package in logcat since launch.
+# The Hub checks are skipped, with a WARNING, only on an x86 / x86_64 emulator (see HUB_PROCESS).
 
 set -euo pipefail
 
@@ -17,8 +18,16 @@ ACTIVITY=".MainActivity"
 # Matched with `pgrep -f` against the full command line, which holds the Hub path whether
 # the kernel runs it directly or through a binfmt interpreter (ARM translation on x86_64
 # emulator images). The [l] keeps the pattern from matching the adb shell that carries it.
+#
+# One case is exempt, and says so: an emulator whose ABI is x86 or x86_64. The APK ships an
+# arm64 Hub, which such an image runs under its ARM translation, and there it dies with
+# SIGSEGV on every start while the app relaunches it in a loop. Its liveness then says
+# nothing about the product, so the run prints a WARNING and reports
+# hub_check=not_checked_translated_abi instead. Wherever the Hub runs natively (a board, an
+# arm64 emulator), and whenever the ABI cannot be read, the Hub checks are mandatory.
 HUB_PROCESS="liblumehub.so"
 HUB_PGREP='/[l]iblumehub\.so'
+HUB_CHECK="checked"
 EVDEV=""
 INPUT_MODE=""
 EMULATOR_MODE="0"
@@ -51,7 +60,8 @@ Options:
   --activity <name>     Launch activity name (default: .MainActivity)
   --evdev <device>      Explicit RK3566 evdev node (default: auto-detect adc-key*)
   --input-mode <mode>   Input injection mode: evdev | keyevent | auto (default: evdev; auto with --emulator)
-  --emulator            Enable Android emulator adjustments (AudioFlinger standby check, auto input fallback)
+  --emulator            Enable Android emulator adjustments (AudioFlinger standby check, auto input fallback;
+                        on an x86 / x86_64 image the Hub liveness check is skipped with a WARNING)
   --settle-sec <sec>    Seconds to wait after am start before screencap (default: 1.5; 4 with --emulator)
   --min-free-mb <mb>    Minimum free space on /data in MiB (default: 512)
   --report <file.json>  Optional path to write the final JSON summary report
@@ -518,6 +528,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
     printf '[dry-run] adb -s %s install -r %q\n' "$SERIAL" "$APK_PATH"
   fi
   printf '[dry-run] adb -s %s shell "am start -W -n %s/%s" && check no Error + pidof %s + pgrep -f %s (Hub child)\n' "$SERIAL" "$PACKAGE" "$ACTIVITY" "$PACKAGE" "$HUB_PGREP"
+  if [[ "$EMULATOR_MODE" == "1" ]]; then
+    printf '[dry-run] adb -s %s shell getprop ro.product.cpu.abi  # x86_64 or x86: the arm64 Hub runs under ARM translation and cannot stay up, so Hub liveness is NOT checked (WARNING + hub_check=not_checked_translated_abi); any other answer keeps both Hub checks\n' "$SERIAL"
+  fi
   printf '[dry-run] adb -s %s exec-out screencap -p > frame.png && frame_analyzer(non-green, non-black)\n' "$SERIAL"
   if [[ "$EMULATOR_MODE" == "1" ]]; then
     printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or emulator AudioOut output thread (sample rate + HAL frame count)\n' "$SERIAL"
@@ -590,15 +603,33 @@ fi
 sleep "$SETTLE_SEC"
 APP_PID="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
 [[ -n "$APP_PID" ]] || die "application process ${PACKAGE} is not running after am start"
+# The one exemption from the Hub checks (see HUB_PROCESS). Only these two ABI answers
+# qualify; no answer, or any other one, keeps the checks.
+DEVICE_ABI=""
+if [[ "$EMULATOR_MODE" == "1" ]]; then
+  DEVICE_ABI="$(adb -s "$SERIAL" shell "getprop ro.product.cpu.abi" 2>/dev/null | tr -d '\r[:space:]' || true)"
+  case "$DEVICE_ABI" in
+    x86_64|x86) HUB_CHECK="not_checked_translated_abi" ;;
+  esac
+fi
 HUB_PID=""
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  HUB_PID="$(hub_pid)"
-  [[ -z "$HUB_PID" ]] || break
-  sleep 0.5
-done
-[[ -n "$HUB_PID" ]] || dump_hub_diagnostics
-[[ -n "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} is not running after app start (pairing and the tile bus are dead; check the Hub state directory and trust store)"
-printf '[board_smoke] App pid=%s, Hub pid=%s\n' "$APP_PID" "$HUB_PID"
+if [[ "$HUB_CHECK" == "checked" ]]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    HUB_PID="$(hub_pid)"
+    [[ -z "$HUB_PID" ]] || break
+    sleep 0.5
+  done
+  [[ -n "$HUB_PID" ]] || dump_hub_diagnostics
+  [[ -n "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} is not running after app start (pairing and the tile bus are dead; check the Hub state directory and trust store)"
+  printf '[board_smoke] App pid=%s, Hub pid=%s\n' "$APP_PID" "$HUB_PID"
+else
+  HUB_WARNING="Hub liveness was NOT checked: this emulator's ABI is ${DEVICE_ABI}, so the arm64 Hub (${HUB_PROCESS}) runs under ARM translation, where it crashes on every start. Only a run on an arm64 device or emulator shows that the Hub starts and stays up."
+  printf '[board_smoke] WARNING: %s\n' "$HUB_WARNING"
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    printf '::warning title=board_smoke::%s\n' "$HUB_WARNING"
+  fi
+  printf '[board_smoke] App pid=%s\n' "$APP_PID"
+fi
 
 # Step 4: Capture first frame and assert non-green & non-black
 TMP_DIR="$(mktemp -d)"
@@ -765,13 +796,18 @@ fi
 PID_AFTER="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
 [[ -n "$PID_AFTER" ]] || die "application process ${PACKAGE} is not running after key smoke sequence"
 [[ "$PID_AFTER" == "$APP_PID" ]] || die "application process ${PACKAGE} restarted during the smoke run (pid ${APP_PID} -> ${PID_AFTER})"
-HUB_PID_AFTER="$(hub_pid)"
-[[ -n "$HUB_PID_AFTER" ]] || dump_hub_diagnostics
-[[ -n "$HUB_PID_AFTER" ]] || die "Hub process ${HUB_PROCESS} exited during the smoke run (was pid ${HUB_PID})"
-[[ "$HUB_PID_AFTER" == "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} restarted during the smoke run (pid ${HUB_PID} -> ${HUB_PID_AFTER})"
+HUB_PID_AFTER=""
+if [[ "$HUB_CHECK" == "checked" ]]; then
+  HUB_PID_AFTER="$(hub_pid)"
+  [[ -n "$HUB_PID_AFTER" ]] || dump_hub_diagnostics
+  [[ -n "$HUB_PID_AFTER" ]] || die "Hub process ${HUB_PROCESS} exited during the smoke run (was pid ${HUB_PID})"
+  [[ "$HUB_PID_AFTER" == "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} restarted during the smoke run (pid ${HUB_PID} -> ${HUB_PID_AFTER})"
+fi
 
 # Java crash, native crash, or ANR of the package since launch. An unreadable or empty log is
-# a failure too: it cannot rule a crash out.
+# a failure too: it cannot rule a crash out. The three patterns name the app process, so a
+# native crash of the Hub child (its tombstone names the Hub binary or, under ARM translation,
+# the translation runner) is not counted here: the Hub PID checks above are what catch it.
 RUN_LOG="${TMP_DIR}/logcat_run.txt"
 adb -s "$SERIAL" logcat -d -v threadtime -t "$RUN_START" | tr -d '\r' > "$RUN_LOG" || die "could not read logcat for the crash scan"
 [[ -s "$RUN_LOG" ]] || die "logcat returned no lines since launch (${RUN_START}); cannot rule out a crash"
@@ -783,7 +819,7 @@ if [[ -n "$CRASH_HITS" ]]; then
   die "logcat shows a crash or ANR of ${PACKAGE} during the smoke run"
 fi
 
-SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" "$HUB_PID_AFTER" <<'PY'
+SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" "$HUB_PID_AFTER" "$HUB_CHECK" <<'PY'
 import json
 import sys
 
@@ -822,6 +858,7 @@ print(json.dumps({
     "data_free_mb": int(sys.argv[5]),
     "app_pid": sys.argv[6],
     "hub_pid": sys.argv[11],
+    "hub_check": sys.argv[12],
     "first_frame": json.loads(sys.argv[7]),
     "audio": json.loads(sys.argv[8]),
     "evdev_sequence": seq,

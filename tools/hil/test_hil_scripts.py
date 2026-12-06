@@ -51,6 +51,18 @@ _CLEAN_LOGCAT = (
     "12-06 10:00:02.000  7001  7001 E AndroidRuntime: Process: com.example.other, PID: 7001\n"
 )
 
+# What an x86_64 emulator image logs when it runs the arm64 Hub through its ARM translation:
+# copied from a hosted CI run (API 32 google_apis image), one start of the crash loop.
+_TRANSLATED_HUB_CRASH = (
+    "12-06 16:59:36.601  2073  2073 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x2 in tid 2073 (liblumehub.so), pid 2073 (liblumehub.so)\n"
+    "12-06 16:59:37.568  2226  2226 F DEBUG   : Cmdline: /system/bin/ndk_translation_program_runner_binfmt_misc_arm64"
+    " /data/app/~~KLZRSnNkznVbsgc7cgs7JA==/org.lumeworkspace.box-6gpkQ91Zuga3GLr_eKeSlg==/lib/arm64/liblumehub.so"
+    " /data/app/~~KLZRSnNkznVbsgc7cgs7JA==/org.lumeworkspace.box-6gpkQ91Zuga3GLr_eKeSlg==/lib/arm64/liblumehub.so"
+    " --socket /data/user/0/org.lumeworkspace.box/app_hub/bus.sock --trust-store /data/user/0/org.lumeworkspace.box/app_hub/trust.json"
+    " --identity /data/user/0/org.lumeworkspace.box/app_hub/hub.key --listen :8443\n"
+    "12-06 16:59:37.568  2226  2226 F DEBUG   : pid: 2073, tid: 2073, name: liblumehub.so  >>> /system/bin/ndk_translation_program_runner_binfmt_misc_arm64 <<<\n"
+)
+
 _FAKE_ADB = r"""#!/usr/bin/env bash
 set -euo pipefail
 state=@STATE@
@@ -78,6 +90,7 @@ case "$cmd" in
       "am start"*) printf 'Status: ok\nActivity: org.lumeworkspace.box/.MainActivity\n' ;;
       "pidof org.lumeworkspace.box"*) first_then app '@APP_FIRST@' '@APP_LATER@' ;;
       "pgrep -f '/[l]iblumehub\.so'"*) first_then hub '@HUB_FIRST@' '@HUB_LATER@' ;;
+      "getprop ro.product.cpu.abi") @ABI_CMD@ ;;
       "dumpsys media.audio_flinger") printf 'Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n  Sample rate: 48000 Hz\n  HAL frame count: 1024\n' ;;
       *) exit 0 ;;
     esac
@@ -92,12 +105,17 @@ def _run_board_smoke_on_fake_adb(
     app_pids: tuple[str, str] = ("4242", "4242"),
     hub_pids: tuple[str, str] = ("4243", "4243"),
     logcat: str = _CLEAN_LOGCAT,
+    abi: str | None = "arm64-v8a",
+    emulator: bool = True,
+    github_actions: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run a live board_smoke.sh against a stub adb in td.
 
     Each *_pids pair is (PID on the first pidof call, PID on every later call), so a pair
     with two different values models a process that was restarted during the run.
+    abi is what `getprop ro.product.cpu.abi` answers; None makes that adb call fail.
     """
+    abi_cmd = "exit 1" if abi is None else f"printf '%s\\n' {shlex.quote(abi)}"
     (td / "valid.png").write_bytes(_make_png(16, 16))
     (td / "logcat.txt").write_text(logcat, encoding="utf-8")
     fake_adb = td / "adb"
@@ -106,17 +124,22 @@ def _run_board_smoke_on_fake_adb(
         .replace("@APP_FIRST@", app_pids[0])
         .replace("@APP_LATER@", app_pids[1])
         .replace("@HUB_FIRST@", hub_pids[0])
-        .replace("@HUB_LATER@", hub_pids[1]),
+        .replace("@HUB_LATER@", hub_pids[1])
+        .replace("@ABI_CMD@", abi_cmd),
         encoding="utf-8",
     )
     fake_adb.chmod(0o755)
     env = dict(os.environ)
     env["PATH"] = f"{td}{os.pathsep}{env.get('PATH', '')}"
+    # Set either way: this suite runs inside GitHub Actions too.
+    env.pop("GITHUB_ACTIONS", None)
+    if github_actions:
+        env["GITHUB_ACTIONS"] = "true"
     return subprocess.run(
         [
             str(BOARD_SMOKE),
             "--serial", "emulator-5560",
-            "--emulator",
+            *(["--emulator"] if emulator else []),
             "--input-mode", "keyevent",
             "--settle-sec", "0",
             "--report", str(td / "smoke_summary.json"),
@@ -255,6 +278,7 @@ class HilScriptsTest(unittest.TestCase):
                 "--min-free-mb", "512",
             ])
             self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertNotIn("getprop ro.product.cpu.abi", ok.stdout)  # a board run never skips the Hub check
             for expected in (
                 "df -h /data",
                 "install -r",
@@ -403,6 +427,9 @@ class HilScriptsTest(unittest.TestCase):
             "input_mode=keyevent",
             "emulator=1",
             "emulator AudioOut output thread",
+            "getprop ro.product.cpu.abi",
+            "Hub liveness is NOT checked",
+            "hub_check=not_checked_translated_abi",
             "input keyevent KEYCODE_DPAD_RIGHT",
             "input keyevent KEYCODE_DPAD_UP",
             "input keyevent KEYCODE_DPAD_DOWN",
@@ -445,6 +472,8 @@ class HilScriptsTest(unittest.TestCase):
             self.assertTrue(parsed["emulator"])
             self.assertEqual(parsed["app_pid"], "4242")
             self.assertEqual(parsed["hub_pid"], "4243")
+            self.assertEqual(parsed["hub_check"], "checked")
+            self.assertNotIn("NOT checked", res.stdout + res.stderr)
             summary_line = [ln for ln in res.stdout.splitlines() if ln.startswith("[board_smoke] SUMMARY: ")]
             self.assertEqual(len(summary_line), 1)
             self.assertEqual(parsed, json.loads(summary_line[0].split("SUMMARY: ", 1)[1]))
@@ -493,6 +522,78 @@ class HilScriptsTest(unittest.TestCase):
                     self.assertNotIn("SUMMARY:", res.stdout)
                     self.assertFalse(report_written, "a failed run must not write a PASS report")
 
+    def test_board_smoke_skips_the_hub_check_only_on_a_translated_emulator(self) -> None:
+        """An x86 / x86_64 emulator runs the arm64 Hub under ARM translation, where it dies on
+        every start. Only there is Hub liveness not asserted, and the run says so; the app's own
+        crashes still fail it, and every other device keeps the Hub check."""
+        java_crash = (
+            "12-06 10:00:03.000  4242  4242 E AndroidRuntime: FATAL EXCEPTION: main\n"
+            "12-06 10:00:03.000  4242  4242 E AndroidRuntime: Process: org.lumeworkspace.box, PID: 4242\n"
+        )
+        native_crash = "12-06 10:00:03.000  4300  4300 F DEBUG   : pid: 4242, tid: 4250, name: RenderThread  >>> org.lumeworkspace.box <<<\n"
+        hub_log = _CLEAN_LOGCAT + _TRANSLATED_HUB_CRASH
+        not_running = "Hub process liblumehub.so is not running after app start"
+        crash = "logcat shows a crash or ANR of org.lumeworkspace.box"
+        scenarios: dict[str, tuple[dict, str | None]] = {
+            # name: (stub overrides, expected error text; None means the run must pass unchecked)
+            "x86_64_hub_never_visible": ({"abi": "x86_64", "hub_pids": ("", ""), "logcat": hub_log}, None),
+            "x86_64_hub_crash_looping": ({"abi": "x86_64", "hub_pids": ("2607", "2717"), "logcat": hub_log}, None),
+            "x86_hub_gone_midway": ({"abi": "x86", "hub_pids": ("2607", ""), "logcat": hub_log}, None),
+            "x86_64_annotated_in_ci": ({"abi": "x86_64", "hub_pids": ("", ""), "logcat": hub_log, "github_actions": True}, None),
+            "x86_64_app_java_crash": ({"abi": "x86_64", "hub_pids": ("", ""), "logcat": hub_log + java_crash}, crash),
+            "x86_64_app_native_crash": ({"abi": "x86_64", "hub_pids": ("", ""), "logcat": hub_log + native_crash}, crash),
+            "x86_64_app_restarted": (
+                {"abi": "x86_64", "hub_pids": ("", ""), "logcat": hub_log, "app_pids": ("4242", "5555")},
+                "application process org.lumeworkspace.box restarted during the smoke run (pid 4242 -> 5555)",
+            ),
+            "arm64_emulator_dead_hub": ({"abi": "arm64-v8a", "hub_pids": ("", "")}, not_running),
+            "arm64_emulator_hub_restarted": (
+                {"abi": "arm64-v8a", "hub_pids": ("4243", "4999")},
+                "Hub process liblumehub.so restarted during the smoke run (pid 4243 -> 4999)",
+            ),
+            "unreadable_abi_dead_hub": ({"abi": None, "hub_pids": ("", "")}, not_running),
+            "empty_abi_dead_hub": ({"abi": "", "hub_pids": ("", "")}, not_running),
+            "other_abi_dead_hub": ({"abi": "riscv64", "hub_pids": ("", "")}, not_running),
+            "board_dead_hub": ({"abi": "x86_64", "emulator": False, "hub_pids": ("", "")}, not_running),
+        }
+
+        def _scenario(item: tuple[str, tuple[dict, str | None]]) -> tuple[str, dict, str | None, subprocess.CompletedProcess[str], dict | None]:
+            name, (overrides, expected_error) = item
+            with tempfile.TemporaryDirectory() as td:
+                res = _run_board_smoke_on_fake_adb(Path(td), **overrides)
+                report_path = Path(td) / "smoke_summary.json"
+                report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
+                return name, overrides, expected_error, res, report
+
+        with ThreadPoolExecutor(max_workers=len(scenarios)) as pool:
+            results = list(pool.map(_scenario, scenarios.items()))
+
+        for name, overrides, expected_error, res, report in results:
+            with self.subTest(scenario=name):
+                detail = f"stdout={res.stdout}\nstderr={res.stderr}"
+                warnings = [ln for ln in res.stdout.splitlines() if ln.startswith("[board_smoke] WARNING: Hub liveness was NOT checked")]
+                annotations = [ln for ln in res.stdout.splitlines() if ln.startswith("::warning ")]
+                translated = overrides.get("emulator", True) and overrides.get("abi") in ("x86_64", "x86")
+                self.assertEqual(len(warnings), 1 if translated else 0, detail)
+                if translated:
+                    self.assertIn(f"ABI is {overrides['abi']}", warnings[0])
+                    self.assertIn("ARM translation", warnings[0])
+                self.assertEqual(len(annotations), 1 if translated and overrides.get("github_actions") else 0, detail)
+                if annotations:
+                    self.assertIn("Hub liveness was NOT checked", annotations[0])
+                if expected_error is None:
+                    self.assertEqual(res.returncode, 0, detail)
+                    self.assertIsNotNone(report, detail)
+                    self.assertEqual(report["status"], "PASS")
+                    self.assertEqual(report["hub_check"], "not_checked_translated_abi")
+                    self.assertEqual(report["hub_pid"], "")
+                    self.assertEqual(report["app_pid"], "4242")
+                else:
+                    self.assertNotEqual(res.returncode, 0, f"smoke passed despite {name}:\n{detail}")
+                    self.assertIn(expected_error, res.stderr)
+                    self.assertNotIn("SUMMARY:", res.stdout)
+                    self.assertIsNone(report, "a failed run must not write a PASS report")
+
     def test_emu_smoke_dry_run_and_safety_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_apk = Path(td) / "lumebox-android-arm64.apk"
@@ -515,6 +616,7 @@ class HilScriptsTest(unittest.TestCase):
                 "wm dismiss-keyguard",
                 # emu_smoke.sh has no checks of its own: Hub liveness and the crash scan come from board_smoke.sh
                 r"pgrep -f /[l]iblumehub\.so (Hub child)",
+                "hub_check=not_checked_translated_abi",
                 "logcat -d -t <launch time>",
                 "input keyevent KEYCODE_DPAD_CENTER",
                 "adb -s emulator-5560 emu kill",

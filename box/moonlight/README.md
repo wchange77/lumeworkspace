@@ -11,9 +11,9 @@ Standalone, on-demand separate-process C11 Sunshine/Moonlight high-refresh PC st
 - **Audio Pipeline**: Stamps 48 kHz stereo PCM / Opus frames with `CLOCK_MONOTONIC` microsecond PTS and delivers Contract 5 `LumeAudioFrame` into `box/audio/`.
 - **Anti-Stuck-Key Control & Dual-Fence Reclamation**: Consumes Contract 3 `input.event` and gamepad inputs, tracks all held keys/buttons/axes, and enforces `input.release_all` flush **strictly before** `source.evict` ack and disconnect. Reclaims session resources only after both `BUS_EVICTED` and `RENDER_FRAMES_RELEASED` fences (`rtc/include/lume_tile_fence.h`) are satisfied.
 
-## Current Executable Scope
+## Status in v0.6.0
 
-The `lume-moonlight` CLI currently packages the complete C11 protocol/channel adapter library (`lume_moonlight`) together with `--self-test` and `--manifest [FILE]` verification entrypoints. Full `--serve` live Sunshine RTSP/HTTPS pairing/session orchestration will be wired during hardware-in-the-loop (HIL) testing against a real Sunshine host with `-DLUME_MOONLIGHT_COMMON_C_DIR=<path>`.
+**Moonlight / Sunshine streaming is not enabled.** `lume-moonlight` cannot pair with or connect to a Sunshine host: its only modes are `--self-test` (offline, mock backend) and `--manifest [FILE]`. The default build links no `moonlight-common-c` and so cannot authenticate any host; `--manifest` then prints `auth_strength: "none"` instead of the declared `"cryptographic"`, and `--self-test` reports `"enabled":false`. Live pairing and session orchestration against a real Sunshine host is not wired. Everything above is library code exercised by the unit tests and `tools/e2e_real`.
 
 ## Build & Test
 

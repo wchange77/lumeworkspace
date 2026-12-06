@@ -151,6 +151,10 @@ elif [[ -d "$ANDROID_HOME/cmake" ]]; then
   fi
 fi
 
+if [[ -n "${LUME_VERSION_NAME:-}" ]]; then
+  GRADLE_EXTRA_ARGS+=("-PlumeVersionName=$LUME_VERSION_NAME")
+fi
+
 echo "[lumecast] JAVA_HOME=$JAVA_HOME"
 echo "[lumecast] ANDROID_HOME=$ANDROID_HOME"
 echo "[lumecast] GRADLE=$GRADLE_BIN"
@@ -167,8 +171,15 @@ cp -f "$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk" \
 cp -f "$ANDROID_DIR/app/build/outputs/apk/release/app-release-unsigned.apk" \
   "$DIST_DIR/lumecast-android-release-unsigned.apk"
 
+# The installable release package: the release variant, signed with the release key when
+# one is configured and with a throwaway key otherwise (see sign_apk.sh).
+SIGNER="$ANDROID_DIR/../../box/android/scripts/sign_apk.sh"
+bash "$SIGNER" --in "$DIST_DIR/lumecast-android-release-unsigned.apk" \
+  --out "$DIST_DIR/lumecast-android-release.apk" --min-sdk 33 --sdk "$ANDROID_HOME"
+
 echo "[lumecast] Built APKs:"
-ls -lh "$DIST_DIR/lumecast-android-debug.apk" "$DIST_DIR/lumecast-android-release-unsigned.apk"
+ls -lh "$DIST_DIR/lumecast-android-debug.apk" "$DIST_DIR/lumecast-android-release-unsigned.apk" \
+  "$DIST_DIR/lumecast-android-release.apk"
 
 AAPT2=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 2>/dev/null | sort -V | tail -n1 || true)
 if [[ -n "$AAPT2" && -x "$AAPT2" ]]; then
@@ -183,6 +194,7 @@ if [[ -n "$ZIPALIGN" && -x "$ZIPALIGN" ]]; then
     echo "[lumecast] Verifying 16 KB native-library zip alignment..."
     "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-debug.apk"
     "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-release-unsigned.apk"
+    "$ZIPALIGN" -c -P 16 4 "$DIST_DIR/lumecast-android-release.apk"
     echo "[lumecast] 16 KB alignment OK for debug and release APKs."
   else
     echo "[lumecast] WARN: $ZIPALIGN lacks -P 16 (install build-tools;35.0.0+ for 16 KB alignment check); running 4-byte check..."
@@ -199,4 +211,5 @@ fi
 echo "[lumecast] Verifying ELF PT_LOAD and 16 KB ZIP offsets via verify_16kb_alignment.py..."
 python3 "$VERIFIER" --zipalign none \
   --apk "$DIST_DIR/lumecast-android-debug.apk" \
-  --apk "$DIST_DIR/lumecast-android-release-unsigned.apk"
+  --apk "$DIST_DIR/lumecast-android-release-unsigned.apk" \
+  --apk "$DIST_DIR/lumecast-android-release.apk"

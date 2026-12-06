@@ -490,11 +490,64 @@ static void test_http_loopback_and_smuggling_hardening(void) {
     lume_dlna_dmr_close(&dmr);
 }
 
+/* A DMR with no playback pipeline (what lume-dlna-dmr is in v0.6.0) must refuse a cast
+ * with a UPnP fault before it asks for consent, and must never report a playing tile. */
+static void test_no_playback_pipeline_refuses_cast(void) {
+    LumeDlnaDeviceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.friendly_name, sizeof(cfg.friendly_name), "LumeWorkspace Box");
+    snprintf(cfg.udn, sizeof(cfg.udn), "uuid:lume-not-enabled-test");
+    snprintf(cfg.advertise_host, sizeof(cfg.advertise_host), "127.0.0.1");
+    cfg.http_port = 49152u;
+    cfg.tile_id = 7u;
+    cfg.url_flags = LUME_URL_FLAG_DENY_METADATA;
+
+    MockDlnaEnv env;
+    memset(&env, 0, sizeof(env));
+    LumeDlnaCallbacks cbs = { &env, cb_emit_bus, NULL, NULL, NULL };
+
+    LumeDlnaDmr dmr;
+    CHECK(lume_dlna_dmr_init(&dmr, &cfg, &cbs) == 0);
+
+    const char *set_uri_soap =
+        "<s:Envelope><s:Body><u:SetAVTransportURI>"
+        "<InstanceID>0</InstanceID>"
+        "<CurrentURI>https://media.example/movie.mp4</CurrentURI>"
+        "</u:SetAVTransportURI></s:Body></s:Envelope>";
+    char resp[4096];
+    size_t rlen = 0u;
+    int status = 0;
+    CHECK(lume_dlna_dmr_handle_soap(&dmr, "203.0.113.42",
+                                    "\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
+                                    set_uri_soap, strlen(set_uri_soap),
+                                    &status, resp, sizeof(resp), &rlen) == -ENOTSUP);
+    CHECK(status == 500);
+    CHECK(strstr(resp, "<errorCode>501</errorCode>") != NULL);
+    CHECK(strstr(resp, LUME_DLNA_NOT_ENABLED_DESC) != NULL);
+    CHECK(env.bus_count == 0u); /* no consent card for media that can never be shown */
+    CHECK(dmr.consent_state == LUME_DLNA_CONSENT_NONE);
+    CHECK(dmr.current_uri[0] == '\0');
+
+    const char *play_soap =
+        "<s:Envelope><s:Body><u:Play><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body></s:Envelope>";
+    status = 0;
+    CHECK(lume_dlna_dmr_handle_soap(&dmr, "203.0.113.42",
+                                    "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"",
+                                    play_soap, strlen(play_soap),
+                                    &status, resp, sizeof(resp), &rlen) == -ENOTSUP);
+    CHECK(status == 500);
+    CHECK(strstr(resp, "<errorCode>501</errorCode>") != NULL);
+    CHECK(env.bus_count == 0u);
+    CHECK(!dmr.playback_active);
+    CHECK(dmr.transport_state == LUME_DLNA_STATE_STOPPED);
+}
+
 int main(void) {
     test_ssdp_and_description();
     test_xxe_and_scheme_rejection();
     test_contract3_fail_closed_gate_and_eviction();
     test_http_loopback_and_smuggling_hardening();
+    test_no_playback_pipeline_refuses_cast();
     if (g_failures != 0) {
         fprintf(stderr, "test_dlna_dmr: %d failure(s)\n", g_failures);
         return 1;

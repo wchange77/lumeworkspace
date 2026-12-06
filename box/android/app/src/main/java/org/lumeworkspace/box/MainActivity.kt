@@ -1075,8 +1075,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleAirPlayVideoUrl(event: AirPlayEvent.VideoUrl) {
+        // v0.6.0: nothing plays an AirPlay video link, so say that instead of "Opening stream".
         if (event.action == "play" && event.url.isNotBlank()) {
-            showWorkspaceToast(getString(R.string.stream_favorite_launched_toast, deriveStreamTitle(event.url)))
+            showWorkspaceToast(getString(R.string.airplay_video_url_not_enabled_toast))
         }
     }
 
@@ -2566,7 +2567,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 setPadding(0, dp(3), 0, dp(3))
             }
             val openBtn = button(fav.title) {
-                showWorkspaceToast(getString(R.string.stream_favorite_launched_toast, fav.title))
+                // v0.6.0: the package has no stream receiver, so nothing can open this address.
+                showWorkspaceToast(getString(R.string.stream_favorite_not_enabled_toast, fav.title))
             }.apply {
                 contentDescription = fav.url
             }

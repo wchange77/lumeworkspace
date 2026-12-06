@@ -428,8 +428,51 @@ static void test_hud_favorites_and_discovery_projection(void) {
     CHECK(strstr(out_json, "\"favorite_id\":\"fav-1\"") != NULL);
 }
 
+/* A receiver with no pull pipeline (what lume-stream is in v0.6.0) must refuse every
+ * command with an explicit reason and must never record a tile as playing. */
+static void test_handoff_without_pipeline_is_not_enabled(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] == '\0' || strlen(tmp) > 48u) tmp = "/tmp";
+    char sock_path[96];
+    snprintf(sock_path, sizeof(sock_path), "%s/lume_hn_%u.sock", tmp, (unsigned)(getpid() & 0xFFFFu));
+
+    LumeHandoffReceiver rx;
+    lume_handoff_receiver_init(&rx, LUME_URL_FLAG_DENY_METADATA, NULL, NULL);
+    CHECK(lume_handoff_receiver_bind(&rx, sock_path) == 0);
+
+    HandoffServerArg sarg = { &rx, 2 };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, handoff_server_thread, &sarg) == 0);
+
+    char ack[256];
+    const char *play_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"play\","
+        "\"url\":\"https://media.example/video.m3u8\",\"pos\":0.0,\"rate\":1.0,\"tile_id\":9002,\"epoch\":1}";
+    ack[0] = '\0';
+    CHECK(lume_handoff_send_line(sock_path, play_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"ok\":false") != NULL);
+    CHECK(strstr(ack, "\"error_code\":\"not_enabled\"") != NULL);
+
+    const char *stop_msg =
+        "{\"v\":1,\"type\":\"stream.handoff\",\"source\":\"airplay\",\"action\":\"stop\","
+        "\"tile_id\":9002,\"epoch\":2}";
+    ack[0] = '\0';
+    CHECK(lume_handoff_send_line(sock_path, stop_msg, ack, sizeof(ack)) == 0);
+    CHECK(strstr(ack, "\"error_code\":\"not_enabled\"") != NULL);
+
+    pthread_join(th, NULL);
+    lume_handoff_receiver_close(&rx);
+
+    CHECK(rx.accepted_cmds == 0u);
+    CHECK(rx.rejected_cmds == 2u);
+    for (size_t i = 0u; i < LUME_HANDOFF_MAX_TILES; i++) {
+        CHECK(!rx.tiles[i].in_use);
+    }
+}
+
 int main(void) {
     test_airplay_handoff_unix_socket();
+    test_handoff_without_pipeline_is_not_enabled();
     test_handoff_atomic_commit_and_avahi_asan();
     test_hud_favorites_and_discovery_projection();
     if (g_failures != 0) {

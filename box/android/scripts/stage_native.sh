@@ -7,10 +7,14 @@ android=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 repo=$(cd -- "$android/../.." && pwd)
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-box_so= rtc_so= hub_bin= airplay_bin= apk=
+box_so= rtc_so= hub_bin= airplay_bin= apk= release=
 
 usage() {
-    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--airplay-bin FILE] [--apk]'
+    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--airplay-bin FILE] [--apk [--release]]'
+    echo '  --apk      build the debug variant, signed with the local debug key (development, emulator)'
+    echo '  --release  with --apk: build the non-debuggable release variant and sign it through sign_apk.sh'
+    echo '             (release key from LUME_RELEASE_KEYSTORE & co., else a throwaway key; see that script)'
+    echo '  LUME_VERSION_NAME=major.minor.patch sets the version the APK reports (version code is derived).'
 }
 die() { echo "stage_native: $*" >&2; exit 1; }
 
@@ -27,10 +31,12 @@ while (( $# )); do
             esac
             shift 2 ;;
         --apk) apk=1; shift ;;
+        --release) release=1; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; die "unknown option $1" ;;
     esac
 done
+[[ -z $release || -n $apk ]] || die "--release needs --apk"
 
 ndk=${ndk:-${sdk:?set ANDROID_HOME or pass --ndk}/ndk/26.3.11579264}
 ndk=$(realpath -- "$ndk")
@@ -190,35 +196,52 @@ python3 "$android/scripts/verify_16kb_alignment.py" --dir "$out"
 echo 'Staged Android arm64-v8a native files.'
 
 if [[ -n $apk ]]; then
+    gradle_args=()
+    [[ -z ${LUME_VERSION_NAME:-} ]] || gradle_args+=("-PlumeVersionName=$LUME_VERSION_NAME")
+    if [[ -n $release ]]; then
+        gradle_task=:app:assembleRelease
+        raw_apk="$android/app/build/outputs/apk/release/app-release-unsigned.apk"
+    else
+        gradle_task=:app:assembleDebug
+        raw_apk="$android/app/build/outputs/apk/debug/app-debug.apk"
+    fi
     "$gradle" --no-daemon --project-cache-dir "$android/build/gradle-cache" \
-        -Djava.io.tmpdir="$TMPDIR" -Pkotlin.compiler.execution.strategy=in-process -p "$android" :app:assembleDebug
-    raw_apk="$android/app/build/outputs/apk/debug/app-debug.apk"
+        -Djava.io.tmpdir="$TMPDIR" -Pkotlin.compiler.execution.strategy=in-process \
+        ${gradle_args[@]+"${gradle_args[@]}"} -p "$android" "$gradle_task"
     final_apk="$android/build/lumebox-android-arm64.apk"
     aligned_apk="$work/lumebox-aligned-unsigned.apk"
     # Keep android:extractNativeLibs=true (for PIE liblumehub.so/liblumeairplay.so exec)
     # while storing every arm64 .so uncompressed on a 16 KB ZIP boundary for Android 15/16.
     python3 "$android/scripts/verify_16kb_alignment.py" --realign-apk "$raw_apk" "$aligned_apk"
     sdk_root=${sdk:-$(dirname -- "$(dirname -- "$ndk")")}
-    apksigner=$(find "$sdk_root/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
-    [[ -n $apksigner ]] || apksigner=$(command -v apksigner || true)
-    [[ -n $apksigner && -x $apksigner ]] || die "apksigner not found under $sdk_root/build-tools or PATH"
-    debug_ks="${ANDROID_USER_HOME:-}/debug.keystore"
-    if [[ ! -f $debug_ks && -n ${ANDROID_PREFS_ROOT:-} ]]; then
-        debug_ks="${ANDROID_PREFS_ROOT%/}/.android/debug.keystore"
+    if [[ -n $release ]]; then
+        # The aligned, unsigned package stays next to the signed one, so a release can be
+        # signed in a separate step that alone holds the release key (the release workflow
+        # does this; here the key is used if the environment has it, else a throwaway one).
+        install -m 0644 -- "$aligned_apk" "$android/build/lumebox-android-arm64-unsigned.apk"
+        bash "$android/scripts/sign_apk.sh" --in "$aligned_apk" --out "$final_apk" --min-sdk 28 --sdk "$sdk_root"
+    else
+        apksigner=$(find "$sdk_root/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
+        [[ -n $apksigner ]] || apksigner=$(command -v apksigner || true)
+        [[ -n $apksigner && -x $apksigner ]] || die "apksigner not found under $sdk_root/build-tools or PATH"
+        debug_ks="${ANDROID_USER_HOME:-}/debug.keystore"
+        if [[ ! -f $debug_ks && -n ${ANDROID_PREFS_ROOT:-} ]]; then
+            debug_ks="${ANDROID_PREFS_ROOT%/}/.android/debug.keystore"
+        fi
+        [[ -f $debug_ks ]] || debug_ks="$HOME/.android/debug.keystore"
+        [[ -f $debug_ks ]] || die "debug.keystore not found at $debug_ks"
+        "$apksigner" sign \
+            --min-sdk-version 28 \
+            --v4-signing-enabled false \
+            --ks "$debug_ks" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$final_apk" \
+            "$aligned_apk"
+        chmod 0644 -- "$final_apk"
+        "$apksigner" verify --min-sdk-version 28 "$final_apk"
     fi
-    [[ -f $debug_ks ]] || debug_ks="$HOME/.android/debug.keystore"
-    [[ -f $debug_ks ]] || die "debug.keystore not found at $debug_ks"
-    "$apksigner" sign \
-        --min-sdk-version 28 \
-        --v4-signing-enabled false \
-        --ks "$debug_ks" \
-        --ks-key-alias androiddebugkey \
-        --ks-pass pass:android \
-        --key-pass pass:android \
-        --out "$final_apk" \
-        "$aligned_apk"
-    chmod 0644 -- "$final_apk"
-    "$apksigner" verify --min-sdk-version 28 "$final_apk"
     ANDROID_HOME="${ANDROID_HOME:-$sdk_root}" python3 "$android/scripts/verify_16kb_alignment.py" --apk "$final_apk"
     echo 'Built box/android/build/lumebox-android-arm64.apk'
 fi

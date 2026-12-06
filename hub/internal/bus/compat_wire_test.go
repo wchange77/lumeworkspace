@@ -146,6 +146,23 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitTileOnline := func(tileID uint32, srvDone <-chan struct{}) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, ok := srcSrv.Tile(tileID); ok && st.Tile.Online {
+				return
+			}
+			select {
+			case <-srvDone:
+				t.Fatalf("v0.1 source tile %d ServeSource exited before tile came online", tileID)
+			default:
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("v0.1 source tile %d did not come online", tileID)
+	}
+
 	s1Hub, s1Peer := net.Pipe()
 	defer s1Hub.Close()
 	defer s1Peer.Close()
@@ -164,10 +181,12 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 	}
 	s1Reader := bufio.NewReader(s1Peer)
 	s1Writer := bufio.NewWriter(s1Peer)
-	// Handle initial QoS + attach ack on peer side.
-	s1Attached := make(chan struct{})
+	// Handle attach ack, initial QoS, pings, and eviction frames on peer side.
+	s1AckCh := make(chan Ack, 1)
+	s1PeerDone := make(chan struct{})
 	go func() {
-		attached := false
+		defer close(s1PeerDone)
+		ackSent := false
 		for {
 			line, _, err := readLineBounded(s1Reader, MaxLineBytes)
 			if err != nil {
@@ -178,9 +197,13 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 				return
 			}
 			if env.Type == TypeAck {
-				if !attached {
-					attached = true
-					close(s1Attached)
+				var ack Ack
+				if json.Unmarshal(line, &ack) != nil {
+					return
+				}
+				if !ackSent {
+					ackSent = true
+					s1AckCh <- ack
 				}
 				continue
 			}
@@ -191,10 +214,16 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 		}
 	}()
 	select {
-	case <-s1Attached:
+	case ack := <-s1AckCh:
+		if !ack.OK {
+			t.Fatalf("v0.1 source.attach rejected: %+v", ack)
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("v0.1 source.attach did not complete")
+		t.Fatal("v0.1 source.attach ack did not arrive")
 	}
+	// Wait for attach Phase 2 commit (slotMu + tile online) before launching s2;
+	// Phase 1 sends okAck before the initial tile.qos exchange and slot registration.
+	waitTileOnline(10, s1Done)
 
 	// Evict tile 10 via 2nd v0.1 source.attach on MaxActiveSlots=1.
 	s2Hub, s2Peer := net.Pipe()
@@ -210,8 +239,11 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 	}
 	s2Reader := bufio.NewReader(s2Peer)
 	s2Writer := bufio.NewWriter(s2Peer)
-	s2Attached := make(chan struct{})
+	s2AckCh := make(chan Ack, 1)
+	s2PeerDone := make(chan struct{})
 	go func() {
+		defer close(s2PeerDone)
+		ackSent := false
 		for {
 			line, _, err := readLineBounded(s2Reader, MaxLineBytes)
 			if err != nil {
@@ -222,10 +254,13 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 				return
 			}
 			if env.Type == TypeAck {
-				select {
-				case <-s2Attached:
-				default:
-					close(s2Attached)
+				var ack Ack
+				if json.Unmarshal(line, &ack) != nil {
+					return
+				}
+				if !ackSent {
+					ackSent = true
+					s2AckCh <- ack
 				}
 				continue
 			}
@@ -233,9 +268,21 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 		}
 	}()
 	select {
-	case <-s2Attached:
+	case ack := <-s2AckCh:
+		if !ack.OK {
+			t.Fatalf("2nd v0.1 source.attach rejected: %+v", ack)
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("2nd v0.1 source.attach did not complete")
+		t.Fatal("2nd v0.1 source.attach ack did not arrive")
+	}
+	waitTileOnline(11, s2Done)
+	if tile10, ok := srcSrv.Tile(10); !ok || tile10.Tile.Online {
+		t.Fatalf("expected evicted v0.1 tile 10 offline, got %+v", tile10)
+	}
+	select {
+	case <-s1PeerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("evicted v0.1 peer connection did not close")
 	}
 	select {
 	case <-s1Done:
@@ -244,6 +291,7 @@ func TestContract3V01ClientInteroperatesWithV06Hub(t *testing.T) {
 	}
 	_ = s2Peer.Close()
 	<-s2Done
+	<-s2PeerDone
 
 	peerMu.Lock()
 	gotPeerCmds := append([]string(nil), peerCmds...)

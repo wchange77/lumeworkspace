@@ -40,6 +40,7 @@ Step 2 matters: v0.5.0 does not know about the backup file and will not update i
 ## Known limitations
 
 - `trust.json` itself carries no checksum (v0.5.0 would refuse a file that had one). The hub trusts the file as written: a change that still parses as a valid store is accepted, whether it comes from corruption or from someone who can write to the hub's data directory, and that includes a device's revocation state and, for an entry without a `kind`, its key.
+- AirPlay receiver: a host on the same LAN still cannot pair, mirror or get past the consent card, but it can get in the way. It can fill the receiver's 12-connection table with idle connections. With PIN pairing on, it can keep the single client slot for 60 seconds at a time by asking for a PIN (each request shows a PIN on the glasses), and each wrong PIN doubles the wait before anyone can try again (2 s up to one hour; restarting the receiver resets the count).
 - The Android emulator used in CI cannot run the Hub (the arm64 binary crashes under x86 instruction translation), so "the Hub starts on an Android box" is proven only on real hardware (checklist item R1).
 - The adapter sandbox (`box/sandbox`) is used by two adapters and is off by default; the network-facing adapters do not use it. See its README.
 - The TLA+ model check covers a bounded model with at most 3 slots; see `tools/tla/hub_slots/README.md`.

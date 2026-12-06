@@ -1473,6 +1473,9 @@ jobs:
         with:
           persist-credentials: false
 
+      # Not covered here: desktop/extensions/vdd_mit_test.cpp. test_msvc.cmd builds it only
+      # when given a prepared upstream desktop source tree as its second argument, and this
+      # job does not prepare one.
       - name: Build and run desktop/direct_win/test_msvc.cmd (C++17 and C++20, /W4 /WX)
         shell: pwsh
         run: |

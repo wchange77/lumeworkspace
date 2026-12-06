@@ -5,7 +5,13 @@ package org.lumeworkspace.box
  * Byte-mode QR Code Model 2 encoder (ISO/IEC 18004), versions 1 to 40.
  *
  * It exists so the pairing panel can show the Hub's `lume://pair` URI without a
- * third-party library. Modules are indexed `[y * size + x]`; `true` is dark.
+ * third-party dependency. Modules are indexed `[y * size + x]`; `true` is dark.
+ *
+ * Portions (the raw-module and alignment-position formulas, the error-correction
+ * tables and the balance penalty) are adapted from the QR Code generator library,
+ * Copyright (c) Project Nayuki (MIT License),
+ * https://www.nayuki.io/page/qr-code-generator-library. The full notice is in
+ * THIRD_PARTY_NOTICES.md, which ships inside the APK.
  */
 internal class QrCode private constructor(
     val version: Int,

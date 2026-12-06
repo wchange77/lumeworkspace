@@ -8,6 +8,8 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
 > - **轻量兼容**：RK3566 Android ARM64 盒（`MediaCodec` + `AHardwareBuffer` + `Vulkan`）；
 > - **并行形态**：Windows / macOS 直插模式（WGC / ScreenCaptureKit 零拷贝），可同时汇聚并操控多台电脑（支持单窗口与虚拟多屏）及手机（Android / iPhone / Miracast）。
 
+> **Status of v0.6.0**: AirPlay video-URL handoff, DLNA casting, Miracast (`Win+K`), Moonlight, real display output on the Linux box and automatic display-layout restore on Windows are **not enabled** in this release. Their protocol code and host tests are in the tree, but the product path is not wired, so they are not offered to users and not part of hardware acceptance. Details, upgrade and rollback notes: [`docs/RELEASE_NOTES_v0.6.0.md`](./docs/RELEASE_NOTES_v0.6.0.md).
+
 ---
 
 ## Key Capabilities
@@ -20,7 +22,7 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
 - **Spatial Bandwidth & Thermal Optimization**: Focus-tile full-resolution streaming with peripheral downscaling and automatic out-of-FOV stream pause.
 - **True Multi-Device Sources (PC + Mobile)**:
   - Computers (Windows / macOS / Linux): full screen, three-platform single-window capture (Windows `WGC`, macOS `ScreenCaptureKit`, Linux `xdg-desktop-portal` + `PipeWire` `DMA-BUF`), MIT `Virtual-Display-Driver` virtual displays, unified `hidapi` Direct-Plug 3DoF IMU, input coexistence, and multi-NIC failover.
-  - Phones: zero-install `box/airplay` (iOS Mirroring/URL/Audio), `box/scrcpy` (Android single-app virtual display + UHID), Miracast/DLNA fallback, plus the lightweight **Lume Companion App** (`mobile/android`, `ios/LumeCast`) for QR pairing, wireless touchpad/keyboard remote, URL/Wi-Fi push, and fallback casting.
+  - Phones: zero-install `box/airplay` (iOS Mirroring/Audio), `box/scrcpy` (Android single-app virtual display + UHID), plus the lightweight **Lume Companion App** (`mobile/android`, `ios/LumeCast`) for QR pairing, wireless touchpad/keyboard remote, URL/Wi-Fi push, and fallback casting.
 
 ---
 

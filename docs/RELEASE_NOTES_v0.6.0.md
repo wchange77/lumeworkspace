@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+# LumeWorkspace v0.6.0 release notes
+
+Hardware acceptance for this release is tracked in [`HIL_CHECKLIST.md`](./HIL_CHECKLIST.md). Until that checklist is signed off, treat v0.6.0 as a pre-release.
+
+## Not enabled in this release
+
+The protocol code and host tests for these are in the tree, but the product path is not wired. They are not offered to users, they fail with an explicit "not enabled" answer when called, and they are not part of hardware acceptance.
+
+| Feature | What is missing |
+| :--- | :--- |
+| AirPlay video-URL handoff ("cast video" from an iOS app) | The receiver is always started with the URL channel off. Screen mirroring and audio are enabled. |
+| DLNA casting | No discovery (SSDP) and no playback path behind the control endpoint. |
+| Miracast (`Win+K`) | The adapter only listens on loopback and has no RTSP negotiation, consent or media path. |
+| Moonlight / Sunshine | The default build is a mock without a real pairing or stream. |
+| Display output on the Linux box | Hardware probing works; there is no real renderer backend yet. |
+| Automatic display-layout restore on Windows | Nothing saves a snapshot before a session, so `lume-direct-win.exe --restore-displays` has nothing to restore. Recover a black screen with `Win+P` or the system display settings. |
+
+## Security fixes since v0.5.0
+
+- **AirPlay**: a host on the LAN could start playback through another client's approved session, crash the receiver, drop someone else's mirroring, or complete PIN pairing without the PIN. All of these now fail before pairing.
+- **Trust store**: see "Upgrading" and "Rolling back" below. A revocation is committed even when the backup copy cannot be written, and a hub that can never write its trust store refuses to start instead of running without the ability to revoke.
+- **Capture adapter**: keys held on the target machine are released as soon as the hub connection is lost, instead of repeating until an idle timeout.
+- **Android screen source (scrcpy)**: an active tile showing a static screen is no longer shut down after 30 seconds.
+
+## Upgrading from v0.5.0
+
+- **Android (Box and Mobile Cast)**: the v0.5.0 packages were signed with a throwaway debug key, so v0.6.0 cannot be installed over them. Uninstall first, then install; on the Box this clears its pairing data and every device has to be paired again. From v0.6.0 on, packages are signed with one fixed release key and `adb install -r` works between releases.
+- **Hub on Linux, macOS, Windows**: upgrade in place. `trust.json` keeps the v0.5.0 format. v0.6.0 adds `trust.json.bak`, a checksummed copy used only when `trust.json` is missing or unreadable.
+
+## Rolling back to v0.5.0
+
+1. Stop the hub.
+2. Delete `trust.json.bak` next to `trust.json`.
+3. Start the v0.5.0 hub. It reads the same `trust.json`.
+
+Step 2 matters: v0.5.0 does not know about the backup file and will not update it. If you revoke a device under v0.5.0, later lose `trust.json`, and then start v0.6.0 again, a stale backup would bring that device back.
+
+## Known limitations
+
+- `trust.json` itself carries no checksum (v0.5.0 would refuse a file that had one). Corruption that still parses as valid JSON is accepted. It cannot add or re-authorise a device whose key does not match its ID, but it can alter labels.
+- The Android emulator used in CI cannot run the Hub (the arm64 binary crashes under x86 instruction translation), so "the Hub starts on an Android box" is proven only on real hardware (checklist item R1).
+- The adapter sandbox (`box/sandbox`) is used by two adapters and is off by default; the network-facing adapters do not use it. See its README.
+- The TLA+ model check covers a bounded model with at most 3 slots; see `tools/tla/hub_slots/README.md`.

@@ -57,6 +57,14 @@ ctest --test-dir build-sandbox --output-on-failure
   -c:v libx264 -preset ultrafast -f h264 /tmp/lume-work/out.h264
 ```
 
+## Scope in v0.6.0: what this is not
+
+- It is wired into two adapters only, `lume-capture` and `lume-remote-experimental`, and both default to `--sandbox off`. Nothing launches them with `strict` today.
+- The adapters that parse data from the network (`box/stream`, `box/airplay`, `box/miracast`, `box/moonlight`, `box/scrcpy`) do not use it.
+- Even in `strict` mode the syscall filter is a 22-entry denylist with default allow. It does not block `socket`, `connect` or `kill`, so a compromised process can still open outbound connections or talk to the user's session bus.
+
+Treat it as file-system confinement and hygiene for the two adapters that opt in, not as an isolation boundary for untrusted network parsers. Making it one (launchers passing `strict`, sockets connected before entering the sandbox, `socket`/`connect` denied) is planned after v0.6.0.
+
 ## Opt-In Adapter Flags
 
 - `lume-capture --run ... --sandbox off|best-effort|strict` (default `off`; with `--backend v4l2 --sandbox strict`, pass explicit `--device /dev/videoN` so only that device node is allowlisted)

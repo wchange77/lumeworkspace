@@ -136,8 +136,8 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 		t.Fatalf("dangling symlink target was unexpectedly created: %v", err)
 	}
 
-	// Symlinked directory and symlinked ancestor must both be refused.
-	realSub := t.TempDir()
+	// The directory that holds the file must be a real directory, never a symlink.
+	realSub := privateTempDir(t)
 	dirLink := filepath.Join(dir, "dirlink")
 	if err := os.Symlink(realSub, dirLink); err != nil {
 		t.Fatal(err)
@@ -145,22 +145,59 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 	if err := WriteFileAtomic(filepath.Join(dirLink, "file.json"), []byte("x"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("WriteFileAtomic in symlinked dir err = %v, want ErrSymlink", err)
 	}
-	if err := WriteFileAtomic(filepath.Join(dirLink, "nested", "file.json"), []byte("x"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
-		t.Fatalf("WriteFileAtomic under symlinked ancestor err = %v, want ErrSymlink", err)
+	if err := SyncDir(dirLink); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("SyncDir on symlink err = %v, want ErrSymlink", err)
 	}
-	// Existing subdirectory inside a symlinked ancestor must also be refused.
+
+	// Symlinked ancestors are allowed (Android <= 10 reaches app data through
+	// /data/user/0 -> /data/data; hosts keep /home on another volume). Missing
+	// segments are created as real private directories below the resolved ancestor.
+	private := WriteOptions{RestrictPrivate: true, RestrictPrivateDir: true}
+	nested := filepath.Join(dirLink, "nested", "deeper", "file.json")
+	if err := WriteFileAtomic(nested, []byte("n"), private); err != nil {
+		t.Fatalf("WriteFileAtomic under symlinked ancestor: %v", err)
+	}
+	for _, created := range []string{filepath.Join(realSub, "nested"), filepath.Join(realSub, "nested", "deeper")} {
+		st, err := os.Lstat(created)
+		if err != nil || !st.IsDir() {
+			t.Fatalf("segment %s was not created as a real directory below the resolved ancestor: %v", created, err)
+		}
+		if runtime.GOOS != "windows" && st.Mode().Perm() != 0o700 {
+			t.Fatalf("segment %s mode = %v, want 0700", created, st.Mode().Perm())
+		}
+	}
+	if got, _, err := ReadPrivateRegularNoFollow(nested, 64); err != nil || string(got) != "n" {
+		t.Fatalf("read back under symlinked ancestor = %q (%v)", got, err)
+	}
 	existingSub := filepath.Join(realSub, "existingSub")
 	if err := os.Mkdir(existingSub, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteFileAtomic(filepath.Join(dirLink, "existingSub", "file.json"), []byte("x"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
-		t.Fatalf("WriteFileAtomic under dirLink/existingSub err = %v, want ErrSymlink", err)
+	if err := WriteFileAtomic(filepath.Join(dirLink, "existingSub", "file.json"), []byte("e"), private); err != nil {
+		t.Fatalf("WriteFileAtomic in existing dir under symlinked ancestor: %v", err)
 	}
-	if _, _, err := ReadRegularNoFollow(filepath.Join(dirLink, "existingSub", "file.json"), 64); !errors.Is(err, ErrSymlink) {
-		t.Fatalf("ReadRegularNoFollow under dirLink/existingSub err = %v, want ErrSymlink", err)
+	if got, _, err := ReadPrivateRegularNoFollow(filepath.Join(dirLink, "existingSub", "file.json"), 64); err != nil || string(got) != "e" {
+		t.Fatalf("read back in existing dir under symlinked ancestor = %q (%v)", got, err)
 	}
-	if err := SyncDir(dirLink); !errors.Is(err, ErrSymlink) {
-		t.Fatalf("SyncDir on symlink err = %v, want ErrSymlink", err)
+	if n, err := CleanupStaleTemps(filepath.Join(dirLink, "existingSub"), ".tmp-file.json-"); err != nil || n != 0 {
+		t.Fatalf("CleanupStaleTemps under symlinked ancestor = %d, %v", n, err)
+	}
+
+	// An ancestor that does not resolve to a directory is still refused, and nothing
+	// is created through it.
+	danglingDir := filepath.Join(dir, "danglingdir")
+	nowhere := filepath.Join(dir, "nowhere")
+	if err := os.Symlink(nowhere, danglingDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(danglingDir, "sub", "file.json"), []byte("x"), WriteOptions{}); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteFileAtomic under dangling ancestor err = %v, want ErrSymlink", err)
+	}
+	if _, err := os.Lstat(nowhere); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling ancestor target was unexpectedly created: %v", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(dst, "sub", "file.json"), []byte("x"), WriteOptions{}); err == nil {
+		t.Fatal("WriteFileAtomic under regular-file ancestor succeeded")
 	}
 
 	// Pre-existing 0755 dir must be refused with ErrPermission when RestrictPrivateDir is enabled,

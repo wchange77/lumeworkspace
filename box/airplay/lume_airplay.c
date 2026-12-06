@@ -115,6 +115,10 @@ typedef struct {
     pthread_mutex_t trusted_mu;
     lume_airplay_trusted_store_t trusted_clients;
 
+    /* The stdin thread reaches the receiver through this; main clears it before tearing the receiver down. */
+    pthread_mutex_t raop_mu;
+    raop_t *raop;
+
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
     bool mirror_active;
@@ -1095,6 +1099,11 @@ static void handle_stdin_line(airplay_app_t *app, const char *line, bool *should
         }
     } else if (strcmp(line, "REJECT") == 0) {
         revoke_active_session(app, false);
+        /* Close the refused client's connections too: left open, it would keep holding the one client
+         * slot and every other device would be answered 409. */
+        pthread_mutex_lock(&app->raop_mu);
+        if (app->raop) raop_remove_known_connections(app->raop);
+        pthread_mutex_unlock(&app->raop_mu);
     } else if (strncmp(line, "QUIT", 4) == 0) {
         *should_quit = true;
     }
@@ -1747,6 +1756,7 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&g_app.video_url_mu, NULL);
     pthread_mutex_init(&g_app.trusted_mu, NULL);
     pthread_mutex_init(&g_app.state_mu, NULL);
+    pthread_mutex_init(&g_app.raop_mu, NULL);
     pthread_cond_init(&g_app.state_cv, NULL);
 
     snprintf(g_app.cfg.name, sizeof(g_app.cfg.name), "LumeBox");
@@ -1972,6 +1982,7 @@ int main(int argc, char **argv) {
         dnssd_unregister_raop(dnssd);
     }
 
+    g_app.raop = raop;
     pthread_t bus_thr, stdin_thr, hb_thr;
     bool bus_started = (pthread_create(&bus_thr, NULL, bus_thread_main, &g_app) == 0);
     bool stdin_started = (pthread_create(&stdin_thr, NULL, stdin_thread_main, &g_app) == 0);
@@ -1994,7 +2005,13 @@ int main(int argc, char **argv) {
         sleep_ms(100);
     }
 
-    atomic_store(&g_app.stop, true);
+    /* The RAOP server thread ended on its own (fatal accept/select error): leave with an error, so that
+     * whoever started this process starts a new one. */
+    bool server_gone = !atomic_exchange(&g_app.stop, true);
+    if (server_gone) fprintf(stderr, "[airplay] RAOP server stopped unexpectedly\n");
+    pthread_mutex_lock(&g_app.raop_mu);
+    g_app.raop = NULL;
+    pthread_mutex_unlock(&g_app.raop_mu);
     set_mirror_state(&g_app, false, 0, 0);
     wake_bus(&g_app);
     wake_stdin();
@@ -2034,5 +2051,5 @@ int main(int argc, char **argv) {
     if (g_app.stdin_wake_pipe[1] >= 0) close(g_app.stdin_wake_pipe[1]);
     if (g_app.hb_wake_pipe[0] >= 0) close(g_app.hb_wake_pipe[0]);
     if (g_app.hb_wake_pipe[1] >= 0) close(g_app.hb_wake_pipe[1]);
-    return 0;
+    return server_gone ? 7 : 0;
 }

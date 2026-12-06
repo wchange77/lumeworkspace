@@ -29,15 +29,26 @@ PIN mode) still pairs and reaches `SETUP`.
 bash box/airplay/build_host.sh
 box/airplay/build-host/test_airplay_preauth box/airplay/build-host/lume_airplay
 ```
+Three cases wait for the receiver's PIN timers (one to four minutes each) and run only when named:
+`slow_pin_backoff_keeps_doubling`, `slow_pin_expires`, `slow_pairing_hold_ends`.
 
 ## Upstream Patches (`patches/`)
 Applied in order to the pinned UxPlay checkout by both build scripts.
 - `0001`: `SETUP` in PIN mode requires a finished pair-verify of the key registered by pair-setup-pin.
 - `0002`: requests that arrive before pairing can no longer abort the process (session-ID assert, unfinished
-  431 response, SRP steps out of order, small-order X25519 key, IPv6 zone assert); a PIN works only once and
-  only after `/pair-pin-start`, with a delay after wrong attempts; with the video-URL channel off every
-  HTTP/1.1 request is refused; the application hears about a connection only once it is an identified client,
-  and without `nohold` a connection that has reached `SETUP` can be replaced only from its own address.
+  431 response, request line without a protocol, SRP steps out of order, small-order X25519 key, IPv6 zone
+  assert, `/info` during start-up); with the video-URL channel off every HTTP/1.1 request is refused and
+  nothing reaches the HLS handler; the application hears about a connection only once it is an identified
+  client. The RAOP server keeps running after a transient `accept()` error, and after a fatal one the process
+  exits (status 7) instead of staying up without a server.
+  - PIN: a PIN works once, only after `/pair-pin-start` (refused when PIN pairing is off), only from the
+    address that asked for it, and for 120 s. Each wrong PIN doubles the wait before the next attempt (2 s,
+    4 s, ... up to one hour); requests that never had a PIN to be checked against are not counted. The
+    count lives in memory: restarting the receiver resets it.
+  - One client slot (without `nohold`, i.e. with consent on): a connection that has reached `SETUP` can be
+    replaced only from its own address, and a client in the middle of PIN pairing keeps the slot for 60 s;
+    everybody else is answered 409. `REJECT` on stdin closes the refused client's connections, which frees
+    the slot. A second first `SETUP` on one connection is refused.
 
 ## Android ARM64 PIE Build
 ```bash

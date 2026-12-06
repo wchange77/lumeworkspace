@@ -85,15 +85,16 @@ if [[ -z $rtc_so ]]; then
     rtc_so="$work/rtc/liblume_rtc.so"
 fi
 if [[ -z $hub_bin ]]; then
-    hub_ver=${RELEASE_VERSION:-}
+    # The Hub reports the version of the package it ships in: the one the APK is built
+    # with, else the default in build.gradle.kts. Without a version this stops, so that
+    # the Hub never ships with the default compiled into it.
+    hub_ver=${LUME_VERSION_NAME:-}
     if [[ -z $hub_ver ]]; then
-        hub_ver=$(awk '/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"[^"]+"/ { sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit }' "$android/app/build.gradle.kts")
+        hub_ver=$(awk -F'"' '/^[[:space:]]*versionName[[:space:]]*=/ && NF >= 3 { print $2; exit }' "$android/app/build.gradle.kts")
     fi
-    hub_ldflags='-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384'
-    if [[ -n $hub_ver ]]; then
-        [[ $hub_ver =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || die "invalid RELEASE_VERSION: $hub_ver"
-        hub_ldflags+=" -X main.version=$hub_ver"
-    fi
+    [[ $hub_ver =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] ||
+        die "cannot tell which version the Hub should report (got '$hub_ver'): set LUME_VERSION_NAME=major.minor.patch"
+    hub_ldflags="-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384 -X main.version=$hub_ver"
     (cd -- "$repo/hub" && GOCACHE="$work/go-cache" GOTMPDIR="$TMPDIR" GOOS=android GOARCH=arm64 \
         CGO_ENABLED=1 CC="$cc" go build -mod=readonly -trimpath -buildmode=pie \
         -ldflags="$hub_ldflags" -o "$work/lumehub" ./cmd/lumehub)

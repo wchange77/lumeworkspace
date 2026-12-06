@@ -165,7 +165,7 @@
     <string name="streams_empty">No saved streams yet. Use the on-screen keyboard to add RTSP, RTMP, SRT, or HTTP streams.</string>
     <string name="stream_favorite_delete">Delete</string>
     <string name="stream_favorite_saved_toast">Saved stream: %1$s</string>
-    <string name="stream_favorite_launched_toast">Opening stream: %1$s</string>
+    <string name="stream_favorite_not_enabled_toast">Playing network streams is not enabled in v0.6.0. %1$s stays saved.</string>
     <string name="stream_favorite_removed_toast">Removed stream: %1$s</string>
     <string name="stream_favorite_limit_toast">Favorite limit reached (32). Delete one first.</string>
     <string name="stream_url_invalid">Enter a valid rtsp://, rtmp://, srt://, http://, or https:// URL.</string>

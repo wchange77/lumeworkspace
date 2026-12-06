@@ -56,7 +56,8 @@ static void print_usage(void) {
     fprintf(stderr,
             "DLNA casting is not enabled in v0.6.0: no media pipeline is attached, so every\n"
             "SetAVTransportURI / Play is answered with UPnP error 501 and nothing is shown.\n"
-            "The receiver is also not announced on the network (no SSDP socket).\n"
+            "The receiver is not announced on the network (no SSDP socket), but it still\n"
+            "serves its UPnP description over HTTP to a control point that knows the address.\n"
             "\n"
             "Usage: lume-dlna-dmr [options]\n"
             "  --manifest PATH           Load Contract 6 adapter-manifest.json\n"

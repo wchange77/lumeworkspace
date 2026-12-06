@@ -507,6 +507,9 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     if (do_print_mdns) {
+        fprintf(stderr,
+                "lume-miracast: receiving is not enabled in v0.6.0; do not install this service\n"
+                "  file, it would advertise a display that cannot receive.\n");
         LumeMiceMdnsDescriptor d;
         memset(&d, 0, sizeof(d));
         snprintf(d.instance_name, sizeof(d.instance_name), "%s", name);

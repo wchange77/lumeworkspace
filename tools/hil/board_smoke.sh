@@ -12,8 +12,8 @@ SERIAL=""
 APK_PATH=""
 PACKAGE="org.lumeworkspace.box"
 ACTIVITY=".MainActivity"
-# The app execs the Hub (liblumehub.so) as a child process with stdout/stderr sent to
-# /dev/null (HubSession.kt), so a Hub that refuses to start shows up nowhere else.
+# The app execs the Hub (liblumehub.so) as a child process (HubSession.kt). Nothing in the
+# UI flow checked here depends on it, so a Hub that refuses to start goes unnoticed otherwise.
 # Matched with `pgrep -f` against the full command line, which holds the Hub path whether
 # the kernel runs it directly or through a binfmt interpreter (ARM translation on x86_64
 # emulator images). The [l] keeps the pattern from matching the adb shell that carries it.

@@ -439,6 +439,18 @@ hub_pid() {
   adb -s "$SERIAL" shell "pgrep -f '${HUB_PGREP}' || true" | tr -d '\r[:space:]'
 }
 
+# Best effort, for the log of a failed run only: what the device shows about a Hub that is
+# not there (its processes, and any Hub or fatal lines logged since launch).
+dump_hub_diagnostics() {
+  {
+    printf '[board_smoke] Processes matching "lume" on the device:\n'
+    adb -s "$SERIAL" shell "ps -A -o PID,PPID,ARGS" 2>/dev/null | tr -d '\r' | grep -i 'lume' || printf '  (none)\n'
+    printf '[board_smoke] Hub and fatal log lines since launch (last 40):\n'
+    adb -s "$SERIAL" logcat -d -v threadtime -t "$RUN_START" 2>/dev/null | tr -d '\r' \
+      | grep -iE 'lumehub|AndroidRuntime|FATAL' | tail -n 40 || printf '  (none)\n'
+  } >&2 || true
+}
+
 send_key_tap() {
   local dev="$1"
   local code="$2"
@@ -584,6 +596,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   [[ -z "$HUB_PID" ]] || break
   sleep 0.5
 done
+[[ -n "$HUB_PID" ]] || dump_hub_diagnostics
 [[ -n "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} is not running after app start (pairing and the tile bus are dead; check the Hub state directory and trust store)"
 printf '[board_smoke] App pid=%s, Hub pid=%s\n' "$APP_PID" "$HUB_PID"
 
@@ -753,6 +766,7 @@ PID_AFTER="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:spac
 [[ -n "$PID_AFTER" ]] || die "application process ${PACKAGE} is not running after key smoke sequence"
 [[ "$PID_AFTER" == "$APP_PID" ]] || die "application process ${PACKAGE} restarted during the smoke run (pid ${APP_PID} -> ${PID_AFTER})"
 HUB_PID_AFTER="$(hub_pid)"
+[[ -n "$HUB_PID_AFTER" ]] || dump_hub_diagnostics
 [[ -n "$HUB_PID_AFTER" ]] || die "Hub process ${HUB_PROCESS} exited during the smoke run (was pid ${HUB_PID})"
 [[ "$HUB_PID_AFTER" == "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} restarted during the smoke run (pid ${HUB_PID} -> ${HUB_PID_AFTER})"
 

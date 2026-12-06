@@ -56,12 +56,21 @@ Applied in order to the pinned UxPlay checkout by both build scripts.
     not another `/pair-pin-start`, from any address. After a hold that ended without a pairing nobody gets
     a hold for a cool-down: 60 s, twice as long after each further such hold, up to one hour; a correct
     PIN ends the counting. During a cool-down pairing still works, the client is just not protected from
-    being replaced. So hosts that cannot pair, however many addresses they use, keep the others out for 60 s
-    at a time, with growing gaps (in the long run 60 s per hour), and a remembered phone gets in between.
+    being replaced. So hosts that cannot pair, however many addresses they use, keep the slot for 60 s at a
+    time, with growing gaps (in the long run 60 s per hour). That bounds the hold only: see the first known
+    limit for what a host can do without one.
   - A client that does not read its replies is disconnected when a reply has waited 1 s. The server has
     one thread and sends with a blocking `send()`: it used to wait there, answering nobody else, for as
     long as that client stayed connected.
   - Known limits:
+    - A client that has not reached `SETUP` and has no hold is replaced by the first request of any other
+      host. That is a remembered phone (it needs no PIN, so it never has a hold), every client when PIN
+      pairing is off, and a pairing client during a cool-down. A host that keeps sending requests therefore
+      keeps everybody else from starting a session for as long as it goes on: in a test on a host build a
+      remembered phone reached `SETUP` in 20 of 20 attempts alone, and in 0 of 20 while another host
+      repeated `OPTIONS`. A session that has started is not affected. The same was true before the hold
+      existed; protecting a client from the moment its pair-verify shows a registered key is the planned
+      replacement.
     - The PIN back-off is one count for the whole receiver: wrong PINs from one host delay PIN pairing for
       every new device, and about one wrong PIN per hour keeps it at the one-hour ceiling (remembered
       phones need no PIN and are not affected). Accepted for v0.6.0; a count per address with a small

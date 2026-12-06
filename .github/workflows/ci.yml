@@ -6,12 +6,21 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  # Called by release-packages.yml as its gate: every job runs, none may be skipped.
+  workflow_call:
+    inputs:
+      run_all:
+        description: Run every job regardless of changed paths.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# The "ci-" prefix keeps this group apart from the caller's own group when this
+# workflow runs as a reusable workflow (github.workflow is then the caller's name).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -20,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Run public hygiene audit
         run: bash ./tools/audit-public.sh
@@ -33,10 +42,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -51,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Compile and run MIT VDD provider host tests with ASan/UBSan
         run: |
@@ -65,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and run C11 ABI tests
         working-directory: rtc
@@ -95,13 +104,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -125,10 +134,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache-dependency-path: hub/go.mod
@@ -142,10 +151,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache-dependency-path: desktop/hubbridge/go.mod
@@ -159,7 +168,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test hw/esp-hid with ASan/UBSan
         working-directory: hw/esp-hid
@@ -173,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test direct/ with ASan/UBSan
         working-directory: direct
@@ -187,7 +196,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test mobile/bridge with ASan/UBSan
         working-directory: mobile/bridge
@@ -201,7 +210,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test box/scrcpy with ASan/UBSan
         working-directory: box/scrcpy
@@ -221,7 +230,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test box/audio with ASan/UBSan
         working-directory: box/audio
@@ -238,7 +247,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test box/stream with ASan/UBSan
         working-directory: box/stream
@@ -258,14 +267,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install FFmpeg for the sandboxed capture test
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
 
       - name: Build and test box/capture with ASan/UBSan
         working-directory: box/capture
         run: |
           cmake -S . -B build -DLUME_CAPTURE_ENABLE_SANITIZERS=ON
           cmake --build build
-          ctest --test-dir build --output-on-failure -V
+          ctest --test-dir build --output-on-failure -V | tee "$RUNNER_TEMP/capture-ctest.log"
+          # The sandbox e2e test falls back to synthetic H.264 when ffmpeg is missing or
+          # the host is not Linux. Here both hold, so a fallback means the stage did not run.
+          if grep -F '[SKIP] real sandboxed ffmpeg test' "$RUNNER_TEMP/capture-ctest.log"; then
+            echo "::error::the real sandboxed ffmpeg stage was skipped"
+            exit 1
+          fi
           ./build/lume-capture --self-test >/dev/null
           ./build/lume-offline-net --guide rk3588 --json >/dev/null
           ./build/lume-offline-net --guide rk3566_android_nonroot --json >/dev/null
@@ -275,7 +295,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Verify Tier 2 feature gate default OFF builds zero targets
         working-directory: box/miracast
@@ -300,7 +320,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test box/moonlight with ASan/UBSan
         working-directory: box/moonlight
@@ -324,7 +344,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Verify Tier 2 feature gate default OFF builds zero targets
         working-directory: box/remote
@@ -354,7 +374,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test tools/interop with ASan/UBSan
         working-directory: tools/interop
@@ -369,21 +389,21 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache-dependency-path: hub/go.mod
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry for E2E Rust build
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -395,7 +415,7 @@ jobs:
             ${{ runner.os }}-e2e-cargo-
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -452,9 +472,10 @@ jobs:
       android_emu_hil: ${{ steps.filter.outputs.android_emu_hil }}
       linux_virt_hw: ${{ steps.filter.outputs.linux_virt_hw }}
       fuzz_parsers: ${{ steps.filter.outputs.fuzz_parsers }}
+      run_all: ${{ steps.filter.outputs.run_all }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -463,6 +484,7 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORCE_ALL: ${{ inputs.run_all }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -500,7 +522,7 @@ jobs:
           run_all = False
           changed: list[str] = []
 
-          if event == "workflow_dispatch":
+          if event == "workflow_dispatch" or os.environ.get("FORCE_ALL", "").strip().lower() == "true":
               run_all = True
           elif event == "pull_request":
               if rev_exists(pr_base) and rev_exists(pr_head):
@@ -582,6 +604,7 @@ jobs:
               "android_emu_hil": "true" if android_emu_hil else "false",
               "linux_virt_hw": "true" if linux_virt_hw else "false",
               "fuzz_parsers": "true" if fuzz_parsers else "false",
+              "run_all": "true" if run_all else "false",
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
               for key, val in results.items():
@@ -603,26 +626,26 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
         with:
           gradle-version: "8.7"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry and host JNI build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -701,18 +724,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
         with:
           gradle-version: "8.7"
 
@@ -777,7 +800,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -813,7 +836,7 @@ jobs:
           swiftc --version
 
       - name: Set up Go for X.509 cross-check
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache: false
@@ -830,7 +853,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -877,7 +900,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -918,29 +941,29 @@ jobs:
             /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$PROVE_KVM_SCRIPT" </dev/null'
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
         with:
           gradle-version: '8.7'
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache: false
 
       - name: Install Rust stable toolchain (aarch64-linux-android)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
         with:
           targets: aarch64-linux-android
 
       - name: Cache Cargo registry and Android arm64 build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -1029,15 +1052,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry and lavapipe-box build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -1050,7 +1073,7 @@ jobs:
             ${{ runner.os }}-virt-hw-cargo-
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache: false
@@ -1214,11 +1237,13 @@ jobs:
           ALL_PRIV_READY: ${{ steps.virt_caps.outputs.all_priv_ready }}
         run: |
           set -euo pipefail
-          if [[ "$ALL_PRIV_READY" == "true" ]]; then
-            bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work" --strict-priv
-          else
-            bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work"
+          # Hosted runners load every virtual-hardware module today. Stay strict
+          # unconditionally: if an image change drops one, this job turns red instead of
+          # quietly running a smaller suite and staying green.
+          if [[ "$ALL_PRIV_READY" != "true" ]]; then
+            echo "::error::virtual-hardware prerequisites are incomplete on this runner; see the [SKIP] lines of the capability step"
           fi
+          bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work" --strict-priv
 
       - name: Verify live hostapd AP-ENABLED on mac80211_hwsim (when module is loaded)
         run: |
@@ -1255,7 +1280,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -1299,10 +1324,72 @@ jobs:
 
       - name: Upload fuzz failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-network-parsers-failures
           path: |
             ${{ runner.temp }}/fuzz-work/*/artifacts
             ${{ runner.temp }}/fuzz-work/*/fuzz.log
           retention-days: 14
+
+  ci-gate:
+    name: CI Gate (every job green; nothing skipped on a full run)
+    if: always()
+    needs:
+      - public-audit
+      - desktop-branding
+      - desktop-extensions-cpp
+      - rtc-c11-abi
+      - box-rust
+      - hub-go
+      - desktop-hubbridge-go
+      - hw-esp-hid
+      - direct-plug-bridge
+      - mobile-bridge
+      - box-scrcpy
+      - box-audio
+      - box-stream
+      - box-capture
+      - box-miracast
+      - box-moonlight
+      - box-remote-experimental
+      - cross-abi-interop
+      - e2e-integration
+      - changes
+      - box-android-host-tests
+      - mobile-android-host-tests
+      - ios-cast-core-host-tests
+      - direct-macos-host-tests
+      - android-emulator-hil
+      - linux-virt-hw
+      - fuzz-network-parsers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate job results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RUN_ALL: ${{ needs.changes.outputs.run_all }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          run_all = os.environ.get("RUN_ALL", "") == "true"
+          bad = {}
+          for job, info in sorted(needs.items()):
+              result = info["result"]
+              print(f"{job}: {result}")
+              if result == "success":
+                  continue
+              # A path-filtered job may be skipped on an ordinary pull request. On a full
+              # run (manual dispatch, release gate) a skipped job is an untested job.
+              if result == "skipped" and not run_all:
+                  continue
+              bad[job] = result
+          if bad:
+              print(f"::error::CI gate failed (run_all={run_all}): {bad}")
+              sys.exit(1)
+          PY

@@ -29,8 +29,9 @@ PIN mode) still pairs and reaches `SETUP`.
 bash box/airplay/build_host.sh
 box/airplay/build-host/test_airplay_preauth box/airplay/build-host/lume_airplay
 ```
-Three cases wait for the receiver's PIN timers (one to four minutes each) and run only when named:
-`slow_pin_backoff_keeps_doubling`, `slow_pin_expires`, `slow_pairing_hold_ends`.
+Six cases wait for the receiver's PIN and pairing-hold timers (one to four minutes each) and run only when
+named: `slow_pin_backoff_keeps_doubling`, `slow_pin_expires`, `slow_pairing_hold_ends`,
+`slow_pairing_hold_not_renewable`, `slow_pairing_hold_cooldown_doubles`, `slow_pairing_resets_hold_cooldown`.
 
 ## Upstream Patches (`patches/`)
 Applied in order to the pinned UxPlay checkout by both build scripts.

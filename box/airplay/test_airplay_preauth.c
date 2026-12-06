@@ -229,11 +229,20 @@ static int dial_from(const char *from) {
 
 static int dial(void) { return dial_from(NULL); }
 
-/* True if the receiver closes this connection within timeout_ms. */
+/* True if the receiver closes this connection within timeout_ms (replies not read so far are thrown away). */
 static bool peer_closed(int fd, int timeout_ms) {
+    int64_t deadline = now_ms() + timeout_ms;
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    char byte;
-    return poll(&pfd, 1, timeout_ms) == 1 && recv(fd, &byte, 1, 0) == 0;
+    char buf[4096];
+    for (int64_t left; (left = deadline - now_ms()) > 0 && poll(&pfd, 1, (int)left) == 1;) {
+        ssize_t r = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return true;
+    }
+    return false;
+}
+
+static void sleep_until(int64_t when_ms) {
+    for (int64_t left; (left = when_ms - now_ms()) > 0;) poll(NULL, 0, (int)left);
 }
 
 /* Sends one request. Returns the status code, or 0 when the peer closed or stayed silent instead. */
@@ -984,6 +993,89 @@ static void case_repeated_first_setup(void) {
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
 }
 
+/* A first SETUP after a TEARDOWN of the whole session, on the same connection, starts a new session: the
+ * check against a repeated first SETUP must not refuse it. (The timing thread that such a TEARDOWN leaves
+ * running must not be lost either: that is what the leak check looks at.) */
+static void case_setup_after_teardown(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    char line[1024];
+    int fd = dial();
+    CHECK(setup_request(fd) == 200, "SETUP");
+    CHECK(rx_wait("\"event\":\"client\"", line, sizeof(line), 3000), "no client event");
+    rx_command("ADMIT %llu\n", (unsigned long long)epoch_of(line));
+    CHECK(rtsp(fd, "TEARDOWN", "rtsp://127.0.0.1/1", "", NULL, 0, NULL) == 200, "TEARDOWN");
+    int again = setup_request(fd);
+    CHECK(again == 200, "first SETUP after TEARDOWN: expected 200, got %d", again);
+    CHECK(rtsp(fd, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "connection unusable after the second SETUP");
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* A client that sends requests and never reads the replies. The receiver's one server thread sends every
+ * reply with a blocking send(): once the buffers between the two were full it waited there for as long as
+ * that client stayed connected, and nobody else was answered. */
+static void case_client_that_never_reads(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    /* The receiver reads 1024 bytes at a time and cannot parse two requests from one read. Empty lines
+     * after a request are skipped, so 1024 bytes of them keep any two requests in different reads however
+     * fast they are sent. */
+    char req[32 + 1024];
+    int len = snprintf(req, sizeof(req), "GET /info RTSP/1.0\r\n" CSEQ "\r\n");
+    for (int i = 0; i < 1024; i += 2) memcpy(req + len + i, "\r\n", 2);
+    len += 1024;
+
+    int deaf = socket(AF_INET, SOCK_STREAM, 0);
+    int smallest = 1; /* the kernel raises it to its minimum */
+    struct timeval stall = {.tv_usec = 500000};
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)g_rx.port)};
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(deaf, SOL_SOCKET, SO_RCVBUF, &smallest, sizeof(smallest));
+    setsockopt(deaf, SOL_SOCKET, SO_SNDBUF, &smallest, sizeof(smallest));
+    setsockopt(deaf, SOL_SOCKET, SO_SNDTIMEO, &stall, sizeof(stall));
+    CHECK(connect(deaf, (struct sockaddr *)&sa, sizeof(sa)) == 0, "connect");
+    /* until the receiver has taken nothing for half a second: it is waiting in send() (or has hung up) */
+    int sent = 0;
+    int64_t start = now_ms();
+    while (now_ms() - start < 30000 && send(deaf, req, (size_t)len, MSG_NOSIGNAL) == len) sent++;
+    CHECK(now_ms() - start < 30000, "the receiver kept answering %d unread requests", sent);
+
+    /* HTTP/1.1 is refused (403) whoever asks: this request does not compete for the client slot, so it is
+     * not what ends the other connection */
+    int other = dial_from("127.0.0.2");
+    struct timeval bound = {.tv_sec = 5};
+    setsockopt(other, SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound));
+    int64_t asked = now_ms();
+    int status = request(other, "GET", "/info", "HTTP/1.1", "", NULL, 0, NULL);
+    close(other);
+    CHECK(status == 403, "after %d requests from a client that does not read, a second host got no answer in "
+          "%lld ms (status %d)", sent, (long long)(now_ms() - asked), status);
+    CHECK(peer_closed(deaf, 3000), "the client that does not read is still connected");
+    close(deaf);
+    status = options_from_second_host();
+    CHECK(status == 200, "second host afterwards: got %d, want 200", status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* There is one pairing hold for the whole receiver, and it stays with the address it started for: while
+ * it runs, a PIN shown to another address starts none. (A hold per address, or one that moves to whoever
+ * asks last, lets two addresses that cannot pair keep everybody else out by taking turns.) */
+static void case_one_pairing_hold_at_a_time(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    char pin[8];
+    int first = dial_from("127.0.0.2");
+    CHECK(pin_issue(first, pin), "pair-pin-start");
+    close(first);
+    usleep(300000);
+    int second = dial();
+    CHECK(pin_issue(second, pin), "pair-pin-start from another address");
+    int status = options_from_second_host();
+    CHECK(status == 200, "a second pairing hold started while the first was running (its owner got %d)", status);
+    close(second);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
 /* Slow (about 3.5 minutes). The back-off after wrong PINs keeps doubling: after the 7th wrong PIN the next
  * attempt has to wait 128 s. It used to stop growing at 64 s. (The one-hour ceiling is not waited for.) */
 static void case_pin_backoff_keeps_doubling(void) {
@@ -1046,6 +1138,112 @@ static void case_pairing_hold_ends(void) {
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
 }
 
+/* Slow (about 1 minute). The hold runs for 60 s from the moment the PIN was shown. A host that cannot pair
+ * renewed it for as long as it liked: a new connection from the same address and another /pair-pin-start
+ * before the 60 s were over. And when it is over, asking again must not start the next one. */
+static void case_pairing_hold_not_renewable(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    char pin[8];
+    int unpaired = dial();
+    CHECK(pin_issue(unpaired, pin), "pair-pin-start");
+    int64_t shown = now_ms();
+    int status = options_from_second_host();
+    CHECK(status == 409, "PIN shown: second host got %d, want 409", status);
+
+    sleep_until(shown + 50000);
+    int again = dial();
+    CHECK(pin_issue(again, pin), "second pair-pin-start, from a new connection");
+    close(unpaired);
+    status = options_from_second_host();
+    CHECK(status == 409, "50 s after the PIN was shown the hold was gone (second host got %d)", status);
+
+    sleep_until(shown + 63000);
+    status = options_from_second_host();
+    CHECK(status == 200, "63 s after the first PIN was shown, 13 s after the host asked again, the second "
+          "host was still kept out (got %d)", status);
+    close(again);
+
+    int third = dial();
+    CHECK(pin_issue(third, pin), "third pair-pin-start");
+    status = options_from_second_host();
+    CHECK(status == 200, "a new hold started right after one that ended without a pairing (second host "
+          "got %d)", status);
+    close(third);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Starts a PIN request from 127.0.0.1 on a new connection and returns what the second host is told right
+ * after it: 409 if the request started a pairing hold, 200 if it did not; 0 if no PIN was shown. */
+static int second_host_after_pin_request(int *fd, char pin[8]) {
+    *fd = dial();
+    return pin_issue(*fd, pin) ? options_from_second_host() : 0;
+}
+
+/* Slow (about 4 minutes). After a hold that ended without a pairing nobody gets a hold for 60 s, after
+ * the next such hold for 120 s (and so on, up to one hour, which is not waited for). */
+static void case_pairing_hold_cooldown_doubles(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    char pin[8];
+    int fd;
+    int status = second_host_after_pin_request(&fd, pin);
+    int64_t first = now_ms();
+    CHECK(status == 409, "first PIN request: second host got %d, want 409", status);
+    close(fd);
+
+    sleep_until(first + 63000);
+    status = second_host_after_pin_request(&fd, pin);
+    CHECK(status == 200, "3 s into the first cool-down a hold started (second host got %d)", status);
+    close(fd);
+
+    sleep_until(first + 123000);
+    status = second_host_after_pin_request(&fd, pin);
+    int64_t second = now_ms();
+    CHECK(status == 409, "the first cool-down (60 s) was not over after 63 s (second host got %d)", status);
+    close(fd);
+
+    sleep_until(second + 60000 + 64000);
+    status = second_host_after_pin_request(&fd, pin);
+    CHECK(status == 200, "the second cool-down was over after 64 s: it did not double (second host got %d)",
+          status);
+    close(fd);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Slow (about 3 minutes). A correct PIN ends the counting: the hold in which a client was paired is not
+ * followed by a cool-down, although the hold before it had ended without a pairing. */
+static void case_pairing_resets_hold_cooldown(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("cooldown-client");
+    char pin[8];
+    unsigned char K[40];
+    int fd;
+    int status = second_host_after_pin_request(&fd, pin);
+    int64_t first = now_ms();
+    CHECK(status == 409, "first PIN request: second host got %d, want 409", status);
+    close(fd);
+
+    sleep_until(first + 63000);
+    status = second_host_after_pin_request(&fd, pin);
+    CHECK(status == 200, "3 s into the cool-down a hold started (second host got %d)", status);
+    close(fd);
+
+    sleep_until(first + 123000);
+    status = second_host_after_pin_request(&fd, pin);
+    int64_t second = now_ms();
+    CHECK(status == 409, "the cool-down (60 s) was not over after 63 s (second host got %d)", status);
+    CHECK(pin_prove(fd, pin, K) == 200, "pair-setup-pin proof with the displayed PIN");
+    CHECK(pin_step3(fd, ed, K) == 200, "pair-setup-pin step 3");
+    close(fd);
+
+    sleep_until(second + 63000);
+    status = second_host_after_pin_request(&fd, pin);
+    CHECK(status == 409, "a cool-down followed the hold in which a client was paired (second host got %d)",
+          status);
+    close(fd);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
 static const struct {
     const char *name; /* slow_...: runs only when named on the command line */
     void (*run)(void);
@@ -1072,9 +1270,15 @@ static const struct {
     {"reject_frees_slot", case_reject_frees_slot},
     {"pin_start_in_open_mode", case_pin_start_in_open_mode},
     {"repeated_first_setup", case_repeated_first_setup},
+    {"setup_after_teardown", case_setup_after_teardown},
+    {"client_that_never_reads", case_client_that_never_reads},
+    {"one_pairing_hold_at_a_time", case_one_pairing_hold_at_a_time},
     {"slow_pin_backoff_keeps_doubling", case_pin_backoff_keeps_doubling},
     {"slow_pin_expires", case_pin_expires},
     {"slow_pairing_hold_ends", case_pairing_hold_ends},
+    {"slow_pairing_hold_not_renewable", case_pairing_hold_not_renewable},
+    {"slow_pairing_hold_cooldown_doubles", case_pairing_hold_cooldown_doubles},
+    {"slow_pairing_resets_hold_cooldown", case_pairing_resets_hold_cooldown},
 };
 
 int main(int argc, char **argv) {

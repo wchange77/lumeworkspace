@@ -7,6 +7,8 @@
  * down, while a legitimate client (open mode and PIN mode) still pairs and reaches SETUP.
  *
  * Usage: test_airplay_preauth /path/to/lume_airplay [case ...]
+ * Without case names every case runs, except the slow_ ones (one to four minutes each), which wait for
+ * the receiver's PIN timers and run only when named.
  */
 #define _GNU_SOURCE
 
@@ -226,6 +228,13 @@ static int dial_from(const char *from) {
 }
 
 static int dial(void) { return dial_from(NULL); }
+
+/* True if the receiver closes this connection within timeout_ms. */
+static bool peer_closed(int fd, int timeout_ms) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    char byte;
+    return poll(&pfd, 1, timeout_ms) == 1 && recv(fd, &byte, 1, 0) == 0;
+}
 
 /* Sends one request. Returns the status code, or 0 when the peer closed or stayed silent instead. */
 static int request(int fd, const char *method, const char *url, const char *protocol, const char *headers,
@@ -801,8 +810,244 @@ static void case_url_channel_off(void) {
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
 }
 
+/* A request line without a protocol (HTTP/0.9 style) gives the receiver an empty protocol string. With
+ * over-long headers on top it reached the 431 reply, which was built from that string and hit an assert:
+ * one request from anybody, before any pairing, in every mode. */
+static void case_request_line_without_protocol(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    char many[1024] = "GET /info\r\n", wide[256];
+    for (int i = 0; i < 25; i++) snprintf(many + strlen(many), 32, "X-Pad-%d: 1\r\n", i);
+    strcat(many, "\r\n");
+    snprintf(wide, sizeof(wide), "GET /info\r\n%070d: 1\r\n\r\n", 0);
+    const char *const raw[] = {many, wide, "GET /info\r\nCSeq: 1\r\n\r\n"};
+    for (size_t i = 0; i < sizeof(raw) / sizeof(raw[0]); i++) {
+        int fd = dial();
+        CHECK(fd >= 0 && send(fd, raw[i], strlen(raw[i]), MSG_NOSIGNAL) > 0, "send request %zu", i);
+        usleep(300000);
+        close(fd);
+        /* an aborting process can stay around for a while (core dump): ask it something instead */
+        fd = dial();
+        int status = fd >= 0 ? rtsp(fd, "GET", "/info", "", NULL, 0, NULL) : 0;
+        close(fd);
+        CHECK(status == 200 && rx_alive(), "request %zu: the receiver no longer answers (%d)", i, status);
+    }
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (c) Only a proof that was checked against an issued PIN is a wrong guess. Proofs sent with nothing to
+ * check them against (no /pair-pin-start, no first step) counted as failures and kept PIN pairing locked
+ * for everybody. */
+static void case_pin_lockout_needs_a_guess(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("patient-client");
+    unsigned char junk[256] = {1}, proof[20] = {0}, K[40];
+    for (int i = 0; i < 8; i++) {
+        int fd = dial();
+        int status = pin_step2(fd, junk, sizeof(junk), proof);
+        close(fd);
+        CHECK(status == 470, "proof %d without a first step: expected 470, got %d", i, status);
+    }
+    int fd = dial();
+    char pin[8];
+    CHECK(pin_issue(fd, pin), "PIN pairing was locked by requests that never guessed a PIN");
+    CHECK(pin_prove(fd, pin, K) == 200, "pair-setup-pin proof with the displayed PIN");
+    CHECK(pin_step3(fd, ed, K) == 200, "pair-setup-pin step 3");
+    close(fd);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (c) A PIN is for the address that asked for it: the user of another device must not be able to use a
+ * PIN that the glasses are showing for somebody else. */
+static void case_pin_bound_to_address(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("address-client");
+    char pin[8];
+    unsigned char K[40];
+    int phone = dial();
+    CHECK(pin_issue(phone, pin), "pair-pin-start");
+    close(phone); /* the PIN stays on the glasses */
+    usleep(300000);
+    int other = dial_from("127.0.0.2");
+    int stolen = pin_step1(other, &(reply_t){0});
+    close(other);
+    CHECK(stolen != 200, "another address started pair-setup-pin with a PIN it did not ask for");
+    CHECK(stolen == 470, "expected 470, got %d", stolen);
+    phone = dial(); /* a new connection: the PIN goes with the address, not with the connection */
+    CHECK(pin_prove(phone, pin, K) == 200, "the address that asked for the PIN could not use it");
+    CHECK(pin_step3(phone, ed, K) == 200, "pair-setup-pin step 3");
+    close(phone);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+static int options_from_second_host(void) {
+    int fd = dial_from("127.0.0.2");
+    int status = rtsp(fd, "OPTIONS", "*", "", NULL, 0, NULL);
+    close(fd);
+    return status;
+}
+
+/* (b) A client in the middle of PIN pairing (its user is typing the PIN) has not reached SETUP yet, but
+ * one request from another host must not throw it out. */
+static void case_pairing_client_keeps_slot(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("typing-client");
+    char pin[8];
+    unsigned char K[40];
+    int phone = dial();
+    CHECK(pin_issue(phone, pin), "pair-pin-start");
+    int status = options_from_second_host();
+    CHECK(status == 409, "PIN shown: second host got %d, want 409", status);
+    CHECK(pin_prove(phone, pin, K) == 200, "the client that is being paired lost its connection");
+    status = options_from_second_host();
+    CHECK(status == 409, "PIN proof accepted: second host got %d, want 409", status);
+    CHECK(pin_step3(phone, ed, K) == 200, "pair-setup-pin step 3");
+    CHECK(pair_verify(phone, ed, NULL) == 200, "pair-verify");
+    status = options_from_second_host();
+    CHECK(status == 409, "pair-verify done: second host got %d, want 409", status);
+    CHECK(setup_request(phone) == 200, "SETUP");
+    CHECK(rx_wait("\"event\":\"client_verified\"", NULL, 0, 3000), "no client_verified event");
+    close(phone);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (b) REJECT ends the refused client's connection. Left open, a host that nobody approved kept the one
+ * client slot, and every other device was answered 409. Until the answer the client keeps its place. */
+static void case_reject_frees_slot(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int unwanted = dial_from("127.0.0.2");
+    CHECK(setup_request(unwanted) == 200, "SETUP");
+    CHECK(rx_wait("\"event\":\"client\"", NULL, 0, 3000), "no client event");
+    int phone = dial();
+    int waiting = rtsp(phone, "OPTIONS", "*", "", NULL, 0, NULL);
+    close(phone);
+    CHECK(waiting == 409, "a client waiting for consent was replaced (second host got %d)", waiting);
+    CHECK(rtsp(unwanted, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "client waiting for consent was dropped");
+
+    rx_command("REJECT\n");
+    CHECK(peer_closed(unwanted, 3000), "REJECT left the refused client's connection open");
+    close(unwanted);
+    phone = dial();
+    int after = rtsp(phone, "OPTIONS", "*", "", NULL, 0, NULL);
+    CHECK(after == 200, "after REJECT the next client got %d, want 200", after);
+    CHECK(setup_request(phone) == 200, "SETUP after REJECT");
+    CHECK(rx_wait("\"event\":\"client\"", NULL, 0, 3000), "no client event after REJECT");
+    close(phone);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (c) With PIN pairing off, /pair-pin-start must not make the glasses show a PIN. */
+static void case_pin_start_in_open_mode(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int fd = dial();
+    int status = rtsp(fd, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(fd);
+    CHECK(!rx_wait("\"event\":\"pin\"", NULL, 0, 500), "a PIN was displayed although PIN pairing is off");
+    CHECK(status == 403, "expected 403, got %d", status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (d) The Bluetooth LE discovery request (RTSP/1.0, no CSeq) is the one request without CSeq that is
+ * served with the video-URL channel off. With a Host header it was routed to the HLS playlist handler. */
+static void case_discovery_request_url_channel_off(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    reply_t rep;
+    unsigned char txt[2048];
+    int fd = dial();
+    int status = request(fd, "GET", "/info?txtAirPlay", "RTSP/1.0", "Host: x\r\n", NULL, 0, &rep);
+    close(fd);
+    CHECK(status == 200 && reply_data(&rep, "txtAirPlay", txt, sizeof(txt)) > 0,
+          "discovery request was not answered by /info (status %d)", status);
+    fd = dial();
+    status = request(fd, "GET", "/master.m3u8?txtRAOP", "RTSP/1.0", "Host: x\r\n", NULL, 0, &rep);
+    close(fd);
+    CHECK(status != 404, "a playlist request reached the HLS handler");
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* A second "first SETUP" on one connection replaced the running timing/audio/mirror objects. */
+static void case_repeated_first_setup(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int fd = dial();
+    CHECK(setup_request(fd) == 200, "SETUP");
+    CHECK(rx_wait("\"event\":\"client\"", NULL, 0, 3000), "no client event");
+    int again = setup_request(fd);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(again == 400, "second first SETUP: expected 400, got %d", again);
+    CHECK(!rx_wait("\"event\":\"client\"", NULL, 0, 300), "the repeated SETUP was announced as a new client");
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Slow (about 3.5 minutes). The back-off after wrong PINs keeps doubling: after the 7th wrong PIN the next
+ * attempt has to wait 128 s. It used to stop growing at 64 s. (The one-hour ceiling is not waited for.) */
+static void case_pin_backoff_keeps_doubling(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    char pin[8], wrong[8];
+    unsigned char K[40];
+    for (int n = 1; n <= 7; n++) {
+        if (n > 1) sleep((1u << (n - 1)) + 1); /* the back-off that wrong PIN n-1 started */
+        int fd = dial();
+        CHECK(pin_issue(fd, pin), "pair-pin-start before wrong PIN %d", n);
+        snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
+        CHECK(pin_prove(fd, wrong, K) == 470, "wrong PIN %d must fail", n);
+        close(fd);
+    }
+    sleep(66);
+    int fd = dial();
+    int status = rtsp(fd, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(fd);
+    CHECK(status == 470, "66 s after the 7th wrong PIN a new PIN was to be had (got %d, want 470)", status);
+    CHECK(!rx_wait("\"event\":\"pin\"", NULL, 0, 200), "a PIN was displayed during back-off");
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Slow (about 2 minutes). A PIN that nobody used is gone after 120 s. */
+static void case_pin_expires(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    char pin[8];
+    unsigned char K[40];
+    int fd = dial();
+    CHECK(pin_issue(fd, pin), "pair-pin-start");
+    close(fd);
+    sleep(121);
+    fd = dial();
+    int status = pin_step1(fd, &(reply_t){0});
+    close(fd);
+    CHECK(status == 470, "a PIN shown 121 s ago started pair-setup-pin (got %d, want 470)", status);
+    fd = dial();
+    CHECK(pin_issue(fd, pin), "pair-pin-start after the old PIN expired");
+    CHECK(pin_prove(fd, pin, K) == 200, "pair-setup-pin proof with the new PIN");
+    close(fd);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Slow (about 1 minute). A client that asked for a PIN and never finishes pairing keeps the slot for 60 s,
+ * not for as long as it stays connected. */
+static void case_pairing_hold_ends(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    char pin[8];
+    int holder = dial_from("127.0.0.2");
+    CHECK(pin_issue(holder, pin), "pair-pin-start");
+    for (int i = 0; i < 3; i++) {
+        sleep(21);
+        CHECK(rtsp(holder, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "holder connection after %d s", 21 * (i + 1));
+    }
+    int phone = dial();
+    int status = rtsp(phone, "OPTIONS", "*", "", NULL, 0, NULL);
+    CHECK(status == 200, "63 s after its first request an unpaired client still held the slot (got %d)", status);
+    close(phone);
+    close(holder);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
 static const struct {
-    const char *name;
+    const char *name; /* slow_...: runs only when named on the command line */
     void (*run)(void);
 } CASES[] = {
     {"legit_open", case_legit_open},
@@ -819,6 +1064,17 @@ static const struct {
     {"pin_steps_out_of_order", case_pin_steps_out_of_order},
     {"srp_zero_public_key", case_srp_zero_public_key},
     {"url_channel_off", case_url_channel_off},
+    {"request_line_without_protocol", case_request_line_without_protocol},
+    {"pin_lockout_needs_a_guess", case_pin_lockout_needs_a_guess},
+    {"discovery_request_url_channel_off", case_discovery_request_url_channel_off},
+    {"pin_bound_to_address", case_pin_bound_to_address},
+    {"pairing_client_keeps_slot", case_pairing_client_keeps_slot},
+    {"reject_frees_slot", case_reject_frees_slot},
+    {"pin_start_in_open_mode", case_pin_start_in_open_mode},
+    {"repeated_first_setup", case_repeated_first_setup},
+    {"slow_pin_backoff_keeps_doubling", case_pin_backoff_keeps_doubling},
+    {"slow_pin_expires", case_pin_expires},
+    {"slow_pairing_hold_ends", case_pairing_hold_ends},
 };
 
 int main(int argc, char **argv) {
@@ -843,7 +1099,7 @@ int main(int argc, char **argv) {
     }
     g_timing_port = ntohs(timing.sin_port);
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
-        bool wanted = argc == 2;
+        bool wanted = argc == 2 && strncmp(CASES[i].name, "slow_", 5) != 0;
         for (int a = 2; a < argc; a++) wanted = wanted || strcmp(argv[a], CASES[i].name) == 0;
         if (!wanted) continue;
         g_case_failed = false;

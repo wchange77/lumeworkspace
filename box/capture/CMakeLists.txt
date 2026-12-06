@@ -116,6 +116,18 @@ if(LUME_CAPTURE_BUILD_TESTS AND NOT ANDROID)
     add_test(NAME esp_hid_binder COMMAND test_esp_hid_binder)
     set_tests_properties(esp_hid_binder PROPERTIES TIMEOUT 30)
 
+    # Drives the real run loop (src/main_capture.c, main renamed) against the real
+    # dongle firmware session logic.
+    add_executable(test_capture_bus_loss
+        tests/test_capture_bus_loss.c
+        ${LUME_REPO_ROOT}/hw/esp-hid/src/lume_ehid_hid.c)
+    target_include_directories(test_capture_bus_loss PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_capture_bus_loss PRIVATE
+        lume_capture lume_adapter_sandbox Threads::Threads)
+    target_compile_options(test_capture_bus_loss PRIVATE ${LUME_CAPTURE_WARNINGS})
+    add_test(NAME capture_bus_loss COMMAND test_capture_bus_loss)
+    set_tests_properties(capture_bus_loss PROPERTIES TIMEOUT 30)
+
     add_executable(test_offline_net tests/test_offline_net.c)
     target_include_directories(test_offline_net PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_offline_net PRIVATE lume_capture Threads::Threads)

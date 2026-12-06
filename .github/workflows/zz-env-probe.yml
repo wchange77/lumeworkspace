@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Temporary probe on a scratch branch, never merged: how does a job-level `environment`
+# behave when its expression is empty, and does the environment's tag-only policy keep
+# a branch out?
+name: zz environment probe (temporary)
+
+on:
+  push:
+    branches: [probe/env-expr]
+
+permissions: {}
+
+jobs:
+  empty-expression:
+    name: environment expression that evaluates to an empty string
+    runs-on: ubuntu-24.04
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'android-release' || '' }}
+    steps:
+      - run: echo "this job ran with no environment"
+
+  named-from-a-branch:
+    name: android-release named from a branch (expected to be refused)
+    runs-on: ubuntu-24.04
+    environment: android-release
+    steps:
+      - run: echo "this job must not run, the environment admits v* tags only"

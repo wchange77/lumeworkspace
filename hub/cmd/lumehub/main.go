@@ -140,9 +140,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	if err != nil {
 		return err
 	}
-	if rep := store.RecoveryReport(); rep.RecoveredFromBackup || rep.CleanedTempFiles > 0 {
-		fmt.Fprintf(stderr, "lumehub: trust store recovery (recovered_from_backup=%t primary_reason=%q cleaned_temp_files=%d)\n",
-			rep.RecoveredFromBackup, rep.PrimaryReason, rep.CleanedTempFiles)
+	if rep := store.RecoveryReport(); rep.RecoveredFromBackup || rep.BackupStale || rep.CleanedTempFiles > 0 {
+		fmt.Fprintf(stderr, "lumehub: trust store recovery (recovered_from_backup=%t primary_reason=%q backup_stale=%t cleaned_temp_files=%d)\n",
+			rep.RecoveredFromBackup, rep.PrimaryReason, rep.BackupStale, rep.CleanedTempFiles)
 	}
 	pairs, err := pairing.NewManager(store)
 	if err != nil {

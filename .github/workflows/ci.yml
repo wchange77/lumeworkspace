@@ -1415,7 +1415,9 @@ jobs:
           missing = want - set(report.get("scenarios", {}))
           if missing:
               sys.exit(f"scenarios missing from the report: {sorted(missing)}")
-          print(f"all {len(want)} scenarios reported")
+          if report.get("ok") is not True or report.get("in_netns") is not True:
+              sys.exit(f"report says ok={report.get('ok')!r}, in_netns={report.get('in_netns')!r}")
+          print(f"all {len(want)} scenarios reported, ok, inside the network namespace")
           PY
 
       - name: Upload E2E report and log
@@ -1496,10 +1498,37 @@ jobs:
           @(
             '@echo off'
             "call `"$vcvars`" $sdk || exit /b 1"
-            "call desktop\direct_win\test_msvc.cmd `"$scratch`" || exit /b 1"
+            "call desktop\direct_win\test_msvc.cmd `"$scratch`" 2>&1 || exit /b 1"
           ) | Set-Content -LiteralPath $batPath -Encoding Ascii
-          cmd.exe /d /c $batPath
+          $log = Join-Path $env:RUNNER_TEMP 'direct-win-test.log'
+          cmd.exe /d /c $batPath | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The live-capture test returns 0 with a SKIP line when it finds no interactive
+          # desktop. On this runner it has one, so a skip means the test did not run.
+          if (Select-String -LiteralPath $log -Pattern ': SKIP' -SimpleMatch -Quiet) {
+            throw 'a Windows direct test was skipped'
+          }
+
+  hub-windows:
+    name: Hub Trust Store & Atomic Writes (Go tests on Windows)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      # The Windows half of the atomic-write and ACL code is otherwise only cross-compiled.
+      - name: Run the persistence and pairing tests on Windows
+        working-directory: hub
+        run: go test ./internal/persist/... ./internal/pairing/... ./internal/localperm/...
 
   soak:
     name: Fault-Injection Soak (manual; ASan/LSan + Go race)
@@ -1606,6 +1635,7 @@ jobs:
       - e2e-real-adapters
       - tla-model-check
       - direct-win-msvc
+      - hub-windows
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

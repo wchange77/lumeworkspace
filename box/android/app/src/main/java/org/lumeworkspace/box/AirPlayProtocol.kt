@@ -407,6 +407,24 @@ internal fun airPlayLauncherArgs(
     return args
 }
 
+internal const val AIRPLAY_RESTART_BASE_DELAY_MS = 1_000L
+internal const val AIRPLAY_RESTART_MAX_DELAY_MS = 30_000L
+internal const val AIRPLAY_RESTART_STABLE_MS = 60_000L
+
+internal data class AirPlayRestartPlan(val failures: Int, val delayMs: Long)
+
+/**
+ * Restart policy for a receiver process that exited on its own while AirPlay is enabled: wait 1 s,
+ * then twice as long after every further exit, up to 30 s. [previousFailures] is the count returned
+ * for the previous exit (0 at first). A process that stayed up for [AIRPLAY_RESTART_STABLE_MS] was
+ * healthy, so its exit starts the back-off over.
+ */
+internal fun airPlayRestartPlan(previousFailures: Int, ranMs: Long): AirPlayRestartPlan {
+    val failures = if (ranMs >= AIRPLAY_RESTART_STABLE_MS) 1 else previousFailures.coerceIn(0, 16) + 1
+    val delayMs = minOf(AIRPLAY_RESTART_MAX_DELAY_MS, AIRPLAY_RESTART_BASE_DELAY_MS shl (failures - 1))
+    return AirPlayRestartPlan(failures, delayMs)
+}
+
 internal const val MAX_AIRPLAY_VIDEO_URL_LEN = 2048
 private val AIRPLAY_VIDEO_ACTIONS = setOf("play", "scrub", "rate", "stop")
 

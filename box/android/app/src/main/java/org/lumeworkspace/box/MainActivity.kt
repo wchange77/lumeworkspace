@@ -1075,8 +1075,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleAirPlayVideoUrl(event: AirPlayEvent.VideoUrl) {
+        // v0.6.0: nothing plays an AirPlay video link, so say that instead of "Opening stream".
         if (event.action == "play" && event.url.isNotBlank()) {
-            showWorkspaceToast(getString(R.string.stream_favorite_launched_toast, deriveStreamTitle(event.url)))
+            showWorkspaceToast(getString(R.string.airplay_video_url_not_enabled_toast))
         }
     }
 

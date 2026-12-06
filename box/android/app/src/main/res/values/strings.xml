@@ -131,6 +131,7 @@
     <string name="airplay_streaming">Mirroring · %1$s · %2$d×%3$d</string>
     <string name="airplay_failed_start">AirPlay could not start.</string>
     <string name="airplay_stopped">AirPlay stopped.</string>
+    <string name="airplay_video_url_not_enabled_toast">AirPlay video links are not enabled in v0.6.0. Use Screen Mirroring instead.</string>
 
     <string name="section_remembered_devices">Remembered casting devices</string>
     <string name="remembered_devices_empty">No remembered devices yet.</string>

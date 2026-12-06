@@ -128,6 +128,7 @@
     <string name="airplay_streaming">镜像中 · %1$s · %2$d×%3$d</string>
     <string name="airplay_failed_start">AirPlay 没能启动。</string>
     <string name="airplay_stopped">AirPlay 已停止。</string>
+    <string name="airplay_video_url_not_enabled_toast">v0.6.0 未启用 AirPlay 视频链接播放，请改用「屏幕镜像」。</string>
 
     <string name="section_remembered_devices">已记住的免安装设备</string>
     <string name="remembered_devices_empty">暂无已记住的设备。</string>

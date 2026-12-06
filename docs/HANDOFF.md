@@ -28,4 +28,4 @@
 
 ## 卡点
 - 真机 HIL 仍被 ADB 卡住；所有修复都不依赖真机，但也因此**没有任何一条在真机上验过**。
-- 待你确认后清理：ubuntu `/home/data_1/work/lume-fix-{b,b2,c,d,e,f}/`（最大的两个约 449M、692M）；远端临时分支 `verify/d-plus-a-emulator`、`verify/a-plus-e2-windows` 和已合入的各修复分支；本地 `r2/*` 分支与本次会话的临时工作树。
+- 待你确认后清理：ubuntu 工作盘上本轮新建的 `lume-fix-*` 临时目录（b、b2、c、d、e、f，最大的两个约 449M、692M）；远端临时分支 `verify/d-plus-a-emulator`、`verify/a-plus-e2-windows` 和已合入的各修复分支；本地 `r2/*` 分支与本次会话的临时工作树。

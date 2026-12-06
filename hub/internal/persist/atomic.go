@@ -87,33 +87,62 @@ func RefuseSymlink(path string) error {
 	return nil
 }
 
-// RefuseDirSymlinks verifies that existing ancestors of dir (and dir itself if it
-// exists) are real directories rather than symlinks, while exempting root-owned
-// top-level OS mount symlinks (such as macOS /tmp -> private/tmp and /var -> private/var).
+// RefuseDirSymlinks verifies that dir, when it exists, is a real directory rather
+// than a symlink (root-owned top-level OS mount symlinks such as macOS
+// /tmp -> private/tmp stay exempt), and that its nearest existing ancestor
+// resolves to a directory.
+//
+// Ancestors may be symlinks. Android up to 10 reaches app data through
+// /data/user/0 -> /data/data and many hosts keep /home on another volume;
+// refusing those made the hub unable to start where v0.5 ran. Whoever can plant
+// a symlink in an ancestor can just as well plant a real directory there, so the
+// refusal bought nothing: what protects the files is the ownership and mode
+// check on dir itself and the no-follow opens of the files inside it.
 func RefuseDirSymlinks(dir string) error {
 	clean := filepath.Clean(dir)
 	if clean == "" || clean == "." {
 		return nil
 	}
-	cur := clean
-	for {
-		st, err := os.Lstat(cur)
-		if err == nil {
-			if st.Mode()&os.ModeSymlink != 0 {
-				if !isSystemMountSymlink(cur, st) {
-					return fmt.Errorf("%w: %s", ErrSymlink, cur)
-				}
-			} else if !st.IsDir() {
-				return fmt.Errorf("%w: %s", ErrSymlink, cur)
+	st, err := os.Lstat(clean)
+	if err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			if !isSystemMountSymlink(clean, st) {
+				return fmt.Errorf("%w: %s", ErrSymlink, clean)
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		} else if !st.IsDir() {
+			return fmt.Errorf("%w: %s", ErrSymlink, clean)
 		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, err = nearestExistingDir(clean)
+	return err
+}
+
+// nearestExistingDir returns the closest ancestor of the missing path dir that
+// exists. It may be reached through symlinks but must resolve to a directory;
+// a dangling symlink or a non-directory is refused.
+func nearestExistingDir(dir string) (string, error) {
+	cur := dir
+	for {
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return nil
+			return "", fmt.Errorf("%w: %s", os.ErrNotExist, dir)
 		}
 		cur = parent
+		if _, err := os.Lstat(cur); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		st, err := os.Stat(cur)
+		if err != nil || !st.IsDir() {
+			return "", fmt.Errorf("%w: %s", ErrSymlink, cur)
+		}
+		return cur, nil
 	}
 }
 
@@ -161,34 +190,22 @@ func ensureDir(dir string, dirPerm os.FileMode, restrictPrivate, restrictPrivate
 		return err
 	}
 
-	// Collect missing segments from leaf up to the nearest existing ancestor.
-	var missing []string
-	cur := clean
-	for {
-		st, statErr := os.Lstat(cur)
-		if statErr == nil {
-			if st.Mode()&os.ModeSymlink != 0 {
-				if !isSystemMountSymlink(cur, st) {
-					return fmt.Errorf("%w: %s", ErrSymlink, cur)
-				}
-			} else if !st.IsDir() {
-				return fmt.Errorf("%w: %s", ErrSymlink, cur)
-			}
-			break
-		}
-		if !errors.Is(statErr, os.ErrNotExist) {
-			return statErr
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return statErr
-		}
-		missing = append(missing, cur)
-		cur = parent
+	// Create the missing segments below the resolved nearest existing ancestor, so
+	// every directory created, verified and fsynced here is a real one.
+	base, err := nearestExistingDir(clean)
+	if err != nil {
+		return err
 	}
-
-	for i := len(missing) - 1; i >= 0; i-- {
-		seg := missing[i]
+	seg, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(base, clean)
+	if err != nil {
+		return err
+	}
+	for _, name := range strings.Split(rel, string(filepath.Separator)) {
+		seg = filepath.Join(seg, name)
 		if err := os.Mkdir(seg, dirPerm); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}

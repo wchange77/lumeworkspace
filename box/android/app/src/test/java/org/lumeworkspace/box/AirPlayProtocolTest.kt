@@ -367,6 +367,29 @@ class AirPlayProtocolTest {
         assertNull(parseAirPlayEvent("""{"event":"pin","code":""}"""))
     }
 
+    @Test fun launcherArgsAlwaysDisableVideoUrlChannel() {
+        for (pinRequired in listOf(false, true)) {
+            for (handoff in listOf<String?>(null, "/data/user/0/box/handoff.sock")) {
+                val args = airPlayLauncherArgs(
+                    executable = "/lib/liblumeairplay.so",
+                    name = "LumeBox",
+                    mac = "02:4C:55:4D:45:01",
+                    keyfile = "airplay.key",
+                    trustedClientsFile = "trusted_clients.tsv",
+                    hubKeyfile = "hub.key",
+                    hubSocket = "bus.sock",
+                    pinRequired = pinRequired,
+                    streamHandoffSocket = handoff,
+                    audioSocket = null,
+                    mediaSocket = null,
+                )
+                assertTrue("video URL channel must stay off: $args", args.contains("--no-video-url"))
+                assertTrue(args.contains("--consent"))
+                assertEquals(if (pinRequired) "1" else "0", args[args.indexOf("--pin-mode") + 1])
+            }
+        }
+    }
+
     @Test fun formatsLocallyAdministeredUnicastMacAddress() {
         val mac = formatLocallyAdministeredMac(byteArrayOf(0x01, 0x4C, 0x55, 0x4D, 0x45, 0x09))
         assertEquals("02:4C:55:4D:45:09", mac)

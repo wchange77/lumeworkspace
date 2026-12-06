@@ -709,6 +709,47 @@ jobs:
 
       # This job runs the build tools and never holds the release key: it hands the
       # unsigned package to android-box-sign.
+      # These checks read the package with a native parser, so they run here, where there
+      # is no key. Signing changes neither the manifest nor the entries, and the signing
+      # job signs only the file whose digest is recorded in the next step.
+      - name: Check the unsigned LumeBox APK
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk=box/android/build/lumebox-android-arm64-unsigned.apk
+          # The published package must be the release variant and report this release's version.
+          aapt2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
+          badging="$("$aapt2" dump badging "$apk")"
+          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
+            echo "::error::$apk does not report version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          if grep -q '^application-debuggable' <<<"$badging"; then
+            echo "::error::$apk is debuggable"
+            exit 1
+          fi
+          python3 - "$apk" <<'PY'
+          import sys
+          import zipfile
+
+          required = {
+              "lib/arm64-v8a/liblume_box.so",
+              "lib/arm64-v8a/liblume_box_jni.so",
+              "lib/arm64-v8a/liblume_rtc.so",
+              "lib/arm64-v8a/liblumehub.so",
+              "lib/arm64-v8a/liblumeairplay.so",
+              "assets/LICENSE",
+              "assets/THIRD_PARTY_NOTICES.md",
+          }
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+          missing = sorted(required - names)
+          if missing:
+              raise SystemExit(f"LumeBox APK missing required entries: {missing}")
+          print(f"Verified {len(required)} required entries in {sys.argv[1]}")
+          PY
+
       - name: Record the digest of the unsigned LumeBox APK
         id: unsigned
         run: |
@@ -721,15 +762,16 @@ jobs:
           name: unsigned-android-box-apk
           path: box/android/build/lumebox-android-arm64-unsigned.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   android-box-sign:
     name: LumeBox APK signing and checks
     needs: [prepare-release, android-box-apk]
     runs-on: ubuntu-24.04
-    # The only job that can hold the release key. It runs the checkout, the artifact
-    # download, the signing script and the checks, and nothing else: no Gradle, cargo,
-    # CMake or third-party action. The build job never has the key in its context, which
+    # The only job that can hold the release key. It runs the checkout, the Java set-up,
+    # the artifact download, the signing script and the checks, and nothing else: no
+    # Gradle, cargo, CMake or third-party action, and nothing but sha256sum, apksigner
+    # and Python reads the package. The build job never has the key in its context, which
     # matters because the steps of one job can read each other's secrets from the
     # runner's memory, whatever their `env:` says.
     #
@@ -813,7 +855,7 @@ jobs:
           bash box/android/scripts/sign_apk.sh \
             --in "$RUNNER_TEMP/unsigned/lumebox-android-arm64-unsigned.apk" --out "$RUNNER_TEMP/signed/lumebox-android-arm64.apk" --min-sdk 28 --sdk "$ANDROID_SDK"
 
-      - name: Check and collect the LumeBox APK
+      - name: Check the signature and collect the LumeBox APK
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -824,17 +866,6 @@ jobs:
           mkdir -p "$out"
           apk="$out/lumebox-android-arm64-${RELEASE_VERSION}.apk"
           install -m 0644 "$RUNNER_TEMP/signed/lumebox-android-arm64.apk" "$apk"
-          # The published package must be the release variant and report this release's version.
-          aapt2="$(find "$ANDROID_SDK/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
-          badging="$("$aapt2" dump badging "$apk")"
-          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
-            echo "::error::$apk does not report version ${RELEASE_VERSION}"
-            exit 1
-          fi
-          if grep -q '^application-debuggable' <<<"$badging"; then
-            echo "::error::$apk is debuggable"
-            exit 1
-          fi
           # A tag must never publish the throwaway signature, whatever happened above.
           apksigner="$(find "$ANDROID_SDK/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n1)"
           certs="$("$apksigner" verify --print-certs "$apk")"
@@ -842,26 +873,10 @@ jobs:
             echo "::error::$apk carries the throwaway signature"
             exit 1
           fi
-          python3 - "$apk" <<'PY'
-          import sys
-          import zipfile
-
-          required = {
-              "lib/arm64-v8a/liblume_box.so",
-              "lib/arm64-v8a/liblume_box_jni.so",
-              "lib/arm64-v8a/liblume_rtc.so",
-              "lib/arm64-v8a/liblumehub.so",
-              "lib/arm64-v8a/liblumeairplay.so",
-              "assets/LICENSE",
-              "assets/THIRD_PARTY_NOTICES.md",
-          }
-          with zipfile.ZipFile(sys.argv[1]) as zf:
-              names = set(zf.namelist())
-          missing = sorted(required - names)
-          if missing:
-              raise SystemExit(f"LumeBox APK missing required entries: {missing}")
-          print(f"Verified {len(required)} required entries in {sys.argv[1]}")
-          PY
+          # Signing rewrites the archive. The native libraries must still be stored
+          # uncompressed on 16 KB boundaries in the file that is published (the checker
+          # is plain Python; zipalign is not run on this machine).
+          python3 box/android/scripts/verify_16kb_alignment.py --zipalign none --apk "$apk"
           (
             cd "$out"
             LC_ALL=C sha256sum -- "lumebox-android-arm64-${RELEASE_VERSION}.apk" > SHA256SUMS.txt
@@ -938,6 +953,27 @@ jobs:
 
       # This job runs the build tools and never holds the release key: it hands the
       # unsigned package to android-mobile-sign.
+      # These checks read the package with a native parser, so they run here, where there
+      # is no key. Signing changes neither the manifest nor the entries, and the signing
+      # job signs only the file whose digest is recorded in the next step.
+      - name: Check the unsigned LumeCast APK
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk=mobile/android/dist/lumecast-android-release-unsigned.apk
+          # The published package must be the release variant and report this release's version.
+          aapt2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
+          badging="$("$aapt2" dump badging "$apk")"
+          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
+            echo "::error::$apk does not report version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          if grep -q '^application-debuggable' <<<"$badging"; then
+            echo "::error::$apk is debuggable"
+            exit 1
+          fi
+
       - name: Record the digest of the unsigned LumeCast APK
         id: unsigned
         run: |
@@ -950,15 +986,16 @@ jobs:
           name: unsigned-android-mobile-apk
           path: mobile/android/dist/lumecast-android-release-unsigned.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   android-mobile-sign:
     name: LumeCast APK signing and checks
     needs: [prepare-release, android-mobile-apk]
     runs-on: ubuntu-24.04
-    # The only job that can hold the release key. It runs the checkout, the artifact
-    # download, the signing script and the checks, and nothing else: no Gradle, cargo,
-    # CMake or third-party action. The build job never has the key in its context, which
+    # The only job that can hold the release key. It runs the checkout, the Java set-up,
+    # the artifact download, the signing script and the checks, and nothing else: no
+    # Gradle, cargo, CMake or third-party action, and nothing but sha256sum, apksigner
+    # and Python reads the package. The build job never has the key in its context, which
     # matters because the steps of one job can read each other's secrets from the
     # runner's memory, whatever their `env:` says.
     #
@@ -1042,7 +1079,7 @@ jobs:
           bash box/android/scripts/sign_apk.sh \
             --in "$RUNNER_TEMP/unsigned/lumecast-android-release-unsigned.apk" --out "$RUNNER_TEMP/signed/lumecast-android-release.apk" --min-sdk 33 --sdk "$ANDROID_SDK"
 
-      - name: Check and collect the LumeCast APK
+      - name: Check the signature and collect the LumeCast APK
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -1053,17 +1090,6 @@ jobs:
           mkdir -p "$out"
           apk="$out/lumecast-android-${RELEASE_VERSION}.apk"
           install -m 0644 "$RUNNER_TEMP/signed/lumecast-android-release.apk" "$apk"
-          # The published package must be the release variant and report this release's version.
-          aapt2="$(find "$ANDROID_SDK/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
-          badging="$("$aapt2" dump badging "$apk")"
-          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
-            echo "::error::$apk does not report version ${RELEASE_VERSION}"
-            exit 1
-          fi
-          if grep -q '^application-debuggable' <<<"$badging"; then
-            echo "::error::$apk is debuggable"
-            exit 1
-          fi
           # A tag must never publish the throwaway signature, whatever happened above.
           apksigner="$(find "$ANDROID_SDK/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n1)"
           certs="$("$apksigner" verify --print-certs "$apk")"
@@ -1071,6 +1097,10 @@ jobs:
             echo "::error::$apk carries the throwaway signature"
             exit 1
           fi
+          # Signing rewrites the archive. The native libraries must still be stored
+          # uncompressed on 16 KB boundaries in the file that is published (the checker
+          # is plain Python; zipalign is not run on this machine).
+          python3 box/android/scripts/verify_16kb_alignment.py --zipalign none --apk "$apk"
           install -m 0644 "$RUNNER_TEMP/unsigned/lumecast-android-release-unsigned.apk" \
             "$out/lumecast-android-${RELEASE_VERSION}-release-unsigned.apk"
           (

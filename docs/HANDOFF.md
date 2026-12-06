@@ -1,25 +1,31 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # LumeWorkspace 交接文档
 
-## 当前状态  2026-12-06 · 机器: mac · agent: agy (baseline)
-- `integration/wave3-4-pre-hil`（`c605d0a`）已合入全部 19 个加固与稳定性 PR：
-  - 第 1–2 轮（10 PR）：`#109`、`#116`、`#110`、`#112`、`#113`、`#117`、`#114`、`#108`、`#111`（舰桥跨家审 `5c70b1d`）、`#115`（双模型 Neon × Carbon 互审 `bcbebd9`），并完成 `Release Packages` `v0.6.0` dry-run（`47489591202`，10/10 全绿，197.8 MB）与第 1–2 轮清理（`#35` 英文 Comment、`archive/rk3566-bringup-v0.2.0`、`kit-trash` 5 目录）。
-  - 第 3 轮（6 主轨 + 3 稳定性热修，全部无工作流改动，合入前逐个通过双模型互审或独立复核）：
-    - `#120`（`64013ad`，Neon×Carbon 批准）：离线供应链校验器 `tools/verify_supply_chain.py` + `THIRD_PARTY_NOTICES.md` 对齐 + 全仓 GPL-3.0-only 许可与 CVE 审计。
-    - `#124`（`9cf362c`，verifier 通过）：Android 15/16 全量 16 KB ELF/APK 页对齐校验器与 `box/android` SDK 35 升级。
-    - `#122`（`f41c7d3`，Neon×Carbon 批准）：免 root C11 适配器沙箱 `box/sandbox`（Landlock ABI v1–v4 + Seccomp-BPF 22 系统调用 + W^X）并接入 `capture`/`remote`。
-    - `#125`（`db293e8`，verifier 通过）：12 进程 rootless netns 真实协议适配 E2E 套件 `tools/e2e_real`（真实 MediaMTX v1.22.1/FFmpeg）及 5 处联调根因修复。
-    - `#121`（`8b22a48`，verifier 通过）：Windows 显示拓扑原子日志恢复、滞留窗口救援与只读 `--doctor` 诊断。
-    - `#123`（`40d3363`）+ `#127`（`868b3d3`，双模型批准）+ `#129`（`c605d0a`，verifier 通过）：`hub/internal/persist` 断电安全原子落盘与 `tempLifecycleMu` 竞态修复、`trust.json` 自愈/防降级、v0.4/v0.5 兼容（26/26 TLA+ 零漂移）及 v0.1 顶出测试 Phase-2 等待修复。
-    - `#128`（`7d69202`，verifier 通过）：根治 Android 12（API 32）`emu_scrcpy_gate.sh` 息屏 `ColorFade BLAST` 黑屏竞态、冷启动 `FallbackHome` 竞态与尾帧截断。
-- 第 3 轮 ubuntu 3 个临时目录（`android-16kb`、`e2e-real`、`sandbox-test`）已由用户确认经 `kit-trash`（`lumeworkspace-round3-scratch-20261206`）移入待删区，可复用环境完好；`Desktop Packages` 4/4 OS 全绿（`47583323542`）；`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
+## 当前状态  2026-12-07 · 机器: mac · agent: claude
+- `integration/wave3-4-pre-hil` 已合入第 1–3 轮共 19 个加固 PR（明细见 `docs/log.tsv` 12-06 各行）；`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
+- 12-06 独立只读审查结论：**暂不合 `main`**。2 个 P0（`trust.json` 回滚陷阱、AirPlay 视频 URL 借别人的批准）+ 11 组 P1（认证前崩溃 / 踢人 / PIN、Hub 在软链目录下不启动、撤销不踢人、卡键、scrcpy 30 秒自杀、6 处“报成功但没接线”、CI 假绿、发布包 debug 签名等）。
+- 用户 12-07 定：五项待定全选推荐项（见 log）。修复分 7 条线，各自独立分支 + PR，双模型互审后按 B1 → A → C → D → B2 → E 的顺序 squash 合入本分支（A 提到 D 前面，原因见 log）：
+  - B1 `#131`（**已合入** `98609ba`，两位审查者放行）：Android 启动器固定带 `--no-video-url`。
+  - A `#132`（已开，两位审查者放行，按意见补了三处）：`trust.json` 保持 v0.5 可读、只有 `.bak` 带摘要、主文件可读就以它为准；`.bak` 写失败不再算操作失败，但目录永久不可写时仍拒绝启动；私有状态目录的祖先软链放行（非私有目录照旧严格）；Hub stderr 进 logcat。已用真实 v0.5.0 代码往返验证。
+  - C `#133`（已开，按两位审查者的同一条意见改完）：Hub 断开立即松键并停心跳；scrcpy 活跃瓦片不再被空闲回收，总线断了之后恢复回收。
+  - B2（进行中）：AirPlay 认证前加固（assert 崩溃、空连接踢人、PIN 0000、关通道后 URL 处理器仍可达、崩溃自启）。
+  - D `#135`（已开，在补一处）：`audit-public.sh` 私钥检查失效、`board_smoke.sh` PID / Hub 存活、`verify_contracts.py` 文件缺失即过、TLA 漂移脚本未被发现。新的 Hub 存活检查查出：CI 的 x86 模拟器上 arm64 的 Hub 经指令翻译层一启动就段错误（已用 D+A 合并分支验证，与软链无关），**模拟器这关从来没有过活着的 Hub**。D 改成在这种模拟器上明示「Hub 未检查」，真机和 arm64 模拟器照旧严格。
+  - E `#136`（已开）：发版先跑完整 CI、tag 必须在 `main` 上、汇总门 `ci-gate`、四处静默降级改成失败、action 全部钉 commit。`#137`（草稿，叠在 `#136` 上）：真实 e2e / TLC / Windows 三个新 job + 手动 soak。
+  - F / H / G（未开始）：四个没接线功能标成未启用；Android release 签名接线；真机清单第二版 + NOTICES + 措辞降级。
 
 ## 下一步
-1. RK3566 真机恢复 ADB 后，按 `docs/HIL_CHECKLIST.md` 一次性跑完真机 HIL 并填报签核。
-2. 真机 HIL 签核后重跑 `v0.6.0` 打包验证、解除 `#107` 合并冻结合入 `main`，按 `docs/BRINGUP_GUIDE.md` 发布 `v0.6.0`。
+1. 等 `#131`–`#133` 第二位审查者的结论（第一位已全部放行，C 线两条意见在改），修完依序合入；收 B2 的结果并开 PR；`#135`、B2、`#136`、`#137` 再过一轮双模型互审。
+2. E 线两份 PR 放在最后合入，因为它们会把新 job 变成门；`#136` 合入前在该分支跑一次 `Release Packages` 演练。
+3. 做 F、H、G；全部合入后 CI 全绿、逐条复核 P0 / P1，再重跑 `Release Packages` `v0.6.0` 演练，之后才上真机。
+4. 本轮不做、留给 v0.6.1 以后：沙箱真加固并接进联网适配器、Windows 虚拟屏识别与恢复兜底、Linux 盒真实渲染后端、桌面安装包依赖锁、P2 五条、scrcpy 忽略总线 EOF（UHID 按键不松）。
 
 ## 待你决定
-- 可选：是否在真机 HIL 前再跑一次包含第 3 轮改动的 `Release Packages` `v0.6.0` dry-run；其余主机、虚拟硬件、跨模型审阅与临时目录清理均已收口。
+- 暂无（五项已定）。
+
+## 要你动手的事（不阻塞，回来一起做）
+- 生成一把固定的 Android 发布密钥并放进仓库 Actions secrets（决定 3a）；H 线只接线，不碰密钥内容。接线完成后在这里补 secrets 名字。
+- 真机 RK3566 盒子恢复 ADB。恢复后第一件事：装包后看 Hub 进程是否活着并完成一次配对（模拟器验不了这一条，目前没有任何一关覆盖）。
 
 ## 卡点
-- 真机 RK3566 盒子当前无法开启 ADB，真机 HIL（`docs/HIL_CHECKLIST.md`）暂无法执行。
+- 真机 HIL 仍被 ADB 卡住；修复 PR 不依赖真机。
+- 收尾时要清理的东西（先列清单请你确认）：ubuntu 工作盘上本轮新建的 `lume-fix-*` 临时目录（b、b2、c、d、e），远端临时分支 `verify/d-plus-a-emulator`，以及合入后的各修复分支。

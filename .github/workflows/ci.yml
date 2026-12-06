@@ -1377,7 +1377,19 @@ jobs:
       - name: Fetch the pinned MediaMTX binary (SHA-256 verified)
         run: bash box/stream/fetch_mediamtx.sh --out "$RUNNER_TEMP/mediamtx"
 
+      - name: Fetch build dependencies before the network is isolated
+        run: |
+          set -euo pipefail
+          # The suite builds its Go and Rust binaries inside the network namespace,
+          # where nothing can be downloaded.
+          (cd hub && go mod download)
+          (cd tools/e2e/adapter && go mod download)
+          cargo fetch --locked --manifest-path tools/e2e/box-runtime/Cargo.toml
+
       - name: Run the real-protocol adapter E2E suite
+        env:
+          CARGO_NET_OFFLINE: "true"
+          GOPROXY: "off"
         run: |
           set -euo pipefail
           python3 tools/e2e_real/run_real_adapters_e2e.py \
@@ -1528,9 +1540,20 @@ jobs:
           fi
           unshare -rn true
 
+      - name: Fetch build dependencies before the network is isolated
+        run: |
+          set -euo pipefail
+          # The suite builds its Go and Rust binaries inside the network namespace,
+          # where nothing can be downloaded.
+          (cd hub && go mod download)
+          (cd tools/e2e/adapter && go mod download)
+          cargo fetch --locked --manifest-path tools/e2e/box-runtime/Cargo.toml
+
       - name: Run the soak
         env:
           SOAK_SECONDS: ${{ inputs.soak_seconds }}
+          CARGO_NET_OFFLINE: "true"
+          GOPROXY: "off"
         run: |
           set -euo pipefail
           python3 tools/soak/run_soak.py \

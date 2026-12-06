@@ -74,11 +74,16 @@ typedef struct LumeDlnaDeviceConfig {
     uint32_t url_flags;   /* e.g. LUME_URL_FLAG_DENY_METADATA */
 } LumeDlnaDeviceConfig;
 
+/* errorDescription of the UPnP fault a renderer without a playback pipeline returns. */
+#define LUME_DLNA_NOT_ENABLED_DESC "Action Failed: DLNA playback is not enabled on this device"
+
 typedef struct LumeDlnaCallbacks {
     void *ctx;
     /* Called whenever DMR must emit a Contract 3 NDJSON message to hub/. */
     int (*emit_bus_json)(void *ctx, const char *ndjson_line, size_t len);
-    /* Called ONLY after single-use consent approval + Play. */
+    /* Called ONLY after single-use consent approval + Play. Leave NULL when there is no
+     * playback pipeline: SetAVTransportURI and Play are then answered with UPnP error 501
+     * (LUME_DLNA_NOT_ENABLED_DESC) before any consent request is emitted. */
     int (*start_playback)(void *ctx, uint32_t tile_id, const char *url, const char *title);
     int (*pause_playback)(void *ctx, uint32_t tile_id);
     int (*stop_playback)(void *ctx, uint32_t tile_id);

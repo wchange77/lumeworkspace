@@ -135,4 +135,14 @@ if(LUME_MOONLIGHT_BUILD_TESTS AND NOT ANDROID)
              COMMAND test_ml_lifecycle_manifest
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(moonlight_lifecycle_manifest PROPERTIES TIMEOUT 30)
+
+    # Runs the real binary: in v0.6.0 it must say Moonlight is not enabled and a mock-only
+    # build must not print auth_strength "cryptographic".
+    add_executable(test_ml_cli_not_enabled tests/test_cli_not_enabled.c)
+    target_link_libraries(test_ml_cli_not_enabled PRIVATE lume_moonlight)
+    target_compile_options(test_ml_cli_not_enabled PRIVATE ${LUME_ML_WARNINGS})
+    add_test(NAME moonlight_cli_not_enabled
+             COMMAND test_ml_cli_not_enabled $<TARGET_FILE:lume-moonlight>
+                     "${CMAKE_CURRENT_SOURCE_DIR}/adapter-manifest.json")
+    set_tests_properties(moonlight_cli_not_enabled PROPERTIES TIMEOUT 90)
 endif()

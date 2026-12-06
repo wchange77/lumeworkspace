@@ -159,15 +159,15 @@ static int start_approved_playback(LumeDlnaDmr *dmr) {
     if (dmr->consent_state != LUME_DLNA_CONSENT_ALLOWED || dmr->current_uri[0] == '\0') {
         return -EACCES;
     }
+    /* Never report PLAYING for media nothing is going to show. */
+    if (!dmr->cb.start_playback) return -ENOTSUP;
     if (!dmr->playback_active) {
-        if (dmr->cb.start_playback) {
-            int rc = dmr->cb.start_playback(dmr->cb.ctx,
-                                            dmr->cfg.tile_id,
-                                            dmr->current_uri,
-                                            dmr->current_title[0] ? dmr->current_title
-                                                                  : dmr->cfg.friendly_name);
-            if (rc != 0) return rc;
-        }
+        int rc = dmr->cb.start_playback(dmr->cb.ctx,
+                                        dmr->cfg.tile_id,
+                                        dmr->current_uri,
+                                        dmr->current_title[0] ? dmr->current_title
+                                                              : dmr->cfg.friendly_name);
+        if (rc != 0) return rc;
         dmr->playback_active = true;
         (void)emit_tile_upsert(dmr, true);
     }
@@ -213,6 +213,17 @@ int lume_dlna_dmr_handle_soap(LumeDlnaDmr *dmr,
 
     int n = 0;
     *http_status_out = 200;
+
+    /* A renderer with no playback pipeline behind it refuses a cast up front. Accepting
+     * the URI would put a consent card in front of the user for media that can never
+     * be shown, and Play would then sit in TRANSITIONING forever. */
+    if (!dmr->cb.start_playback &&
+        (req.action == LUME_DLNA_ACTION_SET_AV_URI || req.action == LUME_DLNA_ACTION_PLAY)) {
+        *http_status_out = 500;
+        (void)format_soap_fault(501, LUME_DLNA_NOT_ENABLED_DESC,
+                                resp_xml_out, resp_xml_cap, resp_xml_len);
+        return -ENOTSUP;
+    }
 
     switch (req.action) {
         case LUME_DLNA_ACTION_SET_AV_URI: {

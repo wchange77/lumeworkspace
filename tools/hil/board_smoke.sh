@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Zero-touch RK3566 Android box HIL smoke harness:
-#   /data free space check -> APK deploy -> Activity launch -> first-frame
-#   non-green & non-black PNG check -> AAudio latency/timestamp check ->
-#   raw evdev sendevent key sequence (nav, zoom, select, menu, back long-press).
+#   /data free space check -> APK deploy -> Activity launch -> Hub child process alive ->
+#   first-frame non-green & non-black PNG check -> AAudio latency/timestamp check ->
+#   raw evdev sendevent key sequence (nav, zoom, select, menu, back long-press) ->
+#   app and Hub still the same PIDs + no crash/ANR of the package in logcat since launch.
 
 set -euo pipefail
 
@@ -11,6 +12,13 @@ SERIAL=""
 APK_PATH=""
 PACKAGE="org.lumeworkspace.box"
 ACTIVITY=".MainActivity"
+# The app execs the Hub (liblumehub.so) as a child process with stdout/stderr sent to
+# /dev/null (HubSession.kt), so a Hub that refuses to start shows up nowhere else.
+# Matched with `pgrep -f` against the full command line, which holds the Hub path whether
+# the kernel runs it directly or through a binfmt interpreter (ARM translation on x86_64
+# emulator images). The [l] keeps the pattern from matching the adb shell that carries it.
+HUB_PROCESS="liblumehub.so"
+HUB_PGREP='/[l]iblumehub\.so'
 EVDEV=""
 INPUT_MODE=""
 EMULATOR_MODE="0"
@@ -427,6 +435,10 @@ if [[ -n "$REPORT_PATH" ]]; then
   [[ -d "$REPORT_DIR" && -w "$REPORT_DIR" ]] || die "--report parent directory does not exist or is not writable: $REPORT_DIR"
 fi
 
+hub_pid() {
+  adb -s "$SERIAL" shell "pgrep -f '${HUB_PGREP}' || true" | tr -d '\r[:space:]'
+}
+
 send_key_tap() {
   local dev="$1"
   local code="$2"
@@ -493,7 +505,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   if [[ -n "$APK_PATH" ]]; then
     printf '[dry-run] adb -s %s install -r %q\n' "$SERIAL" "$APK_PATH"
   fi
-  printf '[dry-run] adb -s %s shell "am start -W -n %s/%s" && check no Error + pidof %s\n' "$SERIAL" "$PACKAGE" "$ACTIVITY" "$PACKAGE"
+  printf '[dry-run] adb -s %s shell "am start -W -n %s/%s" && check no Error + pidof %s + pgrep -f %s (Hub child)\n' "$SERIAL" "$PACKAGE" "$ACTIVITY" "$PACKAGE" "$HUB_PGREP"
   printf '[dry-run] adb -s %s exec-out screencap -p > frame.png && frame_analyzer(non-green, non-black)\n' "$SERIAL"
   if [[ "$EMULATOR_MODE" == "1" ]]; then
     printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or emulator AudioOut output thread (sample rate + HAL frame count)\n' "$SERIAL"
@@ -517,6 +529,8 @@ if [[ "$DRY_RUN" == "1" ]]; then
     send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): open HUD menu"
     send_key_tap "$DEV_PLAN" "$KEY_MENU" "KEY_MENU (139): close HUD menu"
   fi
+  printf '[dry-run] adb -s %s shell "pidof %s; pgrep -f %s"  # assert both PIDs unchanged since launch\n' "$SERIAL" "$PACKAGE" "$HUB_PGREP"
+  printf '[dry-run] adb -s %s logcat -d -t <launch time>  # assert no FATAL EXCEPTION / native crash / ANR of %s\n' "$SERIAL" "$PACKAGE"
   if [[ -n "$REPORT_PATH" ]]; then
     printf '[dry-run] write summary JSON report -> %s\n' "$REPORT_PATH"
   fi
@@ -551,7 +565,10 @@ if [[ -n "$APK_PATH" ]]; then
   adb -s "$SERIAL" install -r "$APK_PATH"
 fi
 
-# Step 3: Launch Activity and assert launch succeeded + app process alive
+# Step 3: Launch Activity and assert launch succeeded + app process and Hub child alive
+# Device-clock mark so the crash scan after the key sequence only reads this run's log lines.
+RUN_START="$(adb -s "$SERIAL" shell "date '+%m-%d %H:%M:%S.000'" | tr -d '\r')"
+[[ "$RUN_START" =~ ^[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\.000$ ]] || die "failed to read the device clock: '$RUN_START'"
 printf '[board_smoke] Launching %s/%s...\n' "$PACKAGE" "$ACTIVITY"
 AM_OUT="$(adb -s "$SERIAL" shell "am start -W -n ${PACKAGE}/${ACTIVITY}" | tr -d '\r')"
 printf '%s\n' "$AM_OUT"
@@ -561,6 +578,14 @@ fi
 sleep "$SETTLE_SEC"
 APP_PID="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
 [[ -n "$APP_PID" ]] || die "application process ${PACKAGE} is not running after am start"
+HUB_PID=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  HUB_PID="$(hub_pid)"
+  [[ -z "$HUB_PID" ]] || break
+  sleep 0.5
+done
+[[ -n "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} is not running after app start (pairing and the tile bus are dead; check the Hub state directory and trust store)"
+printf '[board_smoke] App pid=%s, Hub pid=%s\n' "$APP_PID" "$HUB_PID"
 
 # Step 4: Capture first frame and assert non-green & non-black
 TMP_DIR="$(mktemp -d)"
@@ -722,11 +747,29 @@ else
   sleep 0.25
 fi
 
-# Verify target process survived entire key smoke loop without crash
+# Step 7: The app and the Hub must still be the processes that were started. A crash that
+# Android or the app's own Hub relaunch papered over leaves a process running, but under a new PID.
 PID_AFTER="$(adb -s "$SERIAL" shell "pidof ${PACKAGE} || true" | tr -d '\r[:space:]')"
 [[ -n "$PID_AFTER" ]] || die "application process ${PACKAGE} is not running after key smoke sequence"
+[[ "$PID_AFTER" == "$APP_PID" ]] || die "application process ${PACKAGE} restarted during the smoke run (pid ${APP_PID} -> ${PID_AFTER})"
+HUB_PID_AFTER="$(hub_pid)"
+[[ -n "$HUB_PID_AFTER" ]] || die "Hub process ${HUB_PROCESS} exited during the smoke run (was pid ${HUB_PID})"
+[[ "$HUB_PID_AFTER" == "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} restarted during the smoke run (pid ${HUB_PID} -> ${HUB_PID_AFTER})"
 
-SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" <<'PY'
+# Java crash, native crash, or ANR of the package since launch. An unreadable or empty log is
+# a failure too: it cannot rule a crash out.
+RUN_LOG="${TMP_DIR}/logcat_run.txt"
+adb -s "$SERIAL" logcat -d -v threadtime -t "$RUN_START" | tr -d '\r' > "$RUN_LOG" || die "could not read logcat for the crash scan"
+[[ -s "$RUN_LOG" ]] || die "logcat returned no lines since launch (${RUN_START}); cannot rule out a crash"
+GREP_RC=0
+CRASH_HITS="$(grep -F -e "AndroidRuntime: Process: ${PACKAGE}" -e ">>> ${PACKAGE} <<<" -e "ANR in ${PACKAGE}" "$RUN_LOG")" || GREP_RC=$?
+(( GREP_RC <= 1 )) || die "crash scan of logcat could not run (grep exit ${GREP_RC})"
+if [[ -n "$CRASH_HITS" ]]; then
+  printf '%s\n' "$CRASH_HITS" >&2
+  die "logcat shows a crash or ANR of ${PACKAGE} during the smoke run"
+fi
+
+SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" "$HUB_PID_AFTER" <<'PY'
 import json
 import sys
 
@@ -764,6 +807,7 @@ print(json.dumps({
     "emulator": emulator_mode,
     "data_free_mb": int(sys.argv[5]),
     "app_pid": sys.argv[6],
+    "hub_pid": sys.argv[11],
     "first_frame": json.loads(sys.argv[7]),
     "audio": json.loads(sys.argv[8]),
     "evdev_sequence": seq,

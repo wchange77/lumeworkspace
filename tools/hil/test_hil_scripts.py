@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import stat
+import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -21,6 +26,106 @@ EMU_SCRCPY_GATE = HIL_DIR / "emu_scrcpy_gate.sh"
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, text=True, capture_output=True, check=False)
+
+
+def _make_png(w: int, h: int) -> bytes:
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(((x * 13 + 40) & 0xFF, (y * 17 + 80) & 0xFF, ((x + y) * 9 + 120) & 0xFF))
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b"")
+
+
+# A healthy run: launch noise plus a crash of an unrelated package, which must not count.
+_CLEAN_LOGCAT = (
+    "12-06 10:00:00.100  1000  1010 I ActivityTaskManager: START u0 {cmp=org.lumeworkspace.box/.MainActivity}\n"
+    "12-06 10:00:01.200  4242  4242 I LumeBox : surface ready\n"
+    "12-06 10:00:02.000  7001  7001 E AndroidRuntime: FATAL EXCEPTION: main\n"
+    "12-06 10:00:02.000  7001  7001 E AndroidRuntime: Process: com.example.other, PID: 7001\n"
+)
+
+_FAKE_ADB = r"""#!/usr/bin/env bash
+set -euo pipefail
+state=@STATE@
+shift 2 # -s <serial>
+cmd="${1:-}"
+shift || true
+# first_then <name> <first> <later>: <first> on the first call, <later> on every call after it
+first_then() {
+  if [[ -e "$state/$1.seen" ]]; then
+    printf '%s\n' "$3"
+  else
+    : > "$state/$1.seen"
+    printf '%s\n' "$2"
+  fi
+}
+case "$cmd" in
+  wait-for-device) exit 0 ;;
+  exec-out) cat "$state/valid.png" ;;
+  logcat) cat "$state/logcat.txt" ;;
+  shell)
+    case "$*" in
+      "date "*) printf '12-06 10:00:00.000\n' ;;
+      "df -h /data") printf 'Filesystem Size Used Avail Use%% Mounted on\n/dev/dm-3 24G 5G 19G 22%% /data\n' ;;
+      *"df -P -k /data"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/dm-3 24576000 5242880 19333120 22%% /data\n' ;;
+      "am start"*) printf 'Status: ok\nActivity: org.lumeworkspace.box/.MainActivity\n' ;;
+      "pidof org.lumeworkspace.box"*) first_then app '@APP_FIRST@' '@APP_LATER@' ;;
+      "pgrep -f '/[l]iblumehub\.so'"*) first_then hub '@HUB_FIRST@' '@HUB_LATER@' ;;
+      "dumpsys media.audio_flinger") printf 'Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n  Sample rate: 48000 Hz\n  HAL frame count: 1024\n' ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
+"""
+
+
+def _run_board_smoke_on_fake_adb(
+    td: Path,
+    *,
+    app_pids: tuple[str, str] = ("4242", "4242"),
+    hub_pids: tuple[str, str] = ("4243", "4243"),
+    logcat: str = _CLEAN_LOGCAT,
+) -> subprocess.CompletedProcess[str]:
+    """Run a live board_smoke.sh against a stub adb in td.
+
+    Each *_pids pair is (PID on the first pidof call, PID on every later call), so a pair
+    with two different values models a process that was restarted during the run.
+    """
+    (td / "valid.png").write_bytes(_make_png(16, 16))
+    (td / "logcat.txt").write_text(logcat, encoding="utf-8")
+    fake_adb = td / "adb"
+    fake_adb.write_text(
+        _FAKE_ADB.replace("@STATE@", shlex.quote(str(td)))
+        .replace("@APP_FIRST@", app_pids[0])
+        .replace("@APP_LATER@", app_pids[1])
+        .replace("@HUB_FIRST@", hub_pids[0])
+        .replace("@HUB_LATER@", hub_pids[1]),
+        encoding="utf-8",
+    )
+    fake_adb.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{td}{os.pathsep}{env.get('PATH', '')}"
+    return subprocess.run(
+        [
+            str(BOARD_SMOKE),
+            "--serial", "emulator-5560",
+            "--emulator",
+            "--input-mode", "keyevent",
+            "--settle-sec", "0",
+            "--report", str(td / "smoke_summary.json"),
+        ],
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
 
 
 class HilScriptsTest(unittest.TestCase):
@@ -154,6 +259,9 @@ class HilScriptsTest(unittest.TestCase):
                 "df -h /data",
                 "install -r",
                 "org.lumeworkspace.box/.MainActivity",
+                r"pgrep -f /[l]iblumehub\.so (Hub child)",
+                r"pidof org.lumeworkspace.box; pgrep -f /[l]iblumehub\.so",
+                "logcat -d -t <launch time>",
                 "screencap -p",
                 "dumpsys media.audio_flinger",
                 "sleep 0.08",
@@ -324,72 +432,10 @@ class HilScriptsTest(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, f"expected failure for {bad}")
 
     def test_board_smoke_report_file_written_on_live_stub(self) -> None:
-        import os
-        import struct
-        import zlib
-
-        def _make_png(w: int, h: int) -> bytes:
-            raw = bytearray()
-            for y in range(h):
-                raw.append(0)
-                for x in range(w):
-                    raw.extend(((x * 13 + 40) & 0xFF, (y * 17 + 80) & 0xFF, ((x + y) * 9 + 120) & 0xFF))
-
-            def _chunk(ctype: bytes, data: bytes) -> bytes:
-                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
-                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
-
-            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b"")
-
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            png_path = td_path / "valid.png"
-            png_path.write_bytes(_make_png(16, 16))
             report_path = td_path / "smoke_summary.json"
-            fake_adb = td_path / "adb"
-            fake_adb.write_text(
-                f"""#!/usr/bin/env bash
-set -euo pipefail
-shift 2 # -s <serial>
-cmd="${{1:-}}"
-shift || true
-case "$cmd" in
-  wait-for-device) exit 0 ;;
-  exec-out) cat {str(png_path)!r} ;;
-  shell)
-    case "$*" in
-      "df -h /data") printf 'Filesystem Size Used Avail Use%% Mounted on\\n/dev/dm-3 24G 5G 19G 22%% /data\\n' ;;
-      *"df -P -k /data"*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/dm-3 24576000 5242880 19333120 22%% /data\\n' ;;
-      "am start"*) printf 'Status: ok\\nActivity: org.lumeworkspace.box/.MainActivity\\n' ;;
-      "pidof"*) printf '4242\\n' ;;
-      "dumpsys media.audio_flinger") printf 'Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\\n  Sample rate: 48000 Hz\\n  HAL frame count: 1024\\n' ;;
-      input*) exit 0 ;;
-      *) exit 0 ;;
-    esac
-    ;;
-esac
-""",
-                encoding="utf-8",
-            )
-            fake_adb.chmod(0o755)
-
-            env = dict(os.environ)
-            env["PATH"] = f"{td}:{env.get('PATH', '')}"
-            res = subprocess.run(
-                [
-                    str(BOARD_SMOKE),
-                    "--serial", "emulator-5560",
-                    "--emulator",
-                    "--input-mode", "keyevent",
-                    "--settle-sec", "0",
-                    "--report", str(report_path),
-                ],
-                text=True,
-                capture_output=True,
-                env=env,
-                check=False,
-            )
+            res = _run_board_smoke_on_fake_adb(td_path)
             self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
             self.assertTrue(report_path.is_file(), "expected --report JSON file to be written")
             parsed = json.loads(report_path.read_text(encoding="utf-8"))
@@ -398,9 +444,54 @@ esac
             self.assertEqual(parsed["input_mode"], "keyevent")
             self.assertTrue(parsed["emulator"])
             self.assertEqual(parsed["app_pid"], "4242")
+            self.assertEqual(parsed["hub_pid"], "4243")
             summary_line = [ln for ln in res.stdout.splitlines() if ln.startswith("[board_smoke] SUMMARY: ")]
             self.assertEqual(len(summary_line), 1)
             self.assertEqual(parsed, json.loads(summary_line[0].split("SUMMARY: ", 1)[1]))
+
+    def test_board_smoke_live_stub_fails_on_dead_hub_restarts_and_crashes(self) -> None:
+        """Negative controls for the live run: each scenario left a process running and a
+        non-black frame on screen, which is all the smoke used to look at."""
+        java_crash = (
+            "12-06 10:00:03.000  4242  4242 E AndroidRuntime: FATAL EXCEPTION: main\n"
+            "12-06 10:00:03.000  4242  4242 E AndroidRuntime: Process: org.lumeworkspace.box, PID: 4242\n"
+        )
+        native_crash = "12-06 10:00:03.000  4300  4300 F DEBUG   : pid: 4242, tid: 4250, name: RenderThread  >>> org.lumeworkspace.box <<<\n"
+        anr = "12-06 10:00:03.000  1000  1040 E ActivityManager: ANR in org.lumeworkspace.box (org.lumeworkspace.box/.MainActivity)\n"
+        scenarios: dict[str, tuple[dict, str | None]] = {
+            # name: (stub overrides, expected error text; None means the run must pass)
+            "hub_slow_to_start": ({"hub_pids": ("", "4243")}, None),
+            "hub_never_started": ({"hub_pids": ("", "")}, "Hub process liblumehub.so is not running after app start"),
+            "hub_exited": ({"hub_pids": ("4243", "")}, "Hub process liblumehub.so exited during the smoke run"),
+            "hub_restarted": ({"hub_pids": ("4243", "4999")}, "Hub process liblumehub.so restarted during the smoke run (pid 4243 -> 4999)"),
+            "app_restarted": ({"app_pids": ("4242", "5555")}, "application process org.lumeworkspace.box restarted during the smoke run (pid 4242 -> 5555)"),
+            "java_crash": ({"logcat": _CLEAN_LOGCAT + java_crash}, "logcat shows a crash or ANR of org.lumeworkspace.box"),
+            "native_crash": ({"logcat": _CLEAN_LOGCAT + native_crash}, "logcat shows a crash or ANR of org.lumeworkspace.box"),
+            "anr": ({"logcat": _CLEAN_LOGCAT + anr}, "logcat shows a crash or ANR of org.lumeworkspace.box"),
+            "empty_logcat": ({"logcat": ""}, "logcat returned no lines since launch"),
+        }
+
+        def _scenario(item: tuple[str, tuple[dict, str | None]]) -> tuple[str, str | None, subprocess.CompletedProcess[str], bool]:
+            name, (overrides, expected_error) = item
+            with tempfile.TemporaryDirectory() as td:
+                res = _run_board_smoke_on_fake_adb(Path(td), **overrides)
+                return name, expected_error, res, (Path(td) / "smoke_summary.json").exists()
+
+        # Each run sleeps through the real key sequence (and the Hub wait), so run them side by side.
+        with ThreadPoolExecutor(max_workers=len(scenarios)) as pool:
+            results = list(pool.map(_scenario, scenarios.items()))
+
+        for name, expected_error, res, report_written in results:
+            with self.subTest(scenario=name):
+                detail = f"stdout={res.stdout}\nstderr={res.stderr}"
+                if expected_error is None:
+                    self.assertEqual(res.returncode, 0, detail)
+                    self.assertTrue(report_written, detail)
+                else:
+                    self.assertNotEqual(res.returncode, 0, f"smoke passed despite {name}:\n{detail}")
+                    self.assertIn(expected_error, res.stderr)
+                    self.assertNotIn("SUMMARY:", res.stdout)
+                    self.assertFalse(report_written, "a failed run must not write a PASS report")
 
     def test_emu_smoke_dry_run_and_safety_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -422,6 +513,9 @@ esac
                 "-no-boot-anim -no-snapshot -no-metrics",
                 "sys.boot_completed == 1",
                 "wm dismiss-keyguard",
+                # emu_smoke.sh has no checks of its own: Hub liveness and the crash scan come from board_smoke.sh
+                r"pgrep -f /[l]iblumehub\.so (Hub child)",
+                "logcat -d -t <launch time>",
                 "input keyevent KEYCODE_DPAD_CENTER",
                 "adb -s emulator-5560 emu kill",
                 '"gpu":"swiftshader_indirect"',

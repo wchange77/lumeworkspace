@@ -18,6 +18,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -25,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -129,6 +133,256 @@ func setupSeededTrustStore(t *testing.T) (string, ed25519.PublicKey, ed25519.Pri
 	return path, pubActive, privActive, pubRevoked
 }
 
+// decodeAsV05 parses trust.json exactly the way the v0.5.0 reader does: a strict
+// {version, devices} document with unknown fields rejected. It pins the rollback
+// contract without needing the old binary.
+func decodeAsV05(t *testing.T, path string) []Device {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Version int      `json:"version"`
+		Devices []Device `json:"devices"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil || dec.Decode(new(any)) != io.EOF {
+		t.Fatalf("v0.5 reader rejects %s (%v):\n%s", filepath.Base(path), err, raw)
+	}
+	if payload.Version != trustStoreVersion {
+		t.Fatalf("v0.5 reader rejects version %d", payload.Version)
+	}
+	for _, dev := range payload.Devices {
+		if err := validateDevice(dev); err != nil {
+			t.Fatalf("v0.5 reader rejects device %q: %v", dev.ID, err)
+		}
+	}
+	return payload.Devices
+}
+
+// writeAsV05 replaces trust.json the way v0.5.0 persists it: the digest-free
+// layout, with .bak left alone because v0.5 does not know that file.
+func writeAsV05(t *testing.T, path string, devices []Device) {
+	t.Helper()
+	raw, err := json.MarshalIndent(struct {
+		Version int      `json:"version"`
+		Devices []Device `json:"devices"`
+	}{trustStoreVersion, devices}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeDigestCarryingPrimary replaces trust.json with the digest-carrying layout
+// that pre-release v0.6 builds wrote (identical to the .bak mirror), so the
+// reader's digest verification stays covered.
+func writeDigestCarryingPrimary(t *testing.T, primaryPath string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(trustBackupPath(primaryPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"sha256"`)) {
+		t.Fatal(".bak mirror carries no digest")
+	}
+	if err := os.WriteFile(primaryPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestTrustStorePrimaryStaysReadableByV05(t *testing.T) {
+	path, pubActive, _, pubRevoked := setupSeededTrustStore(t)
+
+	// Every commit leaves a primary the v0.5 reader accepts; only .bak has a digest.
+	devices := decodeAsV05(t, path)
+	if len(devices) != 2 {
+		t.Fatalf("v0.5 reader sees %d devices, want 2", len(devices))
+	}
+	if bakRaw, err := os.ReadFile(trustBackupPath(path)); err != nil || !bytes.Contains(bakRaw, []byte(`"sha256"`)) {
+		t.Fatalf(".bak mirror must carry the digest: %v", err)
+	}
+
+	// Opening without changing anything must not touch the primary at all.
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("OpenTrustStore rewrote an unchanged primary (%v):\n%s", err, after)
+	}
+	if !store.IsAuthorized(KeyID(pubActive)) || store.IsAuthorized(KeyID(pubRevoked)) {
+		t.Fatal("reopened store lost its authorization state")
+	}
+
+	// A primary left behind by a pre-release v0.6 build is put back into the
+	// layout v0.5 reads, without losing anything.
+	writeDigestCarryingPrimary(t, path)
+	if _, err := OpenTrustStore(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeAsV05(t, path); len(got) != 2 {
+		t.Fatalf("normalized primary holds %d devices, want 2", len(got))
+	}
+}
+
+func TestTrustStoreRollbackRoundTripKeepsRevocationsAndNewPairings(t *testing.T) {
+	path, pubActive, _, pubRevoked := setupSeededTrustStore(t)
+	activeID := KeyID(pubActive)
+
+	// Roll back to v0.5: it reads the primary, revokes the active device and pairs
+	// a new one. It rewrites trust.json only; .bak still holds the older state.
+	devices := decodeAsV05(t, path)
+	revokedAt := time.Now().UTC()
+	for i := range devices {
+		if devices[i].ID == activeID {
+			devices[i].Revoked = true
+			devices[i].RevokedAt = &revokedAt
+		}
+	}
+	pubNew, _ := mustKeypair(t)
+	newID := KeyID(pubNew)
+	devices = append(devices, Device{ID: newID, Label: "Paired under v0.5", Kind: "desktop", PublicKey: pubNew, AddedAt: revokedAt})
+	writeAsV05(t, path, devices)
+
+	// Upgrade again: the primary is authoritative, the stale .bak must not win.
+	store, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatalf("OpenTrustStore after v0.5 round trip: %v", err)
+	}
+	if rep := store.RecoveryReport(); rep.RecoveredFromBackup || rep.BackupStale {
+		t.Fatalf("RecoveryReport = %+v, want primary used as is", rep)
+	}
+	if store.IsAuthorized(activeID) {
+		t.Fatal("device revoked under v0.5 was revived from the stale .bak")
+	}
+	if !store.IsAuthorized(newID) {
+		t.Fatal("device paired under v0.5 was dropped in favour of the stale .bak")
+	}
+	if store.IsAuthorized(KeyID(pubRevoked)) {
+		t.Fatal("previously revoked device was revived")
+	}
+
+	// The mirror was refreshed from the primary, so a later unreadable primary
+	// recovers to the current generation, not to the pre-rollback one.
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatalf("OpenTrustStore with zeroed primary: %v", err)
+	}
+	if !recovered.RecoveryReport().RecoveredFromBackup {
+		t.Fatal("expected recovery from the refreshed .bak")
+	}
+	if recovered.IsAuthorized(activeID) || !recovered.IsAuthorized(newID) {
+		t.Fatal("recovery from .bak did not preserve the state written under v0.5")
+	}
+}
+
+func TestOpenTrustStoreStartsWhenBackupMirrorCannotBeWritten(t *testing.T) {
+	path, pubActive, _, pubRevoked := setupSeededTrustStore(t)
+
+	// Make .bak stale, then make every mirror write fail.
+	devices := decodeAsV05(t, path)
+	pubNew, _ := mustKeypair(t)
+	devices = append(devices, Device{ID: KeyID(pubNew), Label: "Newer", Kind: "desktop", PublicKey: pubNew, AddedAt: time.Now().UTC()})
+	writeAsV05(t, path, devices)
+	testBeforeBackupMirror = func(string) error { return errors.New("simulated unwritable .bak") }
+	t.Cleanup(func() { testBeforeBackupMirror = nil })
+
+	store, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatalf("a readable primary must open even when .bak cannot be written: %v", err)
+	}
+	if !store.RecoveryReport().BackupStale {
+		t.Fatal("RecoveryReport must flag the stale mirror")
+	}
+	if !store.IsAuthorized(KeyID(pubActive)) || !store.IsAuthorized(KeyID(pubNew)) || store.IsAuthorized(KeyID(pubRevoked)) {
+		t.Fatal("store opened with the wrong authorization state")
+	}
+	if _, statErr := os.Lstat(trustBackupPath(path)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("stale .bak must be removed when it cannot be refreshed: %v", statErr)
+	}
+}
+
+// A store this account can never write must not open. The hub would serve every
+// paired device and then fail every Revoke, leaving no way to cut a device off.
+func TestOpenTrustStoreRefusesAStoreItCanNeverWrite(t *testing.T) {
+	t.Cleanup(func() { testBeforeBackupMirror = nil })
+	for _, permanent := range []error{persist.ErrPermission, persist.ErrSymlink, fs.ErrPermission, syscall.EROFS} {
+		path, _, _, _ := setupSeededTrustStore(t)
+		// A primary written by v0.5 differs from .bak, so opening must refresh the mirror.
+		devices := decodeAsV05(t, path)
+		pubNew, _ := mustKeypair(t)
+		devices = append(devices, Device{ID: KeyID(pubNew), Label: "Newer", Kind: "desktop", PublicKey: pubNew, AddedAt: time.Now().UTC()})
+		writeAsV05(t, path, devices)
+		testBeforeBackupMirror = func(string) error { return fmt.Errorf("simulated: %w", permanent) }
+
+		_, err := OpenTrustStore(path)
+		testBeforeBackupMirror = nil
+		var corrupt *CorruptionError
+		if !errors.As(err, &corrupt) || corrupt.Reason != CorruptionReasonPermission {
+			t.Fatalf("OpenTrustStore on a store that fails with %v = %v, want CorruptionError(permission)", permanent, err)
+		}
+	}
+}
+
+// A symlink that appears at .bak while the hub runs must not block a revocation.
+// The mirror refuses to write through it; the primary commit is what counts.
+func TestTrustStoreRevokeCommitsWhenBackupIsASymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+	path, pubActive, _, _ := setupSeededTrustStore(t)
+	activeID := KeyID(pubActive)
+	store, err := OpenTrustStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(t.TempDir(), "decoy")
+	if err := os.WriteFile(decoy, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bak := trustBackupPath(path)
+	if err := os.Remove(bak); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, bak); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Revoke(activeID); err != nil {
+		t.Fatalf("a symlink at .bak blocked a revocation: %v", err)
+	}
+	if store.IsAuthorized(activeID) {
+		t.Fatal("revoked device must be unauthorized immediately")
+	}
+	for _, dev := range decodeAsV05(t, path) {
+		if dev.ID == activeID && !dev.Revoked {
+			t.Fatal("revocation is not durable in the primary")
+		}
+	}
+	if got, err := os.ReadFile(decoy); err != nil || string(got) != "untouched" {
+		t.Fatalf("the mirror wrote through the .bak symlink: %q (%v)", got, err)
+	}
+	// Reopening still treats a symlinked .bak as tampering.
+	var corrupt *CorruptionError
+	if _, err := OpenTrustStore(path); !errors.As(err, &corrupt) || corrupt.Reason != CorruptionReasonSymlink {
+		t.Fatalf("OpenTrustStore with a symlinked .bak = %v, want CorruptionError(symlink)", err)
+	}
+}
+
 func TestTrustStorePowerLossSelfHealing(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -172,14 +426,11 @@ func TestTrustStorePowerLossSelfHealing(t *testing.T) {
 			wantReason: CorruptionReasonMalformedJSON,
 		},
 		{
-			name: "bit_flipped_label_caught_by_sha256",
+			name: "bit_flipped_label_in_digest_carrying_primary",
 			corrupt: func(t *testing.T, p string) {
-				raw, err := os.ReadFile(p)
-				if err != nil {
-					t.Fatal(err)
-				}
+				raw := writeDigestCarryingPrimary(t, p)
 				// Flip a single character inside a valid JSON string so JSON stays syntactically valid
-				// and schema-valid, proving SHA-256 catches silent bit flips!
+				// and schema-valid: only the digest can catch it.
 				mutated := bytes.Replace(raw, []byte("Active Desktop"), []byte("Active Desktoq"), 1)
 				if bytes.Equal(raw, mutated) {
 					t.Fatal("failed to locate label in trust.json")
@@ -191,12 +442,9 @@ func TestTrustStorePowerLossSelfHealing(t *testing.T) {
 			wantReason: CorruptionReasonChecksumMismatch,
 		},
 		{
-			name: "bit_flipped_version_in_checksummed_store",
+			name: "bit_flipped_version_in_digest_carrying_primary",
 			corrupt: func(t *testing.T, p string) {
-				raw, err := os.ReadFile(p)
-				if err != nil {
-					t.Fatal(err)
-				}
+				raw := writeDigestCarryingPrimary(t, p)
 				mutated := bytes.Replace(raw, []byte(`"version": 1`), []byte(`"version": 9`), 1)
 				if bytes.Equal(raw, mutated) {
 					t.Fatal("failed to locate version in trust.json")
@@ -275,10 +523,7 @@ func TestTrustStoreBitFlipInsidePublicKeyCaughtBySHA256(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := writeDigestCarryingPrimary(t, path)
 	tamperedPub := append([]byte(nil), pub...)
 	tamperedPub[0] ^= 0x01
 	oldB64 := base64.StdEncoding.EncodeToString(pub)
@@ -390,45 +635,30 @@ func TestTrustStoreFailClosedOnUnrecoverableAndAttackScenarios(t *testing.T) {
 		}
 	})
 
-	t.Run("stripped_sha256_downgrade_on_primary_heals_from_verified_backup", func(t *testing.T) {
+	t.Run("valid_primary_is_never_replaced_by_a_different_verified_backup", func(t *testing.T) {
 		path, pubActive, _, pubRevoked := setupSeededTrustStore(t)
-		// Simulate attacker stripping sha256 AND flipping revoked:true -> false in primary
-		// while a verified v0.6 .bak exists: OpenTrustStore MUST reject stripped sha256 as
-		// checksum_mismatch and heal primary from .bak instead of overwriting .bak!
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
+		// The digest in .bak is unkeyed: whoever can edit trust.json can edit .bak
+		// too, so it only detects corruption and gives .bak no authority over a
+		// primary that parses. Whatever the valid primary says is what is loaded.
+		devices := decodeAsV05(t, path)
+		for i := range devices {
+			devices[i].Label += " (edited)"
 		}
-		var doc trustStoreFile
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			t.Fatal(err)
-		}
-		doc.SHA256 = ""
-		for i := range doc.Devices {
-			doc.Devices[i].Revoked = false
-			doc.Devices[i].RevokedAt = nil
-		}
-		tampered, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, append(tampered, '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeAsV05(t, path, devices)
 
-		healed, err := OpenTrustStore(path)
+		store, err := OpenTrustStore(path)
 		if err != nil {
-			t.Fatalf("expected self-heal from verified .bak on stripped sha256: %v", err)
+			t.Fatal(err)
 		}
-		rep := healed.RecoveryReport()
-		if !rep.RecoveredFromBackup || rep.PrimaryReason != CorruptionReasonChecksumMismatch {
-			t.Fatalf("RecoveryReport = %+v, want RecoveredFromBackup=true PrimaryReason=%q", rep, CorruptionReasonChecksumMismatch)
+		if rep := store.RecoveryReport(); rep.RecoveredFromBackup {
+			t.Fatalf("RecoveryReport = %+v, want the valid primary used as is", rep)
 		}
-		if !healed.IsAuthorized(KeyID(pubActive)) {
-			t.Fatal("active device lost during stripped-sha256 recovery")
+		dev, ok := store.Get(KeyID(pubActive))
+		if !ok || !strings.HasSuffix(dev.Label, " (edited)") {
+			t.Fatalf("primary content was replaced from .bak: %+v", dev)
 		}
-		if healed.IsAuthorized(KeyID(pubRevoked)) {
-			t.Fatal("revoked device revived via stripped-sha256 downgrade!")
+		if store.IsAuthorized(KeyID(pubRevoked)) {
+			t.Fatal("revoked device must stay revoked")
 		}
 	})
 
@@ -607,7 +837,7 @@ func TestTrustStoreConcurrentMutationsAndReadsRace(t *testing.T) {
 	}
 }
 
-func TestTrustStoreRevokeBackupMirrorFailurePreventsRollbackAndRetriesCleanly(t *testing.T) {
+func TestTrustStoreBackupMirrorFailureNeverFailsTheCommittedChange(t *testing.T) {
 	path, pubActive, _, _ := setupSeededTrustStore(t)
 	activeID := KeyID(pubActive)
 	store, err := OpenTrustStore(path)
@@ -615,24 +845,37 @@ func TestTrustStoreRevokeBackupMirrorFailurePreventsRollbackAndRetriesCleanly(t 
 		t.Fatal(err)
 	}
 
-	injectedErr := errors.New("simulated disk full on .bak mirror")
-	testBeforeBackupMirror = func(_ string) error { return injectedErr }
+	testBeforeBackupMirror = func(string) error { return errors.New("simulated disk full on .bak mirror") }
 	t.Cleanup(func() { testBeforeBackupMirror = nil })
 
-	// 1. Revoke commits primary trust.json, fails .bak mirror, unlinks stale N-1 .bak,
-	//    keeps device revoked in memory, and sets backupDirty=true.
-	if err := store.Revoke(activeID); !errors.Is(err, injectedErr) {
-		t.Fatalf("Revoke err = %v, want injected error", err)
+	// 1. Revoke commits the primary. The failed mirror must not surface as an error:
+	//    the control gateway disconnects the device only when Revoke returns nil.
+	if err := store.Revoke(activeID); err != nil {
+		t.Fatalf("Revoke reported failure although the revocation is committed: %v", err)
 	}
 	if store.IsAuthorized(activeID) {
-		t.Fatal("revoked device must be immediately unauthorized in memory even on .bak mirror failure")
+		t.Fatal("revoked device must be unauthorized immediately")
+	}
+	for _, dev := range decodeAsV05(t, path) {
+		if dev.ID == activeID && !dev.Revoked {
+			t.Fatal("revocation is not durable in the primary")
+		}
 	}
 	if _, statErr := os.Lstat(trustBackupPath(path)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("stale N-1 .bak must be unlinked on mirror failure to prevent revocation rollback: %v", statErr)
 	}
 
-	// 2. Once fault clears, retrying Revoke(activeID) must re-mirror verified .bak instead
-	//    of short-circuiting as a no-op!
+	// 2. Pairing behaves the same way: committed means success.
+	pubNew, _ := mustKeypair(t)
+	newID := KeyID(pubNew)
+	if err := store.Add(Device{ID: newID, Label: "Paired while .bak is unwritable", Kind: "desktop", PublicKey: pubNew}); err != nil {
+		t.Fatalf("Add reported failure although the device is committed: %v", err)
+	}
+	if !store.IsAuthorized(newID) {
+		t.Fatal("committed device must be authorized")
+	}
+
+	// 3. Once the fault clears, repeating the revocation re-creates the mirror.
 	testBeforeBackupMirror = nil
 	if err := store.Revoke(activeID); err != nil {
 		t.Fatalf("retry Revoke after fault cleared failed: %v", err)
@@ -641,7 +884,7 @@ func TestTrustStoreRevokeBackupMirrorFailurePreventsRollbackAndRetriesCleanly(t 
 		t.Fatalf("re-mirrored .bak missing or not private: %v", err)
 	}
 
-	// 3. Zeroing primary now heals from verified .bak with activeID STILL revoked.
+	// 4. Zeroing the primary now heals from .bak with activeID still revoked.
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -649,8 +892,8 @@ func TestTrustStoreRevokeBackupMirrorFailurePreventsRollbackAndRetriesCleanly(t 
 	if err != nil {
 		t.Fatalf("OpenTrustStore after retry Revoke + zero primary: %v", err)
 	}
-	if reloaded.IsAuthorized(activeID) {
-		t.Fatal("revoked device revived after backup recovery!")
+	if reloaded.IsAuthorized(activeID) || !reloaded.IsAuthorized(newID) {
+		t.Fatal("backup recovery did not preserve the committed state")
 	}
 }
 
@@ -834,17 +1077,18 @@ func TestUpgradeV04AndV05GoldenTrustStoresMTLSAndRotate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenTrustStore v0.4 fixture: %v", err)
 		}
-		if !store.RecoveryReport().LegacyFormat {
-			t.Fatal("expected LegacyFormat=true for v0.4 fixture without sha256")
-		}
-		// Both .bak and upgraded primary trust.json immediately carry verified SHA-256 on open.
+		// Opening seeds a digest-carrying .bak and leaves the primary byte-identical,
+		// so the hub that wrote it can still read it after a rollback.
 		bakRaw, err := os.ReadFile(trustBackupPath(path))
 		if err != nil || !bytes.Contains(bakRaw, []byte(`"sha256"`)) {
 			t.Fatalf("expected verified .bak with sha256 seeded on upgrade: %v", err)
 		}
-		primaryRaw, err := os.ReadFile(path)
-		if err != nil || !bytes.Contains(primaryRaw, []byte(`"sha256"`)) {
-			t.Fatalf("expected primary trust.json immediately upgraded with sha256: %v", err)
+		fixtureRaw, err := os.ReadFile(filepath.Join("testdata", "v04_ed25519_trust.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if primaryRaw, err := os.ReadFile(path); err != nil || !bytes.Equal(primaryRaw, fixtureRaw) {
+			t.Fatalf("opening rewrote the v0.4 primary (%v)", err)
 		}
 
 		scenePub, scenePriv := deterministicEd25519("lume-golden-v04-scene-ed25519")
@@ -910,10 +1154,13 @@ func TestUpgradeV04AndV05GoldenTrustStoresMTLSAndRotate(t *testing.T) {
 			t.Fatalf("rotated Ed25519 mTLS failed: %v", err)
 		}
 
-		var persisted trustStoreFile
-		rawPrimary, err := os.ReadFile(path)
-		if err != nil || json.Unmarshal(rawPrimary, &persisted) != nil || len(persisted.SHA256) != 64 {
-			t.Fatalf("upgraded trust.json missing 64-hex sha256 after rotation: %v", err)
+		// After mutations the primary is still the layout older hubs read, and the
+		// mirror carries the digest.
+		decodeAsV05(t, path)
+		var mirrored trustStoreFile
+		rawBak, err := os.ReadFile(trustBackupPath(path))
+		if err != nil || json.Unmarshal(rawBak, &mirrored) != nil || len(mirrored.SHA256) != 64 {
+			t.Fatalf(".bak missing 64-hex sha256 after rotation: %v", err)
 		}
 	})
 

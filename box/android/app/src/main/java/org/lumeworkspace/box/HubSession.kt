@@ -11,6 +11,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.system.Os
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -148,11 +149,23 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             bindingUnsupported = false
             everReady = false
             Os.chmod(state.path, 448) // 0700, required by the Hub's owner socket.
-            daemon = ProcessBuilder(
+            val proc = ProcessBuilder(
                 executable.path, "--socket", socket.path,
                 "--trust-store", File(state, "trust.json").path,
                 "--identity", File(state, "hub.key").path, "--listen", address,
-            ).redirectOutput(File("/dev/null")).redirectError(File("/dev/null")).start()
+            ).redirectOutput(File("/dev/null")).start()
+            daemon = proc
+            // The Hub explains on stderr why it refuses to start (unreadable trust store,
+            // state directory it rejects). Forward it to logcat so that is diagnosable.
+            Thread({
+                try {
+                    proc.errorStream.bufferedReader().forEachLine { line ->
+                        if (line.isNotBlank()) Log.w(LOG_TAG, line)
+                    }
+                } catch (_: IOException) {
+                    // Process closed.
+                }
+            }, "LumeHub stderr").apply { isDaemon = true }.start()
             return true
         } catch (_: Exception) {
             return false
@@ -872,6 +885,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     }
 
     companion object {
+        private const val LOG_TAG = "LumeHub"
         private val SCENE_KEY_LOCK = Any()
         private val SOURCE_KINDS = HUB_SOURCE_KINDS
         private const val MAX_LABEL_CHARS = 64

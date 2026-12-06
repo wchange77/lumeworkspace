@@ -544,6 +544,12 @@ static int run_session(const SessionParams *sp) {
            (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE ||
             adapter.state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING)) {
         uint64_t loop_now = lume_scrcpy_monotonic_ms();
+        /* Contract 6 reclaims an idle adapter, i.e. one with no active tile. A tile
+         * that is on screen is not idle just because the phone shows a static picture
+         * (no video packets) and nobody sends input. */
+        if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+            last_activity_ms = loop_now;
+        }
         uint64_t idle_elapsed = (loop_now >= last_activity_ms) ? (loop_now - last_activity_ms) : 0u;
         if (sp->idle_timeout_ms > 0u && idle_elapsed >= (uint64_t)sp->idle_timeout_ms) {
             emit_adapter_heartbeat(LUME_SCRCPY_LIFECYCLE_IDLE, idle_elapsed, 0u);

@@ -366,9 +366,27 @@ static void test_terminal_launch_with_static_screen_is_not_reclaimed(void) {
     expect_static_tile_survives(STDIN_TERMINAL);
 }
 
-/* The hub dies: its bus closes while the phone and the LAU1 peer stay connected and
- * the screen is static. Nobody can evict the tile any more, so it must not linger. */
-static void test_active_tile_is_reclaimed_after_bus_loss(void) {
+/* One more frame from the phone. The adapter may already have exited, so a failed
+ * write is not an error here (SIGPIPE is ignored in main). */
+static void send_moving_frame(int fd, uint64_t pts_us) {
+    static const uint8_t k_frame[] = { 0x00u, 0x00u, 0x00u, 0x01u, 0x65u, 0x88u, 0x84u, 0x01u, 0xAAu };
+    LumeScrcpyPacketHeader hdr = {
+        .pts_us = pts_us,
+        .packet_size = (uint32_t)sizeof(k_frame),
+        .is_config = false,
+        .is_key_frame = true
+    };
+    uint8_t raw[LUME_SCRCPY_PACKET_HEADER_SIZE];
+    CHECK(lume_scrcpy_encode_packet_header(&hdr, raw) == 0);
+    if (lume_scrcpy_write_exact(fd, raw, sizeof(raw)) == 0) {
+        (void)lume_scrcpy_write_exact(fd, k_frame, sizeof(k_frame));
+    }
+}
+
+/* The hub dies: its bus closes while the phone and the LAU1 peer stay connected.
+ * Nobody can evict the tile any more, so it must not linger, whether the phone
+ * screen is static or keeps sending frames. */
+static void expect_reclaimed_after_bus_loss(bool moving_screen) {
     Session s;
     start_session(&s, STDIN_HUB_BUS, NULL);
     CHECK(wait_for_output(&s, "\"type\":\"tile.upsert\"", STEP_TIMEOUT_MS));
@@ -376,11 +394,19 @@ static void test_active_tile_is_reclaimed_after_bus_loss(void) {
     close(s.bus_wr);
     s.bus_wr = -1;
     uint64_t t_closed = lume_scrcpy_monotonic_ms();
-    int rc = wait_exit(&s, EXIT_DEADLINE_MS);
+    uint64_t pts_us = 200000u;
+    int rc = -1;
+    while (rc == -1 && lume_scrcpy_monotonic_ms() - t_closed < EXIT_DEADLINE_MS) {
+        if (moving_screen) {
+            send_moving_frame(s.video_fd, pts_us);
+            pts_us += 100000u;
+        }
+        rc = wait_exit(&s, 100u);
+    }
     uint64_t elapsed = lume_scrcpy_monotonic_ms() - t_closed;
     if (rc != 0) {
-        fprintf(stderr, "lume-scrcpy still running (%d) %llu ms after its bus closed; stdout:\n%s\n",
-                rc, (unsigned long long)elapsed, s.out);
+        fprintf(stderr, "lume-scrcpy (%s screen) still running (%d) %llu ms after its bus closed; stdout:\n%s\n",
+                moving_screen ? "moving" : "static", rc, (unsigned long long)elapsed, s.out);
     }
     CHECK(rc == 0);
     /* Reclaimed by the idle timeout, not killed by the bus loss itself. */
@@ -388,6 +414,14 @@ static void test_active_tile_is_reclaimed_after_bus_loss(void) {
     pump_stdout(&s, 0);
     CHECK(strstr(s.out, "\"state\":\"idle\"") != NULL);
     end_session(&s);
+}
+
+static void test_active_tile_is_reclaimed_after_bus_loss(void) {
+    expect_reclaimed_after_bus_loss(false);
+}
+
+static void test_moving_screen_does_not_outlive_a_lost_bus(void) {
+    expect_reclaimed_after_bus_loss(true);
 }
 
 static void test_unanswered_consent_request_is_reclaimed(void) {
@@ -408,6 +442,7 @@ int main(void) {
     test_active_tile_with_static_screen_is_not_reclaimed();
     test_terminal_launch_with_static_screen_is_not_reclaimed();
     test_active_tile_is_reclaimed_after_bus_loss();
+    test_moving_screen_does_not_outlive_a_lost_bus();
     test_unanswered_consent_request_is_reclaimed();
     printf("test_idle_reclaim OK\n");
     return 0;

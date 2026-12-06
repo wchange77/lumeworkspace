@@ -210,9 +210,12 @@ static void run_bus_loss_case(bool lose_release_all, uint64_t key_up_deadline_ms
     unsigned heartbeats_after_release = d->heartbeats_after_release;
     pthread_mutex_unlock(&d->mu);
     CHECK(release_after_close >= 1u);
-    /* Independent of scheduling: RELEASE_ALL is written in the run-loop pass that
-     * sees the bus close, so at most the heartbeat of that same pass precedes it. */
-    CHECK(heartbeats_before_release <= 1u);
+    /* RELEASE_ALL is written in the run-loop pass that sees the bus close. A heartbeat
+     * already in flight when the bus closes can land after it, and the pass that sees
+     * the close may send its own heartbeat first if the runner stalled for a full
+     * heartbeat interval: two at most. Before the fix they continued until the idle
+     * timeout. */
+    CHECK(heartbeats_before_release <= 2u);
     CHECK(heartbeats_after_release == 0u);
 
     g_stop_flag = 1;

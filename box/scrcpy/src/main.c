@@ -799,7 +799,12 @@ static int run_session(const SessionParams *sp) {
             if (vrc != 0) {
                 break;
             }
-            last_activity_ms = lume_scrcpy_monotonic_ms();
+            /* A moving phone screen is activity only while a hub can still evict this tile.
+             * Once the bus is gone nothing may hold the idle clock, or the adapter would
+             * outlive its hub for as long as the picture keeps changing. */
+            if (!bus_lost) {
+                last_activity_ms = lume_scrcpy_monotonic_ms();
+            }
             if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
                 int qrc = lume_scrcpy_lau1_bridge_enqueue(&bridge, &gop_q, &phdr, pkt_buf);
                 if (qrc < 0 && qrc != -EMSGSIZE) {

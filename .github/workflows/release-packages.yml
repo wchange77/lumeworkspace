@@ -600,6 +600,11 @@ jobs:
     name: Android AR Box APK (ARM64 Vulkan + RTC + Hub)
     needs: [prepare-release, ci]
     runs-on: ubuntu-24.04
+    # The release key is kept in the `android-release` environment, whose deployment rule
+    # admits v* tags only: GitHub refuses a job that names it from a branch, a pull
+    # request or a branch dry run, so the key is out of reach there whatever this file
+    # says. An empty name means "no environment"; dry runs sign with a throwaway key.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'android-release' || '' }}
     permissions:
       contents: read
     timeout-minutes: 60
@@ -695,14 +700,14 @@ jobs:
           LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
           LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
           LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
-          # Repository variable: the SHA-256 digest of the release certificate. The step
+          # Variable (of the environment or the repository): the SHA-256 digest of the release certificate. The step
           # fails unless the package it signed carries exactly this certificate.
           LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           LUME_REQUIRE_RELEASE_KEY: "1"
         run: |
           set -euo pipefail
           if [[ -z "$KEYSTORE_BASE64" ]]; then
-            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set in the android-release environment: a tagged release must be signed with the release key"
             exit 1
           fi
           umask 077
@@ -782,6 +787,11 @@ jobs:
     name: Android Mobile Cast APK (arm64-v8a + armeabi-v7a)
     needs: [prepare-release, ci]
     runs-on: ubuntu-24.04
+    # The release key is kept in the `android-release` environment, whose deployment rule
+    # admits v* tags only: GitHub refuses a job that names it from a branch, a pull
+    # request or a branch dry run, so the key is out of reach there whatever this file
+    # says. An empty name means "no environment"; dry runs sign with a throwaway key.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'android-release' || '' }}
     permissions:
       contents: read
     timeout-minutes: 45
@@ -847,14 +857,14 @@ jobs:
           LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
           LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
           LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
-          # Repository variable: the SHA-256 digest of the release certificate. The step
+          # Variable (of the environment or the repository): the SHA-256 digest of the release certificate. The step
           # fails unless the package it signed carries exactly this certificate.
           LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           LUME_REQUIRE_RELEASE_KEY: "1"
         run: |
           set -euo pipefail
           if [[ -z "$KEYSTORE_BASE64" ]]; then
-            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set in the android-release environment: a tagged release must be signed with the release key"
             exit 1
           fi
           umask 077

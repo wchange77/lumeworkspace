@@ -9,6 +9,12 @@
 #   - Gradle 8.7..8.x on PATH (or cached in $GRADLE_USER_HOME/wrapper/dists/gradle-8.*-bin)
 set -euo pipefail
 
+# The signing passwords are for sign_apk.sh alone: take them out of the environment that
+# Gradle, CMake and every other tool started below inherits.
+RELEASE_KS_PASS=${LUME_RELEASE_KEYSTORE_PASSWORD:-}
+RELEASE_KEY_PASS=${LUME_RELEASE_KEY_PASSWORD:-}
+unset LUME_RELEASE_KEYSTORE_PASSWORD LUME_RELEASE_KEY_PASSWORD
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ANDROID_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$ANDROID_DIR/dist"
@@ -174,7 +180,8 @@ cp -f "$ANDROID_DIR/app/build/outputs/apk/release/app-release-unsigned.apk" \
 # The installable release package: the release variant, signed with the release key when
 # one is configured and with a throwaway key otherwise (see sign_apk.sh).
 SIGNER="$ANDROID_DIR/../../box/android/scripts/sign_apk.sh"
-bash "$SIGNER" --in "$DIST_DIR/lumecast-android-release-unsigned.apk" \
+LUME_RELEASE_KEYSTORE_PASSWORD=$RELEASE_KS_PASS LUME_RELEASE_KEY_PASSWORD=$RELEASE_KEY_PASS \
+  bash "$SIGNER" --in "$DIST_DIR/lumecast-android-release-unsigned.apk" \
   --out "$DIST_DIR/lumecast-android-release.apk" --min-sdk 33 --sdk "$ANDROID_HOME"
 
 echo "[lumecast] Built APKs:"

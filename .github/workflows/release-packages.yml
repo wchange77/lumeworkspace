@@ -679,17 +679,19 @@ jobs:
 
       - name: Prepare the Android release signing key
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          # The release key is handed to tag builds only. A dry run on a branch never
+          # sees it, whether or not the secrets exist.
+          KEYSTORE_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_BASE64 || '' }}
           IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          if [[ -z "$KEYSTORE_BASE64" ]]; then
-            if [[ "$IS_RELEASE_TAG" == "true" ]]; then
-              echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
-              exit 1
-            fi
-            echo "::warning::No Android release key is configured: this dry run signs with a throwaway key. Its APKs are not release artifacts."
+          if [[ "$IS_RELEASE_TAG" != "true" ]]; then
+            echo "::warning::Not a release tag: this dry run signs with a throwaway key. Its APKs are not release artifacts."
             exit 0
+          fi
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+            exit 1
           fi
           umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.keystore"
@@ -700,9 +702,12 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           LUME_BUILD_AIRPLAY: "1"
           LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
-          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
-          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
-          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          LUME_RELEASE_KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_ALIAS || '' }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_PASSWORD || '' }}
+          # Repository variable: the SHA-256 digest of the release certificate. A tag build
+          # fails unless the package it signed carries exactly this certificate.
+          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           LUME_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -811,17 +816,19 @@ jobs:
 
       - name: Prepare the Android release signing key
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          # The release key is handed to tag builds only. A dry run on a branch never
+          # sees it, whether or not the secrets exist.
+          KEYSTORE_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_BASE64 || '' }}
           IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          if [[ -z "$KEYSTORE_BASE64" ]]; then
-            if [[ "$IS_RELEASE_TAG" == "true" ]]; then
-              echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
-              exit 1
-            fi
-            echo "::warning::No Android release key is configured: this dry run signs with a throwaway key. Its APKs are not release artifacts."
+          if [[ "$IS_RELEASE_TAG" != "true" ]]; then
+            echo "::warning::Not a release tag: this dry run signs with a throwaway key. Its APKs are not release artifacts."
             exit 0
+          fi
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+            exit 1
           fi
           umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.keystore"
@@ -833,9 +840,12 @@ jobs:
           ANDROID_NDK_VERSION: "28.2.13676358"
           ANDROID_CMAKE_VERSION: "3.22.1"
           LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
-          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
-          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
-          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          LUME_RELEASE_KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_ALIAS || '' }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ANDROID_RELEASE_KEY_PASSWORD || '' }}
+          # Repository variable: the SHA-256 digest of the release certificate. A tag build
+          # fails unless the package it signed carries exactly this certificate.
+          LUME_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           LUME_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: |
           set -euo pipefail

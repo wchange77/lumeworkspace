@@ -10,11 +10,15 @@
 #   LUME_RELEASE_KEY_ALIAS           alias of the signing key
 #   LUME_RELEASE_KEYSTORE_PASSWORD   keystore password
 #   LUME_RELEASE_KEY_PASSWORD        key password; defaults to the keystore password
+#   LUME_RELEASE_CERT_SHA256         SHA-256 digest of the release certificate (hex; colons
+#                                    and case are ignored). When set, a package signed by
+#                                    any other certificate is deleted and the script fails.
 #
 # Without LUME_RELEASE_KEYSTORE the APK is signed with a key that is generated on the
 # spot and thrown away, and whose certificate says "NOT FOR RELEASE". Such a package
 # installs, but no other build can upgrade it. LUME_REQUIRE_RELEASE_KEY=1 turns the
-# missing release key into an error; the release workflow sets it for tags.
+# missing release key into an error and makes LUME_RELEASE_CERT_SHA256 mandatory, so a
+# wrong keystore or alias cannot ship; the release workflow sets it for tags.
 set -euo pipefail
 export LC_ALL=C
 
@@ -86,5 +90,24 @@ fi
 chmod 0644 "$out"
 
 certs=$("$apksigner" verify --min-sdk-version "$min_sdk" --print-certs "$out")
-echo "sign_apk: signed $(basename -- "$out") with $kind"
 printf '%s\n' "$certs" | grep -E 'certificate (DN|SHA-256 digest)' || true
+
+# Every installed copy can only be upgraded by the certificate it was first installed
+# with, so a release signed by the wrong one must never leave this script.
+if [[ -n ${LUME_RELEASE_KEYSTORE:-} ]]; then
+    digest=$(printf '%s\n' "$certs" | sed -n 's/.*certificate SHA-256 digest: \([0-9a-f]\{64\}\)$/\1/p' | sort -u)
+    want=$(printf '%s' "${LUME_RELEASE_CERT_SHA256:-}" | tr -d ': \t\r\n' | tr 'A-F' 'a-f')
+    if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+        rm -f -- "$out"
+        die "could not read exactly one signer certificate digest from the signed package"
+    elif [[ -z $want ]]; then
+        if [[ ${LUME_REQUIRE_RELEASE_KEY:-} == 1 ]]; then
+            rm -f -- "$out"
+            die "LUME_RELEASE_CERT_SHA256 is not set. This keystore signs with certificate $digest: if that is the release key, pin that value"
+        fi
+    elif [[ $digest != "$want" ]]; then
+        rm -f -- "$out"
+        die "signed with certificate $digest, but the release certificate is $want: wrong keystore or alias"
+    fi
+fi
+echo "sign_apk: signed $(basename -- "$out") with $kind"

@@ -3,6 +3,12 @@
 set -euo pipefail
 export LC_ALL=C
 
+# The signing passwords are for sign_apk.sh alone: take them out of the environment that
+# cargo, CMake, Gradle and every other tool started below inherits.
+release_ks_pass=${LUME_RELEASE_KEYSTORE_PASSWORD:-}
+release_key_pass=${LUME_RELEASE_KEY_PASSWORD:-}
+unset LUME_RELEASE_KEYSTORE_PASSWORD LUME_RELEASE_KEY_PASSWORD
+
 android=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 repo=$(cd -- "$android/../.." && pwd)
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
@@ -215,7 +221,8 @@ if [[ -n $apk ]]; then
     python3 "$android/scripts/verify_16kb_alignment.py" --realign-apk "$raw_apk" "$aligned_apk"
     sdk_root=${sdk:-$(dirname -- "$(dirname -- "$ndk")")}
     if [[ -n $release ]]; then
-        bash "$android/scripts/sign_apk.sh" --in "$aligned_apk" --out "$final_apk" --min-sdk 28 --sdk "$sdk_root"
+        LUME_RELEASE_KEYSTORE_PASSWORD=$release_ks_pass LUME_RELEASE_KEY_PASSWORD=$release_key_pass \
+            bash "$android/scripts/sign_apk.sh" --in "$aligned_apk" --out "$final_apk" --min-sdk 28 --sdk "$sdk_root"
     else
         apksigner=$(find "$sdk_root/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
         [[ -n $apksigner ]] || apksigner=$(command -v apksigner || true)

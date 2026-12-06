@@ -14,6 +14,8 @@ val copyLicenseAssets by tasks.registering(Sync::class) {
 val lumeVersionName = providers.gradleProperty("lumeVersionName").orNull
 fun lumeVersionCode(name: String): Int {
     val (major, minor, patch) = name.split(".").map(String::toInt)
+    // Two digits each for minor and patch: beyond that 0.5.100 would equal 0.6.0.
+    require(minor in 0..99 && patch in 0..99) { "lumeVersionName $name: minor and patch must be 0..99" }
     return major * 10000 + minor * 100 + patch
 }
 

@@ -667,7 +667,7 @@ index d7055f7..db11e7b 100644
  
  void raop_remove_hls_connections(raop_t * raop) {
 diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
-index da729d7..1b5530a 100644
+index da729d7..2eab189 100644
 --- a/lib/raop_handlers.h
 +++ b/lib/raop_handlers.h
 @@ -39,7 +39,12 @@ raop_handler_info(raop_conn_t *conn,
@@ -795,12 +795,13 @@ index da729d7..1b5530a 100644
   authentication_failed:;
      http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
  }
-@@ -775,6 +833,16 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -775,6 +833,17 @@ raop_handler_setup(raop_conn_t *conn,
  
          logger_log(raop->logger, LOGGER_DEBUG, "SETUP 1");
  
-+        if (conn->raop_ntp || conn->raop_rtp || conn->raop_rtp_mirror) {
-+            /* a second "first SETUP" would replace the running ntp/rtp/mirror objects without stopping them */
++        if (conn->raop_rtp || conn->raop_rtp_mirror) {
++            /* a second "first SETUP" would replace the running rtp/mirror objects without stopping them
++             * (after a TEARDOWN of the whole session there are none, and a new first SETUP is in order) */
 +            logger_log(raop->logger, LOGGER_WARNING, "Rejecting a repeated first SETUP on one connection");
 +            plist_free(req_root_node);
 +            plist_free(res_root_node);
@@ -812,7 +813,7 @@ index da729d7..1b5530a 100644
          // First setup
  
          char *deviceID = NULL;
-@@ -865,7 +933,10 @@ raop_handler_setup(raop_conn_t *conn,
+@@ -865,7 +934,10 @@ raop_handler_setup(raop_conn_t *conn,
          free(eiv);	
          free(ekey);
          if (ret < 0) {
@@ -824,6 +825,17 @@ index da729d7..1b5530a 100644
              http_response_init(response, "RTSP/1.0", 400, "Bad Request");
              return;
          }
+@@ -973,6 +1045,10 @@ raop_handler_setup(raop_conn_t *conn,
+         }
+         unsigned short timing_lport = raop->timing_lport;
+ 
++        if (conn->raop_ntp) {
++            /* a TEARDOWN of the whole session leaves the timing thread running: end it, as conn_destroy does */
++            raop_ntp_destroy(conn->raop_ntp);
++        }
+         conn->raop_ntp = NULL;
+         conn->raop_rtp = NULL;
+         conn->raop_rtp_mirror = NULL;
 diff --git a/lib/srp.c b/lib/srp.c
 index 41048dc..eeb8533 100644
 --- a/lib/srp.c

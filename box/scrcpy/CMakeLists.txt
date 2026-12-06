@@ -86,6 +86,17 @@ if(LUME_SCRCPY_BUILD_TESTS AND NOT ANDROID)
     add_test(NAME gop_queue COMMAND test_gop_queue)
     set_tests_properties(gop_queue PROPERTIES TIMEOUT 30)
 
+    # Runs the real lume-scrcpy binary against loopback mocks of adb, scrcpy-server and LAU1.
+    add_executable(test_idle_reclaim tests/test_idle_reclaim.c)
+    target_include_directories(test_idle_reclaim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(test_idle_reclaim PRIVATE
+        LUME_SCRCPY_BIN="$<TARGET_FILE:lume-scrcpy>")
+    target_link_libraries(test_idle_reclaim PRIVATE lume_scrcpy)
+    target_compile_options(test_idle_reclaim PRIVATE ${LUME_SCRCPY_WARNINGS})
+    add_dependencies(test_idle_reclaim lume-scrcpy)
+    add_test(NAME idle_reclaim COMMAND test_idle_reclaim)
+    set_tests_properties(idle_reclaim PROPERTIES TIMEOUT 60)
+
     add_executable(test_contract6_lifecycle tests/test_contract6_lifecycle.c)
     target_include_directories(test_contract6_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(test_contract6_lifecycle PRIVATE

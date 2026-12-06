@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -34,13 +35,14 @@ def _make_clean_fixture(root: Path) -> None:
     shutil.copy2(AUDIT_SCRIPT, root / "tools/audit-public.sh")
 
 
-def _run_audit(root: Path) -> subprocess.CompletedProcess[str]:
+def _run_audit(root: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(root / "tools/audit-public.sh")],
         cwd=root,
         text=True,
         capture_output=True,
         check=False,
+        env=env,
     )
 
 
@@ -146,6 +148,87 @@ class AuditPublicTest(unittest.TestCase):
             fail_res = _run_audit(root)
             self.assertNotEqual(fail_res.returncode, 0, fail_res.stdout)
             self.assertIn("FAIL: supply-chain pin/lockfile/notice verification failed", fail_res.stdout)
+
+    def test_catches_closed_source_residue_when_other_scanned_paths_are_absent(self) -> None:
+        """grep exits 2 when any listed path is missing even if another one matched, so the
+        residue check must look at the hits, not at the exit status."""
+        residue = "usb" + "mmidd"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_fixture(root)  # has no desktop/README.md, direct/, docs/BRINGUP_GUIDE.md, ...
+            notices = root / "THIRD_PARTY_NOTICES.md"
+            notices.write_text(
+                notices.read_text(encoding="utf-8") + f"{residue} | proprietary\n", encoding="utf-8"
+            )
+            res = _run_audit(root)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"FAIL: found closed-source {residue} residue", res.stdout)
+
+    def test_catches_pem_private_key_header(self) -> None:
+        """The PEM pattern starts with dashes: unless it is passed with `grep -e` it is
+        parsed as an option, grep exits 2, and the scan used to read that as "no hits"."""
+        dashes = "-" * 5
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_fixture(root)
+            clean_res = _run_audit(root)
+            self.assertEqual(clean_res.returncode, 0, clean_res.stdout + clean_res.stderr)
+
+            leak = root / "box/leaked_key.pem"
+            leak.parent.mkdir(parents=True, exist_ok=True)
+            for label in ("", "RSA ", "EC ", "OPENSSH "):
+                header = f"{dashes}BEGIN {label}PRIVATE KEY{dashes}"
+                leak.write_text(f"{header}\nnot-real-key-material\n", encoding="utf-8")
+                res = _run_audit(root)
+                self.assertNotEqual(res.returncode, 0, f"audit missed {header!r}:\n{res.stdout}{res.stderr}")
+                self.assertIn("FAIL: found private key PEM block", res.stdout)
+                self.assertIn("box/leaked_key.pem", res.stdout)
+
+            # A public-key header is not private key material and must stay clean.
+            leak.write_text(f"{dashes}BEGIN PUBLIC KEY{dashes}\n", encoding="utf-8")
+            pub_res = _run_audit(root)
+            self.assertEqual(pub_res.returncode, 0, pub_res.stdout + pub_res.stderr)
+
+    def test_scan_failure_fails_the_audit(self) -> None:
+        """A leak scan that could not run (grep exit >= 2) must fail the audit instead of
+        being reported as a clean tree."""
+        real_grep = shutil.which("grep")
+        self.assertIsNotNone(real_grep)
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as bin_td:
+            root = Path(td)
+            _make_clean_fixture(root)
+            # Stub that breaks only the leak scan (-HEn); every other grep call is passed through.
+            stub = Path(bin_td) / "grep"
+            stub.write_text(
+                "#!/bin/sh\n"
+                'for a in "$@"; do\n'
+                '  if [ "$a" = "-HEn" ]; then echo "grep: simulated scan failure" >&2; exit 2; fi\n'
+                "done\n"
+                f'exec "{real_grep}" "$@"\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_td}{os.pathsep}{env.get('PATH', '')}"
+            res = _run_audit(root, env=env)
+            self.assertNotEqual(res.returncode, 0, f"scan failure was swallowed:\n{res.stdout}{res.stderr}")
+            self.assertIn("leak scan could not run", res.stdout + res.stderr)
+            self.assertNotIn("[audit] PASSED", res.stdout)
+
+    def test_an_empty_file_list_fails_the_audit(self) -> None:
+        """With nothing to scan, every leak scan passes trivially: that must not read as clean."""
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as bin_td:
+            root = Path(td)
+            _make_clean_fixture(root)
+            stub = Path(bin_td) / "find"
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_td}{os.pathsep}{env.get('PATH', '')}"
+            res = _run_audit(root, env=env)
+            self.assertNotEqual(res.returncode, 0, f"empty file list passed:\n{res.stdout}{res.stderr}")
+            self.assertIn("found no files to scan", res.stdout + res.stderr)
+            self.assertNotIn("[audit] PASSED", res.stdout)
 
 
 if __name__ == "__main__":

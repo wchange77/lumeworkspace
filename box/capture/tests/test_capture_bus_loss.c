@@ -33,6 +33,12 @@ void lume_capture_esp_hid_init(LumeCaptureEspHidBinder* binder, const LumeEspHid
     } while (0)
 
 #define TILE_ID_STR "7"
+/* Real-time deadline for "the target sees the key released". Expected: about one
+ * run-loop pass (tens of ms) when RELEASE_ALL arrives, about the dongle's 1 s host
+ * timeout when it is lost. Wide enough for a loaded CI runner, and still far below
+ * the adapter's 30 s idle timeout, which is the only thing that released the key
+ * before the fix. */
+#define RELEASE_DEADLINE_MS 10000u
 #define KEY_DOWN_LINE                                                          \
     "{\"v\":1,\"type\":\"input.event\",\"tile_id\":" TILE_ID_STR               \
     ",\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":true}\n"
@@ -45,6 +51,7 @@ typedef struct Dongle {
     bool lose_release_all;    /* drop RELEASE_ALL written after the bus closed */
     unsigned release_alls;
     unsigned release_after_close;
+    unsigned heartbeats_before_release; /* after the bus closed, before RELEASE_ALL */
     unsigned heartbeats_after_release;
 } Dongle;
 
@@ -86,8 +93,12 @@ static int dongle_write(void* ctx, const uint8_t* frame, size_t len) {
                 rc = -EIO;
             }
         }
-    } else if (cmd == LUME_EHID_CMD_HEARTBEAT && d->release_after_close > 0u) {
-        d->heartbeats_after_release++;
+    } else if (cmd == LUME_EHID_CMD_HEARTBEAT && d->bus_closed) {
+        if (d->release_after_close > 0u) {
+            d->heartbeats_after_release++;
+        } else {
+            d->heartbeats_before_release++;
+        }
     }
     if (rc == 0) {
         uint8_t nak = LUME_EHID_NAK_OK;
@@ -145,10 +156,9 @@ static bool dongle_wait(Dongle* d, DongleProbe probe, uint64_t timeout_ms) {
 static void* adapter_thread(void* arg) {
     static char* argv[] = {
         (char*)"lume-capture", (char*)"--run", (char*)"--backend", (char*)"virtual",
-        (char*)"--tile-id", (char*)TILE_ID_STR, (char*)"--esp-hid", (char*)"/dev/ttyACM0",
-        (char*)"--idle-timeout-ms", (char*)"5000", NULL
+        (char*)"--tile-id", (char*)TILE_ID_STR, (char*)"--esp-hid", (char*)"/dev/ttyACM0", NULL
     };
-    *(int*)arg = lume_capture_cli_main(10, argv);
+    *(int*)arg = lume_capture_cli_main(8, argv);
     return NULL;
 }
 
@@ -160,6 +170,7 @@ static void run_bus_loss_case(bool lose_release_all, uint64_t key_up_deadline_ms
     d->lose_release_all = lose_release_all;
     d->release_alls = 0u;
     d->release_after_close = 0u;
+    d->heartbeats_before_release = 0u;
     d->heartbeats_after_release = 0u;
 
     int bus[2];
@@ -177,12 +188,13 @@ static void run_bus_loss_case(bool lose_release_all, uint64_t key_up_deadline_ms
     CHECK(write(bus[1], KEY_DOWN_LINE, strlen(KEY_DOWN_LINE)) == (ssize_t)strlen(KEY_DOWN_LINE));
     CHECK(dongle_wait(d, PROBE_KEY_DOWN, 5000u));
 
-    /* Hub dies with the key still held. */
+    /* Hub dies with the key still held. The dongle lock is held across the close so
+     * every frame is counted as written either before or after it. */
     pthread_mutex_lock(&d->mu);
     d->bus_closed = true;
+    close(bus[1]);
     pthread_mutex_unlock(&d->mu);
     uint64_t t_closed = lume_capture_now_ms();
-    close(bus[1]);
 
     bool released = dongle_wait(d, PROBE_KEY_UP, key_up_deadline_ms);
     fprintf(stderr, "bus_loss(lose_release_all=%d): key %s %llu ms after bus close\n",
@@ -194,9 +206,13 @@ static void run_bus_loss_case(bool lose_release_all, uint64_t key_up_deadline_ms
     CHECK(!dongle_wait(d, PROBE_KEY_DOWN, LUME_EHID_HOST_TIMEOUT_MS + 500u));
     pthread_mutex_lock(&d->mu);
     unsigned release_after_close = d->release_after_close;
+    unsigned heartbeats_before_release = d->heartbeats_before_release;
     unsigned heartbeats_after_release = d->heartbeats_after_release;
     pthread_mutex_unlock(&d->mu);
     CHECK(release_after_close >= 1u);
+    /* Independent of scheduling: RELEASE_ALL is written in the run-loop pass that
+     * sees the bus close, so at most the heartbeat of that same pass precedes it. */
+    CHECK(heartbeats_before_release <= 1u);
     CHECK(heartbeats_after_release == 0u);
 
     g_stop_flag = 1;
@@ -207,12 +223,12 @@ static void run_bus_loss_case(bool lose_release_all, uint64_t key_up_deadline_ms
 int main(void) {
     CHECK(pthread_mutex_init(&g_dongle.mu, NULL) == 0);
 
-    /* RELEASE_ALL reaches the dongle: the key is up well inside 1 s. */
-    run_bus_loss_case(false, 1000u);
+    /* RELEASE_ALL reaches the dongle: the key is up at once. */
+    run_bus_loss_case(false, RELEASE_DEADLINE_MS);
 
     /* RELEASE_ALL is lost on the wire: with no heartbeat feeding it, the dongle's
      * own host watchdog still drops the key. */
-    run_bus_loss_case(true, LUME_EHID_HOST_TIMEOUT_MS + 500u);
+    run_bus_loss_case(true, LUME_EHID_HOST_TIMEOUT_MS + RELEASE_DEADLINE_MS);
 
     printf("test_capture_bus_loss OK\n");
     return 0;

@@ -126,7 +126,7 @@ if(LUME_CAPTURE_BUILD_TESTS AND NOT ANDROID)
         lume_capture lume_adapter_sandbox Threads::Threads)
     target_compile_options(test_capture_bus_loss PRIVATE ${LUME_CAPTURE_WARNINGS})
     add_test(NAME capture_bus_loss COMMAND test_capture_bus_loss)
-    set_tests_properties(capture_bus_loss PROPERTIES TIMEOUT 30)
+    set_tests_properties(capture_bus_loss PROPERTIES TIMEOUT 60)
 
     add_executable(test_offline_net tests/test_offline_net.c)
     target_include_directories(test_offline_net PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

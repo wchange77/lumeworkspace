@@ -356,6 +356,57 @@ internal fun reduceAirPlayEvent(
 }
 
 internal const val AIRPLAY_TILE_ID = 9001
+
+/**
+ * Command line for the `liblumeairplay.so` child process.
+ *
+ * `--no-video-url` is always passed: the receiver admits HTTP/1.1 `/play` (video URL) requests on a
+ * process-wide consent flag that is not bound to the approved connection, so while one phone is
+ * mirroring any other LAN host could hand over a URL under that phone's approval, with no consent
+ * card and no PIN. Keep the channel off until admission is bound to the approved peer.
+ */
+internal fun airPlayLauncherArgs(
+    executable: String,
+    name: String,
+    mac: String,
+    keyfile: String,
+    trustedClientsFile: String,
+    hubKeyfile: String,
+    hubSocket: String,
+    pinRequired: Boolean,
+    streamHandoffSocket: String?,
+    audioSocket: String?,
+    mediaSocket: String?,
+): List<String> {
+    val args = mutableListOf(
+        executable,
+        "--name", name,
+        "--mac", mac,
+        "--keyfile", keyfile,
+        "--trusted-clients-file", trustedClientsFile,
+        "--hub-keyfile", hubKeyfile,
+        "--hub-socket", hubSocket,
+        "--tile-id", AIRPLAY_TILE_ID.toString(),
+        "--pin-mode", if (pinRequired) "1" else "0",
+        "--consent",
+        "--no-mdns",
+        "--no-video-url",
+    )
+    streamHandoffSocket?.let {
+        args.add("--stream-handoff-socket")
+        args.add(it)
+    }
+    audioSocket?.let {
+        args.add("--audio-socket")
+        args.add(it)
+    }
+    mediaSocket?.let {
+        args.add("--media-socket")
+        args.add(it)
+    }
+    return args
+}
+
 internal const val MAX_AIRPLAY_VIDEO_URL_LEN = 2048
 private val AIRPLAY_VIDEO_ACTIONS = setOf("play", "scrub", "rate", "stop")
 

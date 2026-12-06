@@ -62,7 +62,7 @@ index 9e94b01..f089f18 100644
      ret = httpd_add_connection(httpd, fd, local, local_len, remote, remote_len, local_zone_id);
      if (ret == -1) {
 diff --git a/lib/pairing.c b/lib/pairing.c
-index 29a1263..87ea471 100644
+index 29a1263..31021b8 100644
 --- a/lib/pairing.c
 +++ b/lib/pairing.c
 @@ -34,6 +34,7 @@ typedef struct srp_s {
@@ -90,7 +90,7 @@ index 29a1263..87ea471 100644
      const unsigned char *B =  NULL;
 +    if (!session->srp) {
 +        /* proof sent without (or after a failed) first pair-setup-pin step */
-+        return -1;
++        return SRP_PROOF_NOT_CHECKED;
 +    }
      const unsigned char *b = session->srp->private_key;
      int len_b = SRP_PRIVATE_KEY_SIZE;
@@ -103,12 +103,20 @@ index 29a1263..87ea471 100644
 +        /* client public key A was rejected (A mod N == 0, or longer than N) */
 +        free (session->srp);
 +        session->srp = NULL;
-+        return -1;
++        return SRP_PROOF_NOT_CHECKED;
 +    }
  
      srp_verifier_verify_session(verifier, proof, &M2);
      authenticated = srp_verifier_is_authenticated(verifier);
-@@ -615,6 +628,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
+@@ -608,13 +621,14 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
+         srp_verifier_delete(verifier);
+         free (session->srp);
+         session->srp = NULL;
+-        return -1;
++        return SRP_PROOF_WRONG;
+     }
+     session_key = srp_verifier_get_session_key(verifier, &len_K);
+     if (len_K != SRP_SESSION_KEY_SIZE) {
          return -2;
      }
      memcpy(session->srp->session_key, session_key, len_K);
@@ -131,8 +139,24 @@ index 29a1263..87ea471 100644
      /* decrypt client epk to get client pk, authenticate with auth_tag*/ 
  
      const char *salt = "Pair-Setup-AES-Key";
+diff --git a/lib/pairing.h b/lib/pairing.h
+index 4425fd1..05f812a 100644
+--- a/lib/pairing.h
++++ b/lib/pairing.h
+@@ -57,6 +57,11 @@ int pairing_get_ecdh_secret_key(pairing_session_t *session, unsigned char ecdh_s
+ 
+ int srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_id, const char *pin,
+                  const char **salt, int *len_salt, char **pk, int *len_pk);
++/* srp_validate_proof returns 0 when the proof is accepted, SRP_PROOF_WRONG when it was checked against
++ * the PIN and is wrong, SRP_PROOF_NOT_CHECKED when there was nothing to check it against (no first
++ * pair-setup-pin step, or a client key that cannot be used) */
++#define SRP_PROOF_WRONG       (-1)
++#define SRP_PROOF_NOT_CHECKED (-3)
+ int srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
+                        int len_A, unsigned char *proof, int proof_len);
+ int srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing, unsigned char *epk,
 diff --git a/lib/raop.c b/lib/raop.c
-index d7055f7..0dee0be 100644
+index d7055f7..c4b2c33 100644
 --- a/lib/raop.c
 +++ b/lib/raop.c
 @@ -18,6 +18,7 @@
@@ -178,16 +202,30 @@ index d7055f7..0dee0be 100644
  
      return conn;
  }
-@@ -237,6 +244,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -220,7 +227,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     const char *url = http_request_get_url(request);
+     const char *protocol = http_request_get_protocol(request);
+ 
+-    if (!method  || !url || !protocol) {
++    /* a request line without a protocol ("GET /info", HTTP/0.9 style) arrives here with protocol "":
++     * the reply line is built from the protocol string, which must not be empty */
++    if (!method  || !url || !protocol || !*protocol) {
+         return;
+     }
+ 
+@@ -236,7 +245,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                    "max field_name length %d, max field value length %d",
                     num_fields, (int) max_field_len, (int) max_value_len);
          *response = http_response_create();
-         http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
+-        http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
++        http_response_init(*response, strcmp(protocol, "RTSP/1.0") ? "HTTP/1.1" : "RTSP/1.0",
++                           431, "Request Header Fields Too Large");
 +        http_response_set_disconnect(*response, 1);
 +        http_response_finish(*response, NULL, 0);
          return;
      }
  
-@@ -261,6 +270,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -261,6 +273,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          ble = true;
      }
  
@@ -205,7 +243,17 @@ index d7055f7..0dee0be 100644
   /* this rejects messages from _airplay._tcp for video streaming protocol unless bool raop->hls_support is true*/   
      if (!cseq && !raop->hls_support && !ble) {
          logger_log(raop->logger, LOGGER_INFO, "ignoring AirPlay video streaming request (use option -hls to activate HLS support)");
-@@ -276,7 +296,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -269,14 +292,23 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+ 
+     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
+     const char *host = http_request_get_header(request, "Host");
+-    hls_request =  (host && !cseq && !client_session_id);
++    /* without HLS support nothing is routed to http_handler_hls: not the Bluetooth LE discovery
++     * request either, which is the one request without CSeq that gets this far */
++    hls_request =  (raop->hls_support && host && !cseq && !client_session_id);
+ 
+     if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
+         if (cseq || ble) {
              if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
                  char ipaddr[40] = { '\0' };
                  utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
@@ -221,7 +269,7 @@ index d7055f7..0dee0be 100644
                      logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
                      httpd_remove_known_connections(raop->httpd);
                      if (raop->callbacks.video_reset) {
-@@ -330,6 +357,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -330,6 +362,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          } else {
              logger_log(raop->logger, LOGGER_WARNING, "connection from unknown connection type");
          }	  
@@ -236,7 +284,7 @@ index d7055f7..0dee0be 100644
      }
  
      /* this response code and message  will be modified by the handler if necessary */
-@@ -399,8 +434,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -399,8 +439,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          free(header_str);
      }
      
@@ -250,7 +298,7 @@ index d7055f7..0dee0be 100644
      }
  
      logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
-@@ -555,7 +593,7 @@ conn_destroy(void *ptr) {
+@@ -555,7 +598,7 @@ conn_destroy(void *ptr) {
      raop_t *raop = conn->raop;
      logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
  
@@ -259,7 +307,7 @@ index d7055f7..0dee0be 100644
          raop->callbacks.conn_destroy(raop->callbacks.cls);
      }
  
-@@ -633,6 +671,9 @@ raop_init(raop_callbacks_t *callbacks) {
+@@ -633,6 +676,9 @@ raop_init(raop_callbacks_t *callbacks) {
      /* initialise stored pin */
      raop->pin = 0;
      raop->use_pin = false;
@@ -270,7 +318,7 @@ index d7055f7..0dee0be 100644
      /* initialize switch for display of client's streaming data records */    
      raop->clientFPSdata = 0;
 diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
-index da729d7..ff1668c 100644
+index da729d7..f561494 100644
 --- a/lib/raop_handlers.h
 +++ b/lib/raop_handlers.h
 @@ -248,12 +248,29 @@ raop_handler_info(raop_conn_t *conn,
@@ -334,14 +382,27 @@ index da729d7..ff1668c 100644
          plist_get_string_val(req_user_node, &user);
          logger_log(raop->logger, LOGGER_INFO, "pair-setup-pin:  device_id = %s", user);
          snprintf(pin, 6, "%04u", raop->pin % 10000);
-@@ -374,8 +402,13 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+@@ -363,7 +391,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+             logger_log(raop->logger, LOGGER_DEBUG, "client SRP6a proof <M> :\n%s", str);	    
+             free (str);
+         }
+-        int ret = -1;
++        int ret = SRP_PROOF_NOT_CHECKED;
+         if (client_proof_len == SRP_PROOF_SIZE) {
+             memcpy(proof, client_proof, sizeof(proof));
+             ret = srp_validate_proof(conn->session, raop->pairing, (const unsigned char *) client_pk,
+@@ -374,8 +402,17 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
          plist_free(req_root_node);
          if (ret < 0) {
              logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client proof not validated)");
-+            if (raop->pin_failures < 255) {
-+                raop->pin_failures++;
++            /* only a proof that was checked against an issued PIN is a wrong guess: a request that had
++             * nothing to be checked against must not be able to lock PIN pairing for everybody */
++            if (ret == SRP_PROOF_WRONG) {
++                if (raop->pin_failures < 255) {
++                    raop->pin_failures++;
++                }
++                raop->pin_last_failure = time(NULL);
 +            }
-+            raop->pin_last_failure = time(NULL);
              goto authentication_failed;
          }
 +        raop->pin_failures = 0;

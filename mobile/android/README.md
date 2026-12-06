@@ -42,6 +42,7 @@ bash mobile/android/scripts/build_apk.sh
 Outputs:
 - `mobile/android/dist/lumecast-android-debug.apk`
 - `mobile/android/dist/lumecast-android-release-unsigned.apk`
+- `mobile/android/dist/lumecast-android-release.apk`: the release variant signed through `box/android/scripts/sign_apk.sh`. With `LUME_RELEASE_KEYSTORE`, `LUME_RELEASE_KEY_ALIAS` and `LUME_RELEASE_KEYSTORE_PASSWORD` set it carries the release key; otherwise a throwaway key whose certificate says "NOT FOR RELEASE". Published releases ship this file, signed with the release key.
 
 ### Standalone Native NDK Verification (`arm64-v8a` + `armeabi-v7a`)
 

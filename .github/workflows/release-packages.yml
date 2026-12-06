@@ -677,17 +677,51 @@ jobs:
             -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
           "$RUNNER_TEMP/test_lau1_frame"
 
-      - name: Stage native ARM64 libraries and build LumeBox APK
+      - name: Prepare the Android release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            if [[ "$IS_RELEASE_TAG" == "true" ]]; then
+              echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+              exit 1
+            fi
+            echo "::warning::No Android release key is configured: this dry run signs with a throwaway key. Its APKs are not release artifacts."
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.keystore"
+          echo "LUME_RELEASE_KEYSTORE=$RUNNER_TEMP/android-release.keystore" >> "$GITHUB_ENV"
+
+      - name: Stage native ARM64 libraries and build the signed LumeBox release APK
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           LUME_BUILD_AIRPLAY: "1"
+          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
+          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          LUME_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: |
           set -euo pipefail
-          bash box/android/scripts/stage_native.sh --apk --ndk "$ANDROID_HOME/ndk/26.3.11579264"
+          bash box/android/scripts/stage_native.sh --apk --release --ndk "$ANDROID_HOME/ndk/26.3.11579264"
           out="$RUNNER_TEMP/box-apk-dist"
           mkdir -p "$out"
           apk="$out/lumebox-android-arm64-${RELEASE_VERSION}.apk"
           install -m 0644 box/android/build/lumebox-android-arm64.apk "$apk"
+          # The published package must be the release variant and report this release's version.
+          aapt2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
+          badging="$("$aapt2" dump badging "$apk")"
+          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
+            echo "::error::$apk does not report version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          if grep -q '^application-debuggable' <<<"$badging"; then
+            echo "::error::$apk is debuggable"
+            exit 1
+          fi
           python3 - "$apk" <<'PY'
           import sys
           import zipfile
@@ -713,6 +747,10 @@ jobs:
             LC_ALL=C sha256sum -- "lumebox-android-arm64-${RELEASE_VERSION}.apk" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
+
+      - name: Remove the signing key from the runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android-release.keystore"
 
       - name: Upload Android AR Box APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -771,18 +809,52 @@ jobs:
           cmake --build "$RUNNER_TEMP/mobile-host-jni"
           ctest --test-dir "$RUNNER_TEMP/mobile-host-jni" --output-on-failure -V
 
-      - name: Build and verify LumeCast Android APKs
+      - name: Prepare the Android release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            if [[ "$IS_RELEASE_TAG" == "true" ]]; then
+              echo "::error::secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set: a tagged release must be signed with the release key"
+              exit 1
+            fi
+            echo "::warning::No Android release key is configured: this dry run signs with a throwaway key. Its APKs are not release artifacts."
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.keystore"
+          echo "LUME_RELEASE_KEYSTORE=$RUNNER_TEMP/android-release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build, sign and verify LumeCast Android APKs
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           ANDROID_NDK_VERSION: "28.2.13676358"
           ANDROID_CMAKE_VERSION: "3.22.1"
+          LUME_VERSION_NAME: ${{ needs.prepare-release.outputs.version }}
+          LUME_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          LUME_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          LUME_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          LUME_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: |
           set -euo pipefail
           bash mobile/android/scripts/build_apk.sh
           out="$RUNNER_TEMP/mobile-apk-dist"
           mkdir -p "$out"
-          install -m 0644 mobile/android/dist/lumecast-android-debug.apk \
-            "$out/lumecast-android-${RELEASE_VERSION}.apk"
+          apk="$out/lumecast-android-${RELEASE_VERSION}.apk"
+          install -m 0644 mobile/android/dist/lumecast-android-release.apk "$apk"
+          # The published package must be the release variant and report this release's version.
+          aapt2="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -type f | sort -V | tail -n1)"
+          badging="$("$aapt2" dump badging "$apk")"
+          if ! grep -qF "versionName='${RELEASE_VERSION}'" <<<"$badging"; then
+            echo "::error::$apk does not report version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          if grep -q '^application-debuggable' <<<"$badging"; then
+            echo "::error::$apk is debuggable"
+            exit 1
+          fi
           install -m 0644 mobile/android/dist/lumecast-android-release-unsigned.apk \
             "$out/lumecast-android-${RELEASE_VERSION}-release-unsigned.apk"
           (
@@ -793,6 +865,10 @@ jobs:
               | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
+
+      - name: Remove the signing key from the runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android-release.keystore"
 
       - name: Upload Android Mobile Cast APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

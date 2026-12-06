@@ -202,7 +202,9 @@ func ensureDir(dir string, dirPerm os.FileMode, restrictPrivate, restrictPrivate
 	if err := RefuseDirSymlinks(clean); err != nil {
 		return err
 	}
-	if !restrictPrivate {
+	// Only an owner-only directory vouches for itself. A private file in a directory
+	// others may enter (netmode's hostapd.conf, 0755) gets the strict ancestor walk too.
+	if !(restrictPrivate && dirPerm&0o077 == 0) {
 		if err := refuseAncestorSymlinks(clean); err != nil {
 			return err
 		}

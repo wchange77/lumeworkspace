@@ -195,6 +195,14 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(realSub, "loose")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("non-private directory was created through a symlinked ancestor: %v", err)
 	}
+	// A private file does not make a 0755 directory owner-only: same refusal.
+	sharedDir := WriteOptions{Perm: 0o600, DirPerm: 0o755, RestrictPrivate: true}
+	if err := WriteFileAtomic(filepath.Join(dirLink, "shared", "secret.conf"), []byte("s"), sharedDir); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("private file in a 0755 directory under symlinked ancestor err = %v, want ErrSymlink", err)
+	}
+	if _, err := os.Lstat(filepath.Join(realSub, "shared")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("0755 directory was created through a symlinked ancestor: %v", err)
+	}
 
 	// An ancestor that does not resolve to a directory is still refused, and nothing
 	// is created through it.

@@ -318,7 +318,7 @@ func TestOpenTrustStoreStartsWhenBackupMirrorCannotBeWritten(t *testing.T) {
 
 // A store this account can never write must not open. The hub would serve every
 // paired device and then fail every Revoke, leaving no way to cut a device off.
-func TestOpenTrustStoreRefusesAStoreItCanNeverWrite(t *testing.T) {
+func TestOpenTrustStoreRefusesWhenItsOpeningWriteCanNeverSucceed(t *testing.T) {
 	t.Cleanup(func() { testBeforeBackupMirror = nil })
 	for _, permanent := range []error{persist.ErrPermission, persist.ErrSymlink, fs.ErrPermission, syscall.EROFS} {
 		path, _, _, _ := setupSeededTrustStore(t)
@@ -335,6 +335,36 @@ func TestOpenTrustStoreRefusesAStoreItCanNeverWrite(t *testing.T) {
 		if !errors.As(err, &corrupt) || corrupt.Reason != CorruptionReasonPermission {
 			t.Fatalf("OpenTrustStore on a store that fails with %v = %v, want CorruptionError(permission)", permanent, err)
 		}
+	}
+}
+
+// The same refusal through the real file system: a primary that carries a digest has to
+// be rewritten at open, and the directory no longer allows writing.
+func TestOpenTrustStoreRefusesADigestPrimaryInAReadOnlyDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX directory permissions and a non-root user")
+	}
+	path, _, _, _ := setupSeededTrustStore(t)
+	mirror, err := os.ReadFile(trustBackupPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, mirror, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, err = OpenTrustStore(path)
+	var corrupt *CorruptionError
+	if !errors.As(err, &corrupt) || corrupt.Reason != CorruptionReasonPermission {
+		t.Fatalf("OpenTrustStore of a digest-carrying primary in a read-only directory = %v, want CorruptionError(permission)", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, mirror) {
+		t.Fatalf("the primary changed although the open was refused (%v)", err)
 	}
 }
 

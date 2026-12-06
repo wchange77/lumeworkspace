@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import android.system.Os
 import android.util.Log
 import java.io.BufferedReader
@@ -56,6 +57,7 @@ internal class AirPlaySession(
     private var processStdin: BufferedWriter? = null
     private var readerThread: Thread? = null
     private var generation = 0L
+    private var restartFailures = 0
     private var clientSeq = 0L
     private var clientEpoch = 0L
     private var currentClientApproved = false
@@ -319,6 +321,7 @@ internal class AirPlaySession(
             return
         }
         activeProcess = proc
+        val startedAtMs = SystemClock.elapsedRealtime()
         processStdin = BufferedWriter(OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8))
         if (lastMediaPort in 1..65535 && canForwardMediaLocked()) {
             lastSentMediaPort = lastMediaPort
@@ -377,6 +380,14 @@ internal class AirPlaySession(
                                     failed = true,
                                 ),
                             )
+                            // The receiver exited on its own (crash, kill): bring it back, waiting
+                            // longer each time it keeps dying.
+                            val plan = airPlayRestartPlan(
+                                restartFailures,
+                                SystemClock.elapsedRealtime() - startedAtMs,
+                            )
+                            restartFailures = plan.failures
+                            scheduleRestartLocked(gen, plan.delayMs)
                         }
                     }
                 }
@@ -386,6 +397,25 @@ internal class AirPlaySession(
             start()
         }
         readerThread = reader
+    }
+
+    /** Any start or stop in the meantime changes [generation] and so cancels this restart. */
+    private fun scheduleRestartLocked(gen: Long, delayMs: Long) {
+        Thread({
+            try {
+                Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            post {
+                if (gen == generation && desiredEnabled && activeProcess == null) {
+                    startProcessLocked()
+                }
+            }
+        }, "LumeAirPlay restart").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun handleEventLocked(event: AirPlayEvent) {

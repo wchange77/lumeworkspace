@@ -1359,7 +1359,8 @@ static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
 static void cb_conn_init(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
     if (!app || atomic_load(&app->stop)) return;
-    /* P2-1: Do NOT tear down an active admitted mirroring or video-URL session on a bare TCP accept(). */
+    /* Called once a connection has identified itself as a client, never on a bare TCP accept (patch 0002).
+     * P2-1: Do NOT tear down an active admitted mirroring or video-URL session for a further connection. */
     pthread_mutex_lock(&app->state_mu);
     bool mirror_busy = app->mirror_active && !app->session_evicted &&
                        (!app->cfg.consent_required || app->client_admitted);
@@ -1910,7 +1911,11 @@ int main(int argc, char **argv) {
     if (!raop) return 3;
     raop_set_log_callback(raop, cb_log, &g_app);
     raop_set_log_level(raop, LOGGER_WARNING);
-    if (raop_init2(raop, 1, g_app.cfg.mac_str, g_app.cfg.keyfile[0] ? g_app.cfg.keyfile : "")) {
+    /* nohold: with consent on, a second host must not be able to replace (and so end) a session that is
+     * approved or waiting for approval; it is answered 409 until the holder leaves (patch 0002 still lets
+     * the holder's own address back in). Without consent the newest client wins. */
+    int nohold = g_app.cfg.consent_required ? 0 : 1;
+    if (raop_init2(raop, nohold, g_app.cfg.mac_str, g_app.cfg.keyfile[0] ? g_app.cfg.keyfile : "")) {
         raop_destroy(raop);
         return 4;
     }

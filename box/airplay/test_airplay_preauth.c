@@ -1,0 +1,858 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * Pre-auth regression tests for the AirPlay receiver (box/airplay).
+ *
+ * Starts the host build of lume_airplay (build_host.sh), talks to it over 127.0.0.1 only, and checks that
+ * hostile requests sent before pairing are turned away without taking the process or an approved session
+ * down, while a legitimate client (open mode and PIN mode) still pairs and reaches SETUP.
+ *
+ * Usage: test_airplay_preauth /path/to/lume_airplay [case ...]
+ */
+#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <plist/plist.h>
+
+#include "crypto.h" /* UxPlay wrappers: x25519_*, ed25519_*, aes_ctr_*, gcm_encrypt, sha_* (SHA-512) */
+
+#define PLIST_HDR "Content-Type: application/x-apple-binary-plist\r\n"
+#define CSEQ "CSeq: 1\r\n"
+#define DEVICE_ID "AA:BB:CC:DD:EE:FF"
+
+static const char *g_bin;
+static int g_timing_port; /* our own UDP socket: where the receiver's NTP queries for test clients go */
+static int g_failures;
+static bool g_case_failed;
+
+#define CHECK(cond, ...)                                              \
+    do {                                                              \
+        if (!(cond)) {                                                \
+            fprintf(stderr, "    FAIL %s:%d: ", __FILE__, __LINE__);  \
+            fprintf(stderr, __VA_ARGS__);                             \
+            fprintf(stderr, "\n");                                    \
+            g_case_failed = true;                                     \
+            return;                                                   \
+        }                                                             \
+    } while (0)
+
+/* Leak checking is off: every case abandons its keys and sockets on the first failed CHECK. */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* ---------------------------------------------------------------- receiver process */
+
+static struct {
+    pid_t pid;
+    int to_stdin;
+    int from_stdout;
+    int port;
+    bool reaped;
+    int status;
+    char dir[128];
+    char lines[65536];
+    size_t len;
+} g_rx;
+
+/* Waits up to timeout_ms for a stdout line containing needle. Lines before it are dropped; without a
+ * match nothing is dropped. */
+static bool rx_wait(const char *needle, char *out, size_t cap, int timeout_ms) {
+    int64_t deadline = now_ms() + timeout_ms;
+    for (;;) {
+        char *start = g_rx.lines;
+        char *nl;
+        while ((nl = memchr(start, '\n', (size_t)(g_rx.lines + g_rx.len - start))) != NULL) {
+            *nl = '\0';
+            bool hit = strstr(start, needle) != NULL;
+            if (hit && out) snprintf(out, cap, "%s", start);
+            *nl = '\n';
+            if (hit) {
+                size_t used = (size_t)(nl + 1 - g_rx.lines);
+                memmove(g_rx.lines, nl + 1, g_rx.len - used);
+                g_rx.len -= used;
+                return true;
+            }
+            start = nl + 1;
+        }
+        int64_t left = deadline - now_ms();
+        if (left <= 0) return false;
+        struct pollfd pfd = {.fd = g_rx.from_stdout, .events = POLLIN};
+        if (poll(&pfd, 1, (int)left) <= 0) continue;
+        char chunk[4096];
+        ssize_t n = read(g_rx.from_stdout, chunk, sizeof(chunk));
+        if (n <= 0 || g_rx.len + (size_t)n > sizeof(g_rx.lines)) return false;
+        memcpy(g_rx.lines + g_rx.len, chunk, (size_t)n);
+        g_rx.len += (size_t)n;
+    }
+}
+
+static bool rx_alive(void) {
+    if (g_rx.reaped) return false;
+    if (waitpid(g_rx.pid, &g_rx.status, WNOHANG) == g_rx.pid) g_rx.reaped = true;
+    return !g_rx.reaped;
+}
+
+static void rx_command(const char *fmt, ...) {
+    char line[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n > 0 && write(g_rx.to_stdin, line, (size_t)n) < 0) perror("write to receiver");
+}
+
+static bool rx_start(const char *pin_mode) {
+    memset(&g_rx, 0, sizeof(g_rx));
+    const char *tmp = getenv("TMPDIR");
+    snprintf(g_rx.dir, sizeof(g_rx.dir), "%s/airplay-preauth-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(g_rx.dir)) {
+        g_rx.dir[0] = '\0';
+        return false;
+    }
+    const char *dir = g_rx.dir;
+    int in[2], out[2];
+    if (pipe(in) != 0 || pipe(out) != 0) return false;
+    g_rx.pid = fork();
+    if (g_rx.pid < 0) return false;
+    if (g_rx.pid == 0) {
+        dup2(in[0], STDIN_FILENO);
+        dup2(out[1], STDOUT_FILENO);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        if (chdir(dir) != 0) _exit(126);
+        setenv("ASAN_OPTIONS", "detect_leaks=0", 1);
+        execl(g_bin, g_bin, "--name", "PreauthTest", "--no-mdns", "--no-video-url", "--consent",
+              "--pin-mode", pin_mode, "--keyfile", "airplay.key", "--trusted-clients-file", "trusted.tsv",
+              "--hub-keyfile", "hub.key", (char *)NULL);
+        _exit(127);
+    }
+    close(in[0]);
+    close(out[1]);
+    g_rx.to_stdin = in[1];
+    g_rx.from_stdout = out[0];
+    char line[8192];
+    if (!rx_wait("\"event\":\"ready\"", line, sizeof(line), 10000)) return false;
+    const char *p = strstr(line, "\"port\":");
+    g_rx.port = p ? atoi(p + 7) : 0;
+    return g_rx.port > 0;
+}
+
+/* QUIT on stdin must end the receiver with exit status 0. */
+static bool rx_stop(void) {
+    if (rx_alive()) {
+        rx_command("QUIT\n");
+        for (int i = 0; i < 100 && rx_alive(); i++) usleep(100000);
+        if (rx_alive()) {
+            kill(g_rx.pid, SIGKILL);
+            waitpid(g_rx.pid, &g_rx.status, 0);
+            g_rx.reaped = true;
+            g_rx.status = -1;
+        }
+    }
+    return WIFEXITED(g_rx.status) && WEXITSTATUS(g_rx.status) == 0;
+}
+
+/* After every case: makes sure the receiver is gone and removes its state directory (only the files it is
+ * known to create). */
+static void rx_cleanup(void) {
+    static const char *const files[] = {"airplay.key", "hub.key", "trusted.tsv"};
+    if (g_rx.pid > 0) {
+        if (!g_rx.reaped) {
+            kill(g_rx.pid, SIGKILL);
+            waitpid(g_rx.pid, &g_rx.status, 0);
+        }
+        close(g_rx.to_stdin);
+        close(g_rx.from_stdout);
+        g_rx.pid = 0;
+    }
+    for (size_t i = 0; g_rx.dir[0] && i < sizeof(files) / sizeof(files[0]); i++) {
+        char path[160];
+        snprintf(path, sizeof(path), "%s/%s", g_rx.dir, files[i]);
+        unlink(path);
+    }
+    if (g_rx.dir[0]) rmdir(g_rx.dir);
+    g_rx.dir[0] = '\0';
+}
+
+static uint64_t epoch_of(const char *line) {
+    const char *p = strstr(line, "\"epoch\":");
+    return p ? strtoull(p + 8, NULL, 10) : 0;
+}
+
+/* ---------------------------------------------------------------- RTSP / HTTP client */
+
+typedef struct {
+    unsigned char body[4096];
+    size_t len;
+} reply_t;
+
+/* Connects to the receiver on 127.0.0.1. `from` (another 127.0.0.0/8 address) plays a second host. */
+static int dial_from(const char *from) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in src = {.sin_family = AF_INET};
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)g_rx.port)};
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct timeval tv = {.tv_sec = 2};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if ((from && (inet_pton(AF_INET, from, &src.sin_addr) != 1 ||
+                  bind(fd, (struct sockaddr *)&src, sizeof(src)) != 0)) ||
+        connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int dial(void) { return dial_from(NULL); }
+
+/* Sends one request. Returns the status code, or 0 when the peer closed or stayed silent instead. */
+static int request(int fd, const char *method, const char *url, const char *protocol, const char *headers,
+                   const void *body, size_t body_len, reply_t *rep) {
+    char head[4096];
+    int n = snprintf(head, sizeof(head), "%s %s %s\r\n%sContent-Length: %zu\r\n\r\n", method, url, protocol,
+                     headers, body_len);
+    if (n <= 0 || (size_t)n >= sizeof(head)) return 0;
+    if (send(fd, head, (size_t)n, MSG_NOSIGNAL) != n) return 0;
+    if (body_len && send(fd, body, body_len, MSG_NOSIGNAL) != (ssize_t)body_len) return 0;
+
+    char buf[8192];
+    size_t have = 0;
+    char *end = NULL;
+    while (!end) {
+        if (have + 1 >= sizeof(buf)) return 0;
+        ssize_t r = recv(fd, buf + have, sizeof(buf) - have - 1, 0);
+        if (r <= 0) return 0;
+        have += (size_t)r;
+        buf[have] = '\0';
+        end = strstr(buf, "\r\n\r\n");
+    }
+    const char *sp = strchr(buf, ' ');
+    int status = sp ? atoi(sp + 1) : 0;
+    size_t want = 0;
+    const char *cl = strcasestr(buf, "Content-Length:");
+    if (cl && cl < end) want = (size_t)strtoul(cl + 15, NULL, 10);
+    size_t got = have - (size_t)(end + 4 - buf);
+    if (want > sizeof(rep->body) || got > want) return 0;
+    if (rep) memcpy(rep->body, end + 4, got);
+    while (got < want) {
+        unsigned char tmp[4096];
+        ssize_t r = recv(fd, tmp, want - got, 0);
+        if (r <= 0) return 0;
+        if (rep) memcpy(rep->body + got, tmp, (size_t)r);
+        got += (size_t)r;
+    }
+    if (rep) rep->len = want;
+    return status;
+}
+
+static int rtsp(int fd, const char *method, const char *url, const char *headers, const void *body,
+                size_t body_len, reply_t *rep) {
+    char all[512];
+    snprintf(all, sizeof(all), CSEQ "%s", headers);
+    return request(fd, method, url, "RTSP/1.0", all, body, body_len, rep);
+}
+
+static int rtsp_plist(int fd, const char *method, const char *url, plist_t dict, reply_t *rep) {
+    char *bin = NULL;
+    uint32_t len = 0;
+    plist_to_bin(dict, &bin, &len);
+    plist_free(dict);
+    int status = rtsp(fd, method, url, PLIST_HDR, bin, len, rep);
+    plist_mem_free(bin);
+    return status;
+}
+
+/* Copies a data item out of a binary-plist reply; returns its length (0 if absent or too large). */
+static size_t reply_data(const reply_t *rep, const char *key, unsigned char *out, size_t cap) {
+    plist_t root = NULL;
+    plist_from_bin((const char *)rep->body, (uint32_t)rep->len, &root);
+    char *val = NULL;
+    uint64_t len = 0;
+    plist_t item = root ? plist_dict_get_item(root, key) : NULL;
+    if (item && plist_get_node_type(item) == PLIST_DATA) plist_get_data_val(item, &val, &len);
+    if (val && len <= cap) memcpy(out, val, len);
+    else len = 0;
+    plist_mem_free(val);
+    plist_free(root);
+    return (size_t)len;
+}
+
+/* ---------------------------------------------------------------- client-side pairing */
+
+static void sha512_2(const char *salt, const unsigned char *data, int len, unsigned char out16[16]) {
+    unsigned char hash[64];
+    sha_ctx_t *ctx = sha_init();
+    sha_update(ctx, (const uint8_t *)salt, (int)strlen(salt));
+    sha_update(ctx, data, len);
+    sha_final(ctx, hash, NULL);
+    sha_destroy(ctx);
+    memcpy(out16, hash, 16);
+}
+
+static void sha1_parts(unsigned char out[20], int count, ...) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(ctx, EVP_sha1(), NULL);
+    va_list ap;
+    va_start(ap, count);
+    for (int i = 0; i < count; i++) {
+        const void *p = va_arg(ap, const void *);
+        size_t n = va_arg(ap, size_t);
+        EVP_DigestUpdate(ctx, p, n);
+    }
+    va_end(ap);
+    EVP_DigestFinal_ex(ctx, out, NULL);
+    EVP_MD_CTX_free(ctx);
+}
+
+/* Pair-verify as a client that owns `ed`. ecdh_override replaces the X25519 public key sent in step 1.
+ * Returns the status of the last step that was sent. */
+static int pair_verify(int fd, const ed25519_key_t *ed, const unsigned char *ecdh_override) {
+    unsigned char msg[4 + 64] = {1, 0, 0, 0};
+    x25519_key_t *ours = x25519_key_generate();
+    x25519_key_get_raw(msg + 4, ours);
+    if (ecdh_override) memcpy(msg + 4, ecdh_override, 32);
+    ed25519_key_get_raw(msg + 36, ed);
+    reply_t rep;
+    int status = rtsp(fd, "POST", "/pair-verify", "", msg, sizeof(msg), &rep);
+    if (status != 200 || rep.len != 96 || ecdh_override) {
+        x25519_key_destroy(ours);
+        return status == 200 && rep.len != 96 ? 0 : status;
+    }
+    unsigned char secret[32], key[16], iv[16], sig_msg[64], sig[64], pad[64] = {0};
+    x25519_key_t *theirs = x25519_key_from_raw(rep.body);
+    (void)x25519_derive_secret(secret, ours, theirs);
+    sha512_2("Pair-Verify-AES-Key", secret, 32, key);
+    sha512_2("Pair-Verify-AES-IV", secret, 32, iv);
+    memcpy(sig_msg, msg + 4, 32);
+    memcpy(sig_msg + 32, rep.body, 32);
+    ed25519_sign(sig, sizeof(sig), sig_msg, sizeof(sig_msg), ed);
+    aes_ctx_t *aes = aes_ctr_init(key, iv);
+    aes_ctr_encrypt(aes, pad, pad, sizeof(pad)); /* keystream the server used for its own signature */
+    unsigned char fin[4 + 64] = {0};
+    aes_ctr_encrypt(aes, sig, fin + 4, sizeof(sig));
+    aes_ctr_destroy(aes);
+    x25519_key_destroy(theirs);
+    x25519_key_destroy(ours);
+    return rtsp(fd, "POST", "/pair-verify", "", fin, sizeof(fin), NULL);
+}
+
+static int setup_request(int fd) {
+    unsigned char ekey[72], eiv[16];
+    memset(ekey, 0x11, sizeof(ekey));
+    memset(eiv, 0x22, sizeof(eiv));
+    plist_t d = plist_new_dict();
+    plist_dict_set_item(d, "ekey", plist_new_data((const char *)ekey, sizeof(ekey)));
+    plist_dict_set_item(d, "eiv", plist_new_data((const char *)eiv, sizeof(eiv)));
+    plist_dict_set_item(d, "deviceID", plist_new_string(DEVICE_ID));
+    plist_dict_set_item(d, "model", plist_new_string("iPhone14,2"));
+    plist_dict_set_item(d, "name", plist_new_string("Test Phone"));
+    plist_dict_set_item(d, "timingProtocol", plist_new_string("NTP"));
+    plist_dict_set_item(d, "timingPort", plist_new_uint((uint64_t)g_timing_port));
+    return rtsp_plist(fd, "SETUP", "rtsp://127.0.0.1/1", d, NULL);
+}
+
+/* RFC 5054 2048-bit group, as used by the receiver (SRP-6a, SHA-1, Apple's 40-byte session key). */
+static const char SRP_N_HEX[] =
+    "AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050A37329CBB4"
+    "A099ED8193E0757767A13DD52312AB4B03310DCD7F48A9DA04FD50E8083969EDB767B0CF60"
+    "95179A163AB3661A05FBD5FAAAE82918A9962F0B93B855F97993EC975EEAA80D740ADBF4FF"
+    "747359D041D5C33EA71D281E446B14773BCA97B43A23FB801676BD207A436C6481F1D2B907"
+    "8717461A5B9D32E688F87748544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB37861"
+    "60279004E57AE6AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DB"
+    "FBB694B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73";
+
+static BIGNUM *bn_hash_padded(const BIGNUM *a, const BIGNUM *b) {
+    unsigned char buf[512], h[20];
+    BN_bn2binpad(a, buf, 256);
+    BN_bn2binpad(b, buf + 256, 256);
+    sha1_parts(h, 1, buf, sizeof(buf));
+    return BN_bin2bn(h, sizeof(h), NULL);
+}
+
+/* SRP client: from salt and server key B computes the public key A, the proof M1 and the session key K. */
+static void srp_client(const char *pin, const unsigned char *salt, size_t salt_len, const unsigned char *B_raw,
+                       size_t B_len, unsigned char *A_out, size_t *A_len, unsigned char M1[20],
+                       unsigned char K[40]) {
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *N = NULL, *g = NULL, *a = BN_new(), *A = BN_new(), *v = BN_new(), *base = BN_new();
+    BIGNUM *e = BN_new(), *S = BN_new();
+    BN_hex2bn(&N, SRP_N_HEX);
+    BN_dec2bn(&g, "2");
+    BIGNUM *s = BN_bin2bn(salt, (int)salt_len, NULL);
+    BIGNUM *B = BN_bin2bn(B_raw, (int)B_len, NULL);
+    BN_rand(a, 256, BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY);
+    BN_mod_exp(A, g, a, N, ctx);
+
+    unsigned char s_bin[64], A_bin[256], B_bin[256], S_bin[256], N_bin[256], g_bin[1];
+    int s_n = BN_bn2bin(s, s_bin), A_n = BN_bn2bin(A, A_bin), B_n = BN_bn2bin(B, B_bin);
+    BN_bn2bin(N, N_bin);
+    BN_bn2bin(g, g_bin);
+
+    unsigned char h_up[20], h_x[20], h_N[20], h_g[20], h_I[20];
+    sha1_parts(h_up, 3, DEVICE_ID, strlen(DEVICE_ID), ":", (size_t)1, pin, strlen(pin));
+    sha1_parts(h_x, 2, s_bin, (size_t)s_n, h_up, sizeof(h_up));
+    BIGNUM *x = BN_bin2bn(h_x, sizeof(h_x), NULL);
+    BIGNUM *k = bn_hash_padded(N, g);
+    BIGNUM *u = bn_hash_padded(A, B);
+
+    BN_mod_exp(v, g, x, N, ctx);       /* v = g^x                 */
+    BN_mod_mul(v, k, v, N, ctx);       /* k*v                     */
+    BN_mod_sub(base, B, v, N, ctx);    /* B - k*v                 */
+    BN_mul(e, u, x, ctx);
+    BN_add(e, e, a);                   /* a + u*x                 */
+    BN_mod_exp(S, base, e, N, ctx);    /* S = (B - k*v)^(a + u*x) */
+    int S_n = BN_bn2bin(S, S_bin);
+
+    static const unsigned char zero[4] = {0, 0, 0, 0}, one[4] = {0, 0, 0, 1};
+    sha1_parts(K, 2, S_bin, (size_t)S_n, zero, sizeof(zero));
+    sha1_parts(K + 20, 2, S_bin, (size_t)S_n, one, sizeof(one));
+    sha1_parts(h_N, 1, N_bin, sizeof(N_bin));
+    sha1_parts(h_g, 1, g_bin, sizeof(g_bin));
+    sha1_parts(h_I, 1, DEVICE_ID, strlen(DEVICE_ID));
+    for (int i = 0; i < 20; i++) h_N[i] ^= h_g[i];
+    sha1_parts(M1, 6, h_N, sizeof(h_N), h_I, sizeof(h_I), s_bin, (size_t)s_n, A_bin, (size_t)A_n, B_bin,
+               (size_t)B_n, K, (size_t)40);
+    memcpy(A_out, A_bin, (size_t)A_n);
+    *A_len = (size_t)A_n;
+
+    BN_free(N); BN_free(g); BN_free(a); BN_free(A); BN_free(v); BN_free(base); BN_free(e); BN_free(S);
+    BN_free(s); BN_free(B); BN_free(x); BN_free(k); BN_free(u);
+    BN_CTX_free(ctx);
+}
+
+static int pin_step1(int fd, reply_t *rep) {
+    plist_t d = plist_new_dict();
+    plist_dict_set_item(d, "method", plist_new_string("pin"));
+    plist_dict_set_item(d, "user", plist_new_string(DEVICE_ID));
+    return rtsp_plist(fd, "POST", "/pair-setup-pin", d, rep);
+}
+
+static int pin_step2(int fd, const unsigned char *A, size_t A_len, const unsigned char proof[20]) {
+    plist_t d = plist_new_dict();
+    plist_dict_set_item(d, "pk", plist_new_data((const char *)A, A_len));
+    plist_dict_set_item(d, "proof", plist_new_data((const char *)proof, 20));
+    return rtsp_plist(fd, "POST", "/pair-setup-pin", d, NULL);
+}
+
+/* Third step: hand the receiver our Ed25519 key, sealed with the key derived from SRP session key K. */
+static int pin_step3(int fd, const ed25519_key_t *ed, const unsigned char K[40]) {
+    unsigned char key[16], iv[16], pk[32], epk[32], tag[16];
+    sha512_2("Pair-Setup-AES-Key", K, 40, key);
+    sha512_2("Pair-Setup-AES-IV", K, 40, iv);
+    iv[15]++;
+    ed25519_key_get_raw(pk, ed);
+    gcm_encrypt(pk, sizeof(pk), epk, key, iv, tag);
+    plist_t d = plist_new_dict();
+    plist_dict_set_item(d, "epk", plist_new_data((const char *)epk, sizeof(epk)));
+    plist_dict_set_item(d, "authTag", plist_new_data((const char *)tag, sizeof(tag)));
+    return rtsp_plist(fd, "POST", "/pair-setup-pin", d, NULL);
+}
+
+/* Steps 1 and 2 with the given PIN. Returns the status of the last step sent; K is valid on 200. */
+static int pin_prove(int fd, const char *pin, unsigned char K[40]) {
+    reply_t rep;
+    int status = pin_step1(fd, &rep);
+    if (status != 200) return status;
+    unsigned char salt[64], B[256], A[256], M1[20];
+    size_t salt_len = reply_data(&rep, "salt", salt, sizeof(salt));
+    size_t B_len = reply_data(&rep, "pk", B, sizeof(B));
+    size_t A_len = 0;
+    if (!salt_len || !B_len) return 0;
+    srp_client(pin, salt, salt_len, B, B_len, A, &A_len, M1, K);
+    return pin_step2(fd, A, A_len, M1);
+}
+
+/* Asks for a PIN and reads it from the receiver's `pin` event (what the glasses would display). */
+static bool pin_issue(int fd, char pin[8]) {
+    char line[256];
+    if (rtsp(fd, "POST", "/pair-pin-start", "", NULL, 0, NULL) != 200) return false;
+    if (!rx_wait("\"event\":\"pin\"", line, sizeof(line), 3000)) return false;
+    const char *p = strstr(line, "\"code\":\"");
+    if (!p) return false;
+    memcpy(pin, p + 8, 4);
+    pin[4] = '\0';
+    return true;
+}
+
+static ed25519_key_t *client_key(const char *seed) {
+    int result = 0;
+    return ed25519_key_generate(seed, "", &result);
+}
+
+/* ---------------------------------------------------------------- cases */
+
+static void case_legit_open(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    ed25519_key_t *ed = client_key("open-client");
+    unsigned char pk[32];
+    ed25519_key_get_raw(pk, ed);
+    int fd = dial();
+    reply_t rep;
+    CHECK(rtsp(fd, "POST", "/pair-setup", "", pk, sizeof(pk), &rep) == 200 && rep.len == 32, "pair-setup");
+    CHECK(pair_verify(fd, ed, NULL) == 200, "pair-verify");
+    CHECK(setup_request(fd) == 200, "SETUP");
+    char line[1024];
+    CHECK(rx_wait("\"event\":\"client\"", line, sizeof(line), 3000), "no client event after SETUP");
+    CHECK(strstr(line, "\"auth_strength\":\"none\"") && epoch_of(line) > 0, "client event: %s", line);
+    rx_command("ADMIT %llu\n", (unsigned long long)epoch_of(line));
+    CHECK(rtsp(fd, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "session unusable after ADMIT");
+    close(fd);
+    CHECK(rx_wait("\"event\":\"disconnected\"", NULL, 0, 4000), "owner close must end the session");
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+static void case_legit_pin(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("pin-client");
+    int fd = dial();
+    char pin[8];
+    unsigned char K[40];
+    CHECK(pin_issue(fd, pin), "pair-pin-start");
+    CHECK(pin_prove(fd, pin, K) == 200, "pair-setup-pin proof with the displayed PIN");
+    CHECK(pin_step3(fd, ed, K) == 200, "pair-setup-pin step 3");
+    CHECK(pair_verify(fd, ed, NULL) == 200, "pair-verify");
+    CHECK(setup_request(fd) == 200, "SETUP");
+    char line[1024];
+    CHECK(rx_wait("\"event\":\"client_verified\"", line, sizeof(line), 3000), "no client_verified event");
+    CHECK(strstr(line, "\"auth_strength\":\"cryptographic\""), "client_verified event: %s", line);
+
+    /* once remembered, the same key comes back with pair-verify alone: no PIN is issued or needed */
+    rx_command("ADMIT_REMEMBER %llu\n", (unsigned long long)epoch_of(line));
+    usleep(300000);
+    close(fd);
+    CHECK(rx_wait("\"event\":\"disconnected\"", NULL, 0, 4000), "no disconnected event");
+    fd = dial();
+    CHECK(pair_verify(fd, ed, NULL) == 200, "pair-verify of a remembered client");
+    CHECK(setup_request(fd) == 200, "SETUP of a remembered client");
+    CHECK(rx_wait("\"event\":\"client_verified\"", line, sizeof(line), 3000), "remembered client not verified");
+    CHECK(!rx_wait("\"event\":\"pin\"", NULL, 0, 0), "a PIN was shown to a remembered client");
+    close(fd);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (a) X-Apple-Session-ID on an RTSP connection: upstream asserted on a NULL session id. */
+static void case_session_id_on_rtsp(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int fd = dial();
+    int status = rtsp(fd, "GET", "/info", "X-Apple-Session-ID: 11111111-2222-3333-4444-555555555555\r\n", NULL,
+                      0, NULL);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(status == 400, "expected 400, got %d", status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* More than 20 header fields: upstream returned an unfinished 431 response and asserted on it. */
+static void case_overlong_headers(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    char headers[1024] = "";
+    for (int i = 0; i < 24; i++) snprintf(headers + strlen(headers), 32, "X-Pad-%d: 1\r\n", i);
+    int fd = dial();
+    int status = rtsp(fd, "GET", "/info", headers, NULL, 0, NULL);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(status == 431, "expected 431, got %d", status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Small-order X25519 key in pair-verify: upstream called exit() when OpenSSL refused the derivation. */
+static void case_low_order_ecdh(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    ed25519_key_t *ed = client_key("low-order-client");
+    unsigned char pk[32], zero[32] = {0};
+    ed25519_key_get_raw(pk, ed);
+    int fd = dial();
+    CHECK(rtsp(fd, "POST", "/pair-setup", "", pk, sizeof(pk), NULL) == 200, "pair-setup");
+    int status = pair_verify(fd, ed, zero);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(status == 470, "expected 470, got %d", status);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (b) Another host must not be able to end, or reset consent for, somebody else's approved session. */
+static void case_bystander_cannot_drop_session(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int owner = dial();
+    CHECK(setup_request(owner) == 200, "owner SETUP");
+    char line[1024];
+    CHECK(rx_wait("\"event\":\"client\"", line, sizeof(line), 3000), "no client event");
+    rx_command("ADMIT %llu\n", (unsigned long long)epoch_of(line));
+
+    int bare = dial_from("127.0.0.2"); /* connect + close, no data */
+    CHECK(bare >= 0, "bystander connect");
+    usleep(200000);
+    close(bare);
+    int other = dial_from("127.0.0.2"); /* a second host's first request */
+    int options = rtsp(other, "OPTIONS", "*", "", NULL, 0, NULL);
+    close(other);
+    other = dial_from("127.0.0.2");
+    int teardown = rtsp(other, "TEARDOWN", "rtsp://127.0.0.1/1", "", NULL, 0, NULL);
+    close(other);
+
+    /* every consent reset is announced by a connected or disconnected event */
+    CHECK(!rx_wait("nnected\"", line, sizeof(line), 2500), "bystander reset the session: %s", line);
+    CHECK(options == 409 && teardown == 409, "second host: OPTIONS %d, TEARDOWN %d, want 409", options,
+          teardown);
+    CHECK(rtsp(owner, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "owner connection was closed");
+    close(owner);
+    CHECK(rx_wait("\"event\":\"disconnected\"", NULL, 0, 4000), "owner close must end the session");
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (b) A connection that never reached SETUP holds no session, so it must not keep other clients out. */
+static void case_idle_connection_keeps_nobody_out(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int idle = dial_from("127.0.0.2");
+    CHECK(rtsp(idle, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "first connection");
+    int phone = dial();
+    CHECK(rtsp(phone, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "a client was refused because of an idle connection");
+    CHECK(setup_request(phone) == 200, "SETUP");
+    CHECK(rx_wait("\"event\":\"client\"", NULL, 0, 3000), "no client event");
+    close(idle);
+    close(phone);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (b) The session holder's own address may still replace its session (a phone that lost Wi-Fi and comes
+ * back must not wait for the 60 s idle timeout), and has to be approved again. */
+static void case_owner_can_reconnect(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    int stale = dial();
+    CHECK(setup_request(stale) == 200, "first SETUP");
+    char line[1024];
+    CHECK(rx_wait("\"event\":\"client\"", line, sizeof(line), 3000), "no client event");
+    uint64_t epoch = epoch_of(line);
+    rx_command("ADMIT %llu\n", (unsigned long long)epoch);
+
+    int fresh = dial(); /* the old connection is still open on the receiver's side */
+    CHECK(rtsp(fresh, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "same address was refused");
+    CHECK(rx_wait("\"event\":\"connected\"", NULL, 0, 3000), "no connected event for the new connection");
+    CHECK(setup_request(fresh) == 200, "SETUP on the new connection");
+    CHECK(rx_wait("\"event\":\"client\"", line, sizeof(line), 3000), "no client event for the new connection");
+    CHECK(epoch_of(line) > epoch, "new connection kept the old approval (epoch %llu)",
+          (unsigned long long)epoch_of(line));
+    close(stale);
+    close(fresh);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (c) Without /pair-pin-start the expected PIN was the constant "0000". */
+static void case_pin_not_issued(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    int fd = dial();
+    unsigned char K[40];
+    int status = pin_prove(fd, "0000", K);
+    close(fd);
+    CHECK(status != 200, "PIN 0000 was accepted without /pair-pin-start");
+    CHECK(status == 470, "expected 470, got %d", status);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (c) An issued PIN is good for one pair-setup-pin; the next one needs a new /pair-pin-start. */
+static void case_pin_one_shot(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    int fd = dial();
+    char pin[8];
+    CHECK(pin_issue(fd, pin), "pair-pin-start");
+    CHECK(pin_step1(fd, &(reply_t){0}) == 200, "first pair-setup-pin after pair-pin-start");
+    close(fd);
+    fd = dial();
+    unsigned char K[40];
+    int status = pin_prove(fd, "0000", K);
+    close(fd);
+    CHECK(status != 200, "PIN 0000 was accepted after the issued PIN was used up");
+    CHECK(status == 470, "expected 470, got %d", status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (c) A wrong PIN delays the next attempt; afterwards the right PIN still works. */
+static void case_pin_backoff(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("backoff-client");
+    int fd = dial();
+    char pin[8];
+    unsigned char K[40];
+    CHECK(pin_issue(fd, pin), "pair-pin-start");
+    char wrong[8];
+    snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
+    CHECK(pin_prove(fd, wrong, K) == 470, "wrong PIN must fail");
+    close(fd);
+    fd = dial();
+    int status = rtsp(fd, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(fd);
+    CHECK(status == 470, "new PIN right after a failure: got %d, want 470", status);
+    CHECK(!rx_wait("\"event\":\"pin\"", NULL, 0, 200), "a PIN was displayed during back-off");
+    sleep(3);
+    fd = dial();
+    CHECK(pin_issue(fd, pin), "pair-pin-start after back-off");
+    CHECK(pin_prove(fd, pin, K) == 200, "right PIN after back-off");
+    CHECK(pin_step3(fd, ed, K) == 200, "pair-setup-pin step 3");
+    close(fd);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* pair-setup-pin steps out of order: step 3 after step 1 used an all-zero session key, which let a client
+ * register its key (and pass as PIN-verified) without knowing the PIN; steps 2/3 alone hit a NULL pointer. */
+static void case_pin_steps_out_of_order(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("forger");
+    unsigned char zero_key[40] = {0}, junk[256] = {1}, proof[20] = {0};
+    char pin[8];
+
+    int fd = dial();
+    CHECK(pin_issue(fd, pin), "pair-pin-start");
+    CHECK(pin_step1(fd, &(reply_t){0}) == 200, "pair-setup-pin step 1");
+    int forged = pin_step3(fd, ed, zero_key);
+    int verify = forged == 200 ? pair_verify(fd, ed, NULL) : 0;
+    int setup = verify == 200 ? setup_request(fd) : 0;
+    close(fd);
+    CHECK(forged != 200, "step 3 accepted without a PIN proof (pair-verify %d, SETUP %d)", verify, setup);
+    CHECK(forged == 470, "expected 470, got %d", forged);
+    CHECK(!rx_wait("\"event\":\"client_verified\"", NULL, 0, 300), "forger was reported as PIN-verified");
+
+    fd = dial();
+    int step2 = pin_step2(fd, junk, sizeof(junk), proof);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "step 2 without step 1 killed the receiver (wait status 0x%x)", g_rx.status);
+    CHECK(step2 == 470, "step 2 without step 1: expected 470, got %d", step2);
+
+    fd = dial();
+    int step3 = pin_step3(fd, ed, zero_key);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "step 3 without step 1 killed the receiver (wait status 0x%x)", g_rx.status);
+    CHECK(step3 == 470, "step 3 without step 1: expected 470, got %d", step3);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* SRP public key A = 0: the verifier is refused and upstream used the NULL result. */
+static void case_srp_zero_public_key(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    int fd = dial();
+    char pin[8];
+    unsigned char zero[1] = {0}, proof[20] = {0};
+    CHECK(pin_issue(fd, pin), "pair-pin-start");
+    CHECK(pin_step1(fd, &(reply_t){0}) == 200, "pair-setup-pin step 1");
+    int status = pin_step2(fd, zero, sizeof(zero), proof);
+    close(fd);
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(status == 470, "expected 470, got %d", status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* (d) With the video-URL channel off, a CSeq header must not open the HTTP/1.1 URL handlers. */
+static void case_url_channel_off(void) {
+    CHECK(rx_start("0"), "receiver did not start");
+    static const struct { const char *method, *url; } reqs[] = {
+        {"GET", "/server-info"}, {"POST", "/play"},          {"POST", "/reverse"}, {"POST", "/scrub?position=1.0"},
+        {"POST", "/rate?value=1.0"}, {"POST", "/stop"},      {"POST", "/action"},  {"GET", "/playback-info"},
+        {"PUT", "/setProperty?forwardEndTime"}, {"POST", "/getProperty?playbackAccessLog"}, {"POST", "/fp-setup2"},
+    };
+    /* with CSeq: the bypass; without it: what a real video client sends (upstream ignored it silently) */
+    const char *const headers[] = {
+        "X-Apple-Session-ID: 11111111-2222-3333-4444-555555555555\r\n", CSEQ,
+    };
+    for (size_t i = 0; i < sizeof(reqs) / sizeof(reqs[0]); i++) {
+        for (int with_cseq = 1; with_cseq >= 0; with_cseq--) {
+            int fd = dial();
+            CHECK(fd >= 0, "connect for %s %s", reqs[i].method, reqs[i].url);
+            int status = request(fd, reqs[i].method, reqs[i].url, "HTTP/1.1", headers[with_cseq], NULL, 0, NULL);
+            close(fd);
+            CHECK(status == 403, "%s %s HTTP/1.1 (%s CSeq): got %d, want 403", reqs[i].method, reqs[i].url,
+                  with_cseq ? "with" : "without", status);
+        }
+    }
+    usleep(300000);
+    CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+static const struct {
+    const char *name;
+    void (*run)(void);
+} CASES[] = {
+    {"legit_open", case_legit_open},
+    {"legit_pin", case_legit_pin},
+    {"session_id_on_rtsp", case_session_id_on_rtsp},
+    {"overlong_headers", case_overlong_headers},
+    {"low_order_ecdh", case_low_order_ecdh},
+    {"bystander_cannot_drop_session", case_bystander_cannot_drop_session},
+    {"idle_connection_keeps_nobody_out", case_idle_connection_keeps_nobody_out},
+    {"owner_can_reconnect", case_owner_can_reconnect},
+    {"pin_not_issued", case_pin_not_issued},
+    {"pin_one_shot", case_pin_one_shot},
+    {"pin_backoff", case_pin_backoff},
+    {"pin_steps_out_of_order", case_pin_steps_out_of_order},
+    {"srp_zero_public_key", case_srp_zero_public_key},
+    {"url_channel_off", case_url_channel_off},
+};
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s /path/to/lume_airplay [case ...]\n", argv[0]);
+        return 2;
+    }
+    g_bin = realpath(argv[1], NULL); /* each receiver runs in its own temporary directory */
+    if (!g_bin) {
+        perror(argv[1]);
+        return 2;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    int timing_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in timing = {.sin_family = AF_INET};
+    socklen_t timing_len = sizeof(timing);
+    timing.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(timing_fd, (struct sockaddr *)&timing, sizeof(timing)) != 0 ||
+        getsockname(timing_fd, (struct sockaddr *)&timing, &timing_len) != 0) {
+        perror("timing socket");
+        return 2;
+    }
+    g_timing_port = ntohs(timing.sin_port);
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        bool wanted = argc == 2;
+        for (int a = 2; a < argc; a++) wanted = wanted || strcmp(argv[a], CASES[i].name) == 0;
+        if (!wanted) continue;
+        g_case_failed = false;
+        fprintf(stderr, "[ RUN  ] %s\n", CASES[i].name);
+        CASES[i].run();
+        if (g_case_failed) g_failures++;
+        rx_cleanup();
+        fprintf(stderr, "[ %s ] %s\n", g_case_failed ? "FAIL" : " OK ", CASES[i].name);
+    }
+    fprintf(stderr, "%d case(s) failed\n", g_failures);
+    return g_failures ? 1 : 0;
+}

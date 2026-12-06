@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -161,6 +162,17 @@ static bool rx_start(const char *pin_mode) {
     return g_rx.port > 0;
 }
 
+/* How many threads the receiver has (entries of /proc/<pid>/task). */
+static int rx_threads(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)g_rx.pid);
+    DIR *dir = opendir(path);
+    int count = 0;
+    for (struct dirent *e; dir && (e = readdir(dir));) count += e->d_name[0] != '.';
+    if (dir) closedir(dir);
+    return count;
+}
+
 /* QUIT on stdin must end the receiver with exit status 0. */
 static bool rx_stop(void) {
     if (rx_alive()) {
@@ -229,16 +241,11 @@ static int dial_from(const char *from) {
 
 static int dial(void) { return dial_from(NULL); }
 
-/* True if the receiver closes this connection within timeout_ms (replies not read so far are thrown away). */
+/* True if the receiver closes this connection within timeout_ms. */
 static bool peer_closed(int fd, int timeout_ms) {
-    int64_t deadline = now_ms() + timeout_ms;
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    char buf[4096];
-    for (int64_t left; (left = deadline - now_ms()) > 0 && poll(&pfd, 1, (int)left) == 1;) {
-        ssize_t r = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return true;
-    }
-    return false;
+    char byte;
+    return poll(&pfd, 1, timeout_ms) == 1 && recv(fd, &byte, 1, 0) == 0;
 }
 
 static void sleep_until(int64_t when_ms) {
@@ -994,8 +1001,9 @@ static void case_repeated_first_setup(void) {
 }
 
 /* A first SETUP after a TEARDOWN of the whole session, on the same connection, starts a new session: the
- * check against a repeated first SETUP must not refuse it. (The timing thread that such a TEARDOWN leaves
- * running must not be lost either: that is what the leak check looks at.) */
+ * check against a repeated first SETUP must not refuse it. Such a TEARDOWN leaves the timing thread of the
+ * old session running, and the new session must not simply forget it: the receiver would have one more
+ * thread and socket every time (LeakSanitizer does not see that, the thread still points at its own data). */
 static void case_setup_after_teardown(void) {
     CHECK(rx_start("0"), "receiver did not start");
     char line[1024];
@@ -1003,10 +1011,15 @@ static void case_setup_after_teardown(void) {
     CHECK(setup_request(fd) == 200, "SETUP");
     CHECK(rx_wait("\"event\":\"client\"", line, sizeof(line), 3000), "no client event");
     rx_command("ADMIT %llu\n", (unsigned long long)epoch_of(line));
-    CHECK(rtsp(fd, "TEARDOWN", "rtsp://127.0.0.1/1", "", NULL, 0, NULL) == 200, "TEARDOWN");
-    int again = setup_request(fd);
-    CHECK(again == 200, "first SETUP after TEARDOWN: expected 200, got %d", again);
-    CHECK(rtsp(fd, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "connection unusable after the second SETUP");
+    int threads = rx_threads();
+    for (int i = 0; i < 3; i++) {
+        CHECK(rtsp(fd, "TEARDOWN", "rtsp://127.0.0.1/1", "", NULL, 0, NULL) == 200, "TEARDOWN");
+        int again = setup_request(fd);
+        CHECK(again == 200, "first SETUP after TEARDOWN: expected 200, got %d", again);
+    }
+    CHECK(threads > 0 && rx_threads() == threads, "the receiver had %d threads after the first SETUP and has "
+          "%d after three more: timing threads of sessions that were torn down", threads, rx_threads());
+    CHECK(rtsp(fd, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "connection unusable after the last SETUP");
     close(fd);
     usleep(300000);
     CHECK(rx_alive(), "receiver died (wait status 0x%x)", g_rx.status);
@@ -1026,33 +1039,45 @@ static void case_client_that_never_reads(void) {
     for (int i = 0; i < 1024; i += 2) memcpy(req + len + i, "\r\n", 2);
     len += 1024;
 
-    int deaf = socket(AF_INET, SOCK_STREAM, 0);
-    int smallest = 1; /* the kernel raises it to its minimum */
-    struct timeval stall = {.tv_usec = 500000};
-    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)g_rx.port)};
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    setsockopt(deaf, SOL_SOCKET, SO_RCVBUF, &smallest, sizeof(smallest));
-    setsockopt(deaf, SOL_SOCKET, SO_SNDBUF, &smallest, sizeof(smallest));
-    setsockopt(deaf, SOL_SOCKET, SO_SNDTIMEO, &stall, sizeof(stall));
-    CHECK(connect(deaf, (struct sockaddr *)&sa, sizeof(sa)) == 0, "connect");
-    /* until the receiver has taken nothing for half a second: it is waiting in send() (or has hung up) */
-    int sent = 0;
-    int64_t start = now_ms();
-    while (now_ms() - start < 30000 && send(deaf, req, (size_t)len, MSG_NOSIGNAL) == len) sent++;
-    CHECK(now_ms() - start < 30000, "the receiver kept answering %d unread requests", sent);
-
-    /* HTTP/1.1 is refused (403) whoever asks: this request does not compete for the client slot, so it is
-     * not what ends the other connection */
-    int other = dial_from("127.0.0.2");
-    struct timeval bound = {.tv_sec = 5};
-    setsockopt(other, SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound));
-    int64_t asked = now_ms();
-    int status = request(other, "GET", "/info", "HTTP/1.1", "", NULL, 0, NULL);
-    close(other);
-    CHECK(status == 403, "after %d requests from a client that does not read, a second host got no answer in "
-          "%lld ms (status %d)", sent, (long long)(now_ms() - asked), status);
-    CHECK(peer_closed(deaf, 3000), "the client that does not read is still connected");
-    close(deaf);
+    /* that client is a child process: it sends until the receiver hangs up on it */
+    pid_t deaf = fork();
+    CHECK(deaf >= 0, "fork");
+    if (deaf == 0) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int smallest = 1; /* the kernel raises it to its minimum */
+        struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)g_rx.port)};
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &smallest, sizeof(smallest));
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) _exit(2);
+        while (send(fd, req, (size_t)len, MSG_NOSIGNAL) == len) {
+        }
+        _exit(0);
+    }
+    /* Meanwhile a second host asks, again and again, and must be answered within 5 s every time. HTTP/1.1
+     * is refused (403) whoever asks: these requests do not compete for the client slot, so they are not
+     * what ends the other connection. */
+    int64_t start = now_ms(), longest = 0;
+    int status = 403, child = 0;
+    bool hung_up = false;
+    while (status == 403 && !hung_up && now_ms() - start < 30000) {
+        int other = dial_from("127.0.0.2");
+        struct timeval bound = {.tv_sec = 5};
+        setsockopt(other, SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound));
+        int64_t asked = now_ms();
+        status = request(other, "GET", "/info", "HTTP/1.1", "", NULL, 0, NULL);
+        close(other);
+        if (now_ms() - asked > longest) longest = now_ms() - asked;
+        usleep(50000);
+        hung_up = waitpid(deaf, &child, WNOHANG) == deaf;
+    }
+    if (!hung_up) {
+        kill(deaf, SIGKILL);
+        waitpid(deaf, &child, 0);
+    }
+    CHECK(status == 403, "while a client did not read its replies, a second host got no answer in %lld ms "
+          "(status %d)", (long long)longest, status);
+    CHECK(hung_up && WIFEXITED(child) && WEXITSTATUS(child) == 0, "the client that does not read was still "
+          "connected after %lld s (wait status 0x%x)", (long long)((now_ms() - start) / 1000), child);
     status = options_from_second_host();
     CHECK(status == 200, "second host afterwards: got %d, want 200", status);
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);

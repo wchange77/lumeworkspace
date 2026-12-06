@@ -201,6 +201,12 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
     if (!rx || !cmd || cmd->tile_id == 0u || cmd->epoch == 0u) return -EINVAL;
     if (op_out) *op_out = LUME_HANDOFF_OP_NONE;
 
+    /* No pipeline to hand the URL to: refuse, never record a tile as playing. */
+    if (!rx->dispatch_cb) {
+        rx->rejected_cmds++;
+        return -ENOTSUP;
+    }
+
     /* Validate command semantics before allocating any tile slot. */
     if (cmd->action == LUME_HANDOFF_ACTION_PLAY && (!cmd->has_url || cmd->url[0] == '\0')) {
         rx->rejected_cmds++;
@@ -303,12 +309,10 @@ int lume_handoff_receiver_apply(LumeHandoffReceiver *rx,
     }
 
     next.last_epoch = cmd->epoch;
-    if (rx->dispatch_cb) {
-        int rc = rx->dispatch_cb(rx->dispatch_ctx, op, &next);
-        if (rc != 0) {
-            rx->rejected_cmds++;
-            return rc;
-        }
+    int rc = rx->dispatch_cb(rx->dispatch_ctx, op, &next);
+    if (rc != 0) {
+        rx->rejected_cmds++;
+        return rc;
     }
     *target = next;
     rx->accepted_cmds++;
@@ -395,6 +399,9 @@ static int handle_handoff_line(LumeHandoffReceiver *rx, int cfd, const char *lin
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"stale_epoch\"}\n");
     } else if (rc == -EACCES) {
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"forbidden_url\"}\n");
+    } else if (rc == -ENOTSUP) {
+        /* Nothing behind this socket can play the URL: say so instead of blaming the payload. */
+        snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"not_enabled\"}\n");
     } else {
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"invalid_payload\"}\n");
     }

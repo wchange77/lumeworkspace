@@ -2,6 +2,10 @@
 
 > **License**: `GPL-3.0-only` · **Tier**: **Tier 2 Optional Experimental Plugin** · **Default Build Gate**: `LUME_ENABLE_MIRACAST=OFF`
 
+## Status in v0.6.0
+
+**Receiving a Miracast session is not enabled.** `lume-miracast --serve` exits with status 3 and says so. The listener it used to start answered the `[MS-MICE]` handshake on `127.0.0.1` only and never started an RTSP session, consent or video, so a Windows PC could not cast to the box. The parsers, state machines and egress described below are library code exercised by `--self-test`, the unit tests and `tools/e2e_real`.
+
 ## 1. Tier 2 Experimental Isolation & Release Policy
 
 - **Feature Gate (`LUME_ENABLE_MIRACAST=OFF` by default)**: `box/miracast/CMakeLists.txt` builds **zero binaries and zero targets** unless explicitly opted in with `-DLUME_ENABLE_MIRACAST=ON`.

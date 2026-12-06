@@ -42,7 +42,9 @@ static void print_usage(void) {
             "Usage: lume-stream [options]\n"
             "  --manifest PATH           Load Contract 6 adapter-manifest.json\n"
             "  --bus-unix PATH           Connect to hub/ TileControlBus Unix socket\n"
-            "  --handoff-unix PATH       Listen for AirPlay stream.handoff NDJSON\n"
+            "  --handoff-unix PATH       AirPlay stream.handoff socket (not enabled in v0.6.0: no\n"
+            "                            pull pipeline is attached, every command is refused with\n"
+            "                            error_code \"not_enabled\" and nothing plays)\n"
             "  --mediamtx-bin PATH       Spawn pinned MediaMTX binary (optional)\n"
             "  --mediamtx-config PATH    MediaMTX YAML config path (generated if --write-mediamtx-yaml)\n"
             "  --write-mediamtx-yaml     Generate MediaMTX YAML to stdout and exit\n"
@@ -50,11 +52,6 @@ static void print_usage(void) {
             "  --print-heartbeat         Print one Contract 6 adapter.heartbeat JSON and exit\n"
             "  --help                    Show this message\n");
 }
-
-typedef struct StreamDaemonCtx {
-    LumeStreamLifecycle *lc;
-    LumeHandoffReceiver *handoff;
-} StreamDaemonCtx;
 
 static bool parse_u32_cli(const char *s, uint32_t min_v, uint32_t max_v, uint32_t *out) {
     if (!s || s[0] < '0' || s[0] > '9') return false;
@@ -65,37 +62,6 @@ static bool parse_u32_cli(const char *s, uint32_t min_v, uint32_t max_v, uint32_
     if (v < (unsigned long)min_v || v > (unsigned long)max_v) return false;
     *out = (uint32_t)v;
     return true;
-}
-
-static uint32_t count_active_handoff_tiles(const LumeHandoffReceiver *rx,
-                                           const LumeHandoffTileState *pending) {
-    uint32_t count = 0u;
-    bool seen_pending = false;
-    for (size_t i = 0u; i < LUME_HANDOFF_MAX_TILES; i++) {
-        if (!rx->tiles[i].in_use) continue;
-        if (pending && rx->tiles[i].tile_id == pending->tile_id) {
-            seen_pending = true;
-            if (pending->playing) count++;
-        } else if (rx->tiles[i].playing) {
-            count++;
-        }
-    }
-    if (pending && !seen_pending && pending->playing) {
-        count++;
-    }
-    if (count > LUME_STREAM_MAX_TILES) count = LUME_STREAM_MAX_TILES;
-    return count;
-}
-
-static int handoff_dispatch_cb(void *ctx,
-                               LumeHandoffPipelineOp op,
-                               const LumeHandoffTileState *st) {
-    (void)op;
-    StreamDaemonCtx *d = (StreamDaemonCtx *)ctx;
-    if (!d || !d->lc || !d->handoff || !st) return 0;
-    uint32_t tiles = count_active_handoff_tiles(d->handoff, st);
-    (void)lume_stream_lifecycle_set_active_tiles(d->lc, tiles, lume_stream_mono_ms());
-    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -211,13 +177,20 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* v0.6.0: AirPlay video URL handoff is not enabled. This daemon has no pull pipeline
+     * (FFmpeg pull -> D2 video / Contract 5 audio) behind the socket, so it registers no
+     * dispatch callback: the receiver refuses every command with "not_enabled" and no
+     * tile is ever counted as active for media that is not shown. */
     LumeHandoffReceiver handoff;
-    StreamDaemonCtx dctx = { &lc, &handoff };
     lume_handoff_receiver_init(&handoff,
                                LUME_URL_FLAG_DENY_LOOPBACK | LUME_URL_FLAG_DENY_METADATA,
-                               handoff_dispatch_cb,
-                               &dctx);
+                               NULL,
+                               NULL);
     if (handoff_unix) {
+        fprintf(stderr,
+                "lume-stream: AirPlay video URL handoff is not enabled in v0.6.0; every "
+                "stream.handoff command on %s is refused with error_code \"not_enabled\"\n",
+                handoff_unix);
         int rc = lume_handoff_receiver_bind(&handoff, handoff_unix);
         if (rc != 0) {
             fprintf(stderr, "lume-stream: failed to bind handoff socket %s (%d)\n", handoff_unix, rc);

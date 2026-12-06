@@ -251,6 +251,18 @@ static void emit_heartbeat(LumeCaptureLifecycle* lc, uint64_t now_ms) {
     }
 }
 
+/* The hub bus (stdin) is the only way input.event / input.release_all can reach
+ * this process. Once it is gone nobody can release what is still held, so drop
+ * every key and button now and stop feeding the dongle's 1 s host watchdog: if
+ * this write is lost, the firmware releases on its own. */
+static void on_bus_lost(LumeCaptureLifecycle* lc,
+                        LumeCaptureEspHidBinder* binder,
+                        bool* hid_keepalive) {
+    (void)lume_capture_esp_hid_release_all(binder, LUME_ESPHID_RELEASE_TEARDOWN);
+    *hid_keepalive = false;
+    (void)lume_capture_lifecycle_tile_detached(lc, lume_capture_now_ms());
+}
+
 static bool path_has_dot_segments(const char* path) {
     const char* p = path;
     while (*p != '\0') {
@@ -651,6 +663,7 @@ int main(int argc, char** argv) {
     size_t line_used = 0u;
     bool discard_until_nl = false;
     uint64_t last_hid_hb_ms = now_ms;
+    bool hid_keepalive = true;
     uint64_t last_virtual_h264_ms = 0u;
     uint64_t virtual_h264_seq = 0u;
 
@@ -664,7 +677,8 @@ int main(int argc, char** argv) {
         if (lume_capture_lifecycle_heartbeat_due(&lc, now_ms)) {
             emit_heartbeat(&lc, now_ms);
         }
-        if (hid_binder.open && now_ms >= last_hid_hb_ms && (now_ms - last_hid_hb_ms) >= 250u) {
+        if (hid_keepalive && hid_binder.open &&
+            now_ms >= last_hid_hb_ms && (now_ms - last_hid_hb_ms) >= 250u) {
             (void)lume_capture_esp_hid_send_heartbeat(&hid_binder);
             last_hid_hb_ms = now_ms;
         }
@@ -711,7 +725,7 @@ int main(int argc, char** argv) {
             if (prc > 0) {
                 if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
                     stdin_open = false;
-                    (void)lume_capture_lifecycle_tile_detached(&lc, lume_capture_now_ms());
+                    on_bus_lost(&lc, &hid_binder, &hid_keepalive);
                 } else if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
                     ssize_t got;
                     do {
@@ -720,7 +734,7 @@ int main(int argc, char** argv) {
                     if (got <= 0) {
                         if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
                             stdin_open = false;
-                            (void)lume_capture_lifecycle_tile_detached(&lc, lume_capture_now_ms());
+                            on_bus_lost(&lc, &hid_binder, &hid_keepalive);
                         }
                     } else {
                         line_used += (size_t)got;

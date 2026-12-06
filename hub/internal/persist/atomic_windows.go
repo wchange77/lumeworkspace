@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
 	"golang.org/x/sys/windows"
@@ -149,5 +150,27 @@ func replaceFile(tmpPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	// A virus scanner or indexer that has dstPath open without FILE_SHARE_DELETE makes the
+	// rename fail with ACCESS_DENIED or SHARING_VIOLATION for as long as it holds the file,
+	// usually milliseconds. Those two are retried for about a second before they count as
+	// real, so a passing scan is not reported as a store that can never be written.
+	delay := replaceRetryFirstDelay
+	for attempt := 1; ; attempt++ {
+		err = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		if err == nil || attempt == replaceRetryAttempts ||
+			!(errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
+			return err
+		}
+		time.Sleep(delay)
+		if delay < replaceRetryMaxDelay {
+			delay *= 2
+		}
+	}
 }
+
+// 10+20+40+80+160*5 ms: about 0.95 s in total.
+const (
+	replaceRetryAttempts   = 10
+	replaceRetryFirstDelay = 10 * time.Millisecond
+	replaceRetryMaxDelay   = 160 * time.Millisecond
+)

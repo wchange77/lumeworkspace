@@ -110,6 +110,15 @@ if(LUME_STREAM_BUILD_TESTS AND NOT ANDROID)
     add_test(NAME handoff_and_discovery COMMAND test_handoff_and_discovery)
     set_tests_properties(handoff_and_discovery PROPERTIES TIMEOUT 30)
 
+    # Drives the real daemons: in v0.6.0 a peer must get "not enabled", never a success.
+    add_executable(test_daemons_not_enabled tests/test_daemons_not_enabled.c)
+    target_include_directories(test_daemons_not_enabled PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_daemons_not_enabled PRIVATE lume_stream)
+    target_compile_options(test_daemons_not_enabled PRIVATE ${LUME_STREAM_WARNINGS})
+    add_test(NAME daemons_not_enabled
+             COMMAND test_daemons_not_enabled $<TARGET_FILE:lume-stream> $<TARGET_FILE:lume-dlna-dmr>)
+    set_tests_properties(daemons_not_enabled PROPERTIES TIMEOUT 60)
+
     add_executable(test_media_egress
         tests/test_media_egress.c
         ${LUME_REPO_ROOT}/rtc/src/au_wire.c

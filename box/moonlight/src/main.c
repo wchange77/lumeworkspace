@@ -18,8 +18,15 @@
 #include <string.h>
 #include <unistd.h>
 
+/* v0.6.0: Moonlight is not enabled. This binary has no mode that pairs with or connects to
+ * a Sunshine host; it runs the offline self-test against the mock backend and checks a
+ * manifest. Nothing it prints may claim an auth strength the build cannot deliver. */
 static void print_usage(FILE *out) {
     fprintf(out,
+            "Moonlight / Sunshine streaming is not enabled in v0.6.0: this binary cannot pair\n"
+            "with or connect to a Sunshine host. It only runs the offline self-test (mock\n"
+            "backend) and checks a manifest.\n"
+            "\n"
             "Usage (LumeWorkspace separate-process Moonlight / Sunshine adapter):\n"
             "  lume-moonlight --self-test\n"
             "  lume-moonlight --manifest [FILE]\n"
@@ -197,8 +204,11 @@ static int run_self_test(void) {
     }
     lume_ml_lifecycle_mark_stopped(&ad.lifecycle);
 
-    printf("{\"ok\":true,\"adapter\":\"moonlight\",\"backend\":\"%s\",\"limelight_linked\":%s,"
-           "\"auth_strength\":\"cryptographic\",\"dual_fence\":true}\n",
+    /* The session above ran on the mock backend with certificates this test made up: the
+     * pairing and fence logic passed, but no host was authenticated. Report it that way. */
+    printf("{\"ok\":true,\"adapter\":\"moonlight\",\"enabled\":false,\"backend\":\"%s\","
+           "\"limelight_linked\":%s,\"auth_strength\":\"none\",\"pairing_selftest\":true,"
+           "\"dual_fence\":true}\n",
            ops.name, lume_ml_has_limelight_backend() ? "true" : "false");
     rc = 0;
 
@@ -240,6 +250,15 @@ int main(int argc, char **argv) {
             if (rc != 0) {
                 fprintf(stderr, "lume-moonlight: invalid Contract 6 manifest (%d)\n", rc);
                 return 1;
+            }
+            /* A build without moonlight-common-c has only the mock backend and can never
+             * authenticate a host, so it must not print the manifest's "cryptographic". */
+            if (!lume_ml_has_limelight_backend() && strcmp(mf.auth_strength, "none") != 0) {
+                fprintf(stderr,
+                        "lume-moonlight: Moonlight is not enabled in v0.6.0 and this build has "
+                        "only the mock backend; reporting auth_strength none, not %s\n",
+                        mf.auth_strength);
+                snprintf(mf.auth_strength, sizeof(mf.auth_strength), "%s", "none");
             }
             char out[512];
             if (lume_ml_manifest_format_json(&mf, out, sizeof(out), NULL) != 0) {

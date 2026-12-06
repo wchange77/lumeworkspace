@@ -132,4 +132,11 @@ if(LUME_MIRACAST_BUILD_TESTS AND NOT ANDROID)
     target_compile_options(test_consent_lifecycle PRIVATE ${LUME_MIRACAST_WARNINGS})
     add_test(NAME miracast_consent_lifecycle COMMAND test_consent_lifecycle)
     set_tests_properties(miracast_consent_lifecycle PROPERTIES TIMEOUT 30)
+
+    # Runs the real binary: in v0.6.0 --serve must refuse, not pretend to receive.
+    add_executable(test_serve_not_enabled tests/test_serve_not_enabled.c)
+    target_compile_options(test_serve_not_enabled PRIVATE ${LUME_MIRACAST_WARNINGS})
+    add_test(NAME miracast_serve_not_enabled
+             COMMAND test_serve_not_enabled $<TARGET_FILE:lume-miracast>)
+    set_tests_properties(miracast_serve_not_enabled PROPERTIES TIMEOUT 60)
 endif()

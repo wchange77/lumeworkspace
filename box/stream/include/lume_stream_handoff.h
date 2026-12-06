@@ -88,6 +88,8 @@ int lume_handoff_parse_json(const char *line,
                             uint32_t url_flags,
                             LumeHandoffCommand *out);
 
+/* `cb` drives the real pull pipeline. With cb == NULL there is none: every command is
+ * refused with -ENOTSUP and acknowledged as {"ok":false,"error_code":"not_enabled"}. */
 void lume_handoff_receiver_init(LumeHandoffReceiver *rx,
                                 uint32_t url_flags,
                                 LumeHandoffDispatchFn cb,

@@ -33,33 +33,12 @@ static void on_dlna_signal(int sig) {
 
 typedef struct DlnaDaemonCtx {
     int bus_fd;
-    LumeStreamLifecycle *lc;
 } DlnaDaemonCtx;
 
 static int dlna_emit_bus(void *ctx, const char *line, size_t len) {
     DlnaDaemonCtx *d = (DlnaDaemonCtx *)ctx;
     if (!d || d->bus_fd < 0) return 0;
     return lume_stream_bus_send_line(d->bus_fd, line, len);
-}
-
-static int dlna_on_start(void *ctx, uint32_t tile_id, const char *url, const char *title) {
-    (void)tile_id;
-    (void)url;
-    (void)title;
-    DlnaDaemonCtx *d = (DlnaDaemonCtx *)ctx;
-    if (d && d->lc) {
-        (void)lume_stream_lifecycle_set_active_tiles(d->lc, 1u, lume_stream_mono_ms());
-    }
-    return 0;
-}
-
-static int dlna_on_stop(void *ctx, uint32_t tile_id) {
-    (void)tile_id;
-    DlnaDaemonCtx *d = (DlnaDaemonCtx *)ctx;
-    if (d && d->lc) {
-        (void)lume_stream_lifecycle_set_active_tiles(d->lc, 0u, lume_stream_mono_ms());
-    }
-    return 0;
 }
 
 static bool parse_u32_cli(const char *s, uint32_t min_v, uint32_t max_v, uint32_t *out) {
@@ -75,6 +54,11 @@ static bool parse_u32_cli(const char *s, uint32_t min_v, uint32_t max_v, uint32_
 
 static void print_usage(void) {
     fprintf(stderr,
+            "DLNA casting is not enabled in v0.6.0: no media pipeline is attached, so every\n"
+            "SetAVTransportURI / Play is answered with UPnP error 501 and nothing is shown.\n"
+            "The receiver is not announced on the network (no SSDP socket), but it still\n"
+            "serves its UPnP description over HTTP to a control point that knows the address.\n"
+            "\n"
             "Usage: lume-dlna-dmr [options]\n"
             "  --manifest PATH           Load Contract 6 adapter-manifest.json\n"
             "  --name NAME               Friendly device name (default: LumeWorkspace Box)\n"
@@ -164,7 +148,6 @@ int main(int argc, char **argv) {
 
     DlnaDaemonCtx dctx;
     dctx.bus_fd = -1;
-    dctx.lc = &lc;
     if (bus_unix) {
         dctx.bus_fd = lume_stream_bus_connect_unix(bus_unix);
         if (dctx.bus_fd < 0) {
@@ -177,8 +160,12 @@ int main(int argc, char **argv) {
     memset(&cbs, 0, sizeof(cbs));
     cbs.ctx = &dctx;
     cbs.emit_bus_json = dlna_emit_bus;
-    cbs.start_playback = dlna_on_start;
-    cbs.stop_playback = dlna_on_stop;
+    /* v0.6.0: DLNA casting is not enabled. Nothing here can fetch or show the cast URL,
+     * so no playback callbacks are registered and the DMR answers SetAVTransportURI / Play
+     * with UPnP error 501 before it would ask the user for consent. */
+    fprintf(stderr,
+            "lume-dlna-dmr: DLNA casting is not enabled in v0.6.0; SetAVTransportURI and Play "
+            "are answered with UPnP error 501 and nothing is shown\n");
 
     LumeDlnaDmr dmr;
     if (lume_dlna_dmr_init(&dmr, &cfg, &cbs) != 0 ||

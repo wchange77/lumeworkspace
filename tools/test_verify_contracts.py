@@ -13,7 +13,33 @@ from pathlib import Path
 import verify_contracts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONTRACT_FILES = (
+# Inputs that used to be checked only "if the file exists": both sides of each wire/ABI
+# parity pair and the Kotlin Contract 3 enums.
+PARITY_AND_KOTLIN_FILES = (
+    "hw/esp-hid/include/lume_ehid_frame.h",
+    "hub/internal/esphid/frame.go",
+    "mobile/bridge/include/lume_mobile_touch.h",
+    "hub/internal/mobile/event.go",
+    "hub/internal/mobile/touch.go",
+    "box/include/lume_box_android.h",
+    "box/crates/runtime/src/ffi.rs",
+    "rtc/include/lume_rtc_android.h",
+    "rtc/android/liblume_rtc.map",
+    "box/android/app/src/main/java/org/lumeworkspace/box/BoxInputStateMachine.kt",
+    "box/android/app/src/main/java/org/lumeworkspace/box/BoxStatus.kt",
+    "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt",
+)
+CORE_BUILD_FILES = (
+    "box/Cargo.toml",
+    "box/linux/Cargo.toml",
+    "box/audio/CMakeLists.txt",
+    "box/android/scripts/stage_native.sh",
+    "rtc/CMakeLists.txt",
+    "direct/CMakeLists.txt",
+    "hub/go.mod",
+    "desktop/hubbridge/go.mod",
+)
+CONTRACT_FILES = PARITY_AND_KOTLIN_FILES + (
     "docs/CONTRACTS.md",
     "docs/contracts/frame-ingress.schema.json",
     "docs/contracts/tile-control-bus.schema.json",
@@ -78,6 +104,38 @@ class VerifyContractsTest(unittest.TestCase):
                 any("missing required contract file: rtc/include/lume_frame_ingress.h" in e for e in errors),
                 errors,
             )
+
+    def test_copied_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            self.assertEqual(verify_contracts.verify_contracts(root), [])
+
+    def test_detects_missing_parity_kotlin_and_events_inputs(self) -> None:
+        """A renamed or deleted side of a parity check must fail, not skip the check."""
+        for rel in PARITY_AND_KOTLIN_FILES + ("hub/internal/control/events.go",):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                root = _copy_contract_fixture(Path(td))
+                (root / rel).unlink()
+                errors = verify_contracts.verify_contracts(root)
+                self.assertIn(f"missing required contract file: {rel}", errors)
+
+    def test_detects_missing_core_build_file_for_isolation_scan(self) -> None:
+        for rel in CORE_BUILD_FILES:
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                root = _copy_contract_fixture(Path(td))
+                (root / rel).unlink()
+                errors = verify_contracts.verify_contracts(root)
+                self.assertIn(
+                    f"Contract 6: missing core build file for the GPL/APSL isolation scan: {rel}", errors
+                )
+
+    def test_detects_emptied_required_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            rel = "hub/internal/mobile/touch.go"
+            (root / rel).write_text("\n", encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertIn(f"required contract file is empty: {rel}", errors)
 
     def test_detects_contract1_c_abi_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

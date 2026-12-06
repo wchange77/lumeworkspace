@@ -102,7 +102,7 @@
   kill "$SAMPLER_PID"
   adb -s "$SERIAL" logcat -d | grep -E 'OMX\.google|c2\.android' || true
   ```
-- **通过阈值**（bench 只在解码出错、恢复后拿到旧帧或销毁瓦片失败时返回非零；下面带「人工读」的几条它不会替你卡，要对着日志填数）：
+- **通过阈值**（bench 只在启动失败、解码出错、恢复后拿到旧帧或销毁瓦片失败时返回非零；下面带「人工读」的几条它不会替你卡，要对着日志填数）：
   - 三次运行打印的 `exit=0`；**100% 硬件解码**（`OMX.rk.video_decoder.{avc,hevc}`，最后一条 `grep` 无输出，即零 `OMX.google` / `c2.android` 软解回退），`decode_errors == 0`，无花屏/绿帧；
   - 人工读：`hidden` 期间推流解码为 **0**；唤醒恢复看 `resume_max_ms`：H.264 **≤ 150**，H.265 热保留窗口（≤ 3 s 隐藏）**≤ 150**（与 [`rtc/BENCHMARKS.md`](../rtc/BENCHMARKS.md) `v0.2.0`/`v0.3.0` 基线比对无退化）；
   - 人工读：30 分钟 4 路烤机 focus **≥ 57 fps**、每路 peripheral **≥ 14 fps**；`rk3566-thermal-rss.log` 里第 5 分钟到第 30 分钟 `VmRSS` 增长 **< 10%**、线程数和 fd 数不增，温度没有触发降频（帧率不随温度台阶式下跌）。
@@ -145,7 +145,7 @@
 
 ---
 
-## 2. NUC (x86_64) / RK3588 (ARM64) Linux 旗舰盒真机验收（约 62 分钟）
+## 2. NUC (x86_64) / RK3588 (ARM64) Linux 旗舰盒真机验收（约 65 分钟）
 
 ### L1. 物理 `DRM/KMS` 直出扫描与硬件零拷贝探测（`VA-API` / `RKMPP`）（~5 分钟）
 - **设备**：NUC (x86_64 Linux) 或 RK3588 (ARM64 Linux)，物理直连显示器或 AR 眼镜
@@ -170,23 +170,45 @@
 - **通过阈值**：`box-bench.sh` 退出码 `0`（`all gates passed`）：`hw_decode_only == true`、`decode_errors == 0`、`focus_ready_p99 ≤ 10 ms`、`focus_delivery ≥ 99%`、`resume_latency ≤ 150 ms`、`worker_rss_stable == true`；3–6 路 1080p60（或 4K60）稳定不掉帧。
 - **预计耗时**：~35 分钟。
 
-### L3. 真实物理采集（UVC 采集棒 / RK3588 `rk_hdmirx` `DMA-BUF`）+ 物理 ESP32-S3 HID（~12 分钟）
+### L3. 真实物理采集（UVC 采集棒 / RK3588 `rk_hdmirx` `DMA-BUF`）+ 物理 ESP32-S3 HID（~15 分钟）
 - **设备**：RK3588（接真实 HDMI 输入源）或 NUC（插真实 UVC 采集棒）+ 物理 ESP32-S3 TinyUSB 模块（连向被控设备）
+- **先说清本项验不了什么**：v0.6.0 的 Linux 盒没有显示后端，采下来的原始帧没有任何程序接收，**看不到画面**；也没有任何程序把 Hub 的事件接给采集适配器（它的控制总线是标准输入）。所以本项验的是「采集设备协商与热插拔、适配器存活、适配器收到指令或断线后是否松键」，不是「画面正确」和「Hub 到适配器的整条链路」。
 - **精确命令**（UVC 采集棒将 `--backend hdmirx` 改为 `--backend v4l2`）：
   ```bash
   cmake -S box/capture -B "$OUT_DIR/build-capture" -DCMAKE_BUILD_TYPE=Release
   cmake --build "$OUT_DIR/build-capture"
-  "$OUT_DIR/build-capture/lume-capture" --list-devices --json
-  "$OUT_DIR/build-capture/lume-capture" --probe-esp-hid --json
-  "$OUT_DIR/build-capture/lume-capture" --run --backend hdmirx --device /dev/video0 \
-    --tile-id 1 --esp-hid auto --local-unix "/run/user/$(id -u)/lume-media.sock"
+  cmake -S box/sandbox -B "$OUT_DIR/build-sandbox" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$OUT_DIR/build-sandbox"
+  CAP="$OUT_DIR/build-capture/lume-capture"
+  RUN=(--run --backend hdmirx --device /dev/video0 --tile-id 1 --esp-hid auto)
+  "$CAP" --list-devices --json
+  "$CAP" --probe-esp-hid --json
+
+  # (a) 采集与热插拔：从终端直接跑，适配器定期打印一行心跳。Ctrl-C 结束。
+  "$CAP" "${RUN[@]}" | tee "$OUT_DIR/l3-capture.ndjson"
+
+  # (b) 卡键，四种情况各跑一次。每条都是：等 2 秒让转接头绑定 -> 按下一个键不松
+  #     （HID 用途码 4，美式键盘的 a）-> 5 秒后发生一件事。目标机上先开一个文本框。
+  KEY_DOWN='{"v":1,"type":"input.event","tile_id":1,"kind":"key","nx":0,"ny":0,"code":4,"down":true}'
+  # b1 总线断开（管道关闭；Hub 进程被杀时适配器看到的就是这个）：
+  ( sleep 2; echo "$KEY_DOWN"; sleep 5 ) | "$CAP" "${RUN[@]}" --idle-timeout-ms 5000
+  # b2 收到「全部松开」（Hub 在焦点移走时发的指令）：
+  ( sleep 2; echo "$KEY_DOWN"; sleep 5; echo '{"v":1,"type":"input.release_all","tile_id":1}'; sleep 3 ) | "$CAP" "${RUN[@]}" --idle-timeout-ms 5000
+  # b3 这一路被顶出（Hub 在 FIFO 顶出时发的指令），适配器随即退出：
+  ( sleep 2; echo "$KEY_DOWN"; sleep 5; echo '{"v":1,"type":"source.evict","tile_id":1,"reason":"operator_close"}'; sleep 3 ) | "$CAP" "${RUN[@]}"
+  # b4 按住期间物理拔下 ESP32-S3（30 秒内自己动手拔）：
+  ( sleep 2; echo "$KEY_DOWN"; sleep 30 ) | "$CAP" "${RUN[@]}" --idle-timeout-ms 5000
+
+  # (c) 沙箱在这台内核上的真实状态：
+  "$OUT_DIR/build-sandbox/lume-sandbox-exec" --probe --json
+  "$CAP" "${RUN[@]}" --sandbox strict | tee "$OUT_DIR/l3-capture-strict.ndjson"
   ```
 - **通过阈值**：
-  - 真实 HDMI/UVC 画面零拷贝输出正常；切换 720p↔1080p（`V4L2_EVENT_SOURCE_CHANGE`）自动重协商、零 fd 泄漏；
-  - **HDMI 线**：不插线启动一次、运行中拔线再插回一次。判据是**进程仍在且恢复出画**，不是「没崩」（代码里疑似一拔线就以退出码 0 退出，本项就是来确认的）；
-  - **卡键**（目标机上开一个文本框、按住一个键不放，量目标机松键的时间）：移走焦点；`kill -9` Hub；物理拔下 ESP32-S3；触发 FIFO 顶出。四种情况各一次，目标机都在 **≤ 1.5 秒**内停止重复输入（Hub 被杀或总线断开时适配器立刻发 `RELEASE_ALL (0x11)` 并停心跳，丢包时由转接头 1 秒看门狗兜底）；
-  - **沙箱在这台内核上的真实状态**：`lume-sandbox-exec --probe --json` 记下 Landlock ABI 版本；把上面 `--run` 命令加 `--sandbox strict` 重跑一次，画面仍正常（硬件编解码的设备节点没被挡）。
-- **预计耗时**：~12 分钟。
+  - (a) 心跳里 `"state":"active"`；信号源切换 720p↔1080p（`V4L2_EVENT_SOURCE_CHANGE`）后仍是 `active`，`open_fds` 前后相同；
+  - (a) **HDMI 线**：不插线启动一次、运行中拔线再插回一次。判据是**进程仍在且心跳回到 `active`**，不是「没崩」（代码里疑似一拔线就以退出码 0 退出，本项就是来确认的）；
+  - (b) 四种情况里，目标机都在事件发生后 **≤ 1.5 秒**内停止重复输入（b1–b3 是适配器立刻发 `RELEASE_ALL (0x11)`，b1 还会停心跳；b4 和丢包时由转接头自己的 1 秒看门狗兜底）。b1、b2、b4 的适配器在总线关闭 5 秒后以退出码 `0` 自己退出，b3 立即退出；
+  - (c) 记下探测结果里的 Landlock ABI 版本；加 `--sandbox strict` 后适配器照常启动、心跳为 `active`（采集设备节点没被挡）。
+- **预计耗时**：~15 分钟。
 
 ### L4. 路由器断电 4 路径物理离线实测 + 蓝牙遥控/GPIO 实体键闭环（~10 分钟）
 - **设备**：NUC / RK3588 盒（**物理路由器断电**）+ 蓝牙遥控器/空鼠/GPIO 键 + 物理 Android 手机（USB）+ 物理 iPhone（USB）+ 物理 PC（网线直连）
@@ -214,10 +236,10 @@
   lumehub watch
   ```
 - **通过阈值**：零安装发现 `LumeBox`；眼镜内弹出 Accept/Reject 授权卡（拒绝即 0 帧断流，确认后正常出画）；竖屏↔横屏旋转原位刷新不断流；AAC/ALAC 音频与画面口型同步；未绑 ESP-HID 时严格 View-Only。
-- **对抗场景**（A 机正在镜像时由 B 机或电脑发起，每条都要过）：
+- **对抗场景**（A 机正在镜像时由 B 机或电脑发起，每条都要过；前两条用电脑发原始请求，请求内容照抄 `box/airplay/test_airplay_preauth.c` 里的同名用例，端口用 `adb -s "$SERIAL" shell ss -ltn` 对比打开 AirPlay 开关前后多出来的 TCP 端口）：
   - B 向盒子的 AirPlay 端口发 `POST /play`（带一个视频地址）：盒子**不播放、不弹卡**，A 的镜像不受影响；
   - B 发带 `Session-ID` 的畸形请求：AirPlay 接收进程不崩；万一崩了，首次约 **1 秒**后自动重启（连续崩溃时间隔翻倍，最多 30 秒），A 能重新连上；
-  - B 不看盒上显示的 PIN，直接用 `0000` 配对：被拒；
+  - 先在盒子的 AirPlay 设置里打开「连接时验证 4 位 PIN 码」（默认是关的，不开这一条什么也验不到）。B 不看盒上显示的 PIN，直接用 `0000` 配对：被拒；
   - B 只建立连接不发任何数据（空连接）：A 的镜像**不被踢掉**；
   - 授权卡晾 **2 分钟**再点允许：出画干净，不花屏。
 - **v0.6.0 未启用，不验**：iOS 视频 App 的「投放视频」（AirPlay 视频 URL 移交）。接收端以 `--no-video-url` 启动，不再对外通告这个能力；iPhone 上看不到或投不出去属于预期。
@@ -257,7 +279,7 @@
 - **本版改了判据的两条**：
   - `require-pipe-dacl`（体现在 `--doctor` 的 `mit_vdd_hardening`）：原版 `MttVDD` 驱动建管道时给的是 Everyone 完全控制，这条核验用原版驱动**预期失败**，如实记录即可。要它通过得自己改驱动的 SDDL 并重新签名，本版不要求；
   - 显示拓扑恢复：v0.6.0 **不会自动保存和恢复**显示布局，`lume-direct-win.exe --restore-displays` 在没有快照时是空操作。虚拟屏弄黑屏时手动按 `Win+P` 或进系统设置恢复。
-- **真机补充**（见第 6 节 X11）：在这台机器上跑一遍 `desktop\direct_win\test_msvc.cmd`；导出各显示路径的标识，记下虚拟屏有没有被识别成虚拟屏。
+- **真机补充**（见第 6 节 X11）：在「x64 Native Tools Command Prompt for VS」里跑一遍 `desktop\direct_win\test_msvc.cmd "%TEMP%\lume-direct-win-test"`（不带目录参数它只打印用法并以 2 退出）；导出各显示路径的标识，记下虚拟屏有没有被识别成虚拟屏。
 - **预计耗时**：~10 分钟。
 
 ---
@@ -308,7 +330,7 @@
 | X4 | **写满** | 把 `/data` 填满后做一次撤销，再重启 | 撤销要么成功、要么明确报错（不能报成功却没落盘）；重启后 Hub 能起；被撤销设备的现有连接被踢 |
 | X5 | **16 KB 页设备** | 找一台 `getconf PAGE_SIZE` 为 16384 的 Android 15/16 设备，装 Box APK 和 Android 版 LumeCast | 4 个原生库加载，Hub 和 AirPlay 子进程存活 30 分钟，出首帧 |
 | X6 | **Moonlight** | 不测 | v0.6.0 未启用（默认构建是 mock），签核表记「未启用」 |
-| X7 | **全栈 30 分钟** | APK + Hub + 至少两路真实来源（如 AirPlay 镜像 + 手机 scrcpy）连续跑 30 分钟，每分钟采一次 App 与 Hub 的内存、fd 数、线程数 | 三项都不单调增长；R3 只是 bench 回放文件，不能代替这一条 |
+| X7 | **全栈 30 分钟** | APK + Hub + 至少两路**确实进到盒里**的真实来源（如 AirPlay 镜像 + LumeCast 手机或桌面投屏；R4 的手机 scrcpy 码流不进盒，不算）连续跑 30 分钟，每分钟采一次 App 与 Hub 的内存、fd 数、线程数 | 三项都不单调增长；R3 只是 bench 回放文件，不能代替这一条 |
 | X8 | **发布产物本体** | 从 draft release 页面下载每个平台的包各装一次（R0–R5 装的是本地构建，签名不同，Android 上要先卸载） | 都能安装启动；`apksigner verify --print-certs` 显示两个 Android 包是同一把发布密钥、证书不含 “NOT FOR RELEASE”；App 自报版本是 0.6.0 |
 | X9 | **盒子实际监听端口** | `adb -s "$SERIAL" shell ss -ltnup` | 对照预期清单逐个说明用途；重点看 AirPlay、MediaMTX、常开的 ADB 5555，以及不该出现的 DLNA 端口 |
 | X10 | **Android 版本与数据目录** | R0 记下的 Android 版本、`ls -ld /data/user/0` | 应用数据目录经软链到达时 Hub 照样启动（R1 的 Hub 检查通过即证明） |

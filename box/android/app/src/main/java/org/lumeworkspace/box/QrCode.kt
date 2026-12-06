@@ -7,8 +7,7 @@ package org.lumeworkspace.box
  * It exists so the pairing panel can show the Hub's `lume://pair` URI without a
  * third-party dependency. Modules are indexed `[y * size + x]`; `true` is dark.
  *
- * Portions (the raw-module and alignment-position formulas, the error-correction
- * tables and the balance penalty) are adapted from the QR Code generator library,
+ * Portions of this encoder are derived from the QR Code generator library,
  * Copyright (c) Project Nayuki (MIT License),
  * https://www.nayuki.io/page/qr-code-generator-library. The full notice is in
  * THIRD_PARTY_NOTICES.md, which ships inside the APK.

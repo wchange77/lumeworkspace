@@ -42,6 +42,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The release key belongs in the `android-release` environment and nowhere else. A
+      # copy at repository level could be read by any workflow on any branch, which is
+      # what the environment is there to prevent, and the signing jobs would use it
+      # without a word. This job names no environment, so the expression sees
+      # repository-level secrets only; it yields "true" or "false", never a value.
+      - name: Refuse a release key stored at repository level
+        env:
+          REPOSITORY_LEVEL_KEY: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 != '' || secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD != '' || secrets.ANDROID_RELEASE_KEY_PASSWORD != '' || secrets.ANDROID_RELEASE_KEY_ALIAS != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPOSITORY_LEVEL_KEY" == "true" ]]; then
+            echo "::error::an ANDROID_RELEASE_* secret is stored at repository level: move it into the android-release environment and delete the repository copy"
+            exit 1
+          fi
+
       - name: Require a release tag to point at a commit that is on main
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

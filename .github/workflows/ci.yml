@@ -6,6 +6,11 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: Also run the fault-injection soak for this many seconds (0 = do not run it).
+        type: number
+        default: 0
   # Called by release-packages.yml as its gate: every job runs, none may be skipped.
   workflow_call:
     inputs:
@@ -1332,6 +1337,242 @@ jobs:
             ${{ runner.temp }}/fuzz-work/*/fuzz.log
           retention-days: 14
 
+  e2e-real-adapters:
+    name: Real Protocol Adapter E2E (MediaMTX + FFmpeg, rootless netns)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CMake, Ninja, GCC, FFmpeg and iproute2
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build gcc g++ ffmpeg iproute2 curl
+
+      - name: Allow unprivileged user namespaces for the rootless netns
+        run: |
+          set -euo pipefail
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+
+      - name: Fetch the pinned MediaMTX binary (SHA-256 verified)
+        run: bash box/stream/fetch_mediamtx.sh --out "$RUNNER_TEMP/mediamtx"
+
+      - name: Fetch build dependencies before the network is isolated
+        run: |
+          set -euo pipefail
+          # The suite builds its Go and Rust binaries inside the network namespace,
+          # where nothing can be downloaded.
+          (cd hub && go mod download)
+          (cd tools/e2e/adapter && go mod download)
+          cargo fetch --locked --manifest-path tools/e2e/box-runtime/Cargo.toml
+
+      - name: Run the real-protocol adapter E2E suite
+        env:
+          CARGO_NET_OFFLINE: "true"
+          GOPROXY: "off"
+        run: |
+          set -euo pipefail
+          python3 tools/e2e_real/run_real_adapters_e2e.py \
+            --mediamtx-bin "$RUNNER_TEMP/mediamtx/mediamtx" \
+            --build-dir "$RUNNER_TEMP/e2e-real-build" \
+            --report "$RUNNER_TEMP/e2e-real-report.json" 2>&1 | tee "$RUNNER_TEMP/e2e-real.log"
+          # Without a user namespace the suite quietly runs in the host network namespace.
+          if grep -F '[SKIP] rootless netns' "$RUNNER_TEMP/e2e-real.log"; then
+            echo "::error::the suite fell back to the host network namespace"
+            exit 1
+          fi
+          python3 - "$RUNNER_TEMP/e2e-real-report.json" <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          want = {
+              "stream_rtsp_srt_dlna",
+              "airplay_alac_aac_handoff_trust",
+              "miracast_mice_rtsp_mpegts_lpcm",
+              "moonlight_sunshine_anti_stuck_key",
+              "surround_3slot_and_fifo_eviction",
+          }
+          missing = want - set(report.get("scenarios", {}))
+          if missing:
+              sys.exit(f"scenarios missing from the report: {sorted(missing)}")
+          print(f"all {len(want)} scenarios reported")
+          PY
+
+      - name: Upload E2E report and log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-real-adapters
+          path: |
+            ${{ runner.temp }}/e2e-real-report.json
+            ${{ runner.temp }}/e2e-real.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  tla-model-check:
+    name: Hub Slots TLA+ Model Check (TLC, pinned tla2tools)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Fetch the pinned tla2tools.jar (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          # Version and digest come from run.sh so there is one pin, not two.
+          eval "$(grep -E '^PINNED_(VERSION|SHA256)="[0-9a-zA-Z.]+"$' tools/tla/hub_slots/run.sh)"
+          test -n "$PINNED_VERSION" && test "${#PINNED_SHA256}" -eq 64
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/${PINNED_VERSION}/tla2tools.jar"
+          echo "${PINNED_SHA256}  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+
+      - name: Run TLC (negative configs must find their counterexample, exhaustive configs must pass)
+        env:
+          TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
+          TLA_METADIR: ${{ runner.temp }}/tlc-states
+        run: bash tools/tla/hub_slots/run.sh
+
+  direct-win-msvc:
+    name: Windows Direct-Plug & Display Topology (MSVC x64, real Win32 backends)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build and run desktop/direct_win/test_msvc.cmd (C++17 and C++20, /W4 /WX)
+        shell: pwsh
+        run: |
+          $kitsInclude = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $sdkVersions = @()
+          if (Test-Path -LiteralPath $kitsInclude) {
+            $sdkVersions = Get-ChildItem -LiteralPath $kitsInclude -Directory |
+              Where-Object { $_.Name -match '^10\.0\.(\d+)\.0$' -and [int]$Matches[1] -ge 26100 } |
+              Sort-Object { [version]$_.Name } -Descending
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = $null
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
+          }
+          $vcvars = if ($vsPath) { Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat' } else { $null }
+          if (-not $sdkVersions -or -not $vcvars -or -not (Test-Path -LiteralPath $vcvars)) {
+            throw 'This job requires x64 MSVC and Windows SDK 10.0.26100.0 or newer, and this image lacks them.'
+          }
+          $sdk = $sdkVersions[0].Name
+          $scratch = Join-Path $env:RUNNER_TEMP 'direct-win-test'
+          $batPath = Join-Path $env:RUNNER_TEMP 'test-direct-win.cmd'
+          @(
+            '@echo off'
+            "call `"$vcvars`" $sdk || exit /b 1"
+            "call desktop\direct_win\test_msvc.cmd `"$scratch`" || exit /b 1"
+          ) | Set-Content -LiteralPath $batPath -Encoding Ascii
+          cmd.exe /d /c $batPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  soak:
+    name: Fault-Injection Soak (manual; ASan/LSan + Go race)
+    if: github.event_name == 'workflow_dispatch' && inputs.soak_seconds > 0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CMake, Ninja, GCC, FFmpeg and iproute2
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build gcc g++ ffmpeg iproute2
+
+      - name: Allow unprivileged user namespaces for the rootless netns
+        run: |
+          set -euo pipefail
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+
+      - name: Fetch build dependencies before the network is isolated
+        run: |
+          set -euo pipefail
+          # The suite builds its Go and Rust binaries inside the network namespace,
+          # where nothing can be downloaded.
+          (cd hub && go mod download)
+          (cd tools/e2e/adapter && go mod download)
+          cargo fetch --locked --manifest-path tools/e2e/box-runtime/Cargo.toml
+
+      - name: Run the soak
+        env:
+          SOAK_SECONDS: ${{ inputs.soak_seconds }}
+          CARGO_NET_OFFLINE: "true"
+          GOPROXY: "off"
+        run: |
+          set -euo pipefail
+          python3 tools/soak/run_soak.py \
+            --duration-sec "$SOAK_SECONDS" \
+            --build-dir "$RUNNER_TEMP/soak-build" \
+            --csv-out "$RUNNER_TEMP/soak-resources.csv" \
+            --summary-out "$RUNNER_TEMP/soak-summary.json"
+
+      - name: Upload soak telemetry
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soak
+          path: |
+            ${{ runner.temp }}/soak-resources.csv
+            ${{ runner.temp }}/soak-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   ci-gate:
     name: CI Gate (every job green; nothing skipped on a full run)
     if: always()
@@ -1363,6 +1604,9 @@ jobs:
       - android-emulator-hil
       - linux-virt-hw
       - fuzz-network-parsers
+      - e2e-real-adapters
+      - tla-model-check
+      - direct-win-msvc
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

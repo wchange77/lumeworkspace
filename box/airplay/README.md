@@ -56,6 +56,9 @@ Applied in order to the pinned UxPlay checkout by both build scripts.
     PIN ends the counting. During a cool-down pairing still works, the client is just not protected from
     being replaced. So hosts that cannot pair, however many addresses they use, keep the others out for 60 s
     at a time, with growing gaps (in the long run 60 s per hour), and a remembered phone gets in between.
+  - A client that does not read its replies is disconnected when a reply has waited 1 s. The server has
+    one thread and sends with a blocking `send()`: it used to wait there, answering nobody else, for as
+    long as that client stayed connected.
 
 ## Android ARM64 PIE Build
 ```bash

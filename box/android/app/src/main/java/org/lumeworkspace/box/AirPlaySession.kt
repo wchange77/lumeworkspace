@@ -278,32 +278,19 @@ internal class AirPlaySession(
         val keyfile = File(stateDir, "airplay.key").path
         val trustedFile = File(stateDir, TRUSTED_CLIENTS_FILE).path
         val hubKeyfile = File(stateDir, "hub.key").path
-        val pinMode = if (desiredPinRequired) "1" else "0"
-        val args = mutableListOf(
-            executable.path,
-            "--name", DISPLAY_NAME,
-            "--mac", macAddress,
-            "--keyfile", keyfile,
-            "--trusted-clients-file", trustedFile,
-            "--hub-keyfile", hubKeyfile,
-            "--hub-socket", hub.busSocketPath,
-            "--tile-id", AIRPLAY_TILE_ID.toString(),
-            "--pin-mode", pinMode,
-            "--consent",
-            "--no-mdns",
+        val args = airPlayLauncherArgs(
+            executable = executable.path,
+            name = DISPLAY_NAME,
+            mac = macAddress,
+            keyfile = keyfile,
+            trustedClientsFile = trustedFile,
+            hubKeyfile = hubKeyfile,
+            hubSocket = hub.busSocketPath,
+            pinRequired = desiredPinRequired,
+            streamHandoffSocket = streamHandoffSocketPath,
+            audioSocket = audioSocketPath,
+            mediaSocket = mediaSocketPath,
         )
-        streamHandoffSocketPath?.let {
-            args.add("--stream-handoff-socket")
-            args.add(it)
-        }
-        audioSocketPath?.let {
-            args.add("--audio-socket")
-            args.add(it)
-        }
-        mediaSocketPath?.let {
-            args.add("--media-socket")
-            args.add(it)
-        }
         publish(
             AirPlayStatus(
                 available = true,

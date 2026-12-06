@@ -35,7 +35,11 @@ if [[ ! -f "desktop/extensions/VDD_MIT_PIN.txt" ]]; then
   echo "  FAIL: missing MIT Virtual-Display-Driver pin file desktop/extensions/VDD_MIT_PIN.txt"
   FAIL=1
 fi
-if grep -rniE "usbmmidd" THIRD_PARTY_NOTICES.md desktop/extensions/ desktop/README.md desktop/ENHANCEMENTS.md desktop/direct_win/ desktop/hubbridge/ direct/ docs/BRINGUP_GUIDE.md docs/DIRECT_PLUG_ARCHITECTURE.md 2>/dev/null; then
+# Judge by the hits, not the exit status: grep exits 2 when any listed path is missing,
+# even if another one matched.
+residue=$(grep -rniE "usbmmidd" THIRD_PARTY_NOTICES.md desktop/extensions/ desktop/README.md desktop/ENHANCEMENTS.md desktop/direct_win/ desktop/hubbridge/ direct/ docs/BRINGUP_GUIDE.md docs/DIRECT_PLUG_ARCHITECTURE.md 2>/dev/null || true)
+if [[ -n "$residue" ]]; then
+  printf '%s\n' "$residue"
   echo "  FAIL: found closed-source usbmmidd residue in cleared notices, extensions, desktop/direct docs, or runtime trees"
   FAIL=1
 fi
@@ -69,12 +73,25 @@ FILES=$(find . -type f \
   -not -path '*/__pycache__/*' \
   -not -name '*.pyc' \
   -not -path './tools/audit-public.sh')
+# Every scan below passes on an empty list, so an empty list is a broken audit, not a clean tree.
+if [[ -z "$FILES" ]]; then
+  echo "  FAIL: found no files to scan (run from the repository root)"
+  exit 1
+fi
 
+# The pattern goes through `-e` so one that starts with dashes (the PEM header) is not parsed
+# as a grep option. grep exit 1 (no match in a batch) is normal; exit >= 2 means the scan
+# itself broke and must fail the audit instead of reading as "no hits".
 scan_files() {
   local list="$1"
   local pattern="$2"
   [[ -n "$list" ]] || return 0
-  printf '%s\n' "$list" | tr '\n' '\0' | xargs -0 grep -HEn "$pattern" 2>/dev/null || true
+  # shellcheck disable=SC2016  # $0/$@ are expanded by the inner sh, not by this shell
+  if ! printf '%s\n' "$list" | tr '\n' '\0' |
+    xargs -0 sh -c 'grep -HEn -e "$0" -- "$@"; rc=$?; [ "$rc" -le 1 ] || exit 255' "$pattern"; then
+    echo "  FAIL: leak scan could not run (grep error above); refusing to report a clean tree" >&2
+    return 2
+  fi
 }
 
 # 1a. Hardcoded private LAN IPs (10.x.x.x / 192.168.x.x — zero exemptions)

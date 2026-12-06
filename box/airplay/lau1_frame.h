@@ -344,6 +344,7 @@ typedef struct {
     uint8_t codec;
     bool irap;
     uint64_t ts_us;
+    uint64_t media_pts_us;
 } lume_gop_frame_t;
 
 typedef struct {
@@ -383,11 +384,12 @@ static inline void lume_gop_cache_clear_tail(lume_gop_cache_t *c) {
     c->total_bytes = c->frames[0].len;
 }
 
-static inline bool lume_gop_cache_push_copy(
+static inline bool lume_gop_cache_push_copy_pts(
     lume_gop_cache_t *c,
     uint8_t codec,
     bool irap,
     uint64_t ts_us,
+    uint64_t media_pts_us,
     const uint8_t *prefix,
     size_t prefix_len,
     const uint8_t *data,
@@ -418,9 +420,38 @@ static inline bool lume_gop_cache_push_copy(
     c->frames[c->count].codec = codec;
     c->frames[c->count].irap = irap;
     c->frames[c->count].ts_us = ts_us;
+    c->frames[c->count].media_pts_us = media_pts_us;
     c->count++;
     c->total_bytes += total_len;
     return true;
+}
+
+static inline bool lume_gop_cache_push_copy(
+    lume_gop_cache_t *c,
+    uint8_t codec,
+    bool irap,
+    uint64_t ts_us,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t len
+) {
+    return lume_gop_cache_push_copy_pts(c, codec, irap, ts_us, ts_us, prefix, prefix_len, data, len);
+}
+
+static inline bool lume_gop_cache_set_irap_pts(
+    lume_gop_cache_t *c,
+    uint8_t codec,
+    uint64_t ts_us,
+    uint64_t media_pts_us,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t len
+) {
+    if (!c) return false;
+    lume_gop_cache_clear(c);
+    return lume_gop_cache_push_copy_pts(c, codec, true, ts_us, media_pts_us, prefix, prefix_len, data, len);
 }
 
 static inline bool lume_gop_cache_set_irap(
@@ -432,15 +463,14 @@ static inline bool lume_gop_cache_set_irap(
     const uint8_t *data,
     size_t len
 ) {
-    if (!c) return false;
-    lume_gop_cache_clear(c);
-    return lume_gop_cache_push_copy(c, codec, true, ts_us, prefix, prefix_len, data, len);
+    return lume_gop_cache_set_irap_pts(c, codec, ts_us, ts_us, prefix, prefix_len, data, len);
 }
 
-static inline bool lume_gop_cache_append_pframe(
+static inline bool lume_gop_cache_append_pframe_pts(
     lume_gop_cache_t *c,
     uint8_t codec,
     uint64_t ts_us,
+    uint64_t media_pts_us,
     const uint8_t *data,
     size_t len
 ) {
@@ -454,12 +484,22 @@ static inline bool lume_gop_cache_append_pframe(
         lume_gop_cache_clear_tail(c);
         return false;
     }
-    if (!lume_gop_cache_push_copy(c, codec, false, ts_us, NULL, 0u, data, len)) {
+    if (!lume_gop_cache_push_copy_pts(c, codec, false, ts_us, media_pts_us, NULL, 0u, data, len)) {
         c->tail_dropped = true;
         lume_gop_cache_clear_tail(c);
         return false;
     }
     return true;
+}
+
+static inline bool lume_gop_cache_append_pframe(
+    lume_gop_cache_t *c,
+    uint8_t codec,
+    uint64_t ts_us,
+    const uint8_t *data,
+    size_t len
+) {
+    return lume_gop_cache_append_pframe_pts(c, codec, ts_us, ts_us, data, len);
 }
 
 #endif /* LUME_AIRPLAY_LAU1_FRAME_H */

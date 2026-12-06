@@ -96,4 +96,7 @@ done
     -o "$out"
 
 "$strip_bin" "$out"
+verifier="$script_dir/../android/scripts/verify_16kb_alignment.py"
+[[ -f $verifier ]] || die "missing 16 KB alignment verifier: $verifier"
+python3 "$verifier" --elf "$out"
 echo "build_android_arm64: built $out ($(du -h "$out" | awk '{print $1}'))"

@@ -203,6 +203,237 @@ func TestWireBackendProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestSingleWindowCloseLifecycleMarksOfflineAndStops(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lume-winclose-")
+	checkTestError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "bus.sock")
+	if runtime.GOOS == "windows" {
+		socket = `\\.\pipe\` + filepath.Base(dir)
+	}
+	store, err := pairing.OpenTrustStore(filepath.Join(dir, "trust.json"))
+	checkTestError(t, err)
+	keyFile := filepath.Join(dir, "desktop.key")
+	desktop, err := pairing.LoadIdentity(keyFile)
+	checkTestError(t, err)
+	scene, err := pairing.NewIdentity()
+	checkTestError(t, err)
+	checkTestError(t, store.Add(pairing.Device{ID: "win-desktop", Label: "Window Host", PublicKey: desktop.PublicKey()}))
+	checkTestError(t, store.Add(pairing.Device{ID: "win-scene", Label: "Scene", PublicKey: scene.PublicKey()}))
+	srv, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{RequireSource: true})
+	checkTestError(t, err)
+	ln, err := bus.Listen(socket)
+	checkTestError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	serving := make(chan error, 1)
+	go func() { serving <- srv.Serve(ctx, ln) }()
+	defer func() {
+		_ = srv.Close()
+		checkTestError(t, <-serving)
+	}()
+
+	control, err := bus.Dial(ctx, socket)
+	checkTestError(t, err)
+	defer control.Close()
+	checkTestError(t, control.AuthenticateSigner(ctx, "win-scene", scene.Sign))
+
+	exe, err := os.Executable()
+	checkTestError(t, err)
+	t.Setenv("LUME_BRIDGE_WINDOW_CLOSE_TEST", "1")
+	t.Setenv("GORACE", os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	c := config{
+		Enabled: true, Socket: socket, DeviceID: "win-desktop", KeyFile: keyFile,
+		TileID: 23, Label: "IDE Window", Width: 1600, Height: 900, SingleWindow: true,
+		Command: []string{exe, "-test.run=^TestWindowCloseBackendProcess$"},
+	}
+	checkTestError(t, c.validate())
+
+	stats := make(snapshotStream, 32)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, c, os.Stderr, stats)
+	}()
+
+	// Wait until the single-window tile registers online with single_window: true.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if st, ok := srv.Tile(c.TileID); ok && st.Tile.Online {
+			if !st.Tile.SingleWindow || st.Tile.Width != 1600 || st.Tile.Height != 900 {
+				t.Fatalf("unexpected single-window tile registration: %+v", st.Tile)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("single-window tile never came online")
+		case <-tick.C:
+		}
+	}
+
+	// Focusing the tile triggers the simulated window closure ack ("reason": "window_closed").
+	focus := bus.TileQoS{
+		V: 1, Type: bus.TypeTileQoS, TileID: c.TileID,
+		Visibility: bus.VisibilityFocus, TargetFPS: 60, MaxWidth: 1600, MaxBitrateKbps: 8000,
+	}
+	_ = control.SetTileQoS(ctx, focus)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("single-window bridge returned error on clean window close: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("single-window bridge did not terminate after captured window closed")
+	}
+
+	// Hub must mark the tile offline while preserving single_window: true.
+	for {
+		if st, ok := srv.Tile(c.TileID); ok && !st.Tile.Online {
+			if !st.Tile.SingleWindow {
+				t.Fatalf("single_window flag lost on offline tile.upsert: %+v", st.Tile)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("single-window tile did not transition to online=false")
+		case <-tick.C:
+		}
+	}
+
+	final := waitForSnapshot(t, ctx, stats, func(s qosSnapshot) bool {
+		return s.WindowClosed && !s.Online && s.SingleWindow && s.Reaped == 1 && s.Attempts == 1
+	})
+	if final.RetryInMS != 0 {
+		t.Fatalf("closed single-window bridge scheduled a retry: %+v", final)
+	}
+}
+
+func TestSingleWindowCleanExitMarksOfflineAndStops(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lume-winexit-")
+	checkTestError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "bus.sock")
+	if runtime.GOOS == "windows" {
+		socket = `\\.\pipe\` + filepath.Base(dir)
+	}
+	store, err := pairing.OpenTrustStore(filepath.Join(dir, "trust.json"))
+	checkTestError(t, err)
+	keyFile := filepath.Join(dir, "desktop.key")
+	desktop, err := pairing.LoadIdentity(keyFile)
+	checkTestError(t, err)
+	checkTestError(t, store.Add(pairing.Device{ID: "win-clean", Label: "Window Host", PublicKey: desktop.PublicKey()}))
+	srv, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{RequireSource: true})
+	checkTestError(t, err)
+	ln, err := bus.Listen(socket)
+	checkTestError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	serving := make(chan error, 1)
+	go func() { serving <- srv.Serve(ctx, ln) }()
+	defer func() {
+		_ = srv.Close()
+		checkTestError(t, <-serving)
+	}()
+
+	exe, err := os.Executable()
+	checkTestError(t, err)
+	trigger := filepath.Join(dir, "close.flag")
+	t.Setenv("LUME_BRIDGE_WINDOW_CLOSE_TEST", "clean-exit")
+	t.Setenv("LUME_BRIDGE_CLOSE_FLAG", trigger)
+	t.Setenv("GORACE", os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	c := config{
+		Enabled: true, Socket: socket, DeviceID: "win-clean", KeyFile: keyFile,
+		TileID: 24, Label: "Browser Window", Width: 1280, Height: 720, SingleWindow: true,
+		Command: []string{exe, "-test.run=^TestWindowCloseBackendProcess$"},
+	}
+	checkTestError(t, c.validate())
+
+	stats := make(snapshotStream, 32)
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, c, os.Stderr, stats) }()
+
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if st, ok := srv.Tile(c.TileID); ok && st.Tile.Online && st.Tile.SingleWindow {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("single-window tile never came online")
+		case <-tick.C:
+		}
+	}
+
+	// Signal the backend to exit cleanly (code 0) without waiting for another QoS request.
+	checkTestError(t, os.WriteFile(trigger, []byte("closed"), 0600))
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("clean-exit single-window bridge returned error: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("clean-exit single-window bridge did not terminate")
+	}
+
+	for {
+		if st, ok := srv.Tile(c.TileID); ok && !st.Tile.Online && st.Tile.SingleWindow {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("clean-exit single-window tile did not go offline")
+		case <-tick.C:
+		}
+	}
+
+	final := waitForSnapshot(t, ctx, stats, func(s qosSnapshot) bool {
+		return s.WindowClosed && !s.Online && s.SingleWindow && s.Reaped == 1 && s.Attempts == 1
+	})
+	if final.RetryInMS != 0 {
+		t.Fatalf("clean-exit single-window bridge scheduled a retry: %+v", final)
+	}
+}
+
+func TestWindowCloseBackendProcess(t *testing.T) {
+	mode := os.Getenv("LUME_BRIDGE_WINDOW_CLOSE_TEST")
+	if mode == "" {
+		return
+	}
+	if mode == "clean-exit" {
+		flagPath := os.Getenv("LUME_BRIDGE_CLOSE_FLAG")
+		go func() {
+			for {
+				if _, err := os.Stat(flagPath); err == nil {
+					os.Exit(0)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
+	lines := bufio.NewScanner(os.Stdin)
+	ack := json.NewEncoder(os.Stdout)
+	for lines.Scan() {
+		var req struct {
+			Type       string `json:"type"`
+			Visibility string `json:"visibility"`
+		}
+		checkTestError(t, json.Unmarshal(lines.Bytes(), &req))
+		if mode == "1" && req.Type == bus.TypeTileQoS && req.Visibility == "focus" {
+			_, _ = os.Stdout.WriteString("{\"v\":1,\"type\":\"ack\",\"ok\":false,\"reason\":\"window_closed\"}\n")
+			os.Exit(0)
+		}
+		checkTestError(t, ack.Encode(bus.Ack{V: 1, Type: bus.TypeAck, OK: true}))
+	}
+	os.Exit(0)
+}
+
 func checkTestError(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

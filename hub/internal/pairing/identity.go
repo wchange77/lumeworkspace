@@ -22,17 +22,21 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/wchange77/lumeworkspace/hub/internal/localperm"
+	"github.com/wchange77/lumeworkspace/hub/internal/persist"
 )
+
+var identityMu sync.Mutex
 
 // HubP256BindingOID identifies the non-critical X.509 v3 extension on the Hub's
 // ECDSA P-256 compatibility certificate carrying:
-//   ed25519_pubkey (32 bytes) || ed25519_sig("lume-hub-p256-binding-v1\x00" || SHA-256(p256_spki)) (64 bytes).
+//
+//	ed25519_pubkey (32 bytes) || ed25519_sig("lume-hub-p256-binding-v1\x00" || SHA-256(p256_spki)) (64 bytes).
+//
 // This allows TLS 1.3 clients that do not advertise Ed25519 (such as Apple
 // Network.framework on iOS/macOS) to authenticate the Hub against the exact same
 // 64-hex Ed25519 Hub pin carried in lume://pair URIs.
@@ -52,44 +56,41 @@ type Identity struct {
 }
 
 func LoadIdentity(path string) (*Identity, error) {
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("pairing: missing identity path")
 	}
-	info, err := os.Lstat(path)
+	identityMu.Lock()
+	defer identityMu.Unlock()
+
+	cleanPath := filepath.Clean(path)
+	dir := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+
+	raw, _, err := persist.ReadPrivateRegularNoFollow(cleanPath, ed25519.SeedSize)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, cleanErr := persist.CleanupStaleTemps(dir, ".tmp-"+base+"-"); cleanErr != nil {
+			return nil, fmt.Errorf("pairing: inspect identity dir %q: %w", dir, cleanErr)
+		}
 		id, err := NewIdentity()
 		if err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
+		opts := persist.WriteOptions{
+			Perm:            0o600,
+			DirPerm:         0o700,
+			RestrictPrivate: true,
+			Exclusive:       true,
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return nil, err
+		if err := persist.WriteFileAtomic(cleanPath, id.key.Seed(), opts); err != nil {
+			return nil, fmt.Errorf("pairing: persist identity %q: %w", cleanPath, err)
 		}
-		if err := localperm.RestrictCreated(path, false); err != nil {
-			_ = f.Close()
-			_ = os.Remove(path) // only the new, empty file
-			return nil, err
-		}
-		_, writeErr := f.Write(id.key.Seed())
-		syncErr := f.Sync()
-		return id, errors.Join(writeErr, syncErr, f.Close())
+		return id, nil
 	}
 	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() != ed25519.SeedSize ||
-		(runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
-		return nil, fmt.Errorf("pairing: invalid or non-private identity file %q", path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("pairing: read identity %q: %w", cleanPath, err)
 	}
 	if len(raw) != ed25519.SeedSize {
-		return nil, errors.New("pairing: invalid identity seed")
+		return nil, fmt.Errorf("pairing: corrupt identity seed in %q (got %d bytes, want %d)", cleanPath, len(raw), ed25519.SeedSize)
 	}
 	return identityFromKey(ed25519.NewKeyFromSeed(raw))
 }

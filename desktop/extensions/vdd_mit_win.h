@@ -93,6 +93,8 @@ class Backend {
 
   bool SetOwnedDisplayCount(int target, int& owned, std::string* error,
                             bool clear_orphans = false) {
+    std::string local_error;
+    if (!error) error = &local_error;
     error->clear();
     if (target < 0 || target > kMaxVirtualDisplays) {
       *error = "invalid_virtual_display_count";

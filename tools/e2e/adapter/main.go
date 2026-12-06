@@ -228,6 +228,7 @@ func main() {
 	activation := flag.String("activation", "always_on", "always_on or on_demand")
 	idleTimeoutMs := flag.Int("idle-timeout-ms", 0, "Contract 6 idle timeout in ms for on_demand exit")
 	heartbeatMs := flag.Int("heartbeat-ms", 500, "Contract 6 heartbeat interval in ms")
+	keyFile := flag.String("key-file", "", "optional path to persist/reuse 32-byte Ed25519 seed across restarts")
 	flag.Parse()
 
 	if *busSock == "" || *deviceID == "" {
@@ -235,10 +236,30 @@ func main() {
 		os.Exit(2)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "lume-e2e-adapter: keygen: %v\n", err)
-		os.Exit(1)
+	var pub ed25519.PublicKey
+	var priv ed25519.PrivateKey
+	var err error
+	if *keyFile != "" {
+		if seed, rerr := os.ReadFile(*keyFile); rerr == nil && len(seed) == ed25519.SeedSize {
+			priv = ed25519.NewKeyFromSeed(seed)
+			pub = priv.Public().(ed25519.PublicKey)
+		} else {
+			pub, priv, err = ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "lume-e2e-adapter: keygen: %v\n", err)
+				os.Exit(1)
+			}
+			if werr := os.WriteFile(*keyFile, priv.Seed(), 0o600); werr != nil {
+				fmt.Fprintf(os.Stderr, "lume-e2e-adapter: write key-file: %v\n", werr)
+				os.Exit(1)
+			}
+		}
+	} else {
+		pub, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "lume-e2e-adapter: keygen: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	emitJSON(map[string]any{
@@ -583,10 +604,15 @@ func main() {
 			emitJSON(map[string]any{"ok": true, "attached": true, "tile_id": uint32(*tileID)})
 
 		case "STATE":
+			mediaPID := 0
+			if media != nil && media.cmd != nil && media.cmd.Process != nil {
+				mediaPID = media.cmd.Process.Pid
+			}
 			st.mu.Lock()
 			out := map[string]any{
 				"ok":                true,
 				"pid":               os.Getpid(),
+				"media_pid":         mediaPID,
 				"attached":          st.attached,
 				"evicted":           st.evicted,
 				"held_keys":         len(st.heldKeys),
@@ -622,12 +648,48 @@ func main() {
 			}
 			fmt.Println(resp)
 
+		case "MEDIA_CONNECT_NET":
+			if len(parts) < 6 {
+				emitJSON(map[string]any{"ok": false, "error": "bad MEDIA_CONNECT_NET args"})
+				continue
+			}
+			if media == nil {
+				m, err := startMediaTx(*mediaTxBin)
+				if err != nil {
+					emitJSON(map[string]any{"ok": false, "error": err.Error()})
+					continue
+				}
+				media = m
+			}
+			cmdLine := fmt.Sprintf("CONNECT_NET %s %s %s %s %s", parts[1], parts[2], parts[3], parts[4], parts[5])
+			if len(parts) >= 7 {
+				cmdLine += " " + parts[6]
+			}
+			resp, err := media.call(cmdLine)
+			if err != nil {
+				emitJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
+			}
+			fmt.Println(resp)
+
 		case "MEDIA_SEND":
 			if media == nil || len(parts) < 5 {
 				emitJSON(map[string]any{"ok": false, "error": "media not connected or bad MEDIA_SEND"})
 				continue
 			}
 			resp, err := media.call(fmt.Sprintf("SEND %s %s %s %s", parts[1], parts[2], parts[3], parts[4]))
+			if err != nil {
+				emitJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
+			}
+			fmt.Println(resp)
+
+		case "MEDIA_POLL_IDR":
+			if media == nil || len(parts) < 2 {
+				emitJSON(map[string]any{"ok": false, "error": "media not connected or bad MEDIA_POLL_IDR"})
+				continue
+			}
+			resp, err := media.call(fmt.Sprintf("POLL_IDR %s", parts[1]))
 			if err != nil {
 				emitJSON(map[string]any{"ok": false, "error": err.Error()})
 				continue

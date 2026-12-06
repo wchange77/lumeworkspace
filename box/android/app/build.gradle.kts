@@ -12,12 +12,12 @@ val copyLicenseAssets by tasks.registering(Sync::class) {
 
 android {
     namespace = "org.lumeworkspace.box"
-    compileSdk = 34
+    compileSdk = 35
     ndkVersion = "26.3.11579264"
     defaultConfig {
         applicationId = "org.lumeworkspace.box"
         minSdk = 28
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 13
         versionName = "0.5.0"
         ndk.abiFilters.add("arm64-v8a")

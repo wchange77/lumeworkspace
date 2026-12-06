@@ -85,4 +85,13 @@ if(LUME_SCRCPY_BUILD_TESTS AND NOT ANDROID)
     target_compile_options(test_gop_queue PRIVATE ${LUME_SCRCPY_WARNINGS})
     add_test(NAME gop_queue COMMAND test_gop_queue)
     set_tests_properties(gop_queue PROPERTIES TIMEOUT 30)
+
+    add_executable(test_contract6_lifecycle tests/test_contract6_lifecycle.c)
+    target_include_directories(test_contract6_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(test_contract6_lifecycle PRIVATE
+        LUME_SCRCPY_MANIFEST_PATH="${CMAKE_CURRENT_SOURCE_DIR}/adapter-manifest.json")
+    target_link_libraries(test_contract6_lifecycle PRIVATE lume_scrcpy)
+    target_compile_options(test_contract6_lifecycle PRIVATE ${LUME_SCRCPY_WARNINGS})
+    add_test(NAME contract6_lifecycle COMMAND test_contract6_lifecycle)
+    set_tests_properties(contract6_lifecycle PROPERTIES TIMEOUT 30)
 endif()

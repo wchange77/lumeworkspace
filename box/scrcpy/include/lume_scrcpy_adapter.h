@@ -23,6 +23,27 @@ extern "C" {
 #define LUME_SCRCPY_LABEL_MAX 128u
 #define LUME_SCRCPY_BUS_LINE_MAX 4096u
 
+/* Contract 6 (AdapterLifecycle) defaults and bounds matching box/scrcpy/adapter-manifest.json */
+#define LUME_SCRCPY_ADAPTER_NAME "scrcpy"
+#define LUME_SCRCPY_DEFAULT_AUTH_STRENGTH "none"
+#define LUME_SCRCPY_DEFAULT_IDLE_TIMEOUT_MS 30000u
+#define LUME_SCRCPY_MIN_IDLE_TIMEOUT_MS 1000u
+#define LUME_SCRCPY_MAX_IDLE_TIMEOUT_MS 300000u
+#define LUME_SCRCPY_DEFAULT_HEARTBEAT_MS 2000u
+#define LUME_SCRCPY_MIN_HEARTBEAT_MS 500u
+#define LUME_SCRCPY_MAX_HEARTBEAT_MS 10000u
+#define LUME_SCRCPY_DEFAULT_MAX_RSS_MB 128u
+#define LUME_SCRCPY_DEFAULT_MAX_FDS 128u
+#define LUME_SCRCPY_MAX_ACTIVE_TILES 6u
+
+typedef enum LumeScrcpyLifecycleState {
+    LUME_SCRCPY_LIFECYCLE_STARTING = 0,
+    LUME_SCRCPY_LIFECYCLE_ACTIVE = 1,
+    LUME_SCRCPY_LIFECYCLE_IDLE = 2,
+    LUME_SCRCPY_LIFECYCLE_DRAINING = 3,
+    LUME_SCRCPY_LIFECYCLE_STOPPED = 4
+} LumeScrcpyLifecycleState;
+
 typedef enum LumeScrcpyAdapterState {
     LUME_SCRCPY_ADAPTER_IDLE = 0,
     LUME_SCRCPY_ADAPTER_CONSENT_PENDING = 1,
@@ -123,13 +144,45 @@ typedef struct LumeScrcpyAdapter {
 /* Escapes UTF-8 bytes into a JSON string body (without surrounding quotes). */
 size_t lume_scrcpy_json_escape(char *dst, size_t dst_cap, const char *src, size_t src_len);
 
-/* Builds Contract 3 v0.2 "source.request" with protocol="scrcpy". */
+/* Builds Contract 3 v0.3 "source.request" with protocol="scrcpy" and explicit auth_strength
+ * (NULL defaults fail-closed to "none"). */
+int lume_scrcpy_bus_build_source_request_ex(const char *req_id,
+                                            const char *peer_id,
+                                            const char *label,
+                                            const char *auth_strength,
+                                            char *out,
+                                            size_t out_cap,
+                                            size_t *out_len);
+
+/* Builds Contract 3 v0.3 "source.request" with protocol="scrcpy" and auth_strength="none". */
 int lume_scrcpy_bus_build_source_request(const char *req_id,
                                          const char *peer_id,
                                          const char *label,
                                          char *out,
                                          size_t out_cap,
                                          size_t *out_len);
+
+/* Contract 6 lifecycle & adapter.heartbeat helpers. */
+bool lume_scrcpy_validate_auth_strength(const char *auth_strength);
+bool lume_scrcpy_validate_idle_timeout_ms(uint32_t idle_timeout_ms);
+bool lume_scrcpy_validate_heartbeat_interval_ms(uint32_t heartbeat_interval_ms);
+const char *lume_scrcpy_lifecycle_state_str(LumeScrcpyLifecycleState state);
+LumeScrcpyLifecycleState lume_scrcpy_adapter_lifecycle_state(const LumeScrcpyAdapter *adapter);
+
+/* Probes current process RSS (MiB) and open FD count (portable best-effort telemetry). */
+void lume_scrcpy_probe_process_resources(uint32_t *out_rss_mb, uint32_t *out_open_fds);
+
+/* Builds Contract 6 "adapter.heartbeat" NDJSON line (without trailing '\n').
+ * NULL auth_strength defaults fail-closed to "none". */
+int lume_scrcpy_bus_build_adapter_heartbeat(LumeScrcpyLifecycleState state,
+                                            const char *auth_strength,
+                                            uint64_t idle_ms,
+                                            uint32_t rss_mb,
+                                            uint32_t open_fds,
+                                            uint32_t active_tiles,
+                                            char *out,
+                                            size_t out_cap,
+                                            size_t *out_len);
 
 /* Builds Contract 3 v0.2 "tile.upsert" with kind="scrcpy" and single_window=true. */
 int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
@@ -160,6 +213,9 @@ int lume_scrcpy_adapter_open_uhid(LumeScrcpyAdapter *adapter);
 
 /* Emits SET_DISPLAY_POWER(on). */
 int lume_scrcpy_adapter_set_display_power(LumeScrcpyAdapter *adapter, bool on);
+
+/* Emits SC_CONTROL_MSG_TYPE_START_APP (16) to launch package_name on the virtual display. */
+int lume_scrcpy_adapter_start_app(LumeScrcpyAdapter *adapter, const char *package_name);
 
 /* Emits SC_CONTROL_MSG_TYPE_RESET_VIDEO (17) to trigger an immediate IDR keyframe. */
 int lume_scrcpy_adapter_reset_video(LumeScrcpyAdapter *adapter);

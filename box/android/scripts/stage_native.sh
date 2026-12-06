@@ -64,8 +64,9 @@ fi
 
 if [[ -z $box_so ]]; then
     cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc" \
-        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=. --remap-path-prefix=$cargo_home=/cargo" \
+    env -u RUSTFLAGS \
+        CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc" \
+        CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${RUSTFLAGS:-} ${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} --remap-path-prefix=$repo=. --remap-path-prefix=$cargo_home=/cargo -C link-arg=-Wl,-z,max-page-size=16384" \
         cargo build --locked --manifest-path "$repo/box/Cargo.toml" -p lume-box --release \
             --target aarch64-linux-android --features native-vulkan
     box_so="$CARGO_TARGET_DIR/aarch64-linux-android/release/liblume_box.so"
@@ -82,7 +83,7 @@ if [[ -z $hub_bin ]]; then
     if [[ -z $hub_ver ]]; then
         hub_ver=$(awk '/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"[^"]+"/ { sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit }' "$android/app/build.gradle.kts")
     fi
-    hub_ldflags='-s -w -buildid='
+    hub_ldflags='-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384'
     if [[ -n $hub_ver ]]; then
         [[ $hub_ver =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || die "invalid RELEASE_VERSION: $hub_ver"
         hub_ldflags+=" -X main.version=$hub_ver"
@@ -162,7 +163,8 @@ fi
 "$cc" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wpedantic -fvisibility=hidden \
     -ffile-prefix-map="$repo"=. -I"$work" -I"$repo/box/include" -I"$repo/rtc/include" \
     "$android/jni/lume_box_jni.c" "$android/jni/vulkan_window.c" "$android/jni/vulkan_scene.c" \
-    -L"$work" -llume_box -L"$out" -llume_rtc -landroid -lvulkan -Wl,--no-undefined -Wl,-soname,liblume_box_jni.so \
+    -L"$work" -llume_box -L"$out" -llume_rtc -landroid -lvulkan -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    -Wl,-soname,liblume_box_jni.so \
     -Wl,--version-script="$android/jni/liblume_box_jni.map" -o "$work/liblume_box_jni.so"
 java="$android/java/org/lumeworkspace/box/LumeBox.java"
 hud_kt="$android/app/src/main/java/org/lumeworkspace/box/RustHudBridge.kt"
@@ -184,11 +186,39 @@ if [[ -n $airplay_bin ]]; then
 else
     rm -f -- "$out/liblumeairplay.so"
 fi
+python3 "$android/scripts/verify_16kb_alignment.py" --dir "$out"
 echo 'Staged Android arm64-v8a native files.'
 
 if [[ -n $apk ]]; then
     "$gradle" --no-daemon --project-cache-dir "$android/build/gradle-cache" \
         -Djava.io.tmpdir="$TMPDIR" -Pkotlin.compiler.execution.strategy=in-process -p "$android" :app:assembleDebug
-    install -m 0644 -- "$android/app/build/outputs/apk/debug/app-debug.apk" "$android/build/lumebox-android-arm64.apk"
+    raw_apk="$android/app/build/outputs/apk/debug/app-debug.apk"
+    final_apk="$android/build/lumebox-android-arm64.apk"
+    aligned_apk="$work/lumebox-aligned-unsigned.apk"
+    # Keep android:extractNativeLibs=true (for PIE liblumehub.so/liblumeairplay.so exec)
+    # while storing every arm64 .so uncompressed on a 16 KB ZIP boundary for Android 15/16.
+    python3 "$android/scripts/verify_16kb_alignment.py" --realign-apk "$raw_apk" "$aligned_apk"
+    sdk_root=${sdk:-$(dirname -- "$(dirname -- "$ndk")")}
+    apksigner=$(find "$sdk_root/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
+    [[ -n $apksigner ]] || apksigner=$(command -v apksigner || true)
+    [[ -n $apksigner && -x $apksigner ]] || die "apksigner not found under $sdk_root/build-tools or PATH"
+    debug_ks="${ANDROID_USER_HOME:-}/debug.keystore"
+    if [[ ! -f $debug_ks && -n ${ANDROID_PREFS_ROOT:-} ]]; then
+        debug_ks="${ANDROID_PREFS_ROOT%/}/.android/debug.keystore"
+    fi
+    [[ -f $debug_ks ]] || debug_ks="$HOME/.android/debug.keystore"
+    [[ -f $debug_ks ]] || die "debug.keystore not found at $debug_ks"
+    "$apksigner" sign \
+        --min-sdk-version 28 \
+        --v4-signing-enabled false \
+        --ks "$debug_ks" \
+        --ks-key-alias androiddebugkey \
+        --ks-pass pass:android \
+        --key-pass pass:android \
+        --out "$final_apk" \
+        "$aligned_apk"
+    chmod 0644 -- "$final_apk"
+    "$apksigner" verify --min-sdk-version 28 "$final_apk"
+    ANDROID_HOME="${ANDROID_HOME:-$sdk_root}" python3 "$android/scripts/verify_16kb_alignment.py" --apk "$final_apk"
     echo 'Built box/android/build/lumebox-android-arm64.apk'
 fi

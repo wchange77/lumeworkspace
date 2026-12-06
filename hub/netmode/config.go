@@ -10,7 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/wchange77/lumeworkspace/hub/internal/persist"
 )
+
+var writeConfigsMu sync.Mutex
 
 // RenderedConfigs holds generated configuration files for zero-internet 5 GHz SoftAP
 // using hostapd, dnsmasq, and Avahi (LGPL; strictly no Apple mDNSResponder / APSL-2.0).
@@ -96,63 +101,49 @@ func RenderOfflineAPConfigs(cfg SoftAPConfig) (RenderedConfigs, error) {
 }
 
 // WriteOfflineAPConfigs atomically writes rendered configs to dir using temp-file + Chmod
-// + Sync + Rename so pre-existing loose permissions (0644) or symlinks are never followed
-// or exposed with secret WPA2 passphrases.
+// + Sync + Rename + parent dir Sync so pre-existing loose permissions (0644) are replaced
+// securely and symlinks (live or dangling) at dir or any target file are strictly refused.
+// Leftover .tmp-* siblings from a mid-write power loss are cleaned up automatically.
 func WriteOfflineAPConfigs(dir string, rendered RenderedConfigs) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	writeConfigsMu.Lock()
+	defer writeConfigsMu.Unlock()
+
+	if err := persist.EnsureDir(dir, 0o755, false); err != nil {
 		return err
 	}
 	files := []struct {
-		name string
-		data string
-		perm os.FileMode
+		name            string
+		data            string
+		perm            os.FileMode
+		restrictPrivate bool
 	}{
-		{"hostapd.conf", rendered.HostapdConf, 0o600},
-		{"dnsmasq.conf", rendered.DnsmasqConf, 0o644},
-		{"lumeworkspace.service", rendered.AvahiLumeServiceXML, 0o644},
-		{"lume-airplay.service", rendered.AvahiAirPlayServiceXML, 0o644},
+		{"hostapd.conf", rendered.HostapdConf, 0o600, true},
+		{"dnsmasq.conf", rendered.DnsmasqConf, 0o644, false},
+		{"lumeworkspace.service", rendered.AvahiLumeServiceXML, 0o644, false},
+		{"lume-airplay.service", rendered.AvahiAirPlayServiceXML, 0o644, false},
 	}
+
+	prefixes := make([]string, 0, len(files))
 	for _, f := range files {
-		if err := writeFileAtomic(dir, f.name, []byte(f.data), f.perm); err != nil {
+		prefixes = append(prefixes, ".tmp-"+f.name+"-")
+		if err := persist.RefuseSymlink(filepath.Join(dir, f.name)); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func writeFileAtomic(dir, filename string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(dir, ".tmp-"+filename+"-*")
-	if err != nil {
+	if _, err := persist.CleanupStaleTemps(dir, prefixes...); err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+
+	for _, f := range files {
+		opts := persist.WriteOptions{
+			Perm:            f.perm,
+			DirPerm:         0o755,
+			RestrictPrivate: f.restrictPrivate,
 		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
+		if err := persist.WriteFileAtomic(filepath.Join(dir, f.name), []byte(f.data), opts); err != nil {
+			return err
+		}
 	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	dstPath := filepath.Join(dir, filename)
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return err
-	}
-	cleanup = false
 	return nil
 }
 

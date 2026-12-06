@@ -54,6 +54,7 @@ publish-cred.json
 *.local.yaml
 
 # Logs & OS junk
+/log/
 *.log
 .DS_Store
 Thumbs.db

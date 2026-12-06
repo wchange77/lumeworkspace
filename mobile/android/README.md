@@ -1,6 +1,8 @@
-# LumeCast Android (`mobile/android`)
+# LumeCast Android — Lume Companion App (`mobile/android`)
 
-Installable GPL-3.0-only Android mobile client APK for LumeWorkspace (`kind: "android"`).
+Installable GPL-3.0-only Android **Lume Companion App** APK for LumeWorkspace (`kind: "android"`).
+
+> **Lightweight Companion Role (D4)**: `mobile/android` is converged as the lightweight **Lume Companion App** (QR/6-digit pairing, wireless touchpad/keyboard remote, stream URL / Wi-Fi credential push, and lightweight fallback `MediaProjection` casting when ADB `box/scrcpy` is unavailable). Heavy off-screen single-app virtual-display casting and UHID input are handled exclusively by `box/scrcpy/` — do not duplicate those features here.
 
 ## Architecture
 

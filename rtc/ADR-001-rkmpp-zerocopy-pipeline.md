@@ -4,7 +4,7 @@
 - **Target**: RK3566 AR box (4x Cortex-A55, Mali-G52 2EE, RK356x 4K60-class video decoder) running **Android ARM64** (primary). RK356x boards running Linux use the optional RKMPP worker.
 - **Scope**: `rtc/`: MiniRTC export boundary, Android decode ingress (`lume_decode_ingress.h`), Android tile surface (`lume_rtc_android.h`, JNI), bring-up AU receiver (`lume_au_receiver.h`), per-tile QoS controller (`lume_tile_qos.h`), `lume-decode-worker` + ingress bridge (Linux), `FrameIngress` v0.1 ([CONTRACTS.md](../docs/CONTRACTS.md))
 - **License context**: LumeWorkspace `GPL-3.0-only`; upstream MiniRTC `LGPL-3.0-only`; Android NDK platform libraries (`libmediandk`, `libnativewindow`); `librockchip_mpp` Apache-2.0
-- **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured. RK3566 numbers are still pending and marked *estimate* until they have been measured on the box.
+- **Evidence**: [BENCHMARKS.md](BENCHMARKS.md). Host numbers are measured; baseline RK3566 Android 11 decode, 30 min soak, and HEVC warm-resume numbers were measured on `v0.2.0`/`v0.3.0` hardware bring-up (glass-to-glass, Vulkan import, and post-`#98` re-measurements remain pending).
 
 ## Revision 6 — Transport, decode admission and recovery
 

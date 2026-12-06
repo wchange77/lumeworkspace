@@ -28,7 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_E2E_TILES 6u
+#define MAX_E2E_TILES 12u
 #define MAX_HELD_TOKENS 8u
 
 typedef struct TileSlot {
@@ -249,6 +249,92 @@ static void cmd_create(char* args) {
     printf("{\"ok\":true,\"tile_id\":%" PRIu32 ",\"pid\":%d}\n", tile_id, (int)getpid());
 }
 
+static bool parse_net_transport(const char* s, LumeAuTransport* out) {
+    if (strcmp(s, "tcp") == 0) {
+        *out = LUME_AU_TRANSPORT_TCP;
+        return true;
+    }
+    if (strcmp(s, "udp") == 0) {
+        *out = LUME_AU_TRANSPORT_UDP;
+        return true;
+    }
+    return false;
+}
+
+static void cmd_create_net(char* args) {
+    uint32_t tile_id = 0, w = 0, h = 0, port = 0;
+    int shadow = 0, req_fence = 0;
+    char codec_s[16] = {0}, vis_s[24] = {0}, transport_s[16] = {0}, bind_addr[128] = {0};
+
+    if (sscanf(args, "%" SCNu32 " %15s %" SCNu32 " %" SCNu32 " %23s %d %d %15s %127s %" SCNu32,
+               &tile_id, codec_s, &w, &h, vis_s, &shadow, &req_fence, transport_s, bind_addr, &port) != 10) {
+        printf("{\"ok\":false,\"error\":\"bad CREATE_NET args\"}\n");
+        return;
+    }
+    uint32_t codec = 0;
+    LumeTileVisibility vis = LUME_TILE_HIDDEN;
+    LumeAuTransport transport = LUME_AU_TRANSPORT_NONE;
+    if (!parse_codec(codec_s, &codec) || !parse_vis(vis_s, &vis) || !parse_net_transport(transport_s, &transport) ||
+        port > 65535u || find_slot(tile_id) != NULL) {
+        printf("{\"ok\":false,\"error\":\"invalid codec/visibility/transport/port or duplicate tile_id\"}\n");
+        return;
+    }
+    TileSlot* sl = alloc_slot();
+    if (sl == NULL) {
+        printf("{\"ok\":false,\"error\":\"max tiles reached\"}\n");
+        return;
+    }
+    memset(sl, 0, sizeof *sl);
+    atomic_init(&sl->fence_releases, 0u);
+
+    LumeRtcTileConfig tcfg;
+    memset(&tcfg, 0, sizeof tcfg);
+    tcfg.tile_id = tile_id;
+    tcfg.codec = codec;
+    tcfg.width = w;
+    tcfg.height = h;
+    tcfg.initial = vis;
+    tcfg.rx_transport = transport;
+    tcfg.rx_bind_addr = bind_addr;
+    tcfg.rx_port = (uint16_t)port;
+    tcfg.backend = "cpu_shm";
+    tcfg.enable_gop_shadow = (shadow != 0);
+    tcfg.require_bus_evict_fence = (req_fence != 0);
+    tcfg.fence_release_cb = on_fence_release;
+    tcfg.fence_release_ctx = sl;
+
+    int rc = lume_rtc_tile_create(&tcfg, &sl->tile);
+    if (rc != 0) {
+        printf("{\"ok\":false,\"error\":\"tile_create\",\"rc\":%d}\n", rc);
+        return;
+    }
+
+    rc = lume_tile_scheduler_attach(g_sched, sl->tile);
+    if (rc != 0) {
+        lume_rtc_tile_mark_bus_evicted(sl->tile);
+        (void)lume_rtc_tile_destroy_fenced(sl->tile);
+        sl->tile = NULL;
+        printf("{\"ok\":false,\"error\":\"scheduler_attach\",\"rc\":%d}\n", rc);
+        return;
+    }
+
+    rc = lume_rtc_tile_start(sl->tile);
+    if (rc != 0) {
+        lume_rtc_tile_mark_bus_evicted(sl->tile);
+        (void)lume_rtc_tile_destroy_fenced(sl->tile);
+        sl->tile = NULL;
+        printf("{\"ok\":false,\"error\":\"tile_start\",\"rc\":%d}\n", rc);
+        return;
+    }
+
+    LumeRtcTileStats tst;
+    lume_rtc_tile_get_stats(sl->tile, &tst);
+    sl->in_use = true;
+    sl->tile_id = tile_id;
+    printf("{\"ok\":true,\"tile_id\":%" PRIu32 ",\"rx_port\":%" PRIu32 ",\"transport\":\"%s\",\"pid\":%d}\n",
+           tile_id, tst.rx_port, transport_s, (int)getpid());
+}
+
 static void cmd_visibility(char* args) {
     uint32_t tile_id = 0;
     char vis_s[24] = {0};
@@ -412,6 +498,8 @@ static void cmd_stats(char* args) {
     }
     LumeRtcTileStats tst;
     lume_rtc_tile_get_stats(sl->tile, &tst);
+    LumeAuPacingStats pst;
+    lume_rtc_tile_get_pacing_stats(sl->tile, &pst);
     LumeLocalMediaReceiverStats rst;
     memset(&rst, 0, sizeof rst);
     if (sl->rx != NULL) {
@@ -427,14 +515,23 @@ static void cmd_stats(char* args) {
            ",\"frames_shown\":%" PRIu64 ",\"rx_connections\":%" PRIu64
            ",\"rx_auth_rejected\":%" PRIu64 ",\"rx_aus_received\":%" PRIu64
            ",\"rx_aus_delivered\":%" PRIu64 ",\"pool_consumed\":%" PRIu32
-           ",\"fence_mask\":%" PRIu32 ",\"fence_release_count\":%u}\n",
+           ",\"fence_mask\":%" PRIu32 ",\"fence_release_count\":%u"
+           ",\"rx_port\":%" PRIu32 ",\"net_packets\":%" PRIu64
+           ",\"net_aus_delivered\":%" PRIu64 ",\"net_aus_incomplete\":%" PRIu64
+           ",\"net_late_packets\":%" PRIu64 ",\"net_streams\":%" PRIu64
+           ",\"net_connections\":%" PRIu64 ",\"net_key_requests_sent\":%" PRIu64
+           ",\"net_reordered_aus\":%" PRIu64 ",\"net_expired_gaps\":%" PRIu64 "}\n",
            tile_id, tst.ingress.frames_submitted, tst.ingress.ready_p50_us,
            tst.ingress.dropped_nonref_budget, tst.ingress.shadow_catchups,
            tst.ingress.shadow_catchup_frames, tst.ingress.outstanding,
            tst.ingress.qos.aus_decoded, tst.ingress.qos.aus_hidden,
            tst.ingress.qos.frames_shown, rst.connections_accepted,
            rst.auth_rejected, rst.aus_received, rst.aus_delivered,
-           tst.pool.consumed, mask, rel_count);
+           tst.pool.consumed, mask, rel_count,
+           tst.rx_port, tst.rx.packets, tst.rx.aus_delivered,
+           tst.rx.aus_incomplete, tst.rx.late_packets, tst.rx.streams,
+           tst.rx.connections, tst.rx.key_requests_sent,
+           pst.reordered_aus, pst.expired_gaps);
 }
 
 static void cmd_sched_stats(void) {
@@ -472,6 +569,8 @@ int main(void) {
         }
         if (strncmp(line, "CREATE ", 7) == 0) {
             cmd_create(line + 7);
+        } else if (strncmp(line, "CREATE_NET ", 11) == 0) {
+            cmd_create_net(line + 11);
         } else if (strncmp(line, "VISIBILITY ", 11) == 0) {
             cmd_visibility(line + 11);
         } else if (strncmp(line, "CONSUME ", 8) == 0) {

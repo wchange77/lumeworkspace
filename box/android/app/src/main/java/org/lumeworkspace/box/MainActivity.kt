@@ -115,8 +115,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val dpadKeyboard = DpadKeyboardModel()
     private lateinit var streamFavorites: StreamFavoritesStore
     private val evictionTracker = FifoEvictionTracker()
+    private val airplayConsent = AirPlayHubConsentCoordinator()
+    private val rememberedPeers = LinkedHashMap<Pair<String, String>, RememberedPeer>()
     private var focusedSourceId: Int? = null
-    private var lastAirPlayPromptSeq = 0L
+    private var latestAirPlayStatus = AirPlayStatus()
 
     private var buttonRowsStacked = false
     private var visible = false
@@ -207,8 +209,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                window.isStatusBarContrastEnforced = false
+            }
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.R..Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Match Android 15 (SDK 35) enforced edge-to-edge on API 30..34 so the
+            // full-screen 3-screen Vulkan SurfaceView never shifts when system bars toggle.
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+        }
         window.attributes = window.attributes.apply {
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val savedDisplayMode = prefs.getString(PREF_DISPLAY_MODE, null)
@@ -221,7 +240,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         workspaceZoom = WorkspaceZoomController(WorkspaceZoomController.fromPref(prefs.getString(PREF_CANVAS_SCALE, null)))
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
-        consentGate = ConsentGateController(decodeRememberedPeersJson(prefs.getString(PREF_REMEMBERED_PEERS, null)))
+        consentGate = ConsentGateController()
+        for (peer in decodeRememberedPeersJson(prefs.getString(PREF_REMEMBERED_PEERS, null))) {
+            rememberedPeers[peer.protocol.lowercase(Locale.US) to peer.peerId] = peer
+        }
         streamFavorites = StreamFavoritesStore(decodeStreamFavoritesJson(prefs.getString(PREF_STREAM_FAVORITES, null)))
         surfaceView = SurfaceView(this).apply {
             setOnGenericMotionListener { _, event ->
@@ -254,7 +276,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (visible && !isDestroyed) updateHub(update)
             }
         }
-        airplay = AirPlaySession(this, hub) { update ->
+        airplay = AirPlaySession(
+            context = this,
+            hub = hub,
+            onVideoUrl = { event ->
+                runOnUiThread {
+                    if (visible && !isDestroyed) handleAirPlayVideoUrl(event)
+                }
+            },
+        ) { update ->
             runOnUiThread {
                 if (visible && !isDestroyed) updateAirPlay(update)
             }
@@ -291,8 +321,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val initialProfile = buildCurrentDisplayProfile()
         stereoOverlay.stereoMode = initialProfile.overlayMode
         setProfileStatus(profileSummary(initialProfile), isError = false)
-        @Suppress("DEPRECATION")
-        val initialRotation = windowManager.defaultDisplay.rotation
+        val initialRotation = activeDisplay().rotation
         renderer.setInitialProfile(
             initialProfile.json,
             initialRotation,
@@ -358,6 +387,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pairingInFlight = false
         hubRetryInFlight = false
         render = RenderReport(RenderState.PREVIEW, emptyMap())
+        applyAirPlayConsentEffects(airplayConsent.onActivityStopped(hubStatus.ready))
+        latestAirPlayStatus = AirPlayStatus()
         airplay.setMediaPort(0)
         airplay.stop()
         renderer.pause()
@@ -468,11 +499,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun activeDisplay() =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+
     override fun surfaceCreated(holder: SurfaceHolder) {}
 
-    @Suppress("DEPRECATION")
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val display = windowManager.defaultDisplay
+        val display = activeDisplay()
         surfaceWidth = width
         surfaceHeight = height
         surfaceRefreshHz = display.refreshRate
@@ -969,6 +1007,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (eviction != null) {
                 val detachEffects = inputStateMachine.onTileDetached(eviction.tileId)
                 if (detachEffects.isNotEmpty()) applyInputEffects(detachEffects)
+                applyAirPlayConsentEffects(
+                    airplayConsent.onSourceEvicted(eviction.tileId, state.ready),
+                )
                 val toastMessage = if (eviction.label.isNotEmpty()) {
                     getString(R.string.fifo_eviction_toast, eviction.label)
                 } else {
@@ -978,15 +1019,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         val hadPendingConsent = consentGate.hasPending
-        val autoAllowed = consentGate.reconcileHubPending(if (state.ready) state.pendingRequests else emptyList())
-        for (req in autoAllowed) {
-            hub.sendSourceDecision(req.reqId, ConsentDecisionAction.ALLOW)
-        }
+        consentGate.reconcileHubPending(if (state.ready) state.pendingRequests else emptyList())
         syncConsentOverlay(hadPendingConsent)
         if (state.ready && !wasReady) {
             airplay.onHubReady()
+            applyAirPlayConsentEffects(
+                airplayConsent.onHubReadyChanged(
+                    hubReady = true,
+                    latestAirPlayStatus = latestAirPlayStatus,
+                    defaultLabel = getString(R.string.source_kind_ios),
+                ),
+            )
         } else if (!state.ready && wasReady) {
             airplay.onHubLost()
+            applyAirPlayConsentEffects(
+                airplayConsent.onHubReadyChanged(
+                    hubReady = false,
+                    latestAirPlayStatus = latestAirPlayStatus,
+                    defaultLabel = getString(R.string.source_kind_ios),
+                ),
+            )
         }
     }
 
@@ -1009,6 +1061,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateAirPlay(status: AirPlayStatus) {
+        latestAirPlayStatus = status
         val hadPin = airplayPinActive
         airplayPinActive = !status.pinCode.isNullOrBlank()
         if (airplayPinActive && !panelOpen) {
@@ -1019,6 +1072,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         handleAirPlayConsent(status)
         updateAirPlayControls(status)
         scheduleAutoCollapse()
+    }
+
+    private fun handleAirPlayVideoUrl(event: AirPlayEvent.VideoUrl) {
+        if (event.action == "play" && event.url.isNotBlank()) {
+            showWorkspaceToast(getString(R.string.stream_favorite_launched_toast, deriveStreamTitle(event.url)))
+        }
     }
 
     private fun updateAirPlayControls(status: AirPlayStatus) {
@@ -1982,19 +2041,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         card.addView(label(getString(R.string.consent_hint), size = 13, color = Palette.TEXT_SECONDARY), fullWidth(top = 4, bottom = 10))
 
         consentAcceptButton = button(getString(R.string.consent_accept), emphasized = true) {
-            consentGate.decide(ConsentDecisionAction.ALLOW)?.let(::applyConsentResolution)
+            submitWearerConsentDecision(ConsentDecisionAction.ALLOW)
         }.apply {
             minHeight = dp(52)
             minimumHeight = dp(52)
         }
         consentRememberButton = button(getString(R.string.consent_remember)) {
-            consentGate.decide(ConsentDecisionAction.ALLOW_REMEMBER)?.let(::applyConsentResolution)
+            submitWearerConsentDecision(ConsentDecisionAction.ALLOW_REMEMBER)
         }.apply {
             minHeight = dp(52)
             minimumHeight = dp(52)
         }
         consentRejectButton = button(getString(R.string.consent_reject)) {
-            consentGate.decide(ConsentDecisionAction.DENY)?.let(::applyConsentResolution)
+            submitWearerConsentDecision(ConsentDecisionAction.DENY)
         }.apply {
             minHeight = dp(52)
             minimumHeight = dp(52)
@@ -2033,52 +2092,108 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleAirPlayConsent(status: AirPlayStatus) {
-        val connectingOrActive = status.phase == AirPlayPhase.CONNECTING ||
-            status.phase == AirPlayPhase.CONNECTED ||
-            status.phase == AirPlayPhase.STREAMING
-        if (!connectingOrActive) {
-            val hadPending = consentGate.hasPending
-            if (consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)) {
-                syncConsentOverlay(hadPending)
+        val effects = airplayConsent.onAirPlayStatus(
+            status = status,
+            hubReady = hubStatus.ready,
+            defaultLabel = getString(R.string.source_kind_ios),
+        )
+        applyAirPlayConsentEffects(effects)
+    }
+
+    private fun applyAirPlayConsentEffects(effects: List<AirPlayConsentEffect>) {
+        for (effect in effects) {
+            when (effect) {
+                is AirPlayConsentEffect.SubmitSourceRequest -> {
+                    hub.submitSourceRequest(
+                        reqId = effect.reqId,
+                        protocol = effect.protocol,
+                        peerId = effect.peerId,
+                        label = effect.label,
+                        authStrength = effect.authStrength,
+                    ) { ok, autoAllowed ->
+                        runOnUiThread {
+                            if (visible && !isDestroyed) {
+                                applyAirPlayConsentEffects(
+                                    airplayConsent.onSourceRequestResult(effect.reqId, ok, autoAllowed),
+                                )
+                            }
+                        }
+                    }
+                }
+                is AirPlayConsentEffect.SendHubDecision -> {
+                    hub.sendSourceDecision(
+                        reqId = effect.reqId,
+                        action = effect.action,
+                        baseRev = effect.baseRev,
+                    ) { result ->
+                        runOnUiThread {
+                            if (!isDestroyed) {
+                                onHubConsentDecisionCompleted(effect.request, effect.action, result)
+                            }
+                        }
+                    }
+                }
+                is AirPlayConsentEffect.CancelHubPending -> {
+                    hub.sendSourceDecision(
+                        reqId = effect.reqId,
+                        action = ConsentDecisionAction.DENY,
+                        baseRev = effect.baseRev,
+                    )
+                }
+                is AirPlayConsentEffect.ApproveAirPlay -> {
+                    airplay.approveCurrentClient(effect.seq, effect.epoch, effect.remember)
+                }
+                is AirPlayConsentEffect.RejectAirPlay -> {
+                    airplay.rejectCurrentClient(effect.expectedSeq, effect.expectedEpoch)
+                }
+                AirPlayConsentEffect.RefreshHub -> {
+                    hub.refreshNow()
+                }
+            }
+        }
+    }
+
+    private fun submitWearerConsentDecision(action: ConsentDecisionAction) {
+        val req = consentGate.activeRequest ?: return
+        applyAirPlayConsentEffects(airplayConsent.onWearerDecision(req, action, hubStatus.stateRev))
+    }
+
+    private fun onHubConsentDecisionCompleted(
+        submittedRequest: ConsentRequest,
+        action: ConsentDecisionAction,
+        result: HubDecisionResult,
+    ) {
+        val reqId = submittedRequest.reqId
+        val effects = airplayConsent.onHubDecisionResult(reqId, action, result.ok, result.errorCode)
+        applyAirPlayConsentEffects(effects)
+        if (!result.ok) {
+            if (result.errorCode == AirPlayHubConsentCoordinator.ERR_REQUEST_NOT_FOUND) {
+                consentGate.resolveById(reqId, ConsentDecisionAction.DENY)
+                syncConsentOverlay(hadPendingBefore = true)
             }
             return
         }
-        if (status.pinRequired || status.clientSeq <= 0L || status.clientSeq == lastAirPlayPromptSeq) {
-            return
+        val resolved = consentGate.resolveById(reqId, action)
+        val req = resolved?.request ?: submittedRequest
+        if (action == ConsentDecisionAction.ALLOW_REMEMBER &&
+            req.authStrength == AuthStrength.CRYPTOGRAPHIC &&
+            ConsentGateController.isRememberablePeerId(req.peerId)
+        ) {
+            val key = req.protocol.lowercase(Locale.US) to req.peerId
+            if (!rememberedPeers.containsKey(key) && rememberedPeers.size >= ConsentGateController.MAX_REMEMBERED_PEERS) {
+                rememberedPeers.keys.firstOrNull()?.let(rememberedPeers::remove)
+            }
+            rememberedPeers[key] = RememberedPeer(peerId = req.peerId, protocol = req.protocol, label = req.label)
+            persistRememberedPeers()
+            renderRememberedDevices()
         }
-        lastAirPlayPromptSeq = status.clientSeq
-        val hadPending = consentGate.hasPending
-        // Replace any superseded local AirPlay fallback/earlier card on the same channel so a
-        // newly identified remembered peer never leaves an outdated prompt lingering on screen.
-        consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)
-        val (peerId, _) = ConsentGateController.airplayPeerIdentity(
-            deviceId = status.clientDeviceId,
-            clientName = status.clientName,
-            clientModel = status.clientModel,
-        )
-        val displayLabel = status.clientName?.ifBlank { null } ?: getString(R.string.source_kind_ios)
-        // Local AirPlay pairing does not provide hub-verified cryptographic peer identity;
-        // enforce fail-closed AuthStrength.NONE so unauthenticated senders cannot be remembered.
-        val request = ConsentRequest(
-            reqId = "${ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX}${status.clientSeq}",
-            protocol = "airplay",
-            peerId = peerId,
-            label = displayLabel,
-            rememberable = false,
-            authStrength = AuthStrength.NONE,
-        )
-        when (consentGate.enqueue(request)) {
-            is ConsentEnqueueResult.AutoAllowed -> {
-                airplay.approveCurrentClient(status.clientSeq)
-                syncConsentOverlay(hadPending)
-            }
-            is ConsentEnqueueResult.Queued -> {
-                syncConsentOverlay(hadPending)
-            }
-            ConsentEnqueueResult.Ignored -> {
-                syncConsentOverlay(hadPending)
-            }
+        val toastRes = when (action) {
+            ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
+            ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
+            ConsentDecisionAction.DENY -> R.string.consent_denied_toast
         }
+        showWorkspaceToast(getString(toastRes, req.label))
+        syncConsentOverlay(hadPendingBefore = true)
     }
 
     private fun syncConsentOverlay(hadPendingBefore: Boolean) {
@@ -2148,49 +2263,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 renderConsentCard()
             }
             BoxAction.CONFIRM -> {
-                consentGate.confirmSelected()?.let(::applyConsentResolution)
+                submitWearerConsentDecision(consentGate.selectedAction)
             }
             BoxAction.BACK -> {
-                consentGate.denyActive()?.let(::applyConsentResolution)
+                submitWearerConsentDecision(ConsentDecisionAction.DENY)
             }
             else -> Unit
         }
     }
 
-    private fun applyConsentResolution(resolution: ConsentResolution) {
-        if (resolution.rememberedChanged) {
-            persistRememberedPeers()
-            renderRememberedDevices()
-        }
-        val req = resolution.request
-        if (req.reqId.startsWith(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)) {
-            val seq = req.reqId.removePrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX).toLongOrNull() ?: 0L
-            if (resolution.action == ConsentDecisionAction.DENY) {
-                airplay.rejectCurrentClient()
-            } else {
-                airplay.approveCurrentClient(seq)
-            }
-        } else {
-            hub.sendSourceDecision(req.reqId, resolution.action)
-        }
-        val toastRes = when (resolution.action) {
-            ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
-            ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
-            ConsentDecisionAction.DENY -> R.string.consent_denied_toast
-        }
-        showWorkspaceToast(getString(toastRes, req.label))
-        syncConsentOverlay(hadPendingBefore = true)
-    }
-
     private fun persistRememberedPeers() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString(PREF_REMEMBERED_PEERS, consentGate.encodeRememberedJson())
+            .putString(PREF_REMEMBERED_PEERS, encodeRememberedPeersJson(rememberedPeers.values.toList()))
             .apply()
     }
 
     private fun renderRememberedDevices() {
         rememberedDevicesList.removeAllViews()
-        val peers = consentGate.rememberedPeers()
+        val peers = rememberedPeers.values.toList()
         if (peers.isEmpty()) {
             rememberedDevicesList.addView(label(getString(R.string.remembered_devices_empty), size = 13, color = Palette.TEXT_SECONDARY))
             return
@@ -2210,12 +2300,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
             )
-            val forgetBtn = button(getString(R.string.remembered_device_forget)) {
-                if (consentGate.forget(peer.protocol, peer.peerId)) {
-                    persistRememberedPeers()
-                    hub.forgetRememberedPeer(peer.protocol, peer.peerId)
-                    renderRememberedDevices()
-                    showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+            lateinit var forgetBtn: Button
+            forgetBtn = button(getString(R.string.remembered_device_forget)) {
+                forgetBtn.isEnabled = false
+                hub.forgetRememberedPeer(peer.protocol, peer.peerId, baseRev = 0L) { ok ->
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        if (ok) {
+                            val key = peer.protocol.lowercase(Locale.US) to peer.peerId
+                            rememberedPeers.remove(key)
+                            persistRememberedPeers()
+                            if (peer.protocol.equals(AirPlayHubConsentCoordinator.AIRPLAY_PROTOCOL, ignoreCase = true) &&
+                                peer.peerId.startsWith("ed25519:")
+                            ) {
+                                airplay.revokeTrustedClient(peer.peerId)
+                            }
+                            renderRememberedDevices()
+                            showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+                        } else {
+                            forgetBtn.isEnabled = true
+                            hub.refreshNow()
+                        }
+                    }
                 }
             }
             row.addView(

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vdd_mit_win.h"
 
+#define LUME_DISPLAY_TOPOLOGY_TEST_EMBEDDED
+#define LUME_DISABLE_WIN32_LIVE_BACKENDS
+#include "display_topology_test.cpp"
+
 #include <cstdlib>
 #include <iostream>
 #include <vector>
@@ -173,6 +177,9 @@ int main() {
           !ParseDeviceBinding("ROOT\\DISPLAY\\0000\nunknown\n") &&
           !ParseDeviceBinding("ROOT\\DISPLAY\\0000\nrequire-pipe-dacl\nextra"),
           "pipe DACL selection did not require an explicit valid binding");
+  Require(lume::IsMitVddSoleProvider() && lume::kMaxVirtualDisplays == 4 &&
+          kPipe == LR"(\\.\pipe\MTTVirtualDisplayPipe)",
+          "MIT VDD sole provider invariants changed");
   Require(lume::ParseDisplayCount("4") == 4 && lume::ParseDisplayCount("0") == 0 &&
           lume::ParseDisplayCount("00") == -1 && lume::ParseDisplayCount("-1") == -1 &&
           lume::ParseDisplayCount("5") == -1, "display CLI range changed");
@@ -210,6 +217,9 @@ int main() {
           "idempotent request reloaded the driver");
   Require(!backend.SetOwnedDisplayCount(5, owned, &error) && device.commands.size() == calls,
           "invalid count reached the driver");
+  Require(!backend.SetOwnedDisplayCount(5, owned, nullptr) &&
+          backend.SetOwnedDisplayCount(4, owned, nullptr),
+          "nullptr error pointer caused failure or crash");
 
   owned = 0;  // Session helper restarted while the driver kept its displays.
   Require(!backend.SetOwnedDisplayCount(2, owned, &error) &&
@@ -245,4 +255,5 @@ int main() {
           error == "mit_vdd_rollback_disable_failed" && owned == 0,
           "failed disable rollback was not reported");
   std::cout << "MIT VDD provider tests passed (pipe deadlines, message limits, and rollback)\n";
+  lume::display_topology_tests::RunAll();
 }

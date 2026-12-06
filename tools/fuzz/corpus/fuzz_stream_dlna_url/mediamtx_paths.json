@@ -1,0 +1,1 @@
+{"items":[{"name":"cam1","ready":true,"source":{"type":"rtspSession"},"tracks":["H264","MPEG-4 Audio"],"bytesReceived":12345,"readers":[{}]}]}

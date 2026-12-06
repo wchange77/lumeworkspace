@@ -19,6 +19,8 @@ for %%V in (c++17 c++20) do (
   if errorlevel 1 goto fail
   "%%V\lume-direct-win.exe" --self-test
   if errorlevel 1 goto fail
+  "%%V\lume-direct-win.exe" --restore-displays --journal "%~f1\nonexistent.journal"
+  if errorlevel 1 goto fail
   cl /nologo /utf-8 /std:%%V /MT /W4 /WX /EHsc /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DWINRT_NO_SOURCE_LOCATION /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS /I"%REPO%\rtc\include" ^
     /I"%REPO%\direct\include" "%SRC%wgc_capture_test.cpp" "%%V\wgc_capture.obj" ^
@@ -31,6 +33,13 @@ for %%V in (c++17 c++20) do (
     Advapi32.lib /Fe:lume_driver_acl_test-%%V.exe
   if errorlevel 1 goto fail
   lume_driver_acl_test-%%V.exe
+  if errorlevel 1 goto fail
+  cl /nologo /utf-8 /std:%%V /W4 /WX /EHsc /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+    /I"%REPO%\desktop\extensions" "%REPO%\desktop\extensions\display_topology_test.cpp" ^
+    User32.lib Dwmapi.lib Dxgi.lib Advapi32.lib Setupapi.lib Cfgmgr32.lib Shell32.lib Ole32.lib Uuid.lib ^
+    /Fe:lume_display_topology_test-%%V.exe
+  if errorlevel 1 goto fail
+  lume_display_topology_test-%%V.exe
   if errorlevel 1 goto fail
   if defined PREPARED (
     cl /nologo /utf-8 /std:%%V /W4 /WX /EHsc /I"%PREPARED%\apps\desktop\src" ^

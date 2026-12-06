@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +100,13 @@ esac
 """
 
 
+# Linux refuses to execute a file that any process holds open for writing ("Text file busy").
+# The scenarios below run in threads: a child forked by one thread holds, until it execs, every
+# descriptor the test process had open at that moment, including a stub another thread is just
+# writing. So a stub is never open for writing while any thread forks.
+_STUB_WRITE_OR_FORK = threading.Lock()
+
+
 def _run_board_smoke_on_fake_adb(
     td: Path,
     *,
@@ -119,36 +127,40 @@ def _run_board_smoke_on_fake_adb(
     (td / "valid.png").write_bytes(_make_png(16, 16))
     (td / "logcat.txt").write_text(logcat, encoding="utf-8")
     fake_adb = td / "adb"
-    fake_adb.write_text(
-        _FAKE_ADB.replace("@STATE@", shlex.quote(str(td)))
-        .replace("@APP_FIRST@", app_pids[0])
-        .replace("@APP_LATER@", app_pids[1])
-        .replace("@HUB_FIRST@", hub_pids[0])
-        .replace("@HUB_LATER@", hub_pids[1])
-        .replace("@ABI_CMD@", abi_cmd),
-        encoding="utf-8",
-    )
-    fake_adb.chmod(0o755)
+    with _STUB_WRITE_OR_FORK:
+        fake_adb.write_text(
+            _FAKE_ADB.replace("@STATE@", shlex.quote(str(td)))
+            .replace("@APP_FIRST@", app_pids[0])
+            .replace("@APP_LATER@", app_pids[1])
+            .replace("@HUB_FIRST@", hub_pids[0])
+            .replace("@HUB_LATER@", hub_pids[1])
+            .replace("@ABI_CMD@", abi_cmd),
+            encoding="utf-8",
+        )
+        fake_adb.chmod(0o755)
     env = dict(os.environ)
     env["PATH"] = f"{td}{os.pathsep}{env.get('PATH', '')}"
     # Set either way: this suite runs inside GitHub Actions too.
     env.pop("GITHUB_ACTIONS", None)
     if github_actions:
         env["GITHUB_ACTIONS"] = "true"
-    return subprocess.run(
-        [
-            str(BOARD_SMOKE),
-            "--serial", "emulator-5560",
-            *(["--emulator"] if emulator else []),
-            "--input-mode", "keyevent",
-            "--settle-sec", "0",
-            "--report", str(td / "smoke_summary.json"),
-        ],
-        text=True,
-        capture_output=True,
-        env=env,
-        check=False,
-    )
+    with _STUB_WRITE_OR_FORK:
+        proc = subprocess.Popen(
+            [
+                str(BOARD_SMOKE),
+                "--serial", "emulator-5560",
+                *(["--emulator"] if emulator else []),
+                "--input-mode", "keyevent",
+                "--settle-sec", "0",
+                "--report", str(td / "smoke_summary.json"),
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    stdout, stderr = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 class HilScriptsTest(unittest.TestCase):

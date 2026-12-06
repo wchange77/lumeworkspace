@@ -276,16 +276,15 @@ jobs:
 
       - name: Build and test box/capture with ASan/UBSan
         working-directory: box/capture
+        env:
+          # The sandbox e2e test falls back to synthetic H.264 when ffmpeg is missing.
+          # With this set the test itself fails instead, so the real stage cannot be skipped.
+          LUME_SANDBOX_REQUIRE_FFMPEG: "1"
         run: |
+          set -euo pipefail
           cmake -S . -B build -DLUME_CAPTURE_ENABLE_SANITIZERS=ON
           cmake --build build
-          ctest --test-dir build --output-on-failure -V | tee "$RUNNER_TEMP/capture-ctest.log"
-          # The sandbox e2e test falls back to synthetic H.264 when ffmpeg is missing or
-          # the host is not Linux. Here both hold, so a fallback means the stage did not run.
-          if grep -F '[SKIP] real sandboxed ffmpeg test' "$RUNNER_TEMP/capture-ctest.log"; then
-            echo "::error::the real sandboxed ffmpeg stage was skipped"
-            exit 1
-          fi
+          ctest --test-dir build --output-on-failure
           ./build/lume-capture --self-test >/dev/null
           ./build/lume-offline-net --guide rk3588 --json >/dev/null
           ./build/lume-offline-net --guide rk3566_android_nonroot --json >/dev/null

@@ -6,12 +6,21 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  # Called by release-packages.yml as its gate: every job runs, none may be skipped.
+  workflow_call:
+    inputs:
+      run_all:
+        description: Run every job regardless of changed paths.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# The "ci-" prefix keeps this group apart from the caller's own group when this
+# workflow runs as a reusable workflow (github.workflow is then the caller's name).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -260,12 +269,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      - name: Install FFmpeg for the sandboxed capture test
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
+
       - name: Build and test box/capture with ASan/UBSan
         working-directory: box/capture
         run: |
           cmake -S . -B build -DLUME_CAPTURE_ENABLE_SANITIZERS=ON
           cmake --build build
-          ctest --test-dir build --output-on-failure -V
+          ctest --test-dir build --output-on-failure -V | tee "$RUNNER_TEMP/capture-ctest.log"
+          # The sandbox e2e test falls back to synthetic H.264 when ffmpeg is missing or
+          # the host is not Linux. Here both hold, so a fallback means the stage did not run.
+          if grep -F '[SKIP] real sandboxed ffmpeg test' "$RUNNER_TEMP/capture-ctest.log"; then
+            echo "::error::the real sandboxed ffmpeg stage was skipped"
+            exit 1
+          fi
           ./build/lume-capture --self-test >/dev/null
           ./build/lume-offline-net --guide rk3588 --json >/dev/null
           ./build/lume-offline-net --guide rk3566_android_nonroot --json >/dev/null
@@ -452,6 +472,7 @@ jobs:
       android_emu_hil: ${{ steps.filter.outputs.android_emu_hil }}
       linux_virt_hw: ${{ steps.filter.outputs.linux_virt_hw }}
       fuzz_parsers: ${{ steps.filter.outputs.fuzz_parsers }}
+      run_all: ${{ steps.filter.outputs.run_all }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -463,6 +484,7 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORCE_ALL: ${{ inputs.run_all }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -500,7 +522,7 @@ jobs:
           run_all = False
           changed: list[str] = []
 
-          if event == "workflow_dispatch":
+          if event == "workflow_dispatch" or os.environ.get("FORCE_ALL", "").strip().lower() == "true":
               run_all = True
           elif event == "pull_request":
               if rev_exists(pr_base) and rev_exists(pr_head):
@@ -582,6 +604,7 @@ jobs:
               "android_emu_hil": "true" if android_emu_hil else "false",
               "linux_virt_hw": "true" if linux_virt_hw else "false",
               "fuzz_parsers": "true" if fuzz_parsers else "false",
+              "run_all": "true" if run_all else "false",
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
               for key, val in results.items():
@@ -1214,11 +1237,13 @@ jobs:
           ALL_PRIV_READY: ${{ steps.virt_caps.outputs.all_priv_ready }}
         run: |
           set -euo pipefail
-          if [[ "$ALL_PRIV_READY" == "true" ]]; then
-            bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work" --strict-priv
-          else
-            bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work"
+          # Hosted runners load every virtual-hardware module today. Stay strict
+          # unconditionally: if an image change drops one, this job turns red instead of
+          # quietly running a smaller suite and staying green.
+          if [[ "$ALL_PRIV_READY" != "true" ]]; then
+            echo "::error::virtual-hardware prerequisites are incomplete on this runner; see the [SKIP] lines of the capability step"
           fi
+          bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work" --strict-priv
 
       - name: Verify live hostapd AP-ENABLED on mac80211_hwsim (when module is loaded)
         run: |
@@ -1306,3 +1331,65 @@ jobs:
             ${{ runner.temp }}/fuzz-work/*/artifacts
             ${{ runner.temp }}/fuzz-work/*/fuzz.log
           retention-days: 14
+
+  ci-gate:
+    name: CI Gate (every job green; nothing skipped on a full run)
+    if: always()
+    needs:
+      - public-audit
+      - desktop-branding
+      - desktop-extensions-cpp
+      - rtc-c11-abi
+      - box-rust
+      - hub-go
+      - desktop-hubbridge-go
+      - hw-esp-hid
+      - direct-plug-bridge
+      - mobile-bridge
+      - box-scrcpy
+      - box-audio
+      - box-stream
+      - box-capture
+      - box-miracast
+      - box-moonlight
+      - box-remote-experimental
+      - cross-abi-interop
+      - e2e-integration
+      - changes
+      - box-android-host-tests
+      - mobile-android-host-tests
+      - ios-cast-core-host-tests
+      - direct-macos-host-tests
+      - android-emulator-hil
+      - linux-virt-hw
+      - fuzz-network-parsers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate job results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RUN_ALL: ${{ needs.changes.outputs.run_all }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          run_all = os.environ.get("RUN_ALL", "") == "true"
+          bad = {}
+          for job, info in sorted(needs.items()):
+              result = info["result"]
+              print(f"{job}: {result}")
+              if result == "success":
+                  continue
+              # A path-filtered job may be skipped on an ordinary pull request. On a full
+              # run (manual dispatch, release gate) a skipped job is an untested job.
+              if result == "skipped" and not run_all:
+                  continue
+              bad[job] = result
+          if bad:
+              print(f"::error::CI gate failed (run_all={run_all}): {bad}")
+              sys.exit(1)
+          PY

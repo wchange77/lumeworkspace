@@ -386,6 +386,9 @@ int lume_handoff_receiver_bind(LumeHandoffReceiver *rx, const char *socket_path)
 static int handle_handoff_line(LumeHandoffReceiver *rx, int cfd, const char *line, size_t len) {
     LumeHandoffCommand cmd;
     int rc = lume_handoff_parse_json(line, len, rx->url_flags, &cmd);
+    /* Only a receiver with nothing behind it is "not enabled"; a dispatcher that itself
+     * answers -ENOTSUP refused this one command. */
+    const bool nothing_behind = rx->dispatch_cb == NULL;
     if (rc == 0) {
         rc = lume_handoff_receiver_apply(rx, &cmd, NULL);
     } else {
@@ -399,7 +402,7 @@ static int handle_handoff_line(LumeHandoffReceiver *rx, int cfd, const char *lin
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"stale_epoch\"}\n");
     } else if (rc == -EACCES) {
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"forbidden_url\"}\n");
-    } else if (rc == -ENOTSUP) {
+    } else if (rc == -ENOTSUP && nothing_behind) {
         /* Nothing behind this socket can play the URL: say so instead of blaming the payload. */
         snprintf(ack, sizeof(ack), "{\"v\":1,\"type\":\"ack\",\"ok\":false,\"error_code\":\"not_enabled\"}\n");
     } else {

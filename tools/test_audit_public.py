@@ -215,6 +215,21 @@ class AuditPublicTest(unittest.TestCase):
             self.assertIn("leak scan could not run", res.stdout + res.stderr)
             self.assertNotIn("[audit] PASSED", res.stdout)
 
+    def test_an_empty_file_list_fails_the_audit(self) -> None:
+        """With nothing to scan, every leak scan passes trivially: that must not read as clean."""
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as bin_td:
+            root = Path(td)
+            _make_clean_fixture(root)
+            stub = Path(bin_td) / "find"
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_td}{os.pathsep}{env.get('PATH', '')}"
+            res = _run_audit(root, env=env)
+            self.assertNotEqual(res.returncode, 0, f"empty file list passed:\n{res.stdout}{res.stderr}")
+            self.assertIn("found no files to scan", res.stdout + res.stderr)
+            self.assertNotIn("[audit] PASSED", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

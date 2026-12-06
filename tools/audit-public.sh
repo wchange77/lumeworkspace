@@ -73,6 +73,11 @@ FILES=$(find . -type f \
   -not -path '*/__pycache__/*' \
   -not -name '*.pyc' \
   -not -path './tools/audit-public.sh')
+# Every scan below passes on an empty list, so an empty list is a broken audit, not a clean tree.
+if [[ -z "$FILES" ]]; then
+  echo "  FAIL: found no files to scan (run from the repository root)"
+  exit 1
+fi
 
 # The pattern goes through `-e` so one that starts with dashes (the PEM header) is not parsed
 # as a grep option. grep exit 1 (no match in a batch) is normal; exit >= 2 means the scan

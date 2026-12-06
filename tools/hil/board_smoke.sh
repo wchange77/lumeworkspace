@@ -445,8 +445,9 @@ if [[ -n "$REPORT_PATH" ]]; then
   [[ -d "$REPORT_DIR" && -w "$REPORT_DIR" ]] || die "--report parent directory does not exist or is not writable: $REPORT_DIR"
 fi
 
+# pgrep prints one PID per line; several Hubs at once come back as "pid,pid".
 hub_pid() {
-  adb -s "$SERIAL" shell "pgrep -f '${HUB_PGREP}' || true" | tr -d '\r[:space:]'
+  adb -s "$SERIAL" shell "pgrep -f '${HUB_PGREP}' || true" | tr -d '\r' | awk 'NF { printf "%s%s", sep, $1; sep = "," }'
 }
 
 # Best effort, for the log of a failed run only: what the device shows about a Hub that is
@@ -614,13 +615,15 @@ if [[ "$EMULATOR_MODE" == "1" ]]; then
 fi
 HUB_PID=""
 if [[ "$HUB_CHECK" == "checked" ]]; then
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  # Up to 10 s: a cold board can take a few seconds to exec the Hub after the activity is up.
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     HUB_PID="$(hub_pid)"
     [[ -z "$HUB_PID" ]] || break
     sleep 0.5
   done
   [[ -n "$HUB_PID" ]] || dump_hub_diagnostics
   [[ -n "$HUB_PID" ]] || die "Hub process ${HUB_PROCESS} is not running after app start (pairing and the tile bus are dead; check the Hub state directory and trust store)"
+  [[ "$HUB_PID" != *,* ]] || die "more than one Hub process ${HUB_PROCESS} is running after app start (pids ${HUB_PID}); expected exactly one"
   printf '[board_smoke] App pid=%s, Hub pid=%s\n' "$APP_PID" "$HUB_PID"
 else
   HUB_WARNING="Hub liveness was NOT checked: this emulator's ABI is ${DEVICE_ABI}, so the arm64 Hub (${HUB_PROCESS}) runs under ARM translation, where it crashes on every start. Only a run on an arm64 device or emulator shows that the Hub starts and stays up."

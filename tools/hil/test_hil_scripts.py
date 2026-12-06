@@ -491,6 +491,7 @@ class HilScriptsTest(unittest.TestCase):
             # name: (stub overrides, expected error text; None means the run must pass)
             "hub_slow_to_start": ({"hub_pids": ("", "4243")}, None),
             "hub_never_started": ({"hub_pids": ("", "")}, "Hub process liblumehub.so is not running after app start"),
+            "two_hubs": ({"hub_pids": ("4243\n4244", "4243\n4244")}, "more than one Hub process liblumehub.so is running after app start (pids 4243,4244)"),
             "hub_exited": ({"hub_pids": ("4243", "")}, "Hub process liblumehub.so exited during the smoke run"),
             "hub_restarted": ({"hub_pids": ("4243", "4999")}, "Hub process liblumehub.so restarted during the smoke run (pid 4243 -> 4999)"),
             "app_restarted": ({"app_pids": ("4242", "5555")}, "application process org.lumeworkspace.box restarted during the smoke run (pid 4242 -> 5555)"),

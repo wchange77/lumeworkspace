@@ -268,7 +268,8 @@ internal class AirPlaySession(
         }
     }
 
-    private fun startProcessLocked() {
+    /** [retryOnFailure]: this start is a scheduled restart, so a failure to launch is retried too. */
+    private fun startProcessLocked(retryOnFailure: Boolean = false) {
         if (!executable.isFile) {
             publish(AirPlayStatus(available = false, message = "AirPlay unavailable"))
             return
@@ -318,6 +319,11 @@ internal class AirPlaySession(
                     failed = true,
                 ),
             )
+            if (retryOnFailure) {
+                val plan = airPlayRestartPlan(restartFailures, 0L)
+                restartFailures = plan.failures
+                scheduleRestartLocked(gen, plan.delayMs)
+            }
             return
         }
         activeProcess = proc
@@ -367,6 +373,10 @@ internal class AirPlaySession(
                 post {
                     if (gen == generation && activeProcess === proc) {
                         unregisterNsdLocked()
+                        // stdout ended, but the process may still be there (it closed stdout, or hangs
+                        // while exiting): end it before another one is started.
+                        runCatching { processStdin?.close() }
+                        if (proc.isAlive) proc.destroyForcibly()
                         activeProcess = null
                         processStdin = null
                         if (desiredEnabled) {
@@ -409,7 +419,7 @@ internal class AirPlaySession(
             }
             post {
                 if (gen == generation && desiredEnabled && activeProcess == null) {
-                    startProcessLocked()
+                    startProcessLocked(retryOnFailure = true)
                 }
             }
         }, "LumeAirPlay restart").apply {

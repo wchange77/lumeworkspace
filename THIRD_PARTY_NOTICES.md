@@ -15,6 +15,7 @@ It builds upon and integrates the following upstream open-source projects and pl
 | **golang.org/x/sys** | https://cs.opensource.google/go/x/sys | The Go Authors | `BSD-3-Clause` | Platform syscall helpers used by `hub/` IPC |
 | **Rockchip MPP (`librockchip_mpp`)** | https://github.com/rockchip-linux/mpp | Rockchip Electronics Co., Ltd. | `Apache-2.0` | System-installed runtime shared library dynamically loaded by the isolated ARM64 decode worker (`rtc/`); never statically linked |
 | **UxPlay** | https://github.com/FDH2/UxPlay | F. Duncanh, RPiPlay & AirPlay Server Contributors | `GPL-3.0-or-later` | Built-in AirPlay Mirroring receiver core (`box/airplay/`, commit `dcbeb072d537521037d9a3f99e9ce00cf0a93b71` in `box/airplay/build_android_arm64.sh`) statically compiled into the Android ARM64 `liblumeairplay.so` helper |
+| **QR Code generator library** | https://www.nayuki.io/page/qr-code-generator-library | Copyright (c) Project Nayuki | `MIT` | Portions of the Android AR Box pairing QR encoder are derived from it (`box/android/app/src/main/java/org/lumeworkspace/box/QrCode.kt`); notice text below |
 | **libplist** | https://github.com/libimobiledevice/libplist | Nikias Bassen, Jonathan Beck & libimobiledevice Contributors | `LGPL-2.1-or-later` | Apple binary/XML property list parser used by `box/airplay/` (commit `2117b8fdb6b4096455bd2041a63e59a028120136` in `box/airplay/build_android_arm64.sh`) |
 | **OpenSSL (`libcrypto`)** | https://github.com/openssl/openssl | The OpenSSL Project Authors | `Apache-2.0` | Cryptographic primitives (AES, SRP, Curve25519, Ed25519; `3.5.10 LTS`, commit `938b2b47eb2a7c2d12fd0f23aa14b560249883ca` in `box/airplay/build_android_arm64.sh`) statically linked into `box/airplay/` |
 | **scrcpy (`scrcpy-server`)** | https://github.com/Genymobile/scrcpy | Copyright (C) 2018 Genymobile; Copyright (C) 2018-2026 Romain Vimont | `Apache-2.0` | Optional runtime server deployed to `/data/local/tmp/scrcpy-server` on Android phones (pinned version `3.3.4` and SHA-256 in `box/scrcpy/SCRCPY_SERVER_PIN.txt`, not bundled in git), driven by LumeWorkspace's thin C11 client (`box/scrcpy/`) for virtual display single-app casting and UHID input |
@@ -48,10 +49,60 @@ It builds upon and integrates the following upstream open-source projects and pl
 
 - LumeWorkspace is an independent open-source project **based on CrossDesk (`GPL-3.0-only`) and MiniRTC (`LGPL-3.0-only`)**, not affiliated with or endorsed by official CrossDesk services (`crossdesk.cn`).
 - The built-in Android AR Box AirPlay receiver (`box/airplay/`) statically links pinned **UxPlay** (`GPL-3.0-or-later`), **libplist** (`LGPL-2.1-or-later`), and **OpenSSL 3.5 LTS** (`Apache-2.0`, https://www.apache.org/licenses/LICENSE-2.0), all compatible with `GPL-3.0-only`; exact upstream commit SHAs are pinned in `box/airplay/build_android_arm64.sh` and full upstream license texts are preserved in the fetched upstream source trees.
+- That static link includes UxPlay's bundled `lib/playfair` (`GPL-3.0`, files `playfair.c`, `omg_hax.c`, `hand_garble.c`, `sap_hash.c`, `modified_md5.c`): an independent implementation of the FairPlay pairing handshake that an AirPlay mirroring receiver has to answer. It is compiled into `liblumeairplay.so` in the default Android AR Box APK.
+- The same static link includes three more directories of the pinned UxPlay tree: `lib/fairplay_v2` (`LGPL-2.1-or-later`, Copyright (C) 2026 Omar Roth; described upstream as clean-room FairPlay selector-2 receiver primitives), `lib/mdnsd` (`LGPL-2.1-or-later`, Copyright (C) 2026 kgbook and (C) 2011-2012 Juho Vähä-Herttua) and `lib/llhttp` (`MIT`, Copyright Fedor Indutny, 2018; notice text below).
 - The Tier 2 optional experimental Miracast adapter (`box/miracast/`, `LUME_ENABLE_MIRACAST=OFF` by default, excluded from the default RK3566 APK) implements `[MS-MICE]` LAN discovery/session framing and Wi-Fi Display Table 6-1 `720p`/`1080p` capability profiles clean-room from public specifications, runs in a separate on-demand process, coordinates external system `MiracleCast` (`LGPL-2.1-or-later`) daemons only over process boundaries, and never links `MiracleCast` or Apple `APSL-2.0` `mDNSResponder`/`dns_sd`.
 - The Sunshine/Moonlight adapter (`box/moonlight/`) runs strictly as an isolated on-demand process (`isolation: "separate_process"`), optionally linking pinned `moonlight-common-c` (`GPL-3.0-or-later`, compatible with `GPL-3.0-only`) only inside `box/moonlight/` and never inside core runtime crates or libraries.
 - The Tier 2 optional experimental remote control plugin points (`box/remote/`, `LUME_ENABLE_EXPERIMENTAL_REMOTE=OFF` by default, excluded from the default RK3566 APK) coordinate external `FreeRDP` (`Apache-2.0`), `libvncserver`/RFB (`GPL-2.0-or-later`), and `Deskflow` (`GPL-2.0-only`) exclusively across standalone OS process boundaries; in particular, `GPL-2.0-only` `Deskflow` source or libraries are never statically or dynamically linked into `GPL-3.0-only` LumeWorkspace binaries.
-- All direct and transitive Go modules (`hub/go.mod`, `desktop/hubbridge/go.mod`) and Rust crates (`box/Cargo.lock`, `tools/e2e/box-runtime/Cargo.lock`, `tools/virt/lavapipe-box/Cargo.lock`) are locked with cryptographic checksums and audited for `GPL-3.0-only` compatibility alongside upstream `*PIN.txt` reconciliation by `tools/verify_supply_chain.py`.
+- All direct and transitive Go modules (`hub/go.mod`, `desktop/hubbridge/go.mod`) and Rust crates (`box/Cargo.lock`, `tools/e2e/box-runtime/Cargo.lock`, `tools/virt/lavapipe-box/Cargo.lock`) are locked with cryptographic checksums, and `tools/verify_supply_chain.py` reconciles the lockfiles and the upstream `*PIN.txt` files with this document on every CI run. The licences of the Rust crates are checked for `GPL-3.0-only` compatibility only when that script is run with `--online` (a manual release preflight; CI does not run it), and the licences of the Go modules are not checked by any tool.
 - All modifications made to upstream components in LumeWorkspace are published in full source form under `GPL-3.0-only` in accordance with Section 5 of the GNU GPLv3.
 - In accordance with GNU GPLv3 Section 6 (Installation Information / anti-Tivoization), any dedicated Linux ARM64 AR box distributed with LumeWorkspace GPL-3.0 binaries MUST allow end users to rebuild, install, and run modified versions of those GPL-3.0 userland binaries without cryptographic lockdown.
 - Complete license text is located in [LICENSE](./LICENSE).
+
+## QR Code generator library (MIT)
+
+Copyright (c) Project Nayuki. (MIT License)
+https://www.nayuki.io/page/qr-code-generator-library
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+- The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+- The Software is provided "as is", without warranty of any kind, express or
+  implied, including but not limited to the warranties of merchantability,
+  fitness for a particular purpose and noninfringement. In no event shall the
+  authors or copyright holders be liable for any claim, damages or other
+  liability, whether in an action of contract, tort or otherwise, arising from,
+  out of or in connection with the Software or the use or other dealings in the
+  Software.
+
+## llhttp (MIT)
+
+Bundled in UxPlay as `lib/llhttp` and compiled into `liblumeairplay.so`.
+
+This software is licensed under the MIT License.
+
+Copyright Fedor Indutny, 2018.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -2,30 +2,25 @@
 # LumeWorkspace 交接文档
 
 ## 当前状态  2026-12-07 · 机器: mac · agent: claude
-- `integration/wave3-4-pre-hil` 已合入第 1–3 轮共 19 个加固 PR（明细见 `docs/log.tsv` 12-06 各行）；`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
-- 12-06 独立只读审查结论：**暂不合 `main`**。2 个 P0（`trust.json` 回滚陷阱、AirPlay 视频 URL 借别人的批准）+ 11 组 P1（认证前崩溃 / 踢人 / PIN、Hub 在软链目录下不启动、撤销不踢人、卡键、scrcpy 30 秒自杀、6 处“报成功但没接线”、CI 假绿、发布包 debug 签名等）。
-- 用户 12-07 定：五项待定全选推荐项（见 log）。修复分 7 条线，各自独立分支 + PR，双模型互审后按 B1 → A → C → D → B2 → E 的顺序 squash 合入本分支（A 提到 D 前面，原因见 log）：
-  - B1 `#131`（**已合入** `98609ba`，两位审查者放行）：Android 启动器固定带 `--no-video-url`。
-  - A `#132`（已开，两位审查者放行，按意见补了三处）：`trust.json` 保持 v0.5 可读、只有 `.bak` 带摘要、主文件可读就以它为准；`.bak` 写失败不再算操作失败，但目录永久不可写时仍拒绝启动；私有状态目录的祖先软链放行（非私有目录照旧严格）；Hub stderr 进 logcat。已用真实 v0.5.0 代码往返验证。
-  - C `#133`（已开，按两位审查者的同一条意见改完）：Hub 断开立即松键并停心跳；scrcpy 活跃瓦片不再被空闲回收，总线断了之后恢复回收。
-  - B2（进行中）：AirPlay 认证前加固（assert 崩溃、空连接踢人、PIN 0000、关通道后 URL 处理器仍可达、崩溃自启）。
-  - D `#135`（已开，在补一处）：`audit-public.sh` 私钥检查失效、`board_smoke.sh` PID / Hub 存活、`verify_contracts.py` 文件缺失即过、TLA 漂移脚本未被发现。新的 Hub 存活检查查出：CI 的 x86 模拟器上 arm64 的 Hub 经指令翻译层一启动就段错误（已用 D+A 合并分支验证，与软链无关），**模拟器这关从来没有过活着的 Hub**。D 改成在这种模拟器上明示「Hub 未检查」，真机和 arm64 模拟器照旧严格。
-  - E `#136`（已开）：发版先跑完整 CI、tag 必须在 `main` 上、汇总门 `ci-gate`、四处静默降级改成失败、action 全部钉 commit。`#137`（草稿，叠在 `#136` 上）：真实 e2e / TLC / Windows 三个新 job + 手动 soak。
-  - F / H / G（未开始）：四个没接线功能标成未启用；Android release 签名接线；真机清单第二版 + NOTICES + 措辞降级。
-
+- 12-06 独立审查结论是**暂不合 `main`**（2 个 P0 + 11 组 P1）。用户 12-07 对五项待定全选推荐项，修复分线做、每条双模型（opus + sonnet）互审后 squash 合入 `integration/wave3-4-pre-hil`。`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
+- **已合入（10 条）**：B1 `#131`（AirPlay 视频 URL 通道固定关闭）、A `#132`（`trust.json` 回滚安全）、C `#133`（Hub 断开立即松键、scrcpy 不再 30 秒自杀）、D `#135`（四处假绿门）、E `#136`（发版先过完整 CI、汇总门、action 钉 commit）、E2 `#137`（真实 e2e / TLC / Windows 三个 job 进门）、F `#139`（五个没接线的功能如实标成未启用：DLNA、AirPlay 视频 URL、Miracast、Moonlight、盒上「流收藏」）、H `#140`（Android 发布签名：只有打 tag 才碰真密钥，签名单独一步，核对证书指纹；真密钥这条路还没跑过）、B2 `#138`（AirPlay 认证前加固：五轮互审，两位审查者最后都放行；残留限制写在 `box/airplay/README.md`）、`#142`（D 带进来的一处测试偶发失败，只改测试，我自审）。
+- **待合入**：G `#141`（本文件所在分支）：真机清单第二版、`docs/RELEASE_NOTES_v0.6.0.md`、NOTICES。最后合。
 ## 下一步
-1. 等 `#131`–`#133` 第二位审查者的结论（第一位已全部放行，C 线两条意见在改），修完依序合入；收 B2 的结果并开 PR；`#135`、B2、`#136`、`#137` 再过一轮双模型互审。
-2. E 线两份 PR 放在最后合入，因为它们会把新 job 变成门；`#136` 合入前在该分支跑一次 `Release Packages` 演练。
-3. 做 F、H、G；全部合入后 CI 全绿、逐条复核 P0 / P1，再重跑 `Release Packages` `v0.6.0` 演练，之后才上真机。
-4. 本轮不做、留给 v0.6.1 以后：沙箱真加固并接进联网适配器、Windows 虚拟屏识别与恢复兜底、Linux 盒真实渲染后端、桌面安装包依赖锁、P2 五条、scrcpy 忽略总线 EOF（UHID 按键不松）。
+1. 合 G（只合并、不变基、不强推）。
+2. 全部合入后：集成分支 CI 全绿、逐条复核 P0 / P1、重跑 `Release Packages` `v0.6.0` 演练，然后才上真机（照 `docs/HIL_CHECKLIST.md` 第二版）。
+3. 留给 v0.6.1 以后：沙箱真加固并接进联网适配器；Windows 虚拟屏识别与恢复兜底；Linux 盒真实渲染后端（现在采下来的画面没有任何程序接收）；桌面安装包依赖锁；P2 五条；给模拟器包一个 x86_64 的 Hub（现在没有任何 CI 关验证 Hub 活着）；AirPlay PIN 失败计数重启后清零；Linux Hub 离线模式仍广播带视频能力位的 `_airplay._tcp`；信任库已同步但目录变只读时，第一次撤销才报错；第三方依赖的许可证没有任何一关自动核对（只有手动 `--online`），要补一份仓库内白名单离线对账；AirPlay：还没开始会话的设备会被别的主机一个请求挤掉（实测「记住的手机」在有人不停发请求时 20 次全失败，老问题），正确 PIN 不分地址地清零占位计数。
 
 ## 待你决定
-- 暂无（五项已定）。
+1. **默认 APK 里的 FairPlay 握手代码**（UxPlay 的 `lib/playfair` GPL-3.0 与 `lib/fairplay_v2`，AirPlay 镜像必须用）：a) 保持现状、NOTICES 如实披露（**推荐**：镜像是主功能，披露已补全；但这是法律判断，我下不了结论）；b) 默认包不带 AirPlay，另出一个带的；c) 公开发二进制前先问法律意见。
+2. **二维码编码器署名**：我比对后认定 `QrCode.kt` 的公式与 Nayuki 的 MIT 库一致，已自行补了 MIT 署名。a) 接受（**推荐**：零成本、消除许可证风险）；b) 改成重写或直接依赖该库。
+3. **发布 tag 的保护**：工作流里的「tag 必须在 `main` 上」只能防手滑。a) 在仓库设置里加 tag ruleset，并把签名 secrets 放进只允许 `v*` tag 的 Environment（**推荐**：这才是真正的闸）；b) 先不做，v0.6.0 只靠维护者自律。
+4. **AirPlay PIN 输错后的等待是全局的**（只影响开了 PIN 的用户，PIN 默认关）：一台机器故意输错，所有新设备的 PIN 配对都要等，最长 1 小时。a) v0.6.0 保持现状并写进已知限制，v0.6.1 改成按地址计数加较小的全局上限（**推荐**：防猜最强，不再给这块第三方补丁加码）；b) 现在把上限降到约 1 分钟；c) 现在就做按地址计数（要再走一轮修复和互审）。
 
 ## 要你动手的事（不阻塞，回来一起做）
-- 生成一把固定的 Android 发布密钥并放进仓库 Actions secrets（决定 3a）；H 线只接线，不碰密钥内容。接线完成后在这里补 secrets 名字。
-- 真机 RK3566 盒子恢复 ADB。恢复后第一件事：装包后看 Hub 进程是否活着并完成一次配对（模拟器验不了这一条，目前没有任何一关覆盖）。
+- 生成一把固定的 Android 发布密钥，建仓库 secrets：`ANDROID_RELEASE_KEYSTORE_BASE64`（密钥库文件的 base64）、`ANDROID_RELEASE_KEYSTORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`、可选 `ANDROID_RELEASE_KEY_PASSWORD`；再建仓库变量 `ANDROID_RELEASE_CERT_SHA256`，值取 `keytool -list -v -keystore <文件> -alias <别名>` 输出里的 `SHA256:` 那一行（冒号和大小写随意）。没有它们时打 tag 的发版会明确失败，分支演练照常用一次性密钥。
+- RK3566 盒子恢复 ADB。恢复后第一件事：装包后看 Hub 进程是否活着并完成一次配对（清单 R1）。
+- 确认清理清单（见卡点），我再动手。
 
 ## 卡点
-- 真机 HIL 仍被 ADB 卡住；修复 PR 不依赖真机。
-- 收尾时要清理的东西（先列清单请你确认）：ubuntu 工作盘上本轮新建的 `lume-fix-*` 临时目录（b、b2、c、d、e），远端临时分支 `verify/d-plus-a-emulator`，以及合入后的各修复分支。
+- 真机 HIL 仍被 ADB 卡住；所有修复都不依赖真机，但也因此**没有任何一条在真机上验过**。
+- 待你确认后清理：ubuntu 工作盘上本轮新建的 `lume-fix-*` 临时目录（b、b2、c、d、d2、e、f，最大的两个约 449M、692M）；远端临时分支 `verify/d-plus-a-emulator`、`verify/a-plus-e2-windows` 和已合入的各修复分支；本地 `r2/*` 分支与本次会话的临时工作树。

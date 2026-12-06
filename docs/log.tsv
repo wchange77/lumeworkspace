@@ -52,3 +52,11 @@
 2026-12-07 01:07	mac·claude	verify	模拟器上 Hub 起不来的原因是 ARM 指令翻译，不是祖先软链	D+A 合并后 Hub 仍每次 SIGSEGV（fault addr 0x2），进程名是 ndk_translation_program_runner_binfmt_misc_arm64，App 反复拉起	CI run 47675853418 模拟器 job 日志	D 线在翻译型模拟器上改为明示未检查；盒上 Hub 是否能起只能真机验，记入要你动手的事
 2026-12-07 01:07	mac·claude	review	#131 两位审查者放行并合入；#132 放行，按意见补三处；#133 按意见修孤儿进程	A：永久不可写的信任库启动后无法撤销；.bak 是软链会挡住撤销；非私有目录（netmode 以 root 写）不该放行祖先软链	#131 合入 98609ba；#132 commit 01a7b6c；#133 commits 1a4268d、bb528b6	A、C 的补丁并入第二轮互审范围
 2026-12-07 01:07	mac·claude	design	不改「主文件丢失或损坏时从 .bak 恢复」，回滚到 v0.5 期间的改动若再遇主文件丢失会被旧 .bak 盖掉	主文件损坏时自动恢复是更常见的场景；v0.5 不碰 .bak，代码里无法识别它已过期	审查意见 N1（已复现）	写进发版说明的回滚步骤：回滚到 v0.5 前删除 trust.json.bak
+2026-12-07 01:47	mac·claude	review	第二轮互审（A/C/D/E/E2/H，opus + sonnet）：A、C、D、E2 放行，E、H 各有一处必须改，均已改	E：ctest 接 tee 没开 pipefail，测试失败也显示通过（本线自己引入的假绿）；H：密钥配好后分支演练也会用真密钥	#136 commits dcadcc8、ac4da90；#140 commit 817abca	E 改成让测试自己失败并去掉管道；H 改成仅 tag 取密钥 + 证书指纹核对
+2026-12-07 01:50	mac·claude	design	Android 签名与构建分成两步，只有签名那一步、只在打 tag 时拿得到密钥	审查意见：Gradle 及其插件、cargo、CMake 在整个构建期间都能读到密钥和口令	#140 commit 32098d7；本地用测试密钥跑了四种情况（正常、缺 secret、缺指纹、口令错）	模拟器 job 同时改为安装 release 变体；真密钥路径仍未跑过
+2026-12-07 01:48	mac·claude	verify	新增 CI job：Hub 的信任库与配对测试在 Windows 上真跑，并进汇总门	原子写的 Windows 半边此前只做过交叉编译	临时分支 verify/a-plus-e2-windows，CI run 47681754339 该 job 通过（含 A 线新加的两个 Windows 测试）	写入 #137
+2026-12-07 01:51	mac·claude	design	盒上「流收藏」算第五个没接线的功能，一并标成未启用	点了只弹「正在打开」，APK 里根本没有流接收端	MainActivity.kt 收藏按钮；#139 commit 6971a0f	提示改成如实说明，发版说明和真机清单同步
+2026-12-07 02:05	mac·claude	review	第四轮互审（F、G）：F 两位放行；G 两位都要求修改，已改	清单 L3 照抄跑不起来（采集适配器没有接收端就退出；四个卡键场景里三个在 Linux 盒上够不着）；NOTICES 漏了 UxPlay 自带的三个子库	G commits 738940c、06b3889；L3 的管道喂总线做法在 ubuntu 上用虚拟后端试过	L3 改成先写明验不了什么，再手工喂总线验松键
+2026-12-07 02:05	mac·claude	design	不改 Linux Hub 离线模式广播的 `_airplay._tcp`（带视频能力位，而 Linux 上没有接收端）	没有 iPhone 和真机，改能力位无法验证会不会影响镜像发现	hub/netmode/config.go 约 85–90 行（审查意见）	记入 v0.6.1 待办
+2026-12-07 02:07	mac·claude	merge	A #132、C #133、D #135 squash 合入集成分支	三条都过了两轮双模型互审，CI 全绿	c92a2d1、3cbb138、7598697	B2 等修复；E、E2、F、H、G 依序待合
+2026-12-07 02:09	mac·claude	review	B2 #138 第三轮互审两位都要求修改，清单交回原子代理修	仍有一个不配对就能让接收端崩的请求（HTTP/0.9 空协议 + 431），PIN 防猜可被绕过或被用来锁死正常用户	两份第三轮审查报告（必须改 3 条、应该改 7 条）	修复进行中，未合入

@@ -16,22 +16,26 @@
 | **基线 CI 与双机 Readiness**（PR #107 28/28，mac 27/27，ubuntu 25/25） | Contracts 1–6 静态与 ABI 校验、C11/C++17 ASan/UBSan、Go `-race`、Rust `--all-features`、四平台桌面安装包构建与冒烟 | 真实设备硬件驱动、射频、时钟、光学与热稳定性 |
 | **`rtc/` 并发与基线溯源**（PR #109） | 1-GOP shadow catch-up 与 recovery/hide 竞态（ASan/UBSan/TSan 14/14）、NDK arm64 发行编译（仅链接 5 个允许系统库） | `#87`/`#98`/`#109` 合并后在 RK3566 真实 `OMX.rk.video_decoder` 与 RK3588 `RKMPP` 上的硬件解码与热烤机复测 |
 | **Android 模拟器 HIL**（PR #110） | 生产 arm64 Box APK 在 API 32 `ndk_translation` + SwiftShader Vulkan 下启动与 4 个原生库加载、Phase 2 `box/scrcpy` 锁屏虚拟屏投屏与 `source.evict` | **盒上 Hub 是否能启动**：arm64 的 Hub 在 x86 模拟器的指令翻译层里每次启动都段错误，模拟器这关从来没有过活着的 Hub（冒烟报告里记为 `hub_check: not_checked_translated_abi`）。Hub 存活、配对、瓦片总线在 Android 上只有真机能证，见 R1。另有真实 RK3566 `adc-key*` 物理扫描码、真实 Mali Vulkan、真实 `AAudio` MMAP 硬件延迟、真实品牌手机 USB/无线 ADB 与 UHID 兼容 |
-| **`hub/` 状态机 TLA+ 模型检查**（PR #111） | 在**有界模型**内（最多 3 个槽位，不是产品的 3–6）穷举检查槽位上限、FIFO 顶出、`release_all` 先于 `evict`、双栅栏回收、CAS `base_rev` | 检查的是模型，不是 Go 代码本身（靠函数指纹防漂移）。「拒绝授权不占槽」只在模型的申请/裁决流程里成立，Hub 的接入路径自己不查裁决结果。不含真实硬件句柄生命周期与物理网络恢复 |
+| **`hub/` 状态机 TLA+ 模型检查**（PR #111） | 在**有界模型**内（最多 3 个槽位；产品默认 3、可设 1–6）穷举检查槽位上限、FIFO 顶出、`release_all` 先于 `evict`、双栅栏回收、CAS `base_rev` | 检查的是模型，不是 Go 代码本身（靠函数指纹防漂移）。「拒绝授权不占槽」只在模型的申请/裁决流程里成立，Hub 的接入路径自己不查裁决结果。不含真实硬件句柄生命周期与物理网络恢复 |
 | **Linux 虚拟硬件**（PR #112，`linuxvirt`） | Mesa lavapipe 着色器渲染、64 位 `input_event` HUD/OSK、`veth` 双 netns IPv4LL/mDNS、`dnsmasq`、`mac80211_hwsim`、`v4l2loopback` | 真实 `DRM/KMS` 物理输出、真实 `VA-API`/`RKMPP` `DMA-BUF` Vulkan 导入、真实 `rk_hdmirx`/UVC 热拔插、真实 5 GHz SoftAP 射频与物理 ESP32-S3 |
 | **Fuzz & 30 分钟软件 Soak**（PR #113 + `tools/soak/`） | 8 个不可信网络 C 解析器 2.05 亿次 libFuzzer 零崩溃；多瓦片 ASan/LSan 故障注入与 `tc netem` 恢复（Soak 只在手动触发时跑，不是每次提交的门） | RK3566 4 GB 内存 + 单 VPU 30 分钟真机硬件热稳定与真实网卡拔插重连 |
 
 ---
 
-## 1. RK3566 Android 盒单次 ADB 会话验收（总计约 50–56 分钟）
+## 1. RK3566 Android 盒单次 ADB 会话验收（总计约 60 分钟）
 
 > **执行顺序**：按 `R0 → R5` 顺序在**一次 USB ADB 连接**内一口气跑完。先做 `R0` 持久化 ADB，再跑冒烟、实体按键、硬件解码 30 分钟烤机、断网重连与 GPL §6 替换验证。准备变量：`SERIAL=<RK3566_SERIAL>`、`OUT_DIR=<可写结果目录>`（大产物避免放 `/tmp`）。
 
 ### R0. 会话预检与 ADB 持久化（~3 分钟）
 - **设备**：RK3566 Android ARM64 盒（USB ADB 直连主机）+ 主机（macOS / Linux）
-- **精确命令**（先演练再落盘；若已有预编译 `box/android/build/lumebox-android-arm64.apk` 可跳过第一条）：
+- **精确命令**（先演练再落盘；若已有按第一条方式编好的 `box/android/build/lumebox-android-arm64.apk` 可跳过它）：
   ```bash
-  bash box/android/scripts/stage_native.sh --apk
+  # --release 编的是和发布包同一种（不可调试）变体；本机没有发布密钥，用一次性密钥签名。
+  # 不带 --release 是调试包，和要发布的不是一回事，不要拿它验收。
+  bash box/android/scripts/stage_native.sh --apk --release
   adb -s "$SERIAL" get-state
+  # 盒上已有别的签名的包（v0.5.0 调试包、别的机器编的包）时，R1 的覆盖安装会因签名不一致失败。先卸掉（会清空配对数据）：
+  adb -s "$SERIAL" uninstall org.lumeworkspace.box || true
   bash tools/hil/rk3566_persist_adb.sh --dry-run --serial "$SERIAL" --pubkey ~/.android/adbkey.pub --port 5555
   bash tools/hil/rk3566_persist_adb.sh --serial "$SERIAL" --pubkey ~/.android/adbkey.pub --port 5555
   ```
@@ -39,7 +43,7 @@
 - **顺手记下**（后面几项要用）：`adb -s "$SERIAL" shell 'getprop ro.build.version.release; getconf PAGE_SIZE; ls -ld /data/user/0; stat -f -c %T /data'`（Android 版本、页大小、应用数据目录是不是软链、`/data` 的文件系统类型）。
 - **预计耗时**：~3 分钟（若需现场编 APK 另加 ~2 分钟）。
 
-### R1. 零触控冷启动、真实 `adc-key*` 扫描码与 `AAudio` MMAP 硬件通路（~3 分钟）
+### R1. 零触控冷启动、Hub 存活、真实 `adc-key*` 扫描码与 `AAudio` MMAP 硬件通路（~4 分钟）
 - **设备**：RK3566 盒（接显示器或眼镜，**不接外接键鼠**）
 - **精确命令**（`--report` 依赖 PR #110 合入 `tools/hil/board_smoke.sh`）：
   ```bash
@@ -59,14 +63,15 @@
   ```bash
   adb -s "$SERIAL" shell getevent -lt /dev/input/event* > "$OUT_DIR/rk3566-getevent.log" &
   GETEVENT_PID=$!
-  adb -s "$SERIAL" logcat -v time -s LumeBox:I LumeHud:I > "$OUT_DIR/rk3566-hud.log" &
+  # 盒上 App 自己几乎不打日志（没有 LumeBox / LumeHud 这样的标签），按进程号全量抓；Hub 的输出在 LumeHub 标签下
+  adb -s "$SERIAL" logcat -v time --pid="$(adb -s "$SERIAL" shell pidof org.lumeworkspace.box | tr -d '\r')" > "$OUT_DIR/rk3566-hud.log" &
   LOGCAT_PID=$!
   # 手工实测：方向键切焦点 -> 确认进 TileControl -> 长按 Back ≥1s 退出并回收控制
   # -> 短按 Menu 走遍 6 项顶层菜单 + OSK 输入流地址 -> 接入第 4 路观察 FIFO 顶出提示
   # 完成后停止采集：
   kill "$GETEVENT_PID" "$LOGCAT_PID"
   ```
-- **通过阈值**：全程零外接键鼠完成 `BoxNav ↔ TileControl` 切换、长按 `BACK ≥ 1 s` 立即回收控制并触发 `release_all`、HUD 6 项顶层菜单与 OSK 输入无连击/漏键、第 4 路接入触发 FIFO 自动顶出最早一路并弹出提示。
+- **通过阈值**：全程零外接键鼠完成 `BoxNav ↔ TileControl` 切换、长按 `BACK ≥ 1 s` 立即回收控制并触发 `release_all`、HUD 6 项顶层菜单与 OSK 输入无连击/漏键、第 4 路接入触发 FIFO 自动顶出最早一路并弹出提示。判据以现场观察和 `getevent` 键码为准，logcat 只作旁证。
 - **预计耗时**：~5 分钟。
 
 ### R3. RK3566 真实 `OMX.rk.video_decoder` 硬件解码复测：切屏恢复 + 30 分钟 4 路烤机（~35 分钟）
@@ -97,30 +102,33 @@
   kill "$SAMPLER_PID"
   adb -s "$SERIAL" logcat -d | grep -E 'OMX\.google|c2\.android' || true
   ```
-- **通过阈值**（bench 自己只在解码出错时返回非零，下面带「人工读」的几条它不会替你卡，要对着日志填数）：
+- **通过阈值**（bench 只在解码出错、恢复后拿到旧帧或销毁瓦片失败时返回非零；下面带「人工读」的几条它不会替你卡，要对着日志填数）：
   - 三次运行打印的 `exit=0`；**100% 硬件解码**（`OMX.rk.video_decoder.{avc,hevc}`，最后一条 `grep` 无输出，即零 `OMX.google` / `c2.android` 软解回退），`decode_errors == 0`，无花屏/绿帧；
-  - 人工读：`hidden` 期间推流解码为 **0**；唤醒恢复 H.264 `max ≤ 150 ms`，H.265 热保留窗口（≤ 3 s 隐藏）`max ≤ 150 ms`（与 [`rtc/BENCHMARKS.md`](../rtc/BENCHMARKS.md) `v0.2.0`/`v0.3.0` 基线比对无退化）；
+  - 人工读：`hidden` 期间推流解码为 **0**；唤醒恢复看 `resume_max_ms`：H.264 **≤ 150**，H.265 热保留窗口（≤ 3 s 隐藏）**≤ 150**（与 [`rtc/BENCHMARKS.md`](../rtc/BENCHMARKS.md) `v0.2.0`/`v0.3.0` 基线比对无退化）；
   - 人工读：30 分钟 4 路烤机 focus **≥ 57 fps**、每路 peripheral **≥ 14 fps**；`rk3566-thermal-rss.log` 里第 5 分钟到第 30 分钟 `VmRSS` 增长 **< 10%**、线程数和 fd 数不增，温度没有触发降频（帧率不随温度台阶式下跌）。
 - **预计耗时**：~35 分钟（含编推 ~3 分钟 + 两次 60 s 恢复 + 30 分钟烤机）。
 
 ### R4. 真实网络恢复、盒载离线热点、真机 Android `scrcpy` 与多屏声画同步（~8 分钟）
-- **设备**：RK3566 盒 + 真实 Android 13+ 手机（USB/无线 ADB）+ 局域网 RTSP 测试源（DLNA 在 v0.6.0 未启用，不测）
+- **设备**：RK3566 盒 + 真实 Android 13+ 手机（USB/无线 ADB）（RTSP/SRT 流收藏和 DLNA 在 v0.6.0 未启用，不测）
 - **精确命令**（构建 `lume-scrcpy` 并验证真机锁屏单应用虚拟屏、记录断网重连日志，并核验盒载离线热点）：
   ```bash
   # (a) 真实 Android 手机锁屏下虚拟屏投屏 + UHID 控制
   cmake -S box/scrcpy -B "$OUT_DIR/build-scrcpy" -DCMAKE_BUILD_TYPE=Release
   cmake --build "$OUT_DIR/build-scrcpy"
   "$OUT_DIR/build-scrcpy/lume-scrcpy" --list-devices
+  # 适配器启动时要连上 LAU1 端口，连不上 5 秒后以 "failed connecting LAU1 channel" 退出。
+  # 先在主机上放一个只收不处理的监听（传统版 netcat 写作 nc -l -p 15002）：
+  nc -l 127.0.0.1 15002 >/dev/null &
   "$OUT_DIR/build-scrcpy/lume-scrcpy" --new-display 1280x720/240 --start-app com.android.settings \
     --serial <PHONE_SERIAL> --tile-id 2 --lau1-host 127.0.0.1 --lau1-port 15002 --uhid --screen-off
-  # (b) 物理拔掉网线或切换 Wi-Fi，测重连恢复时间；另关闭路由器测盒载 5 GHz 热点直连
-  adb -s "$SERIAL" logcat -v time -s LumeBox:I LumeHub:I | grep -E 'reconnect|evict|audio|tile'
+  # (b) 物理拔掉网线或切换 Wi-Fi，用秒表或录屏计重连恢复时间；另关闭路由器测盒载 5 GHz 热点直连。日志只作旁证：
+  adb -s "$SERIAL" logcat -v time --pid="$(adb -s "$SERIAL" shell pidof org.lumeworkspace.box | tr -d '\r')" | tee "$OUT_DIR/rk3566-net.log"
   ```
 - **通过阈值**：
   - 拔插物理网线或切换 Wi-Fi 后活跃会话 **≤ 3 s** 恢复，且不波及无关瓦片；
   - 路由器断电下开启 Android 盒热点，手机直连投屏成功；
   - 真实品牌手机锁屏状态下 `scrcpy` 虚拟屏出流正常、UHID 键鼠可控；画面静止 **2 分钟**后适配器仍在（修复前 30 秒会把自己当空闲回收）；
-  - RTSP 收藏源 + 手机 + AirPlay 镜像三路并发时，`focus` 音频切换 30 ms 淡入淡出无爆音、肉眼口型同步无明显漂移。
+  - 至少两路盒上确实能出画的来源并发时（如 AirPlay 镜像 + 桌面主机投屏；流收藏点了不会播放，不算一路），`focus` 音频切换 30 ms 淡入淡出无爆音、肉眼口型同步无明显漂移。
 - **本项证明不了的**：(a) 的命令把码流发到**主机**的 `127.0.0.1:15002`，没有任何东西把它转进盒子。它只证明「真机手机锁屏出流 + UHID 可控」；「手机码流进盒硬解」v0.6.0 没有任何一关覆盖。从终端这样启动的适配器不会被空闲回收，用 Ctrl-C 结束。
 - **预计耗时**：~8 分钟。
 
@@ -137,7 +145,7 @@
 
 ---
 
-## 2. NUC (x86_64) / RK3588 (ARM64) Linux 旗舰盒真机验收（约 50–58 分钟）
+## 2. NUC (x86_64) / RK3588 (ARM64) Linux 旗舰盒真机验收（约 62 分钟）
 
 ### L1. 物理 `DRM/KMS` 直出扫描与硬件零拷贝探测（`VA-API` / `RKMPP`）（~5 分钟）
 - **设备**：NUC (x86_64 Linux) 或 RK3588 (ARM64 Linux)，物理直连显示器或 AR 眼镜
@@ -146,12 +154,12 @@
   cargo run --manifest-path box/Cargo.toml --locked -p lume-box-linux -- --target auto
   vulkaninfo 2>/dev/null | grep -E 'deviceName|apiVersion|VK_EXT_external_memory_dma_buf|VK_EXT_image_drm_format_modifier|VK_KHR_sampler_ycbcr_conversion' | sort -u
   ```
-- **通过阈值**：探测 JSON 正确识别 `nuc_x86_64_vaapi` 或 `rk3588_arm64_rkmpp` 硬件解码管线、真实物理 `DRM/KMS` 连接器及 `DMA-BUF` Vulkan 扩展。
+- **通过阈值**：探测 JSON 里 `probe.target` 为 `nuc_x86_64_vaapi` 或 `rk3588_arm64_rkmpp`，`decode_pipeline` 与之对应，`probe.card_nodes` 和 `probe.render_nodes` 非空，`vaapi` 或 `rkmpp` 一栏显示运行库可用；`vulkaninfo` 列出三个 `DMA-BUF` 相关扩展。这条命令不报告显示连接器，连接器状态另用 `cat /sys/class/drm/*/status` 记录。
 - **v0.6.0 不验**：直出扫描无撕裂、纯黑 OLED 背景、2D/3D SBS 切换。这条命令只打印探测结果，Linux 盒在本版没有真实渲染后端（只有 mock），上述画面项留给接上渲染后端的版本。
 - **预计耗时**：~5 分钟。
 
 ### L2. Linux 盒真实硬件解码门禁与 30 分钟烤机（~35 分钟）
-- **设备**：RK3588 Linux 盒（`RKMPP`）或 NUC Linux 盒（`VA-API`）
+- **设备**：RK3588 Linux 盒（`RKMPP`）。`box-bench.sh` 写死了 `rkmpp` 后端，NUC（`VA-API`）没有现成的门禁脚本，v0.6.0 不验
 - **精确命令**（RK3588 直接使用仓库自带 `rtc/tools/box-bench.sh`）：
   ```bash
   bash rtc/tools/gen-test-streams.sh "$OUT_DIR/streams" 30
@@ -162,7 +170,7 @@
 - **通过阈值**：`box-bench.sh` 退出码 `0`（`all gates passed`）：`hw_decode_only == true`、`decode_errors == 0`、`focus_ready_p99 ≤ 10 ms`、`focus_delivery ≥ 99%`、`resume_latency ≤ 150 ms`、`worker_rss_stable == true`；3–6 路 1080p60（或 4K60）稳定不掉帧。
 - **预计耗时**：~35 分钟。
 
-### L3. 真实物理采集（UVC 采集棒 / RK3588 `rk_hdmirx` `DMA-BUF`）+ 物理 ESP32-S3 HID（~8 分钟）
+### L3. 真实物理采集（UVC 采集棒 / RK3588 `rk_hdmirx` `DMA-BUF`）+ 物理 ESP32-S3 HID（~12 分钟）
 - **设备**：RK3588（接真实 HDMI 输入源）或 NUC（插真实 UVC 采集棒）+ 物理 ESP32-S3 TinyUSB 模块（连向被控设备）
 - **精确命令**（UVC 采集棒将 `--backend hdmirx` 改为 `--backend v4l2`）：
   ```bash
@@ -194,21 +202,21 @@
 
 ---
 
-## 3. iPhone AirPlay 与 iOS LumeCast 真机验收（约 15 分钟）
+## 3. iPhone AirPlay 与 iOS LumeCast 真机验收（约 22 分钟）
 
 ### I1. iPhone 零安装 AirPlay 屏幕镜像与 AAC/ALAC 音频，含对抗场景（~15 分钟）
 - **设备**：真实 iPhone / iPad（iOS 16+）×2（第二台当旁路设备，没有就用同网段一台电脑）+ 运行 `LumeBox` 的盒（RK3566 / NUC / RK3588，同局域网）
 - **精确命令**（确保 RK3566 Box APK 已打包 `liblumeairplay.so` 并启动；实时跟踪 AirPlay 授权与 Hub 事件，同时在 iPhone 下拉「控制中心 → 屏幕镜像 → LumeBox」）：
   ```bash
   adb -s "$SERIAL" shell 'ps -Af | grep -E "lumeworkspace|liblumeairplay|liblumehub"'
-  adb -s "$SERIAL" logcat -v time -s LumeAirPlay:I LumeBox:I LumeHub:I
+  adb -s "$SERIAL" logcat -v time -s LumeAirPlay:V LumeHub:V
   # 若同时接 Linux Hub 控制面，同步观测 Contract 3 授权/焦点事件：
   lumehub watch
   ```
 - **通过阈值**：零安装发现 `LumeBox`；眼镜内弹出 Accept/Reject 授权卡（拒绝即 0 帧断流，确认后正常出画）；竖屏↔横屏旋转原位刷新不断流；AAC/ALAC 音频与画面口型同步；未绑 ESP-HID 时严格 View-Only。
 - **对抗场景**（A 机正在镜像时由 B 机或电脑发起，每条都要过）：
   - B 向盒子的 AirPlay 端口发 `POST /play`（带一个视频地址）：盒子**不播放、不弹卡**，A 的镜像不受影响；
-  - B 发带 `Session-ID` 的畸形请求：AirPlay 接收进程不崩；万一崩了，**10 秒内自动重启**且 A 能重新连上；
+  - B 发带 `Session-ID` 的畸形请求：AirPlay 接收进程不崩；万一崩了，首次约 **1 秒**后自动重启（连续崩溃时间隔翻倍，最多 30 秒），A 能重新连上；
   - B 不看盒上显示的 PIN，直接用 `0000` 配对：被拒；
   - B 只建立连接不发任何数据（空连接）：A 的镜像**不被踢掉**；
   - 授权卡晾 **2 分钟**再点允许：出画干净，不花屏。
@@ -228,23 +236,26 @@
 
 ---
 
-## 4. Windows `Win+K` (Miracast `[MS-MICE]`) 与桌面端真机验收（约 15 分钟）
+## 4. Windows `Win+K` (Miracast `[MS-MICE]`) 与桌面端真机验收（约 10 分钟）
 
 ### W1. Windows `Win+K` 局域网 `[MS-MICE]` 零安装投屏：v0.6.0 未启用，不验
 - `box/miracast` 的协议解析和状态机有主机测试，但产品通路没接线：它只监听本机回环，握手后没有 RTSP 协商、授权卡和出流，真实 Windows 连不上。本版不在真机范围内，签核表里记「未启用」。
 
-### W2. Windows MIT `Virtual-Display-Driver` (`MttVDD`) 与 Direct-Plug `WGC` 实机验收（~7 分钟）
+### W2. Windows MIT `Virtual-Display-Driver` (`MttVDD`) 与 Direct-Plug `WGC` 实机验收（~10 分钟）
 - **设备**：真实 Windows 10/11 PC（安装发布的 `lumeworkspace-win-x64-<ver>-hubbridge.exe` 并按 [`desktop/ENHANCEMENTS.md`](../desktop/ENHANCEMENTS.md) 预置 MIT `MttVDD`）
 - **精确命令**（PowerShell）：
   ```powershell
-  python desktop/scripts/bringup_check.py
+  python desktop/scripts/bringup_check.py --doctor --json
+  lume-direct-win.exe --doctor --json
   lume-direct-win.exe --self-test
   lume-direct-win.exe --list-displays
   lume-direct-win.exe --capture-display 0 --fps 60 --seconds 3
+  lume-direct-win.exe --list-windows
+  lume-direct-win.exe --capture-window <上一条列出的 HWND> --fps 60 --seconds 3
   ```
-- **通过阈值**：`LumeWorkspaceService` 开机自启且无人值守默认关闭；无 UAC 提权启动、`--capture-window` 单窗隔离正常；零闭源虚拟屏驱动残留；`lume-direct-win.exe` 零 NT 句柄泄漏。
+- **通过阈值**：`LumeWorkspaceService` 开机自启且无人值守默认关闭；无 UAC 提权启动；`--capture-window` 只出那一个窗口的画面；两条 `--doctor --json` 里没有闭源虚拟屏驱动残留（`mit_vdd_hardening` 一栏如实记录，见下）；`lume-direct-win.exe` 零 NT 句柄泄漏。
 - **本版改了判据的两条**：
-  - `require-pipe-dacl`：原版 `MttVDD` 驱动建管道时给的是 Everyone 完全控制，这条核验用原版驱动**预期失败**，如实记录即可。要它通过得自己改驱动的 SDDL 并重新签名，本版不要求；
+  - `require-pipe-dacl`（体现在 `--doctor` 的 `mit_vdd_hardening`）：原版 `MttVDD` 驱动建管道时给的是 Everyone 完全控制，这条核验用原版驱动**预期失败**，如实记录即可。要它通过得自己改驱动的 SDDL 并重新签名，本版不要求；
   - 显示拓扑恢复：v0.6.0 **不会自动保存和恢复**显示布局，`lume-direct-win.exe --restore-displays` 在没有快照时是空操作。虚拟屏弄黑屏时手动按 `Win+P` 或进系统设置恢复。
 - **真机补充**（见第 6 节 X11）：在这台机器上跑一遍 `desktop\direct_win\test_msvc.cmd`；导出各显示路径的标识，记下虚拟屏有没有被识别成虚拟屏。
 - **预计耗时**：~10 分钟。
@@ -274,9 +285,10 @@
   ```bash
   cmake -S rtc -B "$OUT_DIR/build-rtc-host" -DCMAKE_BUILD_TYPE=Release
   cmake --build "$OUT_DIR/build-rtc-host" --target lume-au-send
-  adb -s "$SERIAL" forward tcp:15000 tcp:15000
+  # PORT 和 TILE_ID 取盒上「高级选项 → ADB 本地视频」里显示的接收端口和对应的瓦片号（盒上没有固定的 15000 端口）
+  adb -s "$SERIAL" forward "tcp:$PORT" "tcp:$PORT"
   "$OUT_DIR/build-rtc-host/lume-au-send" --file "$OUT_DIR/streams/focus_1080p60.h264" \
-    --host 127.0.0.1 --port 15000 --tcp --fps 60 --seconds 60
+    --host 127.0.0.1 --port "$PORT" --tile "$TILE_ID" --tcp --fps 60 --seconds 60
   ```
 - **通过阈值**：
   - 3DoF **Motion-to-Photon (M2P) ≤ 15 ms**（目标 **≤ 10 ms**）；
@@ -297,7 +309,7 @@
 | X5 | **16 KB 页设备** | 找一台 `getconf PAGE_SIZE` 为 16384 的 Android 15/16 设备，装 Box APK 和 Android 版 LumeCast | 4 个原生库加载，Hub 和 AirPlay 子进程存活 30 分钟，出首帧 |
 | X6 | **Moonlight** | 不测 | v0.6.0 未启用（默认构建是 mock），签核表记「未启用」 |
 | X7 | **全栈 30 分钟** | APK + Hub + 至少两路真实来源（如 AirPlay 镜像 + 手机 scrcpy）连续跑 30 分钟，每分钟采一次 App 与 Hub 的内存、fd 数、线程数 | 三项都不单调增长；R3 只是 bench 回放文件，不能代替这一条 |
-| X8 | **发布产物本体** | 从 draft release 页面下载每个平台的包各装一次（R5 装的是本地构建） | 都能安装启动；`apksigner verify --print-certs` 显示两个 Android 包是同一把发布密钥、证书不含 “NOT FOR RELEASE”；App 自报版本是 0.6.0 |
+| X8 | **发布产物本体** | 从 draft release 页面下载每个平台的包各装一次（R0–R5 装的是本地构建，签名不同，Android 上要先卸载） | 都能安装启动；`apksigner verify --print-certs` 显示两个 Android 包是同一把发布密钥、证书不含 “NOT FOR RELEASE”；App 自报版本是 0.6.0 |
 | X9 | **盒子实际监听端口** | `adb -s "$SERIAL" shell ss -ltnup` | 对照预期清单逐个说明用途；重点看 AirPlay、MediaMTX、常开的 ADB 5555，以及不该出现的 DLNA 端口 |
 | X10 | **Android 版本与数据目录** | R0 记下的 Android 版本、`ls -ld /data/user/0` | 应用数据目录经软链到达时 Hub 照样启动（R1 的 Hub 检查通过即证明） |
 | X11 | **Windows 显示与安全软件** | 装好虚拟屏驱动后导出各显示路径标识；设成「仅虚拟屏显示」后杀进程、重启；复制模式、144 Hz、HDR、150% 缩放各试一次；开着 Defender 连续配对和撤销 50 次 | 记录虚拟屏是否被正确识别；每种情况下能用 `Win+P` 手动恢复到可用画面；50 次配对撤销全部成功、`trust.json` 可读 |

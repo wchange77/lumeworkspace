@@ -13,7 +13,7 @@ Formal TLA+ / TLC model checking of LumeWorkspace's authoritative hub state mach
 ## What a pass does and does not show
 
 - TLC checks the **model** in `HubSlots.tla`, not the Go and C code. The link to the code is the function-fingerprint drift guard: it fails when a modelled function changes, and a person then has to re-check the model.
-- The model is **bounded**: the exhaustive configurations use at most 3 slots and a handful of peers and tiles (`MaxSlots = 3` in `HubSlots_SlotsFifo.cfg`, `2` in `HubSlots_Full.cfg`). The product allows 3 to 6 slots; nothing here checks 4 to 6.
+- The model is **bounded**: the exhaustive configurations use at most 3 slots and a handful of peers and tiles (`MaxSlots = 3` in `HubSlots_SlotsFifo.cfg`, `2` in `HubSlots_Full.cfg`). The hub's slot limit defaults to 3 and can be set from 1 to 6; nothing here checks 4 to 6.
 - `DeniedPeerNeverGetsSlot` holds for the request/decision flow in the model. The Hub's attach path (`hub/internal/bus/gateway.go`) does not itself look up the consent decision before giving a tile a slot; that depends on the adapter asking first.
 
 ## Properties Verified

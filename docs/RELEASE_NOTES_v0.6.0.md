@@ -5,21 +5,22 @@ Hardware acceptance for this release is tracked in [`HIL_CHECKLIST.md`](./HIL_CH
 
 ## Not enabled in this release
 
-The protocol code and host tests for these are in the tree, but the product path is not wired. They are not offered to users, they fail with an explicit "not enabled" answer when called, and they are not part of hardware acceptance.
+The protocol code and host tests for these are in the tree, but the product path is not wired. They are not offered to users, they refuse or report themselves as not enabled when called, and they are not part of hardware acceptance.
 
 | Feature | What is missing |
 | :--- | :--- |
 | AirPlay video-URL handoff ("cast video" from an iOS app) | The receiver is always started with the URL channel off. Screen mirroring and audio are enabled. |
 | DLNA casting | No discovery (SSDP) and no playback path behind the control endpoint. |
+| Direct network streams (RTSP / SRT favorites) on the Android box | The box app saves stream addresses, but its package contains no stream receiver, so nothing plays them. |
 | Miracast (`Win+K`) | The adapter only listens on loopback and has no RTSP negotiation, consent or media path. |
 | Moonlight / Sunshine | The default build is a mock without a real pairing or stream. |
 | Display output on the Linux box | Hardware probing works; there is no real renderer backend yet. |
 | Automatic display-layout restore on Windows | Nothing saves a snapshot before a session, so `lume-direct-win.exe --restore-displays` has nothing to restore. Recover a black screen with `Win+P` or the system display settings. |
 
-## Security fixes since v0.5.0
+## Fixes since v0.5.0
 
 - **AirPlay**: a host on the LAN could start playback through another client's approved session, crash the receiver, drop someone else's mirroring, or complete PIN pairing without the PIN. All of these now fail before pairing.
-- **Trust store**: see "Upgrading" and "Rolling back" below. A revocation is committed even when the backup copy cannot be written, and a hub that can never write its trust store refuses to start instead of running without the ability to revoke.
+- **Trust store**: a new checksummed backup copy, `trust.json.bak`, is used when `trust.json` is missing or unreadable (see "Upgrading" and "Rolling back" below). A hub that can never write its trust store now refuses to start instead of running without the ability to revoke.
 - **Capture adapter**: keys held on the target machine are released as soon as the hub connection is lost, instead of repeating until an idle timeout.
 - **Android screen source (scrcpy)**: an active tile showing a static screen is no longer shut down after 30 seconds.
 
@@ -38,7 +39,7 @@ Step 2 matters: v0.5.0 does not know about the backup file and will not update i
 
 ## Known limitations
 
-- `trust.json` itself carries no checksum (v0.5.0 would refuse a file that had one). Corruption that still parses as valid JSON is accepted. It cannot add or re-authorise a device whose key does not match its ID, but it can alter labels.
+- `trust.json` itself carries no checksum (v0.5.0 would refuse a file that had one). The hub trusts the file as written: a change that still parses as a valid store is accepted, whether it comes from corruption or from someone who can write to the hub's data directory, and that includes a device's revocation state.
 - The Android emulator used in CI cannot run the Hub (the arm64 binary crashes under x86 instruction translation), so "the Hub starts on an Android box" is proven only on real hardware (checklist item R1).
 - The adapter sandbox (`box/sandbox`) is used by two adapters and is off by default; the network-facing adapters do not use it. See its README.
 - The TLA+ model check covers a bounded model with at most 3 slots; see `tools/tla/hub_slots/README.md`.

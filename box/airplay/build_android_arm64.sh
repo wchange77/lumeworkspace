@@ -97,12 +97,19 @@ if [[ ! -f $prefix/lib/libplist-2.0.a || ! -f $prefix/include/plist/plist.h ]]; 
     cp -r "$work/libplist/include/plist" "$prefix/include/"
 fi
 
-ux_patch="$script_dir/patches/0001-uxplay-enforce-pair-verify-finished.patch"
-[[ -f $ux_patch ]] || die "missing required UxPlay security patch: $ux_patch"
+ux_patches=(
+    "$script_dir/patches/0001-uxplay-enforce-pair-verify-finished.patch"
+    "$script_dir/patches/0002-uxplay-preauth-hardening.patch"
+)
+for ux_patch in "${ux_patches[@]}"; do
+    [[ -f $ux_patch ]] || die "missing required UxPlay security patch: $ux_patch"
+done
+# build_host.sh (the regression-test build) applies patches/*.patch: both must build the same code.
+[[ "${ux_patches[*]}" == "$(echo "$script_dir"/patches/*.patch)" ]] || die "patches/ and ux_patches differ"
 if command -v sha256sum >/dev/null 2>&1; then
-    ux_patch_sha=$(sha256sum "$ux_patch" | awk '{print $1}')
+    ux_patch_sha=$(cat "${ux_patches[@]}" | sha256sum | awk '{print $1}')
 else
-    ux_patch_sha=$(shasum -a 256 "$ux_patch" | awk '{print $1}')
+    ux_patch_sha=$(cat "${ux_patches[@]}" | shasum -a 256 | awk '{print $1}')
 fi
 ux_patch_stamp="$prefix/lib/libuxplay_airplay.patch.sha256"
 
@@ -110,8 +117,10 @@ if [[ ! -f $prefix/lib/libuxplay_airplay.a || ! -f $prefix/include/uxplay/raop.h
     fetch_pinned "$work/UxPlay" "$UXPLAY_REPO" "$UXPLAY_COMMIT"
     git -C "$work/UxPlay" reset --hard "$UXPLAY_COMMIT" >/dev/null
     git -C "$work/UxPlay" clean -fdx >/dev/null
-    git -C "$work/UxPlay" apply --check "$ux_patch"
-    git -C "$work/UxPlay" apply "$ux_patch"
+    for ux_patch in "${ux_patches[@]}"; do
+        git -C "$work/UxPlay" apply --check "$ux_patch"
+        git -C "$work/UxPlay" apply "$ux_patch"
+    done
     rm -rf -- "$work/build-uxplay"
     mkdir -p "$work/build-uxplay" "$prefix/include/uxplay"
     ux_flags=(

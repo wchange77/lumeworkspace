@@ -16,7 +16,7 @@ Pure portable C11 + POSIX sockets thin client for upstream **`Genymobile/scrcpy`
 - `include/lume_scrcpy_gop_queue.h`, `src/lau1_gop_queue.c` — bounded non-blocking latest-GOP `LAU1` delivery queue (anti-HOL congestion drop + jump to next IDR/IRAP) and Linux Unix-domain `SOCK_SEQPACKET` / non-blocking TCP transport helpers.
 - `include/lume_scrcpy_uhid.h`, `src/uhid_control.c` — UHID keyboard/mouse state trackers and big-endian `scrcpy` v3.x control message encoders (`UHID_CREATE`, `UHID_INPUT`, `UHID_DESTROY`, `SET_DISPLAY_POWER`, `BACK_OR_SCREEN_ON`, `RESET_VIDEO`).
 - `include/lume_scrcpy_adapter.h`, `src/adapter.c` — Contract 3 v0.2 NDJSON `source.request` / `tile.upsert` builders, `source.decision` / `source.evict` / `input.event` / `input.release_all` parser, adapter state machine, and dual-condition (`BUS_EVICTED && RENDER_FRAMES_RELEASED`) reclamation fence.
-- `src/main.c` — `lume-scrcpy` CLI entrypoint with on-demand `--idle-timeout-ms` (reclaims the adapter only while it has no active tile, e.g. an unanswered consent request; a tile showing a static screen is never idle), `--req-id`, and `--lau1-unix` support.
+- `src/main.c` — `lume-scrcpy` CLI entrypoint with on-demand `--idle-timeout-ms` (reclaims the adapter while it has no active tile, e.g. an unanswered consent request, or after its hub bus on stdin has closed; a tile showing a static screen with the bus attached, or launched from a terminal, is never idle), `--req-id`, and `--lau1-unix` support.
 
 ## Host Build & Sanitizer Tests (Linux / macOS)
 ```bash

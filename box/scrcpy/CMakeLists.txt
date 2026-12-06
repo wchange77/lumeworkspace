@@ -95,7 +95,7 @@ if(LUME_SCRCPY_BUILD_TESTS AND NOT ANDROID)
     target_compile_options(test_idle_reclaim PRIVATE ${LUME_SCRCPY_WARNINGS})
     add_dependencies(test_idle_reclaim lume-scrcpy)
     add_test(NAME idle_reclaim COMMAND test_idle_reclaim)
-    set_tests_properties(idle_reclaim PROPERTIES TIMEOUT 30)
+    set_tests_properties(idle_reclaim PROPERTIES TIMEOUT 60)
 
     add_executable(test_contract6_lifecycle tests/test_contract6_lifecycle.c)
     target_include_directories(test_contract6_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

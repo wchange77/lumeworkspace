@@ -5,11 +5,14 @@
  * and a mock LAU1 receiver on loopback.
  *
  *  - A tile that is on screen must not be reclaimed because the phone shows a
- *    static picture (no video packets) and nobody sends input.
- *  - An adapter with no tile (consent request never answered) is still
- *    reclaimed after --idle-timeout-ms.
+ *    static picture (no video packets) and nobody sends input, whether the hub
+ *    bus is attached on stdin or the adapter was started from a terminal.
+ *  - Once an attached hub bus has closed, nobody can evict the tile any more:
+ *    the adapter is reclaimed after --idle-timeout-ms.
+ *  - An adapter with no tile (consent request never answered) is reclaimed
+ *    after --idle-timeout-ms.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* posix_openpt() */
 
 #include "lume_scrcpy_adapter.h"
 #include "lume_scrcpy_protocol.h"
@@ -17,6 +20,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -30,10 +34,18 @@
 
 #define IDLE_TIMEOUT_MS 1000u
 #define STEP_TIMEOUT_MS 5000
+/* Deadline for an expected exit. Generous for a loaded CI runner; an adapter that
+ * is wrongly kept alive never exits, so the check stays meaningful. */
+#define EXIT_DEADLINE_MS (IDLE_TIMEOUT_MS + 10000u)
+
+typedef enum StdinKind {
+    STDIN_HUB_BUS, /* pipe held open by the test, like the hub's Contract 3 bus */
+    STDIN_TERMINAL /* a tty: started by hand, there is no bus */
+} StdinKind;
 
 typedef struct Session {
     pid_t pid;
-    int bus_wr;     /* child's stdin (hub bus), kept open */
+    int bus_wr;     /* our end of the child's stdin: bus pipe writer or pty master */
     int out_rd;     /* child's stdout */
     int adb_listen;
     int shell_fd;
@@ -159,7 +171,7 @@ static bool wait_for_output(Session *s, const char *needle, uint64_t timeout_ms)
 /* Starts lume-scrcpy and walks it through ADB forward, scrcpy-server launch, the
  * tunnel handshake, one CONFIG + key frame, and the LAU1 connect. After that the
  * mock phone stays silent: a static screen. */
-static void start_session(Session *s, const char *req_id) {
+static void start_session(Session *s, StdinKind stdin_kind, const char *req_id) {
     memset(s, 0, sizeof(*s));
     g_session = s;
 
@@ -210,26 +222,41 @@ static void start_session(Session *s, const char *req_id) {
     }
     argv[argc] = NULL;
 
-    int bus[2];
+    int child_stdin = -1;
+    int our_end = -1;
+    if (stdin_kind == STDIN_TERMINAL) {
+        our_end = posix_openpt(O_RDWR | O_NOCTTY);
+        CHECK(our_end >= 0);
+        CHECK(grantpt(our_end) == 0);
+        CHECK(unlockpt(our_end) == 0);
+        const char *slave = ptsname(our_end);
+        CHECK(slave != NULL);
+        child_stdin = open(slave, O_RDWR | O_NOCTTY);
+        CHECK(child_stdin >= 0);
+    } else {
+        int bus[2];
+        CHECK(pipe(bus) == 0);
+        child_stdin = bus[0];
+        our_end = bus[1];
+    }
     int out[2];
-    CHECK(pipe(bus) == 0);
     CHECK(pipe(out) == 0);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
-        (void)dup2(bus[0], STDIN_FILENO);
+        (void)dup2(child_stdin, STDIN_FILENO);
         (void)dup2(out[1], STDOUT_FILENO);
-        close(bus[0]);
-        close(bus[1]);
+        close(child_stdin);
+        close(our_end);
         close(out[0]);
         close(out[1]);
         execv(argv[0], argv);
         _exit(127);
     }
-    close(bus[0]);
+    close(child_stdin);
     close(out[1]);
     s->pid = pid;
-    s->bus_wr = bus[1];
+    s->bus_wr = our_end;
     s->out_rd = out[0];
 
     /* adb forward tcp:<port> localabstract:scrcpy_<scid> */
@@ -297,7 +324,9 @@ static int wait_exit(Session *s, uint64_t timeout_ms) {
 }
 
 static void end_session(Session *s) {
-    close(s->bus_wr);
+    if (s->bus_wr >= 0) {
+        close(s->bus_wr);
+    }
     close(s->out_rd);
     close(s->adb_listen);
     close(s->shell_fd);
@@ -307,33 +336,67 @@ static void end_session(Session *s) {
     g_session = NULL;
 }
 
-static void test_active_tile_with_static_screen_is_not_reclaimed(void) {
+/* Static phone screen and no input for three idle timeouts: the tile must survive,
+ * and the session must still stop cleanly when asked to. */
+static void expect_static_tile_survives(StdinKind stdin_kind) {
     Session s;
-    start_session(&s, NULL);
+    start_session(&s, stdin_kind, NULL);
     CHECK(wait_for_output(&s, "\"type\":\"tile.upsert\"", STEP_TIMEOUT_MS));
 
-    /* Static phone screen and no input for three idle timeouts. */
     int rc = wait_exit(&s, 3u * IDLE_TIMEOUT_MS);
     if (rc != -1) {
-        fprintf(stderr, "lume-scrcpy exited (%d) while its tile was active; stdout:\n%s\n", rc, s.out);
+        fprintf(stderr, "lume-scrcpy (stdin: %s) exited (%d) while its tile was active; stdout:\n%s\n",
+                stdin_kind == STDIN_TERMINAL ? "terminal" : "hub bus", rc, s.out);
     }
     CHECK(rc == -1);
     CHECK(strstr(s.out, "\"state\":\"idle\"") == NULL);
     CHECK(strstr(s.out, "\"state\":\"active\"") != NULL);
 
-    /* Still a live session: it stops cleanly when asked to. */
     CHECK(kill(s.pid, SIGTERM) == 0);
-    CHECK(wait_exit(&s, STEP_TIMEOUT_MS) == 0);
+    CHECK(wait_exit(&s, EXIT_DEADLINE_MS) == 0);
+    end_session(&s);
+}
+
+static void test_active_tile_with_static_screen_is_not_reclaimed(void) {
+    expect_static_tile_survives(STDIN_HUB_BUS);
+}
+
+/* Started by hand from a terminal (as in docs/HIL_CHECKLIST.md): no bus to lose. */
+static void test_terminal_launch_with_static_screen_is_not_reclaimed(void) {
+    expect_static_tile_survives(STDIN_TERMINAL);
+}
+
+/* The hub dies: its bus closes while the phone and the LAU1 peer stay connected and
+ * the screen is static. Nobody can evict the tile any more, so it must not linger. */
+static void test_active_tile_is_reclaimed_after_bus_loss(void) {
+    Session s;
+    start_session(&s, STDIN_HUB_BUS, NULL);
+    CHECK(wait_for_output(&s, "\"type\":\"tile.upsert\"", STEP_TIMEOUT_MS));
+
+    close(s.bus_wr);
+    s.bus_wr = -1;
+    uint64_t t_closed = lume_scrcpy_monotonic_ms();
+    int rc = wait_exit(&s, EXIT_DEADLINE_MS);
+    uint64_t elapsed = lume_scrcpy_monotonic_ms() - t_closed;
+    if (rc != 0) {
+        fprintf(stderr, "lume-scrcpy still running (%d) %llu ms after its bus closed; stdout:\n%s\n",
+                rc, (unsigned long long)elapsed, s.out);
+    }
+    CHECK(rc == 0);
+    /* Reclaimed by the idle timeout, not killed by the bus loss itself. */
+    CHECK(elapsed >= IDLE_TIMEOUT_MS / 2u);
+    pump_stdout(&s, 0);
+    CHECK(strstr(s.out, "\"state\":\"idle\"") != NULL);
     end_session(&s);
 }
 
 static void test_unanswered_consent_request_is_reclaimed(void) {
     Session s;
-    start_session(&s, "req-idle-1");
+    start_session(&s, STDIN_HUB_BUS, "req-idle-1");
     CHECK(wait_for_output(&s, "\"type\":\"source.request\"", STEP_TIMEOUT_MS));
 
     /* Nobody answers the consent card: no tile, so the adapter must give up. */
-    CHECK(wait_exit(&s, IDLE_TIMEOUT_MS + 3000u) == 0);
+    CHECK(wait_exit(&s, EXIT_DEADLINE_MS) == 0);
     pump_stdout(&s, 0);
     CHECK(strstr(s.out, "\"type\":\"tile.upsert\"") == NULL);
     CHECK(strstr(s.out, "\"state\":\"idle\"") != NULL);
@@ -343,6 +406,8 @@ static void test_unanswered_consent_request_is_reclaimed(void) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_active_tile_with_static_screen_is_not_reclaimed();
+    test_terminal_launch_with_static_screen_is_not_reclaimed();
+    test_active_tile_is_reclaimed_after_bus_loss();
     test_unanswered_consent_request_is_reclaimed();
     printf("test_idle_reclaim OK\n");
     return 0;

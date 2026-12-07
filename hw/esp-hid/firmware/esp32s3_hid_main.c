@@ -322,6 +322,26 @@ static uint32_t monotonic_ms(void) {
 static StaticSemaphore_t s_hid_ready_sem_buf[2];
 static SemaphoreHandle_t s_hid_ready_sem[2] = {NULL, NULL};
 static atomic_uchar s_kbd_leds = 0u;
+static atomic_uint_least32_t s_link_generation = 0u;
+
+#if CONFIG_LUME_USE_USB_CDC
+static atomic_bool s_cdc_dtr = false;
+static StaticSemaphore_t s_cdc_rx_lock_buf;
+static SemaphoreHandle_t s_cdc_rx_lock;
+#endif
+
+static void reset_input_link(void) {
+#if CONFIG_LUME_USE_USB_CDC
+    (void)xSemaphoreTake(s_cdc_rx_lock, portMAX_DELAY);
+    if (tud_mounted()) {
+        tud_cdc_n_read_flush(TINYUSB_CDC_ACM_0);
+    }
+#endif
+    atomic_fetch_add(&s_link_generation, 1u);
+#if CONFIG_LUME_USE_USB_CDC
+    (void)xSemaphoreGive(s_cdc_rx_lock);
+#endif
+}
 
 /************* TinyUSB HID Class Callbacks *************/
 
@@ -373,9 +393,11 @@ void tud_hid_report_failed_cb(uint8_t instance,
                               hid_report_type_t report_type,
                               uint8_t const* report,
                               uint16_t xferred_bytes) {
-    (void)report_type;
     (void)report;
     (void)xferred_bytes;
+    if (instance < 2u && report_type == HID_REPORT_TYPE_INPUT) {
+        reset_input_link();
+    }
     if (instance < 2u && s_hid_ready_sem[instance] != NULL) {
         (void)xSemaphoreGive(s_hid_ready_sem[instance]);
     }
@@ -384,10 +406,10 @@ void tud_hid_report_failed_cb(uint8_t instance,
 /************* Runtime State & HID Emission *************/
 
 static LumeEhidSession g_session;
-static uint32_t s_reports_emitted = 0u;
 
-static bool emit_usb_report_common(const LumeEhidUsbReport* r, bool allow_wait) {
-    if (!tud_mounted()) {
+static bool emit_usb_report_common(const LumeEhidUsbReport* r, bool allow_wait,
+                                    const uint32_t* generation) {
+    if (!tud_mounted() || (generation != NULL && *generation != atomic_load(&s_link_generation))) {
         return false;
     }
     if (allow_wait && tud_suspended()) {
@@ -419,25 +441,26 @@ static bool emit_usb_report_common(const LumeEhidUsbReport* r, bool allow_wait) 
             return false;
         }
     }
-    bool ok = (itf == 0u)
-        ? tud_hid_n_report(0u, 0u, r->data, r->len)
-        : tud_hid_n_report(1u, r->id, r->data, r->len);
-    if (ok) {
-        s_reports_emitted++;
+    if (generation != NULL && *generation != atomic_load(&s_link_generation)) {
+        return false;
     }
-    return ok;
+#if CONFIG_LUME_USE_USB_CDC
+    if (generation != NULL && !atomic_load(&s_cdc_dtr)) {
+        return false;
+    }
+#endif
+    return tud_hid_n_report(itf, r->id, r->data, r->len);
 }
 
-/* Bounded wait for live host input frames so back-to-back reports are never silently dropped. */
+/* Give live frames a bounded wait. The shared session handles report failures. */
 static bool emit_usb_report_live(void* ctx, const LumeEhidUsbReport* r) {
-    (void)ctx;
-    return emit_usb_report_common(r, true);
+    return emit_usb_report_common(r, true, ctx);
 }
 
 /* Non-blocking for watchdog polling (lume_ehid_hid.c retries pending neutral reports). */
 static bool emit_usb_report_nonblocking(void* ctx, const LumeEhidUsbReport* r) {
     (void)ctx;
-    return emit_usb_report_common(r, false);
+    return emit_usb_report_common(r, false, NULL);
 }
 
 /************* Transport & USB Device Events *************/
@@ -446,14 +469,12 @@ static bool emit_usb_report_nonblocking(void* ctx, const LumeEhidUsbReport* r) {
 
 #define EVT_CDC_RX       (1u << 0)
 #define EVT_CDC_HELLO    (1u << 1)
-#define EVT_DTR_DROPPED  (1u << 2)
+#define EVT_LINK_RESET   (1u << 2)
 #define EVT_REBOOT_BOOT  (1u << 3)
-#define EVT_USB_DETACHED (1u << 4)
-#define EVT_ALL          (EVT_CDC_RX | EVT_CDC_HELLO | EVT_DTR_DROPPED | EVT_REBOOT_BOOT | EVT_USB_DETACHED)
+#define EVT_ALL          (EVT_CDC_RX | EVT_CDC_HELLO | EVT_LINK_RESET | EVT_REBOOT_BOOT)
 
 static TaskHandle_t s_main_task = NULL;
 static atomic_uint_least32_t s_cdc_baud = 115200u;
-static atomic_bool s_cdc_dtr = false;
 
 static void notify_main_bits(uint32_t bits) {
     TaskHandle_t task = s_main_task;
@@ -481,33 +502,35 @@ static void cdc_line_state_cb(int itf, cdcacm_event_t* event) {
         return;
     }
     bool dtr = event->line_state_changed_data.dtr;
-    bool prev_dtr = atomic_exchange(&s_cdc_dtr, dtr);
+    bool prev_dtr = atomic_load(&s_cdc_dtr);
     uint32_t baud = atomic_load(&s_cdc_baud);
 
+    if (!dtr && prev_dtr) {
+        atomic_store(&s_cdc_dtr, false);
+        reset_input_link();
 #if CONFIG_LUME_BOOTLOADER_1200BPS_TOUCH
-    if (!dtr && prev_dtr && baud == 1200u) {
-        /* Standard 1200-bps DTR falling edge: reboot into USB ROM bootloader. */
-        notify_main_bits(EVT_REBOOT_BOOT);
-        return;
-    }
+        if (baud == 1200u) {
+            notify_main_bits(EVT_REBOOT_BOOT);
+            return;
+        }
 #endif
-
-    if (dtr && !prev_dtr) {
+        notify_main_bits(EVT_LINK_RESET);
+    } else if (dtr && !prev_dtr) {
+        (void)xSemaphoreTake(s_cdc_rx_lock, portMAX_DELAY);
+        tud_cdc_n_read_flush(TINYUSB_CDC_ACM_0);
+        atomic_store(&s_cdc_dtr, true);
+        (void)xSemaphoreGive(s_cdc_rx_lock);
         if (baud != 1200u) {
             notify_main_bits(EVT_CDC_HELLO);
         }
-    } else if (!dtr && prev_dtr) {
-        notify_main_bits(EVT_DTR_DROPPED);
     }
 }
 
 #if CONFIG_LUME_BOOTLOADER_1200BPS_TOUCH
 static void reboot_to_usb_bootloader(void) {
     /* Emit neutral HID state before detaching USB so no key/button stays held. */
-    uint8_t nak = LUME_EHID_NAK_OK;
-    (void)lume_ehid_session_frame(&g_session, monotonic_ms(),
-                                  LUME_EHID_CMD_RELEASE_ALL, NULL, 0u,
-                                  emit_usb_report_live, NULL, &nak);
+    lume_ehid_session_disconnect(&g_session);
+    (void)lume_ehid_session_poll(&g_session, monotonic_ms(), emit_usb_report_live, NULL);
     for (int i = 0; i < 10 && tud_mounted() && g_session.next_report < g_session.report_count; ++i) {
         vTaskDelay(ms_to_ticks_min1(5u));
         (void)lume_ehid_session_poll(&g_session, monotonic_ms(), emit_usb_report_nonblocking, NULL);
@@ -543,7 +566,7 @@ static void transport_init(void) {
 }
 
 static void transport_send_frame(uint8_t cmd, const uint8_t* data, size_t len) {
-    if (!tud_mounted()) {
+    if (!tud_mounted() || !atomic_load(&s_cdc_dtr)) {
         return;
     }
     uint8_t out[LUME_EHID_MAX_FRAME];
@@ -553,7 +576,7 @@ static void transport_send_frame(uint8_t cmd, const uint8_t* data, size_t len) {
     }
     /* Atomic whole-frame TX: require full frame space before queueing so a slow host never sees torn frames. */
     for (int attempt = 0; attempt < 5; ++attempt) {
-        if (!tud_mounted()) {
+        if (!tud_mounted() || !atomic_load(&s_cdc_dtr)) {
             return;
         }
         if (tud_cdc_n_write_available(TINYUSB_CDC_ACM_0) >= n) {
@@ -565,7 +588,7 @@ static void transport_send_frame(uint8_t cmd, const uint8_t* data, size_t len) {
         }
         vTaskDelay(ms_to_ticks_min1(2u));
     }
-    if (!tud_mounted() || tud_cdc_n_write_available(TINYUSB_CDC_ACM_0) < n) {
+    if (!tud_mounted() || !atomic_load(&s_cdc_dtr) || tud_cdc_n_write_available(TINYUSB_CDC_ACM_0) < n) {
         return;
     }
     (void)tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, out, n);
@@ -618,7 +641,10 @@ static void tusb_event_cb(tinyusb_event_t* event, void* arg) {
         /* Reset cached baud rate on USB unmount so a future reconnect starts clean. */
         atomic_store(&s_cdc_baud, 115200u);
         atomic_store(&s_cdc_dtr, false);
-        notify_main_bits(EVT_USB_DETACHED);
+#endif
+        reset_input_link();
+#if CONFIG_LUME_USE_USB_CDC
+        notify_main_bits(EVT_LINK_RESET);
 #endif
         for (uint8_t i = 0; i < 2u; ++i) {
             if (s_hid_ready_sem[i] != NULL) {
@@ -635,8 +661,8 @@ void app_main(void) {
         s_hid_ready_sem[i] = xSemaphoreCreateBinaryStatic(&s_hid_ready_sem_buf[i]);
     }
 #if CONFIG_LUME_USE_USB_CDC
-    atomic_store(&s_cdc_baud, 115200u);
-    atomic_store(&s_cdc_dtr, false);
+    s_cdc_rx_lock = xSemaphoreCreateMutexStatic(&s_cdc_rx_lock_buf);
+    configASSERT(s_cdc_rx_lock != NULL);
     s_main_task = xTaskGetCurrentTaskHandle();
 #endif
     init_serial_string();
@@ -655,118 +681,71 @@ void app_main(void) {
     transport_send_frame(LUME_EHID_CMD_HELLO, (const uint8_t*)hello, strlen(hello));
 #endif
 
-    uint8_t rx[512];
-    size_t rx_len = 0u;
+    uint8_t rx[128];
+    uint32_t generation = 0u;
 
     for (;;) {
-        /* Poll every 20 ms normally, or 4 ms while mounted and draining queued RELEASE_ALL reports. */
         uint32_t wait_ms = (tud_mounted() && g_session.next_report < g_session.report_count) ? 4u : 20u;
-        int n = 0;
 
 #if CONFIG_LUME_USE_USB_CDC
         uint32_t ev = 0u;
         (void)xTaskNotifyWait(0u, EVT_ALL, &ev, 0u);
-        if (ev == 0u && tud_cdc_n_available(TINYUSB_CDC_ACM_0) == 0u) {
+        if (ev == 0u && (!atomic_load(&s_cdc_dtr) || tud_cdc_n_available(TINYUSB_CDC_ACM_0) == 0u)) {
             (void)xTaskNotifyWait(0u, EVT_ALL, &ev, ms_to_ticks_min1(wait_ms));
         }
-
-        /* Handle control events BEFORE reading/processing buffered CDC RX bytes. */
 #if CONFIG_LUME_BOOTLOADER_1200BPS_TOUCH
         if ((ev & EVT_REBOOT_BOOT) != 0u) {
             reboot_to_usb_bootloader();
         }
 #endif
-        if ((ev & (EVT_DTR_DROPPED | EVT_USB_DETACHED)) != 0u) {
-            tud_cdc_n_read_flush(TINYUSB_CDC_ACM_0);
-            rx_len = 0u;
-            if (g_session.active) {
-                uint8_t nak = LUME_EHID_NAK_OK;
-                (void)lume_ehid_session_frame(&g_session, monotonic_ms(),
-                                              LUME_EHID_CMD_RELEASE_ALL, NULL, 0u,
-                                              emit_usb_report_nonblocking, NULL, &nak);
-            }
+#endif
+
+        uint32_t current = atomic_load(&s_link_generation);
+        if (generation != current) {
+            lume_ehid_session_disconnect(&g_session);
+            generation = current;
+#if !CONFIG_LUME_USE_USB_CDC
+            (void)uart_flush_input((uart_port_t)CONFIG_LUME_UART_NUM);
+#endif
         }
+        bool expired = lume_ehid_session_poll(&g_session, monotonic_ms(), emit_usb_report_nonblocking, NULL);
+
+        int n = 0;
+#if CONFIG_LUME_USE_USB_CDC
         if ((ev & EVT_CDC_HELLO) != 0u) {
             const char* hello = LUME_EHID_PROTO_NAME;
             transport_send_frame(LUME_EHID_CMD_HELLO, (const uint8_t*)hello, strlen(hello));
         }
 
-        if (rx_len >= sizeof(rx)) {
-            rx_len = 0u;
+        // A read belongs to one DTR generation. Leave a newer session's first frame queued.
+        (void)xSemaphoreTake(s_cdc_rx_lock, portMAX_DELAY);
+        if (generation == atomic_load(&s_link_generation) && atomic_load(&s_cdc_dtr) && tud_mounted()) {
+            if (expired) {
+                tud_cdc_n_read_flush(TINYUSB_CDC_ACM_0);
+            }
+            size_t got = 0u;
+            if (tinyusb_cdcacm_read(TINYUSB_CDC_ACM_0, rx, sizeof rx, &got) == ESP_OK) {
+                n = (int)got;
+            }
         }
-        size_t got = 0u;
-        if (tinyusb_cdcacm_read(TINYUSB_CDC_ACM_0, rx + rx_len, sizeof(rx) - rx_len, &got) == ESP_OK) {
-            n = (int)got;
-        }
+        (void)xSemaphoreGive(s_cdc_rx_lock);
 #else
-        if (rx_len >= sizeof(rx)) {
-            rx_len = 0u;
+        if (expired) {
+            (void)uart_flush_input((uart_port_t)CONFIG_LUME_UART_NUM);
         }
-        n = transport_read_uart(rx + rx_len, sizeof(rx) - rx_len, wait_ms);
+        n = transport_read_uart(rx, sizeof rx, wait_ms);
 #endif
 
-        if (lume_ehid_session_poll(&g_session, monotonic_ms(), emit_usb_report_nonblocking, NULL)) {
-            /* An incomplete frame from the expired session must not span reconnect. */
-            if (n > 0 && rx_len > 0u) {
-                memmove(rx, rx + rx_len, (size_t)n);
-            }
-            rx_len = 0u;
-        }
-        if (n <= 0) {
-            continue;
-        }
-
-        rx_len += (size_t)n;
-        size_t off = 0u;
-        while (off < rx_len) {
-            uint8_t cmd = 0u;
-            const uint8_t* payload = NULL;
-            size_t plen = 0u;
-            int consumed = lume_ehid_frame_parse(rx + off, rx_len - off, &cmd, &payload, &plen);
-            if (consumed > 0) {
-                uint8_t nak = LUME_EHID_NAK_OK;
-                bool handled = lume_ehid_session_frame(&g_session, monotonic_ms(), cmd, payload, plen,
-                                                       emit_usb_report_live, NULL, &nak);
-                if (nak != LUME_EHID_NAK_OK) {
-                    uint8_t err[2] = {cmd, nak};
-                    transport_send_frame(LUME_EHID_CMD_NAK, err, sizeof(err));
-                } else if (!handled) {
-                    if (cmd == LUME_EHID_CMD_STATUS_REQ) {
-                        if (plen != 0u) {
-                            uint8_t err[2] = {cmd, LUME_EHID_NAK_BAD_LENGTH};
-                            transport_send_frame(LUME_EHID_CMD_NAK, err, sizeof(err));
-                        } else {
-                            uint8_t st[4] = {
-                                tud_mounted() ? 1u : 0u,
-                                g_session.hid.rel_buttons,
-                                g_session.hid.abs_buttons,
-                                (uint8_t)(s_reports_emitted & 0xFFu),
-                            };
-                            transport_send_frame(LUME_EHID_CMD_STATUS, st, sizeof(st));
-                        }
-                    } else if (cmd == LUME_EHID_CMD_ECHO_REQ) {
-                        if (plen <= 64u) {
-                            transport_send_frame(LUME_EHID_CMD_ECHO_REPLY, payload, plen);
-                        } else {
-                            uint8_t err[2] = {cmd, LUME_EHID_NAK_BAD_LENGTH};
-                            transport_send_frame(LUME_EHID_CMD_NAK, err, sizeof(err));
-                        }
-                    } else if (cmd == LUME_EHID_CMD_HEARTBEAT) {
-                        transport_send_frame(LUME_EHID_CMD_HEARTBEAT, payload, plen);
-                    }
-                }
-                off += (size_t)consumed;
-            } else if (consumed == 0) {
+        for (int i = 0; i < n; ++i) {
+            if (generation != atomic_load(&s_link_generation)) {
                 break;
-            } else {
-                off += 1u;
             }
-        }
-        if (off > 0u) {
-            if (off < rx_len) {
-                memmove(rx, rx + off, rx_len - off);
+            LumeEhidReply reply;
+            if (lume_ehid_session_byte(&g_session, monotonic_ms(), rx[i], tud_mounted(),
+                                       emit_usb_report_live, &generation, &reply) &&
+                generation == atomic_load(&s_link_generation)) {
+                transport_send_frame(reply.cmd, reply.data, reply.len);
             }
-            rx_len -= off;
         }
     }
 }

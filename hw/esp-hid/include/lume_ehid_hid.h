@@ -12,6 +12,8 @@
 #ifndef LUME_EHID_HID_H
 #define LUME_EHID_HID_H
 
+#include "lume_ehid_frame.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -28,6 +30,8 @@ extern "C" {
 #define LUME_EHID_REPORT_ABS      3u
 #define LUME_EHID_REPORT_CONSUMER 4u
 
+#define LUME_EHID_BUTTON_MASK          0x07u
+#define LUME_EHID_REL_MAX              127
 #define LUME_EHID_ABS_RANGE            32767u
 #define LUME_EHID_CONSUMER_MAX         0x3FFu
 #define LUME_EHID_MAX_REPORTS_PER_FRAME 4u
@@ -48,6 +52,9 @@ typedef struct LumeEhidState {
 } LumeEhidState;
 
 void lume_ehid_hid_init(LumeEhidState* st);
+
+/* Non-modifier usage accepted in one of the six pressed-key slots. */
+bool lume_ehid_key_usage_valid(uint32_t usage);
 
 /*
  * Maps one command payload to 0..LUME_EHID_MAX_REPORTS_PER_FRAME USB reports.
@@ -72,14 +79,27 @@ typedef bool (*LumeEhidSendReport)(void* ctx, const LumeEhidUsbReport* report);
 
 typedef struct LumeEhidSession {
     LumeEhidState hid;
+    LumeEhidStream rx;
     uint32_t last_ms;
+    uint32_t last_rx_ms;
     bool active;
+    bool needs_release;
+    uint8_t reports_emitted;
     LumeEhidUsbReport pending[LUME_EHID_MAX_REPORTS_PER_FRAME];
     int next_report;
     int report_count;
 } LumeEhidSession;
 
-/* Start zeroed. Poll even with no UART data; use a wrapping monotonic ms clock.
+typedef struct LumeEhidReply {
+    uint8_t cmd;
+    size_t len;
+    uint8_t data[LUME_EHID_MAX_ECHO];
+} LumeEhidReply;
+
+/* Drop partial RX and queue neutral reports. Fresh input requires RELEASE_ALL. */
+void lume_ehid_session_disconnect(LumeEhidSession* st);
+
+/* Start zeroed. Poll even with no serial data; use a wrapping monotonic ms clock.
  * The callback returns true only if the USB endpoint accepted the report.
  * Returns true once when a host session expires. */
 bool lume_ehid_session_poll(LumeEhidSession* st, uint32_t now_ms, LumeEhidSendReport send, void* ctx);
@@ -88,6 +108,14 @@ bool lume_ehid_session_poll(LumeEhidSession* st, uint32_t now_ms, LumeEhidSendRe
 bool lume_ehid_session_frame(LumeEhidSession* st, uint32_t now_ms, uint8_t cmd,
                              const uint8_t* data, size_t len, LumeEhidSendReport send,
                              void* ctx, uint8_t* nak);
+
+/*
+ * Feed a byte from the serial transport. Returns true when reply contains
+ * a complete response. Incomplete or corrupt wire frames emit no response.
+ */
+bool lume_ehid_session_byte(LumeEhidSession* st, uint32_t now_ms, uint8_t byte,
+                            bool usb_ready, LumeEhidSendReport send, void* ctx,
+                            LumeEhidReply* reply);
 
 #ifdef __cplusplus
 }

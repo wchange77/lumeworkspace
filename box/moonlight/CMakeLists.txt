@@ -46,6 +46,8 @@ add_library(lume_moonlight STATIC
     # --- [A] GameStream client: pairing, serverinfo, applist, launch ---
     src/gamestream.c
     src/gs_identity.c
+    src/gs_xml.c
+    src/gs_http.c
     src/cli_pair.c
     # --- [B] live runtime: hub bus, LAF1 audio, Opus, --run ---
     src/runtime.c
@@ -184,7 +186,7 @@ if(LUME_MOONLIGHT_BUILD_TESTS AND NOT ANDROID)
     target_include_directories(test_ml_gamestream PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(test_ml_gamestream PRIVATE lume_moonlight)
     target_compile_options(test_ml_gamestream PRIVATE ${LUME_ML_WARNINGS})
-    add_test(NAME moonlight_gamestream COMMAND test_ml_gamestream)
+    add_test(NAME moonlight_gamestream COMMAND test_ml_gamestream $<TARGET_FILE:lume-moonlight>)
     set_tests_properties(moonlight_gamestream PROPERTIES TIMEOUT 120)
 
     # --- [B] --run runtime against a fake hub, the host stand-in and the mock backend ---

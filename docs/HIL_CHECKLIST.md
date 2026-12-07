@@ -32,7 +32,8 @@
   ```bash
   # --release 编的是和发布包同一种（不可调试）变体；本机没有发布密钥，用一次性密钥签名。
   # 不带 --release 是调试包，和要发布的不是一回事，不要拿它验收。
-  bash box/android/scripts/stage_native.sh --apk --release
+  # LUME_VERSION_NAME 让包和包里的 Hub 报要验收的版本；不带它两者都报 build.gradle.kts 里的默认值。
+  LUME_VERSION_NAME=0.6.0 bash box/android/scripts/stage_native.sh --apk --release
   adb -s "$SERIAL" get-state
   # 盒上已有别的签名的包（v0.5.0 调试包、别的机器编的包）时，R1 的覆盖安装会因签名不一致失败。先卸掉（会清空配对数据）：
   adb -s "$SERIAL" uninstall org.lumeworkspace.box || true

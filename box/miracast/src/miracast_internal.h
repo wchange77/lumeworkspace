@@ -98,6 +98,19 @@ static inline void lume_mc_put_le64(uint8_t *p, uint64_t v) {
     p[7] = (uint8_t)((v >> 56) & 0xFFu);
 }
 
+/* MPEG-2 PSI CRC, polynomial 0x04C11DB7, no reflection or final XOR. */
+static inline uint32_t lume_mc_mpeg_crc32(const uint8_t *p, size_t len) {
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)p[i] << 24;
+        for (unsigned bit = 0; bit < 8u; ++bit) {
+            uint32_t polynomial = (crc & UINT32_C(0x80000000)) ? UINT32_C(0x04c11db7) : 0u;
+            crc = (crc << 1) ^ polynomial;
+        }
+    }
+    return crc;
+}
+
 /* Volatile zeroization immune to dead-store elimination. */
 static inline void lume_mc_secure_zero(void *ptr, size_t len) {
     volatile uint8_t *vp = (volatile uint8_t *)ptr;
@@ -114,6 +127,8 @@ size_t lume_mc_json_escape(char *dst, size_t dst_cap, const char *src, size_t sr
 /* Parses a JSON string token starting at *pp ('"'), supporting full \uXXXX (including
  * UTF-16 surrogate pairs) into UTF-8. If out == NULL, validates and skips without storing. */
 int lume_mc_json_parse_string(const char **pp, const char *end, char *out, size_t out_cap);
+
+int lume_mc_send_all(int fd, const uint8_t *data, size_t len, int timeout_ms);
 
 uint64_t lume_mc_mono_us(void);
 uint64_t lume_mc_mono_ms(void);

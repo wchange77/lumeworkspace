@@ -1,11 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/*
- * Runs the real lume-miracast binary. In v0.6.0 receiving a session is not enabled:
- * --serve must refuse with exit status 3 and say so, instead of listening on loopback
- * and printing a source.request for a session that can never start.
- *
- * Usage: test_serve_not_enabled <path/to/lume-miracast>
- */
+/* Validate the CLI and fail closed when no video egress is configured. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
@@ -42,10 +36,17 @@ static int run_capture(char *const argv[], char *out, size_t cap, int timeout_ms
     int pfd[2];
     if (pipe(pfd) != 0) return -2;
     pid_t pid = fork();
-    if (pid < 0) return -2;
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -2;
+    }
     if (pid == 0) {
         int nul = open("/dev/null", O_RDONLY);
-        if (nul >= 0) (void)dup2(nul, STDIN_FILENO);
+        if (nul >= 0) {
+            (void)dup2(nul, STDIN_FILENO);
+            if (nul != STDIN_FILENO) close(nul);
+        }
         (void)dup2(pfd[1], STDOUT_FILENO);
         (void)dup2(pfd[1], STDERR_FILENO);
         close(pfd[0]);
@@ -97,8 +98,8 @@ int main(int argc, char **argv) {
     char *serve_argv[] = { argv[1], a_serve, a_port, a_portv, NULL };
     int rc = run_capture(serve_argv, out, sizeof(out), 5000);
     CHECK(rc != -1); /* -1: it was still serving after 5 s */
-    CHECK(rc == 3);
-    CHECK(strstr(out, "not enabled in v0.6.0") != NULL);
+    CHECK(rc == 2);
+    CHECK(strstr(out, "requires a video egress") != NULL);
     CHECK(strstr(out, "source.request") == NULL);
     CHECK(strstr(out, "adapter.heartbeat") == NULL);
 
@@ -106,7 +107,7 @@ int main(int argc, char **argv) {
     char *help_argv[] = { argv[1], a_help, NULL };
     rc = run_capture(help_argv, out, sizeof(out), 5000);
     CHECK(rc == 0);
-    CHECK(strstr(out, "not enabled in v0.6.0") != NULL);
+    CHECK(strstr(out, "--listen-address") != NULL);
 
     /* The protocol self-test is untouched. */
     char a_self[] = "--self-test";
@@ -116,9 +117,9 @@ int main(int argc, char **argv) {
     CHECK(strstr(out, "\"ok\":true") != NULL);
 
     if (g_failures != 0) {
-        fprintf(stderr, "test_serve_not_enabled: %d failure(s)\n", g_failures);
+        fprintf(stderr, "test_serve_cli: %d failure(s)\n", g_failures);
         return 1;
     }
-    printf("test_serve_not_enabled: OK\n");
+    printf("test_serve_cli: OK\n");
     return 0;
 }

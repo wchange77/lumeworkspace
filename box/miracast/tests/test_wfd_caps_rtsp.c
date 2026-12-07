@@ -148,11 +148,14 @@ static void test_rtsp_m1_to_m7_keepalive_and_session_enforcement(void) {
     CHECK(lume_wfd_rtsp_handle_incoming(&s, m7_resp, strlen(m7_resp), 7000u, reply, sizeof(reply), &rlen) == 0);
     CHECK(s.state == LUME_WFD_RTSP_PLAYING);
 
-    /* Session enforcement: M16 without Session header -> 454 Session Not Found! */
+    /* WFD Appendix E permits M16 without Session on the bound RTSP connection. */
     const char *m16_no_sess = "GET_PARAMETER rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 6\r\n\r\n";
     CHECK(lume_wfd_rtsp_handle_incoming(&s, m16_no_sess, strlen(m16_no_sess), 8000u,
+                                        reply, sizeof(reply), &rlen) == 0);
+    CHECK(strstr(reply, "200 OK") != NULL);
+    const char *m16_wrong = "GET_PARAMETER * RTSP/1.0\r\nCSeq: 6\r\nSession: WRONG\r\n\r\n";
+    CHECK(lume_wfd_rtsp_handle_incoming(&s, m16_wrong, strlen(m16_wrong), 8000u,
                                         reply, sizeof(reply), &rlen) == -ENOENT);
-    CHECK(strstr(reply, "454 Session Not Found") != NULL);
 
     /* M5 TEARDOWN trigger without Session header -> 454 Session Not Found (stays PLAYING)! */
     const char *td_body = "wfd_trigger_method: TEARDOWN\r\n";
@@ -173,7 +176,7 @@ static void test_rtsp_m1_to_m7_keepalive_and_session_enforcement(void) {
     const char *m16_ok =
         "GET_PARAMETER rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 9\r\nSession: WFD-SESS-42\r\n\r\n";
     CHECK(lume_wfd_rtsp_handle_incoming(&s, m16_ok, strlen(m16_ok), 37000u, reply, sizeof(reply), &rlen) == 0);
-    CHECK(s.keepalive_count == 1u);
+    CHECK(s.keepalive_count == 2u);
 
     /* Sink-initiated M8 TEARDOWN -> CLOSED. */
     CHECK(lume_wfd_rtsp_build_teardown(&s, req, sizeof(req), &qlen) == 1);

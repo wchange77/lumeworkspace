@@ -52,6 +52,7 @@ typedef struct LumeWfdRtspSession {
     char session_id[LUME_WFD_RTSP_SESSION_ID_MAX];
     LumeWfdNegotiatedVideo negotiated_video;
     bool has_negotiated_video;
+    bool audio_enabled; /* Initialized true, set false when no audio route is available. */
     bool audio_lpcm_selected;
     uint64_t keepalive_count;
     uint64_t last_keepalive_us;
@@ -61,6 +62,9 @@ typedef struct LumeWfdRtspSession {
 int lume_wfd_rtsp_init(LumeWfdRtspSession *s,
                        LumeWfdVideoProfile profile,
                        uint16_t client_rtp_port);
+
+/* Finds one complete RTSP frame at the start of a TCP buffer. -EAGAIN means incomplete. */
+int lume_wfd_rtsp_peek_message_size(const char *buf, size_t len, size_t *message_len);
 
 /* Processes one complete incoming RTSP message (request or response) from the Source.
  * If a synchronous reply must be sent (e.g. 200 OK to M1/M3/M4/M5/M16, or 400/455 error),

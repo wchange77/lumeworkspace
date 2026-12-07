@@ -159,12 +159,17 @@ static void test_malformed_and_overflow_vectors(void) {
     uint8_t ovf_tlv[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_SOURCE_ID, 0xFF, 0xFF, 0xAA, 0xBB};
     CHECK(lume_mice_parse_message(ovf_tlv, sizeof(ovf_tlv), &out) == -EBADMSG);
 
-    /* RTSP port == 0 rejected; wrong SECURITY_OPTIONS length rejected. */
+    /* RTSP port zero and empty Security Options are malformed. */
     uint8_t zero_port[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_RTSP_PORT, 0x00, 0x02, 0x00, 0x00};
     CHECK(lume_mice_parse_message(zero_port, sizeof(zero_port), &out) == -EBADMSG);
 
-    uint8_t bad_sec_opt[9] = {0x00, 0x09, 0x01, 0x01, LUME_MICE_TLV_SECURITY_OPTIONS, 0x00, 0x02, 0x01, 0x02};
-    CHECK(lume_mice_parse_message(bad_sec_opt, sizeof(bad_sec_opt), &out) == -EBADMSG);
+    uint8_t empty_sec_opt[7] = {0x00, 0x07, 0x01, 0x04, LUME_MICE_TLV_SECURITY_OPTIONS, 0x00, 0x00};
+    CHECK(lume_mice_parse_message(empty_sec_opt, sizeof(empty_sec_opt), &out) == -EBADMSG);
+
+    /* Per §2.2.7.5 the receiver ignores extra bytes. */
+    uint8_t future_sec_opt[9] = {0x00, 0x09, 0x01, 0x04, LUME_MICE_TLV_SECURITY_OPTIONS, 0x00, 0x02, 0x03, 0xff};
+    CHECK(lume_mice_parse_message(future_sec_opt, sizeof(future_sec_opt), &out) == 0);
+    CHECK(out.has_security_options && out.security_options == 0x03u);
 
     /* Duplicate RTSP_PORT TLV rejected. */
     uint8_t dup_port[14] = {

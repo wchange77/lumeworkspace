@@ -24,7 +24,7 @@
 
 ## 1. RK3566 Android 盒单次 ADB 会话验收（总计约 60 分钟）
 
-> **执行顺序**：按 `R0 → R5` 顺序在**一次 USB ADB 连接**内一口气跑完。先做 `R0` 预检（v0.6.0 这一轮不做 ADB 持久化，见 R0 里的例外），再跑冒烟、实体按键、硬件解码 30 分钟烤机、断网重连与 GPL §6 替换验证。准备变量：`SERIAL=<RK3566_SERIAL>`、`OUT_DIR=<可写结果目录>`（大产物避免放 `/tmp`）。
+> **执行顺序**：按 `R0 → R5` 顺序在**一次 USB ADB 连接**内一口气跑完。先做 `R0` 预检（v0.6.0 这一轮不做 ADB 持久化，见 R0 里的例外），再跑冒烟、实体按键、硬件解码 30 分钟烤机、断网重连与 GPL §6 替换验证。这一轮做不到一口气跑完：R3 已在 12-07 单独做过，要装新包的各项等卸载之后再接着做。准备变量：`SERIAL=<RK3566_SERIAL>`、`OUT_DIR=<可写结果目录>`（大产物避免放 `/tmp`）。
 
 ### R0. 会话预检与 ADB 持久化（~3 分钟）
 - **设备**：RK3566 Android ARM64 盒（USB ADB 直连主机）+ 主机（macOS / Linux）
@@ -41,7 +41,7 @@
   bash tools/hil/rk3566_persist_adb.sh --serial "$SERIAL" --pubkey ~/.android/adbkey.pub --port 5555
   ```
 - **通过阈值**：`/data` 可用空间 **≥ 512 MiB**；脚本返回 `0`；盒体重启一次后 USB 与 TCP `:5555` ADB 均自动在线，无需手工点授权。
-- **v0.6.0 这一轮的两处例外**（用户 2026-12-07 定）：`rk3566_persist_adb.sh` 那两行不执行（USB 够用；它要常开网络调试口并写 `/vendor`），阈值里「脚本返回 `0`」和「重启后 TCP `:5555` 自动在线」随之不验，签核表记「持久化：不做」。`uninstall` 那一行先不执行（它会清空盒上已有的配对）；在它执行之前，要在这台盒上装 v0.6.0 包的各项（R1、R2、R5，以及 R4 和 X 里在这台盒上做的部分）都做不了，签核表里不能记 PASS。
+- **v0.6.0 这一轮的两处例外**（用户 2026-12-07 定）：`rk3566_persist_adb.sh` 那两行不执行（USB 够用；它要常开网络调试口并写 `/vendor`），阈值里「脚本返回 `0`」和「盒体重启一次后 USB 与 TCP `:5555` ADB 均自动在线，无需手工点授权」整条随之不验（12-07 的预检没有重启盒子），在签核表「关键实测值」一栏记「持久化：不做」。`uninstall` 那一行先不执行（它会清空盒上已有的配对）；在它执行之前，要在这台盒上装 v0.6.0 包的各项（R1、R2、R5，以及 R4 和 X 里在这台盒上做的部分）都做不了，签核表里不能记 PASS。
 - **顺手记下**（后面几项要用）：`adb -s "$SERIAL" shell 'getprop ro.build.version.release; getconf PAGE_SIZE; ls -ld /data/user/0; stat -f -c %T /data'`（Android 版本、页大小、应用数据目录是不是软链、`/data` 的文件系统类型）。
 - **预计耗时**：~3 分钟（若需现场编 APK 另加 ~2 分钟）。
 
@@ -349,8 +349,8 @@
 | X6 | **Moonlight** | 不测 | v0.6.0 未启用（默认构建是 mock），签核表记「未启用」 |
 | X7 | **全栈 30 分钟** | APK + Hub + 至少两路**确实进到盒里**的真实来源（如 AirPlay 镜像 + LumeCast 手机或桌面投屏；R4 的手机 scrcpy 码流不进盒，不算）连续跑 30 分钟，每分钟采一次 App 与 Hub 的内存、fd 数、线程数 | 三项都不单调增长；R3 只是 bench 回放文件，不能代替这一条 |
 | X8 | **发布产物本体** | 从 draft release 页面下载每个平台的包各装一次（R0–R5 装的是本地构建，签名不同，Android 上要先卸载） | 都能安装启动；`apksigner verify --print-certs` 显示两个 Android 包是同一把发布密钥、证书不含 “NOT FOR RELEASE”；App 自报版本是 0.6.0 |
-| X9 | **盒子实际监听端口** | `adb -s "$SERIAL" shell ss -ltnup` | 对照预期清单逐个说明用途；重点看 AirPlay、MediaMTX、ADB 5555，以及不该出现的 DLNA 端口。这一轮没跑持久化脚本，5555 仍可能在听：有的 Rockchip 固件自带「网络 ADB」开关（12-07 在验收用的 RK3566 盒上见到），`getprop persist.internet_adb_enable` 是 `1` 时 adbd 就监听 `*:5555`，把这个值一起记下 |
-| X10 | **Android 版本与数据目录** | R0 记下的 Android 版本、`ls -ld /data/user/0` | 应用数据目录经软链到达时 Hub 照样启动（R1 的 Hub 检查通过即证明） |
+| X9 | **盒子实际监听端口** | `adb -s "$SERIAL" shell ss -ltnup` | 对照预期清单逐个说明用途；重点看 AirPlay、MediaMTX、ADB 5555，以及不该出现的 DLNA 端口。这一轮没跑持久化脚本，5555 仍可能在听：有的 Rockchip 固件自带「网络 ADB」开关（12-07 在验收用的 RK3566 盒上见到），板级 init 文件里有这条规则时，`persist.internet_adb_enable` 为 `1` 就把 `service.adb.tcp.port` 设成 5555。把这个属性的值一起记下 |
+| X10 | **Android 版本与数据目录** | R0 记下的 Android 版本、`ls -ld /data/user/0` | 应用数据目录经软链到达时 Hub 照样启动（R1 的 Hub 检查通过即证明）。`/data/user/0` 是真目录的设备验不到这种情况，在它上面 R1 通过不算证明（12-07 预检：验收用的 RK3566 盒，Android 11，就是真目录） |
 | X11 | **Windows 显示与安全软件** | 装好虚拟屏驱动后导出各显示路径标识；设成「仅虚拟屏显示」后杀进程、重启；复制模式、144 Hz、HDR、150% 缩放各试一次；开着 Defender 连续配对和撤销 50 次 | 记录虚拟屏是否被正确识别；每种情况下能用 `Win+P` 手动恢复到可用画面；50 次配对撤销全部成功、`trust.json` 可读 |
 
 ---

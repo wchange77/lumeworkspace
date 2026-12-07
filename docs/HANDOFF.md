@@ -1,24 +1,26 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # LumeWorkspace 交接文档
 
-## 当前状态  2026-12-07 22:50 · 机器: mac · agent: agy
-- **分支与主干**：`main`（`8daffde`）与草稿 PR `#107`（`integration/wave3-4-pre-hil` → `main`）仍保持合并冻结，未打 `v0.6.0` tag。PR `#148` 已合入 `integration/wave3-4-pre-hil`（`289b6cd`）；另有两份待跨家审 PR 指向 `integration/wave3-4-pre-hil`：**PR `#149`**（`fix/board-smoke-strict-f0`，CI 26/26 全绿）与 **PR `#150`**（`fix/v060-hil-pin-and-3dof-jitter`，HEAD `19567a3`，CI 27/27 全绿）。
-- **无人值守 A 轨已落地并实机验收（PR `#150`，HEAD `19567a3`）**：
-  1. **AirPlay PIN 眼镜不显示 + 预认证断连清空**：原实现仅把 4 位 PIN 写在侧边 `ScrollView` 第 `1849 px`（屏幕下沿 `805 px` 之外），且 `reduceAirPlayEvent` 在 `Connected`/`Disconnected` 上立即清空 `pinCode`（与 `0002` `PIN_LIFETIME=120s` 跨连接保活冲突）。已在 `StereoOverlayFrame` 内新增居中高对比 `airplayPinOverlay`（大号等宽数字 + 120 s 倒计时 + 返回键关闭，z-order 低于同意卡与 OSK），并在 `PIN_PROMPT` 期间跨预认证断连/重连保活 PIN（零改 `box/airplay` C 安全补丁）。RK3566 实机实测 `POST /pair-pin-start` → 断 TCP #1 → TCP #2 `GET /info` 断连全程居中可见，按返回键干净关闭无崩溃。
-  2. **RK3566 3DoF 静止偶发抖动**：实机抓包定位三处根因——① 音频待机（`AudioHardwareTiny` 关设备）致 USB HID IMU 停顿 ~1.4 s，超过 `ImuStreamArbiter` 500 ms 超时后盒端内置 200 Hz `Invensense Gyroscope` 抢占 `HeadTracker`；② 佩戴微颤单样本 `≥0.035 rad/s` 破锁进 25 ms `predict_pose`，且 Kotlin `0.40 s` 静止窗慢于 Rust `0.25 s` 致双估计器互殴反拉；③ 900 kHz 硬件时钟 1 s 校准过慢在冷启期触发 `+501.93 ms` 重锚跳变。已在 `RenderHost`/`ExternalPoseBridge`/`UsbHidImuCodec` 落地：USB IMU `ACTIVE` 时停用内置 `ImuFeed` 并锁外部硬件优先级、25 ms 低通去尖峰 + `0.12 rad/s` 零延迟直通 + `0.20 s` 静止窗、250 ms 快速 900 kHz 校准。RK3566 实机 `dumpsys sensorservice` 已归零内置 `ImuFeed` 连接，USB IMU 500–505 Hz / `clk=900kHz` 稳态锁定。
-- **本轮自动化验证**：Android `:app:testDebugUnitTest` & `:app:testReleaseUnitTest` 123/123 全绿、`box/airplay` ASan/UBSan `test_airplay_preauth` 24/24 绿、Rust `box/crates/pose`（含 15 分钟 `stationary_replay`）全绿、`audit-public.sh` & `verify_contracts.py` 全绿；固定 dev key（`-PlumeVersionName=0.6.0`）`adb install -r` 原位装上 RK3566，保留 USB 权限零弹窗，充电正常。
-- **定位与前期决定**：本仓专注纯软件 + 系统自带投屏 + 离线直连 + 单 ESP32 反控；`android-release` secrets 与 `v*` tag 保护已就位；Hub 改为「眼镜出码手输」排进 v0.6.1；盒端声音（含 RK3566 `card 1` DP 音频路由）排进 v0.7.0 ①。
+## 当前状态  2026-12-08 02:10 · 机器: mac · agent: agy
+- **v0.6.0 主干仍冻结**：`main`（`8daffde`）、草稿 PR `#107` 与 `v0.6.0` tag 保持不动；PR `#149`（CI 26/26 绿）与 PR `#150`（HEAD `19567a3`，CI 27/27 绿，已原位装在 RK3566 上保留 USB 权限与充电）待跨家审。
+- **无人期间按用户新指令推进 v0.6.1 + v0.7.0 ① + PR `#35` 能力移植（均以 Draft PR 隔离提交，不合并）**：
+  1. **PR `#151`**（`feat/v061-hub-manual-pairing-code` → `integration/wave3-4-pre-hil`，`9e2da1d`）：Hub 眼镜居中 6 位配对码覆盖层（`StereoOverlayFrame`），Android/iOS/Desktop 补手动 `host:port` + 6 位码 SPAKE2-P256 回退；本机 Box 121/121、Mobile 46/46、iOS `swift test` 9/9 + 25/25 + `kit-vt-guard` 0 错、Desktop 9/9 全绿；CI 29 项绿（含 Win/Ubuntu 桌面包与模拟器 HIL），`macos-26` 因并发排队超时取消，待 macOS runner 空闲重跑。
+  2. **PR `#152`**（`feat/v061-airplay-pin-and-shipping-adb` → `integration/wave3-4-pre-hil`，`4fb6881`）：AirPlay 按地址 16 槽 PIN 退避（2..3600 s、全局上限 8 s）与 `/pair-verify` 两阶段防抢占；`board_smoke.sh` 加 USB-only `--shipping-check` 严查 `:5555` 关闭。ASan/UBSan 29+1、HIL 16/16 与 **CI 28/28 全绿**（安全/状态机改动，合并前需 **2 家**非 Google 跨家审）。
+  3. **PR `#153`**（`feat/v061-pr35-imu-tuning` → `integration/wave3-4-pre-hil`，`b29c277`）：无硬编码 VID/PID 移植 PR `#35` IMU 调优——6 s 静默流自动重开、配置驱动 Q30 四元数、可选 `YawDriftAbsorber` 与切空间 1-Euro 滤波（C11 + Rust `lume-pose`）。C11 ASan/UBSan、CMake 3/3、Rust 10/10 + 15 分钟静止回放与 **CI 29/29 全绿**。
+  4. **PR `#154`**（`feat/v061-win-desktop-pr35-port` → `feat/v061-win-desktop-hardening`，`b3a49be`）：移植 PR `#35` Windows 剩余缺口——显示拓扑刷新率回退与断路器、每屏 DPI 窗口救援、`lumeworkspace.exe --doctor` / `--restore-displays`、NSIS 升/卸载前后显示恢复钩子（CI 捕获并修复上游 `Call un.UnregisterInstalledService` 接缝）。`LumeWorkspace CI` **25/25 全绿**，`Desktop Packages` Win-2022（含实机 NSIS 与 `--doctor --json` 零拓扑变更冒烟）与 Ubuntu-24.04 **全绿**，macOS 打包收尾中。
+  5. **v0.7.0 ① 盒端音频路由定位**：RK3566 实机无声 AAudio 探针与只读内核检查证实，`box/audio` 默认 `deviceId=0` **已直接驱动** `card 1`（`edp-sound` / `fe460000.spdif` → `fe0c0000.edp`，`48 kHz S16_LE 2ch`，DMA ~95 IRQ/s，`card 0` 关闭，12-07 实耳测试时 `-24.5 dBFS` 信号已达 `AudioStreamOut`）；强指 `deviceId=45` 反被 FastTrack 静音（`-inf dB`）；AR 眼镜 EDID 确认 2ch 48 kHz LPCM（`card 2` 仅麦克风）。既有 `origin/feat/v070-android-audio`（`85ec017`）代码侧可无冲突自动合并。
+- **其余预备分支已核对**：`origin/feat/v061-supplychain-ci-gates`（`983ff49`）、`origin/feat/v061-win-desktop-hardening`（`963a21f`，含 `hdiutil`/NSIS 重试与 MIT VDD 核心恢复）、`origin/feat/v070-android-audio`（`85ec017`）相对当前集成分支均零代码冲突（仅交接文档需收口）。
 
 ## 下一步
-1. 用户回到盒旁后：① 用真 iPhone 走完 AirPlay PIN 输入与镜像；② 戴眼镜实测 3DoF 静止稳定性与转头跟手度（盒上已装好 PR `#150` 签名包，可直接测）。
-2. 为 PR `#150`（仅 Android Kotlin，需 1 家非 Google 跨家审）与 PR `#149` 完成独立跨家审并等 CI 全绿后合入 `integration/wave3-4-pre-hil`，随后重跑 `Release Packages` 演练。
-3. 补完 `docs/HIL_CHECKLIST.md` 剩余必选项（R1 扫码配对已按 21:18 决定暂记待改留 v0.6.1）：R2 菜单/OSK/FIFO、R4、L1–L4、I1 对抗/PIN、I2、W2、G1–G2、X1–X5、X7–X8、X10（软链机）、X11；签完再解除 `#107` 合并冻结、合 `main` 并打 `v0.6.0` tag。
-4. **v0.6.1 / v0.7.0**：v0.6.1 先做 Hub 眼镜出码手输、AirPlay PIN 按地址计数、发货关网络 ADB、许可证离线白名单等；v0.7.0 ① 接通 `box/audio` 与 RK3566 `card 1` DP 放音。
+1. 用户回归盒旁先完成 v0.6.0 实机复核：用真 iPhone 验 PR `#150` AirPlay PIN 输码与镜像、戴眼镜验 3DoF 静止稳定性，并顺手用正常音量播放/核对眼镜硬件音量键验证 DP 音频出声。
+2. 跨家审并按序合入：先收 `#149`、`#150` 完结 `v0.6.0` HIL 签核与打 tag；随后待 `#151` 补跑完 `macos-26` CI，分批推进 v0.6.1（`v061-supplychain-ci-gates`、`v061-win-desktop-hardening` → `#154`、`#151`、`#152`［需 2 家审］、`#153`）与 v0.7.0 ①（`v070-android-audio`）。
+3. 补齐 `docs/HIL_CHECKLIST.md` 剩余必选项（R1 扫码已记待改由 `#151` 承接）：R2、R4、L1–L4、I1–I2、W2、G1–G2、X1–X5/X7–X8/X10–X11，签核后解除 `#107` 冻结。
 
 ## 待你决定
-- **临时构建目录清理**（打 `v0.6.0` tag 后或现在）：本次在工作盘与共享盘产生了临时构建目录与诊断日志（尚未删除）；可选 A（推荐）留到 `v0.6.0` 实机验收并打 tag 后统一经 `kit-trash` 挪入待删区，或 B 现在即列清单挪入待删区。
+1. **临时构建目录与新增工作树清理**：本次在工作盘、共享盘产生了构建/诊断产物，并新建了 2 个隔离开发工作树（均未删）；可选 A（推荐）留到 `v0.6.0` 打 tag 且 `#151`/`#154` 合入后统一列清单经 `kit-trash` 挪入待删区，或 B 现在即列清单清理。
+2. **外部 PR `#35` 去留**：其工程缺口已由 `v061-win-desktop-hardening`、`#153` 与 `#154` 脱敏移植完毕（无硬编码 VID/PID、无捆绑驱动）；可选 A（推荐）继续留着不动，等 `#153`/`#154` 合入后致谢并关闭，或 B 另行审阅保留。
 
 ## 卡点
-- `#107`（→ `main`）按 `HIL_CHECKLIST.md` 规定在剩余必选真机项签核与 `#149`/`#150` 跨家审完成前保持冻结。
-- PR `#150` 的真 iPhone 输码闭环与戴眼镜 3DoF 体感需用户回归后复核；本次无人状态已验证 RTSP `/pair-pin-start` → 断连重连 → 返回键隐藏与内置传感器解绑。
-- 真实 `android-release` 签名路径要到首次打 `v0.6.0` tag 时才首次实跑；RK3566 DP 音频路由留待 v0.7.0 ①。
+- 本轮全部代码 PR（`#149`–`#154`）均未做异厂商跨家审（当前模型为 Google/Gemini），按规则禁止自审合并；`#152` 涉及安全/状态机需 2 家非 Google 厂商只读审查。
+- PR `#151` 的 `macos-26` 两项任务因 GitHub Actions macOS 并发排队超 15 分钟被取消，待 `#154` macOS 构建释放 runner 后需补跑以使 `CI Gate` 全绿。
+- PR `#150` 真 iPhone 输码/戴眼镜 3DoF 体感及 RK3566 正常音量 DP 眼镜出声（排除 `-24.5 dBFS` 过小或眼镜机身音量静音）均需用户回到盒旁实测确认。

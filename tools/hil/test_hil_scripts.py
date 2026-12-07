@@ -929,8 +929,46 @@ class HilScriptsTest(unittest.TestCase):
             self.assertEqual(missing_auto.returncode, 0, f"stdout={missing_auto.stdout}\nstderr={missing_auto.stderr}")
             self.assertEqual(json.loads(missing_auto_report.read_text(encoding="utf-8"))["input_mode"], "keyevent")
 
-            # Strict mode must reject unrelated process AAudio log + global HAL latency when target app has no stream,
-            # and must reject target client on one thread borrowing latency from a different thread.
+            # Empty getevent -p output must be treated as unverified (fail in evdev, fallback in auto),
+            # never blindly routing all keys to /proc/bus/input/devices' first node.
+            (td_path / "caps.txt").write_text("", encoding="utf-8")
+            empty_caps_evdev = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                    "--input-mode", "evdev",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(empty_caps_evdev.returncode, 0)
+            self.assertIn("353", empty_caps_evdev.stderr)
+
+            empty_caps_auto_report = td_path / "empty_caps_auto.json"
+            empty_caps_auto = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                    "--input-mode", "auto",
+                    "--report", str(empty_caps_auto_report),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(empty_caps_auto.returncode, 0, f"stdout={empty_caps_auto.stdout}\nstderr={empty_caps_auto.stderr}")
+            self.assertEqual(json.loads(empty_caps_auto_report.read_text(encoding="utf-8"))["input_mode"], "keyevent")
+
+            # Strict mode must reject:
+            # (a) unrelated process AAudio log + global HAL latency,
+            # (b) active=no target track on a shared MIXER thread while another PID plays,
+            # (c) active=yes target track with zero Server/FrmRdy progress borrowing global HAL latency,
+            # (d) cross-thread latency borrowing.
             (td_path / "logcat.txt").write_text(
                 _CLEAN_LOGCAT + "12-06 10:00:02.100  9999  9999 I AAudio  : unrelated app opened AAudio\n",
                 encoding="utf-8",
@@ -940,11 +978,13 @@ class HilScriptsTest(unittest.TestCase):
                 "  Sample rate: 48000 Hz\n"
                 "  HAL frame count: 1024\n"
                 "  HAL latency: 20.0 ms\n"
-                "  Tracks:\n"
-                "    none 12 yes 9999 44 10\n",
+                "  2 Tracks of which 1 are active\n"
+                "    Type     Id Active Client Session Port Id S  Flags   Format Chn mask  SRate ST Usg CT  GDb  L dB  R dB  VS dB   Server FrmCnt  FrmRdy F Underruns  Flushed\n"
+                "    none     52     no   4242     105      41 I  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 00000000    960       0 I         0        0\n"
+                "    none     53    yes   9999     106      42 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200    960     960 A         0        0\n",
                 encoding="utf-8",
             )
-            unrelated_strict = subprocess.run(
+            inactive_target_strict = subprocess.run(
                 [
                     str(BOARD_SMOKE),
                     "--serial", "RK3566-TEST",
@@ -957,8 +997,56 @@ class HilScriptsTest(unittest.TestCase):
                 env=env,
                 check=False,
             )
-            self.assertNotEqual(unrelated_strict.returncode, 0)
-            self.assertIn("strict_aaudio", unrelated_strict.stderr)
+            self.assertNotEqual(inactive_target_strict.returncode, 0)
+            self.assertIn("strict_aaudio", inactive_target_strict.stderr)
+
+            # Active=yes target track with zero own progress (Server=00000000, FrmRdy=0) must also fail strict.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  HAL latency: 20.0 ms\n"
+                "    none     52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 00000000    960       0 I         0        0\n",
+                encoding="utf-8",
+            )
+            stalled_target_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(stalled_target_strict.returncode, 0)
+            self.assertIn("strict_aaudio", stalled_target_strict.stderr)
+
+            # Active=yes Android 11 track of target PID with non-zero Server counter -> strict PASS.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  HAL latency: 18.0 ms\n"
+                "             52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200    960     960 A         0        0\n",
+                encoding="utf-8",
+            )
+            active_track_report = td_path / "strict_track_pass.json"
+            active_track_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                    "--report", str(active_track_report),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(active_track_strict.returncode, 0, f"stdout={active_track_strict.stdout}\nstderr={active_track_strict.stderr}")
+            self.assertEqual(json.loads(active_track_report.read_text(encoding="utf-8"))["audio"]["audio_mode"], "strict_aaudio")
 
             # Target client on thread 0x2 with NO timebase must not borrow HAL latency from thread 0x1.
             af_file.write_text(

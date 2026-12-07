@@ -238,11 +238,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             resources.displayMetrics.heightPixels,
         )
         val savedV4Scale = prefs.getString(PREF_CANVAS_SCALE, null)
-        val savedV3Scale = if (savedV4Scale == null) prefs.getString(PREF_CANVAS_SCALE_V3, null) else null
+        val savedV3Scale = if (WorkspaceZoomController.fromPrefOrNull(savedV4Scale) == null) {
+            prefs.getString(PREF_CANVAS_SCALE_V3, null)
+        } else {
+            null
+        }
         workspaceZoom = WorkspaceZoomController(
             WorkspaceZoomController.migrateFromLegacyPref(savedV4Scale, savedV3Scale),
         )
-        if (savedV4Scale == null && savedV3Scale != null) {
+        if (WorkspaceZoomController.fromPrefOrNull(savedV4Scale) == null &&
+            WorkspaceZoomController.fromPrefOrNull(savedV3Scale) != null
+        ) {
             prefs.edit().putString(PREF_CANVAS_SCALE, workspaceZoom.prefValue()).apply()
         }
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)

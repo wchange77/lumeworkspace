@@ -59,7 +59,6 @@ internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
 // fills ~91% of the 40.6 deg x 23.5 deg glasses FOV for crisp 1:1 1080p legibility matching
 // the NUC glasses-view sizing while keeping clean curved margins and 3-screen 3DoF panning.
 internal const val DEFAULT_WORKSPACE_SCALE = 1.15f
-internal const val LEGACY_V3_DEFAULT_WORKSPACE_SCALE = 0.80f
 internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.65f, 0.80f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
 /**
@@ -132,28 +131,23 @@ internal class WorkspaceZoomController(
         private const val EPSILON = 1e-4f
         private const val WHEEL_STEP_THRESHOLD = 1.0f
 
-        fun fromPref(value: String?): Float {
-            if (value == null) return DEFAULT_WORKSPACE_SCALE
+        fun fromPrefOrNull(value: String?): Float? {
+            if (value == null) return null
             val preset = WorkspaceFillPreset.entries.firstOrNull { it.prefValue == value }
             if (preset != null) return preset.scale
             val parsed = value.toFloatOrNull()
-            return if (parsed != null && parsed.isFinite()) snapScale(parsed) else DEFAULT_WORKSPACE_SCALE
+            return if (parsed != null && parsed.isFinite()) snapScale(parsed) else null
         }
 
+        fun fromPref(value: String?): Float = fromPrefOrNull(value) ?: DEFAULT_WORKSPACE_SCALE
+
         /**
-         * Preserves any user-customized v3 zoom stop on upgrade while upgrading untouched
-         * legacy defaults (`0.80`) and fresh installs to the new `1.15` full-FOV default.
+         * Preserves any valid saved zoom preference from v4 or legacy v3 (including an
+         * explicitly saved `0.80`, since legacy builds never auto-persisted the default)
+         * and uses the new `1.15` full-FOV default only when neither key has a valid value.
          */
-        fun migrateFromLegacyPref(v4Value: String?, v3Value: String?): Float {
-            if (v4Value != null) return fromPref(v4Value)
-            if (v3Value != null) {
-                val legacy = fromPref(v3Value)
-                if (kotlin.math.abs(legacy - LEGACY_V3_DEFAULT_WORKSPACE_SCALE) > EPSILON) {
-                    return legacy
-                }
-            }
-            return DEFAULT_WORKSPACE_SCALE
-        }
+        fun migrateFromLegacyPref(v4Value: String?, v3Value: String?): Float =
+            fromPrefOrNull(v4Value) ?: fromPrefOrNull(v3Value) ?: DEFAULT_WORKSPACE_SCALE
 
         fun snapScale(value: Float): Float {
             val clamped = value.coerceIn(WORKSPACE_ZOOM_STOPS.first(), WORKSPACE_ZOOM_STOPS.last())

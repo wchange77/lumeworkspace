@@ -689,11 +689,12 @@ package = sys.argv[4].strip()
 emulator_mode = sys.argv[5].strip() == "1"
 requested_mode = sys.argv[6].strip() or "platform"
 
-# Split AudioFlinger dump by thread/stream sections so strict mode verifies that
-# the target app owns a client AND that its latency/timebase comes from the same
-# AudioFlinger thread/stream (preventing unrelated processes from faking strict PASS).
+# Split AudioFlinger dump by thread/stream sections so strict mode requires an
+# ACTIVE playback track/stream owned by the target PID with its own non-zero
+# progress/timebase (never accepting active=no tracks or borrowing a shared
+# mixer thread global HAL latency while another process is playing).
 sections = re.split(
-    r"(?m)^(?=(?:Output thread\s+0x|Mmap(?:Playback)?Thread|PlaybackThread|DirectOutputThread|OffloadThread|AAudio\b))",
+    r"(?m)^(?=(?:Output thread\s+0x|Input thread\s+0x|Mmap(?:Playback|Capture)?Thread|PlaybackThread|RecordThread|DirectOutputThread|OffloadThread|AAudio\b))",
     af,
 )
 lat_re = re.compile(
@@ -701,36 +702,82 @@ lat_re = re.compile(
     re.IGNORECASE,
 )
 ts_re = re.compile(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", re.IGNORECASE)
-pid_re = (
+# Android 11 AudioFlinger Tracks.cpp row:
+#   [Type] <Id> <Active:yes|no> <ClientPID> ... <Server:8hex> <FrmCnt> <FrmRdy> <F> <Underruns> <Flushed>
+track_row_re = re.compile(r"^\s*(?:[A-Za-z]+\s+)?(\d+)\s+(yes|no)\s+(\d+)\b(.*)$", re.IGNORECASE)
+track_progress_re = re.compile(r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+\s+(\d+)\s+[A-Za-z]\s+\d+\s+\d+\b")
+inactive_re = re.compile(
+    r"\b(?:active\s*[:=]\s*(?:no|false|0)|inactive|paused|stopped|disconnected|closed|idle)\b",
+    re.IGNORECASE,
+)
+pid_line_re = (
     re.compile(
         rf"(?:\b(?:pid|client)[=:\s]+{re.escape(app_pid)}\b"
-        rf"|^\s*\S+\s+\d+\s+(?:yes|no)\s+{re.escape(app_pid)}\b"
         rf"|\b{re.escape(app_pid)}\b[^\n]*(?:track|client|stream|audio|mmap|aaudio))",
-        re.IGNORECASE | re.MULTILINE,
+        re.IGNORECASE,
     )
     if app_pid
     else None
 )
 
-def section_owns_app(sec: str) -> bool:
-    if package and package in sec:
+def track_row_has_own_timebase(rest: str) -> bool:
+    if ts_re.search(rest) or lat_re.search(rest):
         return True
-    if pid_re is not None and pid_re.search(sec):
-        return True
+    m_prog = track_progress_re.search(rest)
+    if m_prog:
+        return int(m_prog.group(1), 16) > 0 or int(m_prog.group(2)) > 0
     return False
 
-app_sections = [sec for sec in sections if sec.strip() and section_owns_app(sec)]
+has_app_audio_client = False
 app_valid_sections = []
 app_latencies = []
-for sec in app_sections:
+for sec in sections:
+    if not sec.strip():
+        continue
+    header_line = sec.splitlines()[0]
+    if re.match(r"^(?:Input thread\s+0x|RecordThread|MmapCaptureThread)", header_line, re.IGNORECASE):
+        continue
+    sec_is_mmap_or_aaudio = bool(re.search(r"\b(MMAP|AAudio)\b", header_line, re.IGNORECASE))
+    sec_has_zero_active_clients = bool(re.search(r"Active clients:\s*0\b", sec, re.IGNORECASE))
     sec_lats = lat_re.findall(sec)
-    sec_tss = ts_re.findall(sec)
-    if sec_lats or sec_tss:
+    sec_valid = False
+    sec_line_lats = []
+
+    for ln in sec.splitlines():
+        m_track = track_row_re.match(ln)
+        if m_track:
+            _tid, active_flag, client_pid, rest = m_track.groups()
+            if app_pid and client_pid == app_pid:
+                has_app_audio_client = True
+                if active_flag.lower() == "yes" and track_row_has_own_timebase(rest):
+                    sec_valid = True
+                    row_lats = lat_re.findall(rest)
+                    if row_lats:
+                        sec_line_lats.append(float(row_lats[0]))
+            continue
+
+        owns_line = (bool(package) and package in ln) or (pid_line_re is not None and bool(pid_line_re.search(ln)))
+        if not owns_line:
+            continue
+        has_app_audio_client = True
+        if inactive_re.search(ln) or sec_has_zero_active_clients:
+            continue
+        line_lats = lat_re.findall(ln)
+        line_tss = ts_re.findall(ln)
+        if line_lats or line_tss:
+            sec_valid = True
+            if line_lats:
+                sec_line_lats.append(float(line_lats[0]))
+        elif sec_is_mmap_or_aaudio and (sec_lats or ts_re.search(sec)):
+            sec_valid = True
+
+    if sec_valid:
         app_valid_sections.append(sec)
-        if sec_lats:
+        if sec_line_lats:
+            app_latencies.append(sec_line_lats[0])
+        elif sec_lats:
             app_latencies.append(float(sec_lats[0]))
 
-has_app_audio_client = bool(app_sections)
 has_aaudio_mmap = any(bool(re.search(r"\b(AAudio|MMAP)\b", sec, re.IGNORECASE)) for sec in app_valid_sections) or (
     bool(app_valid_sections) and bool(re.search(r"\b(AAudio|lume_audio)\b", log, re.IGNORECASE))
 )
@@ -805,7 +852,7 @@ DEV_BACK="$EVDEV"
 DEV_MENU="$EVDEV"
 if [[ "$RESOLVED_INPUT_MODE" == "evdev" || "$RESOLVED_INPUT_MODE" == "auto" ]]; then
   if [[ -z "$EVDEV" ]]; then
-    EVDEV="$(adb -s "$SERIAL" shell "cat /proc/bus/input/devices 2>/dev/null || true" | tr -d '\r' | awk '
+    PROC_EVDEV="$(adb -s "$SERIAL" shell "cat /proc/bus/input/devices 2>/dev/null || true" | tr -d '\r' | awk '
       /^N: Name=/ { match_dev = (tolower($0) ~ /adc-key|rk.*key|keypad|gpio-key/) }
       /^H: Handlers=/ && match_dev {
         sub(/^H: Handlers=/, "")
@@ -816,14 +863,13 @@ if [[ "$RESOLVED_INPUT_MODE" == "evdev" || "$RESOLVED_INPUT_MODE" == "auto" ]]; 
     ')"
     GETEVENT_CAPS="${TMP_DIR}/getevent_caps.txt"
     adb -s "$SERIAL" shell "getevent -p 2>/dev/null || true" | tr -d '\r' > "$GETEVENT_CAPS" || true
-    SPLIT_MAP="$(python3 - "$GETEVENT_CAPS" "$EVDEV" "$KEY_RIGHT" "$KEY_UP" "$KEY_DOWN" "$KEY_SELECT" "$KEY_BACK" "$KEY_MENU" <<'PY'
+    SPLIT_MAP="$(python3 - "$GETEVENT_CAPS" "$KEY_RIGHT" "$KEY_UP" "$KEY_DOWN" "$KEY_SELECT" "$KEY_BACK" "$KEY_MENU" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 caps_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-fallback = sys.argv[2].strip()
-codes = [int(c) for c in sys.argv[3:]]
+codes = [int(c) for c in sys.argv[2:]]
 name_re = re.compile(r"adc-key|rk.*key|keypad|gpio-key", re.IGNORECASE)
 
 devices = []
@@ -868,15 +914,13 @@ if cur_dev:
 keypads = [(d, k) for d, n, k in devices if name_re.search(n)]
 resolved = []
 missing = []
-if devices:
-    for code in codes:
-        dev = next((d for d, k in keypads if code in k), "")
-        if not dev:
-            missing.append(str(code))
-        resolved.append(dev)
-else:
-    for _code in codes:
-        resolved.append(fallback)
+# Never route scan codes blindly when getevent -p yields no capability data;
+# treat absent capability data as unverified so evdev fails loudly and auto falls back.
+for code in codes:
+    dev = next((d for d, k in keypads if code in k), "")
+    if not dev:
+        missing.append(str(code))
+    resolved.append(dev)
 unique = []
 for d in resolved:
     if d and d not in unique:
@@ -887,11 +931,11 @@ PY
     IFS='|' read -r EVDEV MISSING_KEYS DEV_RIGHT DEV_UP DEV_DOWN DEV_SELECT DEV_BACK DEV_MENU <<< "$SPLIT_MAP"
     if [[ -n "$MISSING_KEYS" ]]; then
       if [[ "$RESOLVED_INPUT_MODE" == "auto" ]]; then
-        printf '[board_smoke] Auto-detected evdev keypad node(s) missing required scan code(s) (%s); falling back to input keyevent.\n' "$MISSING_KEYS"
+        printf '[board_smoke] Auto-detected evdev keypad node(s) missing/unverified scan code(s) (%s); falling back to input keyevent.\n' "$MISSING_KEYS"
         EVDEV="input:keyevent"
         RESOLVED_INPUT_MODE="keyevent"
       else
-        die "auto-detected evdev keypad node(s) missing required scan code(s): ${MISSING_KEYS} (pass --evdev <path> or --input-mode keyevent)"
+        die "auto-detected evdev keypad node(s) missing/unverified scan code(s): ${MISSING_KEYS} (pass --evdev ${PROC_EVDEV:-/dev/input/eventN} or --input-mode keyevent)"
       fi
     fi
   else

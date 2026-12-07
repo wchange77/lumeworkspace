@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Fetch and strictly SHA-256-verify the pinned upstream moonlight-common-c source archive.
+# Fetch and strictly SHA-256-verify the pinned upstream sources of the live box/moonlight build:
+# moonlight-common-c with its enet and nanors submodules, and libopus.
 set -euo pipefail
 export LC_ALL=C
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 pin_file="$script_dir/MOONLIGHT_COMMON_C_PIN.txt"
-out_dir="$script_dir/third_party/moonlight-common-c"
+out_dir="$script_dir/third_party"
 dry_run=0
 
 usage() {
     cat <<'EOF'
 Usage: fetch_moonlight_common_c.sh [--out DIR] [--pin FILE] [--dry-run]
+  Writes DIR/moonlight-common-c (enet/ and nanors/ filled in) and DIR/opus,
+  replacing only those two directories. Default DIR: box/moonlight/third_party.
 EOF
 }
 
@@ -45,7 +48,6 @@ while (( $# )); do
     esac
 done
 
-# Reject dangerous --out targets (empty, root, dot, parent traversal).
 [[ -n "$out_dir" ]] || die "unsafe empty --out path"
 norm_out="$out_dir"
 while [[ "$norm_out" != "/" && "$norm_out" == */ ]]; do
@@ -83,20 +85,41 @@ asset=$(read_pin_value "MOONLIGHT_COMMON_C_ASSET")
 url=$(read_pin_value "MOONLIGHT_COMMON_C_URL")
 expected_sha=$(read_pin_value "MOONLIGHT_COMMON_C_SHA256")
 license_id=$(read_pin_value "UPSTREAM_LICENSE")
+enet_commit=$(read_pin_value "ENET_COMMIT")
+enet_url=$(read_pin_value "ENET_URL")
+enet_sha=$(read_pin_value "ENET_SHA256")
+nanors_commit=$(read_pin_value "NANORS_COMMIT")
+nanors_url=$(read_pin_value "NANORS_URL")
+nanors_sha=$(read_pin_value "NANORS_SHA256")
+opus_version=$(read_pin_value "OPUS_VERSION")
+opus_url=$(read_pin_value "OPUS_URL")
+opus_sha=$(read_pin_value "OPUS_SHA256")
 
-[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "invalid commit SHA '$commit' in $pin_file"
-[[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] || die "invalid SHA-256 checksum in $pin_file"
+for c in "$commit" "$enet_commit" "$nanors_commit"; do
+    [[ "$c" =~ ^[0-9a-f]{40}$ ]] || die "invalid commit SHA '$c' in $pin_file"
+done
+for s in "$expected_sha" "$enet_sha" "$nanors_sha" "$opus_sha"; do
+    [[ "$s" =~ ^[0-9a-f]{64}$ ]] || die "invalid SHA-256 checksum '$s' in $pin_file"
+done
+[[ "$opus_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "invalid OPUS_VERSION '$opus_version'"
 
 expected_prefix="moonlight-common-c-${commit}"
 expected_asset="${expected_prefix}.tar.gz"
 expected_url="https://github.com/moonlight-stream/moonlight-common-c/archive/${commit}.tar.gz"
-
 [[ "$asset" == "$expected_asset" ]] || die "asset '$asset' does not match commit '$commit' (expected '$expected_asset')"
 [[ "$url" == "$expected_url" ]] || die "url '$url' does not match commit '$commit' (expected '$expected_url')"
+[[ "$enet_url" == "https://github.com/cgutman/enet/archive/${enet_commit}.tar.gz" ]] ||
+    die "ENET_URL does not match ENET_COMMIT"
+[[ "$nanors_url" == "https://github.com/sleepybishop/nanors/archive/${nanors_commit}.tar.gz" ]] ||
+    die "NANORS_URL does not match NANORS_COMMIT"
+[[ "$opus_url" == "https://downloads.xiph.org/releases/opus/opus-${opus_version}.tar.gz" ]] ||
+    die "OPUS_URL does not match OPUS_VERSION"
 
 if (( dry_run )); then
-    printf 'project=moonlight-stream/moonlight-common-c\ncommit=%s\nlicense=%s\nasset=%s\nurl=%s\nsha256=%s\nout=%s\n' \
-        "$commit" "$license_id" "$asset" "$url" "$expected_sha" "$out_dir"
+    printf 'project=moonlight-stream/moonlight-common-c\ncommit=%s\nlicense=%s\nasset=%s\nurl=%s\nsha256=%s\n' \
+        "$commit" "$license_id" "$asset" "$url" "$expected_sha"
+    printf 'enet=%s sha256=%s\nnanors=%s sha256=%s\nopus=%s sha256=%s\nout=%s\n' \
+        "$enet_commit" "$enet_sha" "$nanors_commit" "$nanors_sha" "$opus_version" "$opus_sha" "$out_dir"
     exit 0
 fi
 
@@ -104,14 +127,15 @@ command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v tar >/dev/null 2>&1 || die "tar is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required for safe tar archive validation"
 
-sha_tool=""
-if command -v sha256sum >/dev/null 2>&1; then
-    sha_tool="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then
-    sha_tool="shasum"
-else
-    die "sha256sum or shasum is required"
-fi
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "sha256sum or shasum is required"
+    fi
+}
 
 work_dir=$(mktemp -d)
 cleanup() {
@@ -119,24 +143,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-tarball="$work_dir/$asset"
-echo "fetch_moonlight_common_c: downloading moonlight-common-c@${commit:0:12}..."
-curl -fsSL --proto '=https' --tlsv1.2 -o "$tarball" "$url"
-
-if [[ "$sha_tool" == "sha256sum" ]]; then
-    actual_sha=$(sha256sum "$tarball" | awk '{print $1}')
-else
-    actual_sha=$(shasum -a 256 "$tarball" | awk '{print $1}')
-fi
-
-if [[ "$actual_sha" != "$expected_sha" ]]; then
-    rm -f -- "$tarball"
-    die "SHA-256 mismatch for $asset (expected $expected_sha, got $actual_sha)"
-fi
-
-# Strictly validate every tar member via Python tarfile (immune to spaces in paths,
-# absolute paths, '..' traversal, symlinks, hardlinks, FIFOs, and device nodes).
-python3 - "$tarball" "$expected_prefix" <<'PY'
+# fetch_verified URL SHA256 ROOT_PREFIX -> prints the extracted root directory.
+# Downloads over HTTPS, checks the SHA-256, then checks every tar member before extracting
+# (no absolute paths, '..', symlinks, hardlinks, FIFOs or device nodes; one expected root).
+fetch_verified() {
+    local url=$1 sha=$2 prefix=$3
+    local tarball="$work_dir/$prefix.tar.gz"
+    echo "fetch_moonlight_common_c: downloading $url" >&2
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$tarball" "$url"
+    local actual
+    actual=$(sha256_of "$tarball")
+    if [[ "$actual" != "$sha" ]]; then
+        rm -f -- "$tarball"
+        die "SHA-256 mismatch for $url (expected $sha, got $actual)"
+    fi
+    python3 - "$tarball" "$prefix" <<'PY'
 import sys
 import tarfile
 
@@ -150,7 +171,7 @@ with tarfile.open(tarball, "r:gz") as tf:
         if not name or name.startswith("/") or "\\" in name:
             raise SystemExit(f"fetch_moonlight_common_c: unsafe archive path {name!r}")
         parts = name.split("/")
-        if any(p in ("", "..") for p in parts if p != "") or ".." in parts:
+        if ".." in parts:
             raise SystemExit(f"fetch_moonlight_common_c: path traversal in {name!r}")
         if name != expected_prefix and not name.startswith(expected_prefix + "/"):
             raise SystemExit(
@@ -161,19 +182,38 @@ with tarfile.open(tarball, "r:gz") as tf:
                 f"fetch_moonlight_common_c: refusing non-regular/non-dir tar member {name!r} (type={m.type!r})"
             )
 PY
+    local extract="$work_dir/x-$prefix"
+    mkdir -p -- "$extract"
+    tar -xzf "$tarball" -C "$extract"
+    [[ -d "$extract/$prefix" ]] || die "archive $url did not unpack to $prefix/"
+    printf '%s' "$extract/$prefix"
+}
 
-extract_dir="$work_dir/extract"
-mkdir -p -- "$extract_dir"
-tar -xzf "$tarball" -C "$extract_dir"
+mcc_root=$(fetch_verified "$url" "$expected_sha" "$expected_prefix")
+[[ -f "$mcc_root/src/Limelight.h" && -f "$mcc_root/CMakeLists.txt" ]] || die "moonlight-common-c archive missing src/Limelight.h"
+enet_root=$(fetch_verified "$enet_url" "$enet_sha" "enet-$enet_commit")
+[[ -f "$enet_root/CMakeLists.txt" && -f "$enet_root/include/enet/enet.h" ]] || die "enet archive missing CMakeLists.txt"
+nanors_root=$(fetch_verified "$nanors_url" "$nanors_sha" "nanors-$nanors_commit")
+[[ -f "$nanors_root/rs.c" && -f "$nanors_root/deps/obl/oblas_lite.c" ]] || die "nanors archive missing rs.c"
+opus_root=$(fetch_verified "$opus_url" "$opus_sha" "opus-$opus_version")
+[[ -f "$opus_root/CMakeLists.txt" && -f "$opus_root/include/opus_multistream.h" ]] || die "opus archive missing CMakeLists.txt"
 
-src_root="$extract_dir/$expected_prefix"
-[[ -d "$src_root" && -f "$src_root/src/Limelight.h" ]] || die "extracted archive missing src/Limelight.h"
+# Fill the empty submodule directories of the moonlight-common-c archive.
+for sub in enet nanors; do
+    [[ -d "$mcc_root/$sub" ]] || die "moonlight-common-c archive has no $sub/ submodule directory"
+    [[ -z "$(ls -A -- "$mcc_root/$sub")" ]] || die "moonlight-common-c $sub/ is not empty"
+    rmdir -- "$mcc_root/$sub"
+done
+mv -- "$enet_root" "$mcc_root/enet"
+mv -- "$nanors_root" "$mcc_root/nanors"
 
-parent_dir=$(dirname -- "$out_dir")
-mkdir -p -- "$parent_dir"
-if [[ -e "$out_dir" || -L "$out_dir" ]]; then
-    rm -rf -- "$out_dir"
-fi
-mv -- "$src_root" "$out_dir"
+mkdir -p -- "$out_dir"
+for name in moonlight-common-c opus; do
+    if [[ -e "$out_dir/$name" || -L "$out_dir/$name" ]]; then
+        rm -rf -- "${out_dir:?}/$name"
+    fi
+done
+mv -- "$mcc_root" "$out_dir/moonlight-common-c"
+mv -- "$opus_root" "$out_dir/opus"
 
-echo "fetch_moonlight_common_c: verified SHA-256 and unpacked $out_dir (commit ${commit:0:12})"
+echo "fetch_moonlight_common_c: verified SHA-256 of 4 archives; unpacked $out_dir/moonlight-common-c (commit ${commit:0:12}, enet ${enet_commit:0:12}, nanors ${nanors_commit:0:12}) and $out_dir/opus ($opus_version)"

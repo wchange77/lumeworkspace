@@ -9,9 +9,13 @@ set(CMAKE_C_EXTENSIONS OFF)
 option(LUME_MOONLIGHT_BUILD_TESTS "Build box/moonlight unit and loopback integration tests" ON)
 option(LUME_MOONLIGHT_ENABLE_SANITIZERS "Enable ASan + UBSan on supported compilers" OFF)
 set(LUME_MOONLIGHT_COMMON_C_DIR "" CACHE PATH
-    "Optional path to upstream moonlight-common-c checkout/build (GPL-3.0-or-later)")
+    "Pinned moonlight-common-c source with enet/ and nanors/ filled in (GPL-3.0-or-later); enables live streaming")
+set(LUME_MOONLIGHT_OPUS_DIR "" CACHE PATH
+    "Pinned libopus source (BSD-3-Clause); required together with LUME_MOONLIGHT_COMMON_C_DIR")
 
 find_package(Threads REQUIRED)
+# GameStream pairing and launch (RSA, AES-128-ECB, X.509, HTTPS with a client certificate).
+find_package(OpenSSL 3.0 REQUIRED)
 
 set(LUME_ML_MATH_LIB "")
 if(NOT APPLE AND NOT WIN32)
@@ -38,6 +42,17 @@ add_library(lume_moonlight STATIC
     src/input_control.c
     src/lifecycle.c
     src/adapter.c
+    src/selftest.c
+    # --- [A] GameStream client: pairing, serverinfo, applist, launch ---
+    src/gamestream.c
+    src/gs_identity.c
+    src/cli_pair.c
+    # --- [B] live runtime: hub bus, LAF1 audio, Opus, --run ---
+    src/runtime.c
+    src/hub_bus.c
+    src/laf1_egress.c
+    src/opus_decode.c
+    # --- end ---
     ${LUME_REPO_ROOT}/rtc/src/local_media_transport.c
     ${LUME_REPO_ROOT}/rtc/src/annexb.c
     ${LUME_REPO_ROOT}/rtc/src/tile_qos.c
@@ -58,22 +73,41 @@ target_include_directories(lume_moonlight
         ${LUME_REPO_ROOT}/rtc/src
         ${LUME_REPO_ROOT}/box/audio/src
 )
-target_link_libraries(lume_moonlight PUBLIC Threads::Threads ${LUME_ML_MATH_LIB})
+target_link_libraries(lume_moonlight PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto ${LUME_ML_MATH_LIB})
 target_compile_options(lume_moonlight PRIVATE ${LUME_ML_WARNINGS})
 
-# Optional upstream moonlight-common-c (Limelight.h) integration confined strictly
-# to this separate-process adapter binary.
-if(LUME_MOONLIGHT_COMMON_C_DIR)
-    if(NOT EXISTS "${LUME_MOONLIGHT_COMMON_C_DIR}/src/Limelight.h")
+# Live build: pinned upstream moonlight-common-c (streaming) and libopus (audio decode), confined
+# strictly to this separate-process adapter binary. Both or neither.
+if(LUME_MOONLIGHT_COMMON_C_DIR OR LUME_MOONLIGHT_OPUS_DIR)
+    if(NOT LUME_MOONLIGHT_COMMON_C_DIR OR NOT LUME_MOONLIGHT_OPUS_DIR)
         message(FATAL_ERROR
-            "LUME_MOONLIGHT_COMMON_C_DIR='${LUME_MOONLIGHT_COMMON_C_DIR}' does not contain src/Limelight.h")
+            "the live build needs both -DLUME_MOONLIGHT_COMMON_C_DIR and -DLUME_MOONLIGHT_OPUS_DIR "
+            "(bash box/moonlight/fetch_moonlight_common_c.sh --out DIR)")
     endif()
-    message(STATUS "lume-moonlight: linking pinned upstream moonlight-common-c from ${LUME_MOONLIGHT_COMMON_C_DIR}")
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build moonlight-common-c static inside isolated adapter" FORCE)
+    if(NOT EXISTS "${LUME_MOONLIGHT_COMMON_C_DIR}/src/Limelight.h" OR
+       NOT EXISTS "${LUME_MOONLIGHT_COMMON_C_DIR}/enet/CMakeLists.txt" OR
+       NOT EXISTS "${LUME_MOONLIGHT_COMMON_C_DIR}/nanors/rs.c")
+        message(FATAL_ERROR
+            "LUME_MOONLIGHT_COMMON_C_DIR='${LUME_MOONLIGHT_COMMON_C_DIR}' needs src/Limelight.h, enet/ and nanors/")
+    endif()
+    if(NOT EXISTS "${LUME_MOONLIGHT_OPUS_DIR}/include/opus_multistream.h")
+        message(FATAL_ERROR "LUME_MOONLIGHT_OPUS_DIR='${LUME_MOONLIGHT_OPUS_DIR}' does not contain include/opus_multistream.h")
+    endif()
+    message(STATUS "lume-moonlight: live build with moonlight-common-c from ${LUME_MOONLIGHT_COMMON_C_DIR} and libopus from ${LUME_MOONLIGHT_OPUS_DIR}")
+
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build upstream libraries static inside the isolated adapter" FORCE)
+    set(USE_MBEDTLS OFF CACHE BOOL "moonlight-common-c uses OpenSSL" FORCE)
     add_subdirectory("${LUME_MOONLIGHT_COMMON_C_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/moonlight-common-c" EXCLUDE_FROM_ALL)
-    target_compile_definitions(lume_moonlight PRIVATE LUME_HAVE_MOONLIGHT_COMMON_C=1)
-    target_include_directories(lume_moonlight PRIVATE "${LUME_MOONLIGHT_COMMON_C_DIR}/src")
-    target_link_libraries(lume_moonlight PUBLIC moonlight-common-c)
+
+    set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+    set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${LUME_MOONLIGHT_OPUS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
+
+    target_compile_definitions(lume_moonlight PUBLIC LUME_HAVE_MOONLIGHT_COMMON_C=1 LUME_HAVE_OPUS=1)
+    target_link_libraries(lume_moonlight PUBLIC moonlight-common-c opus)
 endif()
 
 add_executable(lume-moonlight src/main.c)
@@ -136,13 +170,32 @@ if(LUME_MOONLIGHT_BUILD_TESTS AND NOT ANDROID)
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(moonlight_lifecycle_manifest PROPERTIES TIMEOUT 30)
 
-    # Runs the real binary: in v0.6.0 it must say Moonlight is not enabled and a mock-only
-    # build must not print auth_strength "cryptographic".
-    add_executable(test_ml_cli_not_enabled tests/test_cli_not_enabled.c)
-    target_link_libraries(test_ml_cli_not_enabled PRIVATE lume_moonlight)
-    target_compile_options(test_ml_cli_not_enabled PRIVATE ${LUME_ML_WARNINGS})
-    add_test(NAME moonlight_cli_not_enabled
-             COMMAND test_ml_cli_not_enabled $<TARGET_FILE:lume-moonlight>
+    # Runs the real binary: only a live build may print auth_strength "cryptographic".
+    add_executable(test_ml_cli_modes tests/test_cli_modes.c)
+    target_link_libraries(test_ml_cli_modes PRIVATE lume_moonlight)
+    target_compile_options(test_ml_cli_modes PRIVATE ${LUME_ML_WARNINGS})
+    add_test(NAME moonlight_cli_modes
+             COMMAND test_ml_cli_modes $<TARGET_FILE:lume-moonlight>
                      "${CMAKE_CURRENT_SOURCE_DIR}/adapter-manifest.json")
-    set_tests_properties(moonlight_cli_not_enabled PROPERTIES TIMEOUT 90)
+    set_tests_properties(moonlight_cli_modes PROPERTIES TIMEOUT 90)
+
+    # --- [A] GameStream client against a local host stand-in (real pairing crypto, loopback only) ---
+    add_executable(test_ml_gamestream tests/test_gamestream.c tests/gs_host_stub.c)
+    target_include_directories(test_ml_gamestream PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_ml_gamestream PRIVATE lume_moonlight)
+    target_compile_options(test_ml_gamestream PRIVATE ${LUME_ML_WARNINGS})
+    add_test(NAME moonlight_gamestream COMMAND test_ml_gamestream)
+    set_tests_properties(moonlight_gamestream PROPERTIES TIMEOUT 120)
+
+    # --- [B] --run runtime against a fake hub, the host stand-in and the mock backend ---
+    add_executable(test_ml_runtime_loopback tests/test_runtime_loopback.c tests/fake_hub.c tests/gs_host_stub.c
+        ${LUME_REPO_ROOT}/rtc/src/au_receiver.c)
+    target_include_directories(test_ml_runtime_loopback PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        ${LUME_REPO_ROOT}/rtc/include ${LUME_REPO_ROOT}/rtc/src)
+    target_link_libraries(test_ml_runtime_loopback PRIVATE lume_moonlight Threads::Threads)
+    target_compile_options(test_ml_runtime_loopback PRIVATE ${LUME_ML_WARNINGS})
+    add_test(NAME moonlight_runtime_loopback COMMAND test_ml_runtime_loopback)
+    set_tests_properties(moonlight_runtime_loopback PROPERTIES TIMEOUT 120)
+    # --- end ---
 endif()

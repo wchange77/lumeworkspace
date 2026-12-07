@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * Runs the real lume-moonlight binary. In v0.6.0 Moonlight is not enabled: the binary must
- * say so, and on a build without moonlight-common-c (mock backend only) nothing it prints
- * may claim auth_strength "cryptographic".
+ * Runs the real lume-moonlight binary. Only a live build (moonlight-common-c and libopus
+ * linked) may claim auth_strength "cryptographic"; a build without them must say it cannot
+ * stream, and nothing it prints may claim "cryptographic".
  *
- * Usage: test_cli_not_enabled <path/to/lume-moonlight> <path/to/adapter-manifest.json>
+ * Usage: test_cli_modes <path/to/lume-moonlight> <path/to/adapter-manifest.json>
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -99,19 +99,24 @@ int main(int argc, char **argv) {
     }
     char out[4096];
 
-    /* No mode given: usage error that says why there is nothing to run. */
+    const bool live = lume_ml_has_limelight_backend();
+
+    /* No mode given: usage error. A build that cannot stream says so. */
     char *bare_argv[] = { argv[1], NULL };
     int rc = run_capture(bare_argv, out, sizeof(out), 5000);
     CHECK(rc == 2);
-    CHECK(strstr(out, "not enabled in v0.6.0") != NULL);
+    CHECK(strstr(out, "Usage:") != NULL);
+    CHECK((strstr(out, "cannot stream") != NULL) == !live);
 
     char a_help[] = "--help";
     char *help_argv[] = { argv[1], a_help, NULL };
     rc = run_capture(help_argv, out, sizeof(out), 5000);
     CHECK(rc == 0);
-    CHECK(strstr(out, "not enabled in v0.6.0") != NULL);
+    CHECK(strstr(out, "--pair") != NULL);
+    CHECK(strstr(out, "--run") != NULL);
+    CHECK((strstr(out, "cannot stream") != NULL) == !live);
 
-    /* The self-test still passes, and describes itself as a mock run. */
+    /* The self-test passes and describes itself as a mock run in every build. */
     char a_self[] = "--self-test";
     char *self_argv[] = { argv[1], a_self, NULL };
     rc = run_capture(self_argv, out, sizeof(out), 30000);
@@ -120,22 +125,30 @@ int main(int argc, char **argv) {
     CHECK(strstr(out, "\"enabled\":false") != NULL);
     CHECK(strstr(out, "\"auth_strength\":\"cryptographic\"") == NULL);
 
-    /* --manifest still validates and exits 0; a mock-only build prints "none". */
+    /* --manifest validates and exits 0; only a live build prints "cryptographic". */
     char a_manifest[] = "--manifest";
     char *mf_argv[] = { argv[1], a_manifest, argv[2], NULL };
     rc = run_capture(mf_argv, out, sizeof(out), 5000);
     CHECK(rc == 0);
     CHECK(strstr(out, "\"adapter\":\"moonlight\"") != NULL);
-    if (!lume_ml_has_limelight_backend()) {
+    if (live) {
+        CHECK(strstr(out, "\"auth_strength\":\"cryptographic\"") != NULL);
+    } else {
         CHECK(strstr(out, "\"auth_strength\":\"none\"") != NULL);
         CHECK(strstr(out, "\"auth_strength\":\"cryptographic\"") == NULL);
-        CHECK(strstr(out, "not enabled in v0.6.0") != NULL);
+        CHECK(strstr(out, "cannot stream") != NULL);
     }
 
+    /* Unknown modes are usage errors. */
+    char a_bogus[] = "--bogus";
+    char *bogus_argv[] = { argv[1], a_bogus, NULL };
+    rc = run_capture(bogus_argv, out, sizeof(out), 5000);
+    CHECK(rc == 2);
+
     if (g_failures != 0) {
-        fprintf(stderr, "test_cli_not_enabled: %d failure(s)\n", g_failures);
+        fprintf(stderr, "test_cli_modes: %d failure(s)\n", g_failures);
         return 1;
     }
-    printf("test_cli_not_enabled: OK\n");
+    printf("test_cli_modes: OK\n");
     return 0;
 }

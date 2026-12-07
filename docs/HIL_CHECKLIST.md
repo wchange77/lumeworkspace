@@ -79,34 +79,42 @@
 - **设备**：RK3566 盒（USB ADB）+ 主机（已装 Android NDK 与 `ffmpeg`）
 - **精确命令**（在 `$OUT_DIR` 下生成闭 GOP 码流、交叉编译并推板，依次跑 H.264 恢复、H.265 热保留恢复与 30 分钟 4 路并发烤机）：
   ```bash
+  # 整段在同一个 shell 里跑。每条 adb shell 都带 < /dev/null：不带的话，逐行粘贴时它会把后面几行当输入吃掉。
+  set -o pipefail
   bash rtc/tools/gen-test-streams.sh "$OUT_DIR/streams" 30
   cmake -S rtc -B "$OUT_DIR/build-rtc-android" \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release
   cmake --build "$OUT_DIR/build-rtc-android" --target lume-rtc-devbench
-  adb -s "$SERIAL" shell mkdir -p /data/local/tmp/lume
+  adb -s "$SERIAL" shell mkdir -p /data/local/tmp/lume < /dev/null
   adb -s "$SERIAL" push \
     "$OUT_DIR/build-rtc-android/lume-rtc-devbench" \
     "$OUT_DIR/build-rtc-android/liblume_rtc.so" \
     "$OUT_DIR/streams/focus_1080p60.h264" "$OUT_DIR/streams/periph_720p15.h264" \
-    "$OUT_DIR/streams/focus_1080p60.h265" "$OUT_DIR/streams/periph_720p15.h265" \
+    "$OUT_DIR/streams/focus_1080p60.h265" \
     /data/local/tmp/lume/
-  set -o pipefail   # 不加这一句，`| tee` 会吃掉 bench 的退出码
-  # (a) H.264 隐藏/唤醒恢复 (60s)
-  adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench --focus focus_1080p60.h264 --tiles 1 --hide-every-ms 1000 --seconds 60' | tee "$OUT_DIR/rk3566-resume-h264.log"; echo "exit=$?"
+  # 解码器的名字只在它被打开的那一刻进 logcat，所以从头录到尾，跑完再查
+  adb -s "$SERIAL" logcat -v threadtime -T 1 > "$OUT_DIR/rk3566-r3.logcat" 2>&1 < /dev/null &
+  LOGCAT_PID=$!
+  # (a) H.264 隐藏/唤醒恢复 (60s)。2>&1：bench 把失败原因打在 stderr
+  adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench --focus focus_1080p60.h264 --tiles 1 --hide-every-ms 1000 --seconds 60 2>&1' < /dev/null | tee "$OUT_DIR/rk3566-resume-h264.log"; echo "exit=$?"
   # (b) H.265 短暂隐藏热保留恢复 (60s，≤3s 隐藏)
-  adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench --focus focus_1080p60.h265 --h265 --tiles 1 --hide-every-ms 1000 --seconds 60' | tee "$OUT_DIR/rk3566-resume-h265.log"; echo "exit=$?"
-  # (c) 4 路 30 分钟硬件烤机（1x 1080p60 focus + 3x 720p15 peripheral），全程每分钟采一次温度和内存
-  ( while sleep 60; do date '+%H:%M:%S'; adb -s "$SERIAL" shell 'cat /sys/class/thermal/thermal_zone*/temp; grep -E "VmRSS|Threads" /proc/$(pidof lume-rtc-devbench)/status; ls /proc/$(pidof lume-rtc-devbench)/fd | wc -l'; done ) > "$OUT_DIR/rk3566-thermal-rss.log" &
+  adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench --focus focus_1080p60.h265 --h265 --tiles 1 --hide-every-ms 1000 --seconds 60 2>&1' < /dev/null | tee "$OUT_DIR/rk3566-resume-h265.log"; echo "exit=$?"
+  # (c) 4 路 30 分钟硬件烤机（1x 1080p60 focus + 3x 720p15 peripheral），全程每分钟采一次内存、线程、fd、温度和降频档位
+  ( while sleep 60; do date '+%H:%M:%S'; adb -s "$SERIAL" shell 'p=$(pidof lume-rtc-devbench); grep -E "VmRSS|Threads" /proc/$p/status; echo "fds=$(ls /proc/$p/fd | wc -l)"; for z in /sys/class/thermal/thermal_zone*; do echo "temp $(cat $z/type) $(cat $z/temp)"; done; for c in /sys/class/thermal/cooling_device*; do echo "cool $(cat $c/type) $(cat $c/cur_state)"; done' < /dev/null; done ) > "$OUT_DIR/rk3566-thermal-rss.log" 2>&1 &
   SAMPLER_PID=$!
-  adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench --focus focus_1080p60.h264 --periph periph_720p15.h264 --tiles 4 --seconds 1800' | tee "$OUT_DIR/rk3566-soak-30m.log"; echo "exit=$?"
-  kill "$SAMPLER_PID"
-  adb -s "$SERIAL" logcat -d | grep -E 'OMX\.google|c2\.android' || true
+  adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && LD_LIBRARY_PATH=. ./lume-rtc-devbench --focus focus_1080p60.h264 --periph periph_720p15.h264 --tiles 4 --seconds 1800 2>&1' < /dev/null | tee "$OUT_DIR/rk3566-soak-30m.log"; echo "exit=$?"
+  kill "$SAMPLER_PID" "$LOGCAT_PID"
+  grep -c 'OMX\.rk\.video_decoder' "$OUT_DIR/rk3566-r3.logcat"
+  grep -E '(OMX\.google|c2\.android)\.(h264|avc|hevc)\.decoder' "$OUT_DIR/rk3566-r3.logcat" || true
   ```
 - **通过阈值**（bench 只在启动失败、解码出错、恢复后拿到旧帧或销毁瓦片失败时返回非零；下面带「人工读」的几条它不会替你卡，要对着日志填数）：
-  - 三次运行打印的 `exit=0`；**100% 硬件解码**（`OMX.rk.video_decoder.{avc,hevc}`，最后一条 `grep` 无输出，即零 `OMX.google` / `c2.android` 软解回退），`decode_errors == 0`，无花屏/绿帧；
-  - 人工读：`hidden` 期间推流解码为 **0**；唤醒恢复看 `resume_max_ms`：H.264 **≤ 150**，H.265 热保留窗口（≤ 3 s 隐藏）**≤ 150**（与 [`rtc/BENCHMARKS.md`](../rtc/BENCHMARKS.md) `v0.2.0`/`v0.3.0` 基线比对无退化）；
-  - 人工读：30 分钟 4 路烤机 focus **≥ 57 fps**、每路 peripheral **≥ 14 fps**；`rk3566-thermal-rss.log` 里第 5 分钟到第 30 分钟 `VmRSS` 增长 **< 10%**、线程数和 fd 数不增，温度没有触发降频（帧率不随温度台阶式下跌）。
+  - 三次运行打印的 `exit=0`，并且 (a)(b) 的 `RESULT tile=0` 行里 `resumes=29`（一次都没恢复出画面时 bench 照样返回 0）；
+  - **100% 硬件解码**：倒数第二条 `grep -c` 大于 0（`OMX.rk.video_decoder.{avc,hevc}` 被打开过），最后一条 `grep` 无输出（没有 `OMX.google` / `c2.android` 的视频软解），三份日志里没有 `software decoder; refusing`；
+  - 每条 `RESULT tile=` 行 `decode_errors=0`、`stale_after_resume=0`、`dropped_invalid=0`。bench 不出画面、不看像素，花屏/绿帧它判不了，这三个数只是旁证；
+  - 人工读：隐藏的那几秒（`t=2s,4s,…,58s` 行）`T0 fps=0 … out=0`。bench 隐藏时自己就不推流，所以这也只是旁证；唤醒恢复看 `resume_max_ms`：H.264 **≤ 150**，H.265 热保留窗口（≤ 3 s 隐藏）**≤ 150**（与 [`rtc/BENCHMARKS.md`](../rtc/BENCHMARKS.md) `v0.2.0`/`v0.3.0` 基线比对无退化）；
+  - 人工读：30 分钟 4 路烤机 focus **≥ 57 fps**、每路 peripheral **≥ 14 fps**；`rk3566-thermal-rss.log` 里第 5 分钟到第 30 分钟 `VmRSS` 增长 **< 10%**、线程数和 fd 数不增，温度没有触发降频（`cool` 行一直是 0，帧率不随温度台阶式下跌）。
+  - 这一节复测的是基本的解码、隐藏、恢复路径：bench 不打开 GOP 影子追帧、瓦片调度和本地传输。
 - **预计耗时**：~35 分钟（含编推 ~3 分钟 + 两次 60 s 恢复 + 30 分钟烤机）。
 
 ### R4. 真实网络恢复、盒载离线热点、真机 Android `scrcpy` 与多屏声画同步（~8 分钟）

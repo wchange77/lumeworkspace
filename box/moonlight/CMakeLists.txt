@@ -200,4 +200,12 @@ if(LUME_MOONLIGHT_BUILD_TESTS AND NOT ANDROID)
     add_test(NAME moonlight_runtime_loopback COMMAND test_ml_runtime_loopback)
     set_tests_properties(moonlight_runtime_loopback PROPERTIES TIMEOUT 120)
     # --- end ---
+
+    # The shipped binary end to end: --pair against the host stand-in, then --run with the fake hub.
+    add_executable(test_ml_cli_end_to_end tests/test_cli_end_to_end.c tests/gs_host_stub.c tests/fake_hub.c)
+    target_include_directories(test_ml_cli_end_to_end PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_ml_cli_end_to_end PRIVATE lume_moonlight Threads::Threads)
+    target_compile_options(test_ml_cli_end_to_end PRIVATE ${LUME_ML_WARNINGS})
+    add_test(NAME moonlight_cli_end_to_end COMMAND test_ml_cli_end_to_end $<TARGET_FILE:lume-moonlight>)
+    set_tests_properties(moonlight_cli_end_to_end PROPERTIES TIMEOUT 120)
 endif()

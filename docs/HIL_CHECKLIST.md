@@ -78,10 +78,9 @@
 ### R3. RK3566 真实 `OMX.rk.video_decoder` 硬件解码复测：切屏恢复 + 30 分钟 4 路烤机（~35 分钟）
 - **设备**：RK3566 盒（USB ADB）+ 主机（已装 Android NDK 与 `ffmpeg`）
 - **精确命令**（在 `$OUT_DIR` 下生成闭 GOP 码流、交叉编译并推板，依次跑 H.264 恢复、H.265 热保留恢复与 30 分钟 4 路并发烤机）：
+  用 zsh（macOS 默认）时，先单独执行一次 `setopt interactivecomments` 再粘贴：它的交互模式默认不认 `#` 注释，不执行的话每条注释行会报一条无害的错。整段在同一个 shell 里跑。
   ```bash
-  setopt interactivecomments 2>/dev/null || true
-  # 上面一行只对 zsh 有用：它的交互模式默认不认 # 注释。整段在同一个 shell 里跑。
-  # 会读键盘的命令（ffmpeg、adb shell）都带 < /dev/null：不带的话，逐行粘贴时它们会把后面几行当输入吃掉。
+  # 会读键盘的命令（ffmpeg、adb shell）都把输入接到 /dev/null：不接的话，逐行粘贴时它们会把后面几行当输入吃掉。
   set -o pipefail
   bash rtc/tools/gen-test-streams.sh "$OUT_DIR/streams" 30 < /dev/null
   cmake -S rtc -B "$OUT_DIR/build-rtc-android" \
@@ -95,7 +94,7 @@
     "$OUT_DIR/streams/focus_1080p60.h264" "$OUT_DIR/streams/periph_720p15.h264" \
     "$OUT_DIR/streams/focus_1080p60.h265" \
     /data/local/tmp/lume/
-  # 下面两条打出的 SHA-256 要一致。这段命令不会遇错即停：前面编译或推送失败时，盒上剩下的可能是以前推过的旧文件
+  # 下面两条打出的 SHA-256 要一致：推送没成功时，盒上剩下的是以前推过的旧文件。这段命令不会遇错即停，编译成没成功看上面 cmake 的输出
   adb -s "$SERIAL" shell 'cd /data/local/tmp/lume && sha256sum lume-rtc-devbench liblume_rtc.so' < /dev/null
   shasum -a 256 "$OUT_DIR/build-rtc-android/lume-rtc-devbench" "$OUT_DIR/build-rtc-android/liblume_rtc.so"
   # 解码器的名字只在它被打开的那一刻进 logcat，所以从头录到尾，跑完再查

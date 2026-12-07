@@ -85,22 +85,34 @@ static int cb_video_decode_unit(void *ctx, const LumeMlDecodeUnit *du) {
     if (!ad) return LUME_ML_DR_OK;
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
     LumeMlVideoPipeline *vp = ad->video;
+    bool flush = ad->flush_video_on_submit;
+    bool hold = ad->hold_video_until_bound;
     if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
-    if (!vp) return LUME_ML_DR_OK;
-    return lume_ml_video_submit_du(vp, du);
+    if (!vp) return hold ? LUME_ML_DR_NEED_IDR : LUME_ML_DR_OK;
+    int rc = lume_ml_video_submit_du(vp, du);
+    if (flush) {
+        /* Egress runs here, on the callback thread, without the adapter mutex. A send error is
+         * counted by the pipeline, which then answers DR_NEED_IDR until a key frame passes. */
+        (void)lume_ml_video_flush(vp, 0u);
+    }
+    return rc;
 }
 
 static void cb_video_cleanup(void *ctx) {
     (void)ctx;
 }
 
-static int cb_audio_init(void *ctx, uint32_t sample_rate_hz, uint16_t channels, uint32_t samples_per_frame) {
-    (void)ctx;
-    (void)samples_per_frame;
-    if (sample_rate_hz != LUME_AUDIO_SAMPLE_RATE || channels != LUME_AUDIO_CHANNELS) {
+static int cb_audio_init(void *ctx, const LumeMlOpusConfig *oc) {
+    LumeMlAdapter *ad = (LumeMlAdapter *)ctx;
+    if (!ad || !oc) return -EINVAL;
+    if (oc->sample_rate_hz != LUME_AUDIO_SAMPLE_RATE || oc->channels != LUME_AUDIO_CHANNELS) {
         return -EINVAL;
     }
-    return 0;
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    LumeMlAudioInitFn fn = ad->audio_init_fn;
+    void *fn_ctx = ad->audio_init_ctx;
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+    return fn ? fn(fn_ctx, oc) : 0;
 }
 
 static void cb_audio_packet(void *ctx, const uint8_t *data, size_t len, bool is_opus) {
@@ -136,14 +148,18 @@ static void cb_conn_started(void *ctx) {
 }
 
 static void cb_conn_terminated(void *ctx, int error_code) {
-    (void)error_code;
     LumeMlAdapter *ad = (LumeMlAdapter *)ctx;
     if (!ad) return;
     /* Anti-stuck-key on unexpected remote disconnect (strictly outside ad->mu). */
     (void)lume_ml_input_release_all(&ad->input);
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    ad->terminated = true;
+    ad->terminated_code = error_code;
     reset_session_security_state_locked(ad, lume_ml_mono_ms());
+    LumeMlTerminatedFn fn = ad->on_terminated;
+    void *fn_ctx = ad->on_terminated_ctx;
     if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+    if (fn) fn(fn_ctx, error_code);
 }
 
 int lume_ml_adapter_init(LumeMlAdapter *ad, const LumeMlAdapterConfig *cfg, uint64_t now_ms) {
@@ -175,6 +191,16 @@ int lume_ml_adapter_init(LumeMlAdapter *ad, const LumeMlAdapterConfig *cfg, uint
     ad->shared_seq_counter = cfg->shared_seq_counter;
     ad->on_reclaimed = cfg->on_reclaimed;
     ad->on_reclaimed_ctx = cfg->on_reclaimed_ctx;
+    ad->launch_fn = cfg->launch_fn;
+    ad->launch_ctx = cfg->launch_ctx;
+    ad->audio_init_fn = cfg->audio_init_fn;
+    ad->audio_init_ctx = cfg->audio_init_ctx;
+    ad->on_terminated = cfg->on_terminated;
+    ad->on_terminated_ctx = cfg->on_terminated_ctx;
+    ad->on_evict_released = cfg->on_evict_released;
+    ad->on_evict_released_ctx = cfg->on_evict_released_ctx;
+    ad->flush_video_on_submit = cfg->flush_video_on_submit;
+    ad->hold_video_until_bound = cfg->hold_video_until_bound;
 
     int rc = lume_ml_lifecycle_init(&ad->lifecycle, cfg->manifest, now_ms);
     if (rc != 0) {
@@ -291,6 +317,13 @@ int lume_ml_adapter_open_session(LumeMlAdapter *ad,
     return 0;
 }
 
+static void fail_start(LumeMlAdapter *ad, LumeMlStartFailure why, uint64_t now_ms) {
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    ad->start_failure = why;
+    reset_session_security_state_locked(ad, now_ms);
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+}
+
 static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     LumeMlStreamConfig scfg;
     memset(&scfg, 0, sizeof(scfg));
@@ -298,6 +331,8 @@ static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     char ver_copy[sizeof(ad->server_app_version)];
     const LumeMlBackendOps *backend = NULL;
     LumeMlRngFn rng_fn = NULL;
+    LumeMlLaunchFn launch_fn = NULL;
+    void *launch_ctx = NULL;
 
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
     if (!ad->peer_verified || !ad->consent_pending) {
@@ -306,6 +341,9 @@ static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     }
     ad->consent_pending = false;
     ad->pending_req_id[0] = '\0';
+    ad->start_failure = LUME_ML_START_OK;
+    ad->terminated = false;
+    ad->terminated_code = 0;
 
     snprintf(addr_copy, sizeof(addr_copy), "%s", ad->pending_server_addr);
     snprintf(ver_copy, sizeof(ver_copy), "%s", ad->server_app_version);
@@ -321,29 +359,68 @@ static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     scfg.codec = ad->pending_codec;
     backend = ad->backend;
     rng_fn = ad->rng_fn ? ad->rng_fn : lume_ml_random_bytes;
+    launch_fn = ad->launch_fn;
+    launch_ctx = ad->launch_ctx;
     if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
 
-    /* Never discard CSPRNG return values: fail closed rather than using zeroed AES key/IV. */
-    if (rng_fn(scfg.aes_key, sizeof(scfg.aes_key)) != 0 ||
-        rng_fn(scfg.aes_iv, sizeof(scfg.aes_iv)) != 0) {
+    /* Remote-input key and key id. The host rebuilds the AES IV from rikeyid as BE32(id) followed by
+     * 12 zero bytes, so the stream's IV must be exactly that; a random IV would silently break input.
+     * Never discard CSPRNG return values: fail closed rather than using zeroed key material. */
+    uint32_t ri_key_id = 0u;
+    int rc = rng_fn(scfg.aes_key, sizeof(scfg.aes_key));
+    for (int tries = 0; rc == 0 && ri_key_id == 0u && tries < 8; tries++) {
+        uint8_t idb[4];
+        rc = rng_fn(idb, sizeof(idb));
+        if (rc == 0) ri_key_id = lume_ml_get_be32(idb);
+    }
+    if (rc != 0 || ri_key_id == 0u) {
         lume_ml_secure_zero(scfg.aes_key, sizeof(scfg.aes_key));
-        lume_ml_secure_zero(scfg.aes_iv, sizeof(scfg.aes_iv));
-        if (ad->mu_init) pthread_mutex_lock(&ad->mu);
-        reset_session_security_state_locked(ad, now_ms);
-        if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+        fail_start(ad, LUME_ML_START_FAIL_SETUP, now_ms);
         return -EIO;
+    }
+    lume_ml_put_be32(scfg.aes_iv, ri_key_id);
+
+    /* Host launch (GameStream /launch or /resume) strictly WITHOUT holding ad->mu. */
+    LumeMlLaunchResult lr;
+    memset(&lr, 0, sizeof(lr));
+    if (launch_fn) {
+        LumeMlLaunchRequest lreq;
+        memset(&lreq, 0, sizeof(lreq));
+        memcpy(lreq.ri_key, scfg.aes_key, sizeof(lreq.ri_key));
+        lreq.ri_key_id = ri_key_id;
+        lreq.width = scfg.width;
+        lreq.height = scfg.height;
+        lreq.fps = scfg.fps;
+        lreq.codec = scfg.codec;
+        const char *q = (backend->launch_url_query_params != NULL)
+                            ? backend->launch_url_query_params(backend->ctx)
+                            : NULL;
+        lreq.query_params = q ? q : "";
+        rc = launch_fn(launch_ctx, &lreq, &lr);
+        lume_ml_secure_zero(lreq.ri_key, sizeof(lreq.ri_key));
+        if (rc != 0) {
+            lume_ml_secure_zero(scfg.aes_key, sizeof(scfg.aes_key));
+            lume_ml_secure_zero(scfg.aes_iv, sizeof(scfg.aes_iv));
+            fail_start(ad, LUME_ML_START_FAIL_LAUNCH, now_ms);
+            return rc;
+        }
+        lr.rtsp_session_url[sizeof(lr.rtsp_session_url) - 1u] = '\0';
+        lr.server_app_version[sizeof(lr.server_app_version) - 1u] = '\0';
+        lr.server_gfe_version[sizeof(lr.server_gfe_version) - 1u] = '\0';
+        scfg.rtsp_session_url = lr.rtsp_session_url[0] ? lr.rtsp_session_url : NULL;
+        if (lr.server_app_version[0]) scfg.server_app_version = lr.server_app_version;
+        scfg.server_gfe_version = lr.server_gfe_version[0] ? lr.server_gfe_version : NULL;
+        scfg.server_codec_mode_support = lr.server_codec_mode_support;
     }
 
     LumeMlStreamConfig prep;
-    int rc = lume_ml_stream_config_prepare(&scfg, &prep);
+    rc = lume_ml_stream_config_prepare(&scfg, &prep);
     lume_ml_secure_zero(scfg.aes_key, sizeof(scfg.aes_key));
     lume_ml_secure_zero(scfg.aes_iv, sizeof(scfg.aes_iv));
     if (rc != 0) {
         lume_ml_secure_zero(prep.aes_key, sizeof(prep.aes_key));
         lume_ml_secure_zero(prep.aes_iv, sizeof(prep.aes_iv));
-        if (ad->mu_init) pthread_mutex_lock(&ad->mu);
-        reset_session_security_state_locked(ad, now_ms);
-        if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+        fail_start(ad, LUME_ML_START_FAIL_SETUP, now_ms);
         return rc;
     }
 
@@ -364,13 +441,17 @@ static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     lume_ml_secure_zero(prep.aes_key, sizeof(prep.aes_key));
     lume_ml_secure_zero(prep.aes_iv, sizeof(prep.aes_iv));
     if (rc != 0) {
-        if (ad->mu_init) pthread_mutex_lock(&ad->mu);
-        reset_session_security_state_locked(ad, now_ms);
-        if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+        fail_start(ad, LUME_ML_START_FAIL_CONNECT, now_ms);
         return rc;
     }
 
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    ad->backend_active = true;
+    if (ad->terminated) {
+        /* The host ended the stream before start_connection returned: stay disconnected. */
+        if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+        return -ECONNRESET;
+    }
     ad->session_connected = true;
     ad->focused = true;
     lume_ml_lifecycle_set_auth_strength(&ad->lifecycle, LUME_ML_AUTH_CRYPTOGRAPHIC);
@@ -379,7 +460,8 @@ static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     return 0;
 }
 
-static void disconnect_after_evict_sequence(LumeMlAdapter *ad, uint32_t detail, uint64_t now_ms) {
+static void disconnect_after_evict_sequence(LumeMlAdapter *ad, uint32_t detail, uint64_t now_ms,
+                                            bool notify_evict_released) {
     /* HARD INVARIANT (Anti-Stuck-Key Ordering):
      *   1. Release all held keys, mouse buttons, and gamepad axes & flush input.release_all
      *      (strictly outside ad->mu).
@@ -392,13 +474,19 @@ static void disconnect_after_evict_sequence(LumeMlAdapter *ad, uint32_t detail, 
     const LumeMlBackendOps *backend = NULL;
 
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
-    need_stop = ad->session_connected;
+    need_stop = ad->session_connected || ad->backend_active;
+    ad->backend_active = false; /* exactly one stop_connection per successful start */
     backend = ad->backend;
+    LumeMlEvictReleasedFn released_fn = notify_evict_released ? ad->on_evict_released : NULL;
+    void *released_ctx = ad->on_evict_released_ctx;
     record_audit_locked(ad, LUME_ML_AUDIT_SOURCE_EVICT_ACKED, detail);
     (void)lume_tile_fence_mark_bus_evicted(&ad->fence);
     record_audit_locked(ad, LUME_ML_AUDIT_FENCE_BUS_EVICTED, lume_tile_fence_mask(&ad->fence));
     reset_session_security_state_locked(ad, now_ms);
     if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+
+    /* Release is flushed and state is reset: the hub may be acked now, before a slow stop. */
+    if (released_fn) released_fn(released_ctx);
 
     if (need_stop && backend && backend->stop_connection) {
         backend->stop_connection(backend->ctx);
@@ -452,7 +540,7 @@ int lume_ml_adapter_handle_bus_line(LumeMlAdapter *ad,
 
         case LUME_ML_BUS_SOURCE_EVICT:
             if (msg.tile_id != ad->tile_id) return 0;
-            disconnect_after_evict_sequence(ad, (uint32_t)msg.evict_reason, now_ms);
+            disconnect_after_evict_sequence(ad, (uint32_t)msg.evict_reason, now_ms, true);
             return 0;
 
         case LUME_ML_BUS_SOURCE_DECISION: {
@@ -474,12 +562,50 @@ int lume_ml_adapter_handle_bus_line(LumeMlAdapter *ad,
             return start_approved_session(ad, now_ms);
         }
 
+        case LUME_ML_BUS_SOURCE_PING:
+            return 0;
+
+        case LUME_ML_BUS_SOURCE_RESET:
+            return lume_ml_input_release_all(&ad->input);
+
         case LUME_ML_BUS_ACK:
             return 0;
 
         default:
             return -EPROTONOSUPPORT;
     }
+}
+
+void lume_ml_adapter_set_video(LumeMlAdapter *ad, LumeMlVideoPipeline *vp) {
+    if (!ad) return;
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    ad->video = vp;
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+}
+
+LumeMlStartFailure lume_ml_adapter_start_failure(LumeMlAdapter *ad) {
+    if (!ad) return LUME_ML_START_OK;
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    LumeMlStartFailure f = ad->start_failure;
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+    return f;
+}
+
+bool lume_ml_adapter_host_terminated(LumeMlAdapter *ad, int *code_out) {
+    if (!ad) return false;
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    bool t = ad->terminated;
+    if (code_out) *code_out = ad->terminated_code;
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+    return t;
+}
+
+bool lume_ml_adapter_backend_active(LumeMlAdapter *ad) {
+    if (!ad) return false;
+    if (ad->mu_init) pthread_mutex_lock(&ad->mu);
+    bool a = ad->backend_active;
+    if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
+    return a;
 }
 
 int lume_ml_adapter_on_focus_lost(LumeMlAdapter *ad) {
@@ -560,11 +686,11 @@ void lume_ml_adapter_teardown(LumeMlAdapter *ad, LumeMlStopReason reason, uint64
     if (!ad) return;
     if (ad->mu_init) pthread_mutex_lock(&ad->mu);
     lume_ml_lifecycle_request_drain(&ad->lifecycle, reason);
-    bool active = ad->session_connected;
+    bool active = ad->session_connected || ad->backend_active;
     if (ad->mu_init) pthread_mutex_unlock(&ad->mu);
 
     if (active || lume_ml_input_has_active_holds(&ad->input)) {
-        disconnect_after_evict_sequence(ad, (uint32_t)reason, now_ms);
+        disconnect_after_evict_sequence(ad, (uint32_t)reason, now_ms, false);
     } else {
         if (ad->mu_init) pthread_mutex_lock(&ad->mu);
         reset_session_security_state_locked(ad, now_ms);

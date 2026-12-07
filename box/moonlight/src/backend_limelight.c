@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef LUME_HAVE_MOONLIGHT_COMMON_C
 #include <Limelight.h>
@@ -172,8 +173,33 @@ static int mock_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStre
     int rc = lume_ml_stream_config_prepare(cfg, &prep);
     if (rc != 0) return rc;
 
+    /* Test seam: a slow connect that the runtime must be able to abort via interrupt_connection. */
     pthread_mutex_lock(&m->mu);
+    uint32_t delay_ms = m->start_delay_ms;
+    pthread_mutex_unlock(&m->mu);
+    for (uint32_t waited = 0u; waited < delay_ms; waited += 2u) {
+        pthread_mutex_lock(&m->mu);
+        bool intr = m->interrupted;
+        pthread_mutex_unlock(&m->mu);
+        if (intr) return -ECANCELED;
+        struct timespec ts = { 0, 2000000L };
+        nanosleep(&ts, NULL);
+    }
+
+    pthread_mutex_lock(&m->mu);
+    if (m->interrupted) {
+        pthread_mutex_unlock(&m->mu);
+        return -ECANCELED;
+    }
     m->last_cfg = prep;
+    /* The mock's strings are borrowed from the caller; keep none of them past this call. */
+    m->last_cfg.server_address = NULL;
+    m->last_cfg.server_app_version = NULL;
+    m->last_cfg.server_gfe_version = NULL;
+    m->last_cfg.rtsp_session_url = NULL;
+    snprintf(m->last_rtsp_url, sizeof(m->last_rtsp_url), "%s", prep.rtsp_session_url ? prep.rtsp_session_url : "");
+    snprintf(m->last_gfe_version, sizeof(m->last_gfe_version), "%s", prep.server_gfe_version ? prep.server_gfe_version : "");
+    snprintf(m->last_app_version, sizeof(m->last_app_version), "%s", prep.server_app_version ? prep.server_app_version : "");
     m->cbs = *cbs;
     m->connected = true;
     mock_record_locked(m, LUME_ML_MOCK_EV_START, (int32_t)prep.width, (int32_t)prep.height,
@@ -191,7 +217,16 @@ static int mock_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStre
         }
     }
     if (local_cbs.on_audio_init) {
-        rc = local_cbs.on_audio_init(local_cbs.ctx, 48000u, 2u, 240u);
+        LumeMlOpusConfig oc;
+        memset(&oc, 0, sizeof(oc));
+        oc.sample_rate_hz = 48000u;
+        oc.channels = 2u;
+        oc.streams = 1u;
+        oc.coupled_streams = 1u;
+        oc.samples_per_frame = 240u;
+        oc.mapping[0] = 0u;
+        oc.mapping[1] = 1u;
+        rc = local_cbs.on_audio_init(local_cbs.ctx, &oc);
         if (rc != 0) {
             pthread_mutex_lock(&m->mu);
             m->connected = false;
@@ -219,6 +254,20 @@ static void mock_stop(void *ctx) {
         if (local_cbs.on_video_cleanup) local_cbs.on_video_cleanup(local_cbs.ctx);
         if (local_cbs.on_audio_cleanup) local_cbs.on_audio_cleanup(local_cbs.ctx);
     }
+}
+
+static void mock_interrupt(void *ctx) {
+    LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
+    if (!m) return;
+    pthread_mutex_lock(&m->mu);
+    mock_record_locked(m, LUME_ML_MOCK_EV_INTERRUPT, 0, 0, 0, 0, 0, 0, 0, NULL, 0u);
+    m->interrupted = true;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static const char *mock_launch_query(void *ctx) {
+    LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
+    return m ? m->launch_query : "";
 }
 
 static int mock_send_key(void *ctx, int16_t key_code, int8_t action, int8_t modifiers) {
@@ -368,6 +417,8 @@ void lume_ml_mock_backend_init(LumeMlMockBackend *mock,
     out_ops->ctx = mock;
     out_ops->start_connection = mock_start;
     out_ops->stop_connection = mock_stop;
+    out_ops->interrupt_connection = mock_interrupt;
+    out_ops->launch_url_query_params = mock_launch_query;
     out_ops->send_keyboard_event = mock_send_key;
     out_ops->send_mouse_move_event = mock_send_mouse_move;
     out_ops->send_mouse_position_event = mock_send_mouse_pos;
@@ -418,12 +469,15 @@ int lume_ml_mock_inject_audio(LumeMlMockBackend *mock, const uint8_t *data, size
 void lume_ml_mock_inject_disconnect(LumeMlMockBackend *mock, int error_code) {
     if (!mock) return;
     pthread_mutex_lock(&mock->mu);
-    mock->connected = false;
     LumeMlStreamCallbacks local_cbs = mock->cbs;
     pthread_mutex_unlock(&mock->mu);
+    /* The terminate callback runs while sends still succeed, so a held key's release is observable. */
     if (local_cbs.on_connection_terminated) {
         local_cbs.on_connection_terminated(local_cbs.ctx, error_code);
     }
+    pthread_mutex_lock(&mock->mu);
+    mock->connected = false;
+    pthread_mutex_unlock(&mock->mu);
 }
 
 /* ---- Real Upstream moonlight-common-c (Limelight.h) Backend Bridge ---- */
@@ -518,10 +572,27 @@ static int li_ar_init(int audio_config, const POPUS_MULTISTREAM_CONFIGURATION op
     (void)ar_flags;
     LumeMlStreamCallbacks cbs = li_snapshot_cbs();
     if (!cbs.on_audio_init) return 0;
-    uint32_t rate = opus_cfg ? (uint32_t)opus_cfg->sampleRate : 48000u;
-    uint16_t ch = opus_cfg ? (uint16_t)opus_cfg->channelCount : 2u;
-    uint32_t spf = opus_cfg ? (uint32_t)opus_cfg->samplesPerFrame : 240u;
-    return cbs.on_audio_init(cbs.ctx, rate, ch, spf);
+    /* Hand the host's real Opus layout over (never assume stereo): the decoder must be built from it. */
+    LumeMlOpusConfig oc;
+    memset(&oc, 0, sizeof(oc));
+    if (opus_cfg) {
+        oc.sample_rate_hz = (uint32_t)opus_cfg->sampleRate;
+        oc.channels = (uint32_t)opus_cfg->channelCount;
+        oc.streams = (uint32_t)opus_cfg->streams;
+        oc.coupled_streams = (uint32_t)opus_cfg->coupledStreams;
+        oc.samples_per_frame = (uint32_t)opus_cfg->samplesPerFrame;
+        for (size_t i = 0u; i < LUME_ML_OPUS_MAX_CHANNELS && i < sizeof(opus_cfg->mapping); i++) {
+            oc.mapping[i] = opus_cfg->mapping[i];
+        }
+    } else {
+        oc.sample_rate_hz = 48000u;
+        oc.channels = 2u;
+        oc.streams = 1u;
+        oc.coupled_streams = 1u;
+        oc.samples_per_frame = 240u;
+        oc.mapping[1] = 1u;
+    }
+    return cbs.on_audio_init(cbs.ctx, &oc);
 }
 
 static void li_ar_start(void) {}
@@ -564,6 +635,9 @@ static int li_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStream
     LiInitializeServerInformation(&srv);
     srv.address = prep.server_address;
     srv.serverInfoAppVersion = prep.server_app_version;
+    srv.serverInfoGfeVersion = (prep.server_gfe_version && prep.server_gfe_version[0] != '\0')
+                                   ? prep.server_gfe_version
+                                   : NULL;
     srv.rtspSessionUrl = prep.rtsp_session_url;
     srv.serverCodecModeSupport = (int)prep.server_codec_mode_support;
 
@@ -634,6 +708,17 @@ static void li_stop(void *ctx) {
     pthread_mutex_unlock(&g_li_mu);
 }
 
+static void li_interrupt(void *ctx) {
+    (void)ctx;
+    LiInterruptConnection();
+}
+
+static const char *li_launch_query(void *ctx) {
+    (void)ctx;
+    const char *q = LiGetLaunchUrlQueryParameters();
+    return q ? q : "";
+}
+
 static int li_send_key(void *ctx, int16_t key_code, int8_t action, int8_t modifiers) {
     (void)ctx;
     return LiSendKeyboardEvent((short)key_code, (char)action, (char)modifiers);
@@ -680,6 +765,8 @@ int lume_ml_limelight_backend_init(LumeMlBackendOps *out_ops) {
     out_ops->ctx = NULL;
     out_ops->start_connection = li_start;
     out_ops->stop_connection = li_stop;
+    out_ops->interrupt_connection = li_interrupt;
+    out_ops->launch_url_query_params = li_launch_query;
     out_ops->send_keyboard_event = li_send_key;
     out_ops->send_mouse_move_event = li_send_mouse_move;
     out_ops->send_mouse_position_event = li_send_mouse_pos;

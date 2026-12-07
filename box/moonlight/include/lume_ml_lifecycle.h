@@ -98,7 +98,9 @@ typedef enum LumeMlBusMsgType {
     LUME_ML_BUS_INPUT_EVENT = 3,
     LUME_ML_BUS_INPUT_RELEASE_ALL = 4,
     LUME_ML_BUS_TILE_QOS = 5,
-    LUME_ML_BUS_ACK = 6
+    LUME_ML_BUS_ACK = 6,
+    LUME_ML_BUS_SOURCE_PING = 7,  /* {"v":1,"type":"source.ping"}: liveness only, ack and nothing else */
+    LUME_ML_BUS_SOURCE_RESET = 8  /* {"v":1,"type":"source.reset"}: release everything held (= release_all) */
 } LumeMlBusMsgType;
 
 typedef enum LumeMlConsentAction {

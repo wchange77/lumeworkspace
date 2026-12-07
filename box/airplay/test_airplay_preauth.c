@@ -351,6 +351,46 @@ static void sha1_parts(unsigned char out[20], int count, ...) {
     EVP_MD_CTX_free(ctx);
 }
 
+/* Split pair-verify step 1 / step 2 helpers for testing remembered-phone handoff and forged signatures. */
+static int pair_verify_step1(int fd, const ed25519_key_t *ed, unsigned char client_ecdh_pk[32],
+                             x25519_key_t **ours_out, reply_t *rep_out) {
+    unsigned char msg[4 + 64] = {1, 0, 0, 0};
+    x25519_key_t *ours = x25519_key_generate();
+    x25519_key_get_raw(msg + 4, ours);
+    memcpy(client_ecdh_pk, msg + 4, 32);
+    ed25519_key_get_raw(msg + 36, ed);
+    reply_t rep = {0};
+    int status = rtsp(fd, "POST", "/pair-verify", "", msg, sizeof(msg), &rep);
+    if (status != 200 || rep.len != 96) {
+        x25519_key_destroy(ours);
+        *ours_out = NULL;
+        return status == 200 && rep.len != 96 ? 0 : status;
+    }
+    *ours_out = ours;
+    *rep_out = rep;
+    return 200;
+}
+
+static int pair_verify_step2(int fd, const ed25519_key_t *ed, const unsigned char client_ecdh_pk[32],
+                             x25519_key_t *ours, const reply_t *rep, bool corrupt_sig) {
+    unsigned char secret[32], key[16], iv[16], sig_msg[64], sig[64], pad[64] = {0};
+    x25519_key_t *theirs = x25519_key_from_raw(rep->body);
+    (void)x25519_derive_secret(secret, ours, theirs);
+    sha512_2("Pair-Verify-AES-Key", secret, 32, key);
+    sha512_2("Pair-Verify-AES-IV", secret, 32, iv);
+    memcpy(sig_msg, client_ecdh_pk, 32);
+    memcpy(sig_msg + 32, rep->body, 32);
+    ed25519_sign(sig, sizeof(sig), sig_msg, sizeof(sig_msg), ed);
+    if (corrupt_sig) sig[0] ^= 0xff;
+    aes_ctx_t *aes = aes_ctr_init(key, iv);
+    aes_ctr_encrypt(aes, pad, pad, sizeof(pad)); /* keystream the server used for its own signature */
+    unsigned char fin[4 + 64] = {0};
+    aes_ctr_encrypt(aes, sig, fin + 4, sizeof(sig));
+    aes_ctr_destroy(aes);
+    x25519_key_destroy(theirs);
+    return rtsp(fd, "POST", "/pair-verify", "", fin, sizeof(fin), NULL);
+}
+
 /* Pair-verify as a client that owns `ed`. ecdh_override replaces the X25519 public key sent in step 1.
  * Returns the status of the last step that was sent. */
 static int pair_verify(int fd, const ed25519_key_t *ed, const unsigned char *ecdh_override) {
@@ -1101,6 +1141,244 @@ static void case_one_pairing_hold_at_a_time(void) {
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
 }
 
+/* Wrong PINs from one host build a long per-address back-off (16 s after 4 failures), while the global
+ * ceiling caps delay for other hosts at 8 s; a successful pairing from 127.0.0.1 must not clear 127.0.0.2's
+ * per-address lockout. */
+static void case_pin_backoff_isolated_by_address(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("isolated-legit");
+    char pin[8], wrong[8];
+    unsigned char K[40];
+    for (int n = 1; n <= 4; n++) {
+        if (n > 1) sleep((1u << (n - 1)) + 1);
+        int bad = dial_from("127.0.0.2");
+        CHECK(pin_issue(bad, pin), "pair-pin-start before attacker failure %d", n);
+        snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
+        CHECK(pin_prove(bad, wrong, K) == 470, "attacker wrong PIN %d must fail", n);
+        close(bad);
+    }
+    /* Wait 9 s: global 8 s ceiling is over, while 127.0.0.2 still has ~7 s left of its 16 s back-off. */
+    sleep(9);
+    int probe = dial_from("127.0.0.2");
+    CHECK(rtsp(probe, "POST", "/pair-pin-start", "", NULL, 0, NULL) == 470,
+          "127.0.0.2 must still be locked out at 9 s");
+    close(probe);
+
+    int legit = dial();
+    CHECK(pin_issue(legit, pin), "127.0.0.1 must be able to request a PIN after 8 s global ceiling");
+    CHECK(pin_prove(legit, pin, K) == 200, "127.0.0.1 valid PIN proof");
+    CHECK(pin_step3(legit, ed, K) == 200, "127.0.0.1 pair-setup-pin step 3");
+    close(legit);
+
+    /* Immediately after 127.0.0.1 succeeds, 127.0.0.2 must still remain locked out for its own window. */
+    probe = dial_from("127.0.0.2");
+    int status = rtsp(probe, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(probe);
+    CHECK(status == 470, "127.0.0.1 pairing cleared 127.0.0.2 per-address back-off (got %d, want 470)", status);
+
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Rotating source addresses still hits the small global PIN back-off ceiling instead of getting free guesses. */
+static void case_pin_backoff_global_ceiling(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("global-cap-legit");
+    char pin[8], wrong[8];
+    unsigned char K[40];
+
+    int bad1 = dial_from("127.0.0.2");
+    CHECK(pin_issue(bad1, pin), "pair-pin-start from 127.0.0.2");
+    snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
+    CHECK(pin_prove(bad1, wrong, K) == 470, "wrong PIN from 127.0.0.2");
+    close(bad1);
+
+    int bad2 = dial_from("127.0.0.3");
+    int status = rtsp(bad2, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(bad2);
+    CHECK(status == 470, "different host must hit 2 s global back-off (got %d, want 470)", status);
+
+    sleep(3);
+    bad2 = dial_from("127.0.0.3");
+    CHECK(pin_issue(bad2, pin), "pair-pin-start from 127.0.0.3 after 2 s global wait");
+    snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
+    CHECK(pin_prove(bad2, wrong, K) == 470, "wrong PIN from 127.0.0.3");
+    close(bad2);
+
+    int legit = dial();
+    status = rtsp(legit, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(legit);
+    CHECK(status == 470, "third host must hit 4 s global back-off (got %d, want 470)", status);
+
+    sleep(5);
+    legit = dial();
+    CHECK(pin_issue(legit, pin), "pair-pin-start from 127.0.0.1 after global back-off");
+    CHECK(pin_prove(legit, pin, K) == 200, "127.0.0.1 valid PIN proof");
+    CHECK(pin_step3(legit, ed, K) == 200, "127.0.0.1 step 3");
+    close(legit);
+
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* While 127.0.0.2 holds the pairing hold, a valid PIN from 127.0.0.1 must not hijack or cancel 127.0.0.2's hold. */
+static void case_hold_paired_scoped_to_holder_address(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("other-peer");
+    char pin[8];
+    unsigned char K[40];
+
+    int holder = dial_from("127.0.0.2");
+    CHECK(pin_issue(holder, pin), "127.0.0.2 starts pairing hold");
+    close(holder);
+    usleep(200000);
+
+    int other = dial();
+    CHECK(pin_issue(other, pin), "127.0.0.1 requests its own PIN while hold belongs to 127.0.0.2");
+    CHECK(pin_prove(other, pin, K) == 200, "127.0.0.1 proves PIN");
+    CHECK(pin_step3(other, ed, K) == 200, "127.0.0.1 registers key");
+    close(other);
+
+    /* 127.0.0.2 still owns the active pairing hold and keeps the slot against 127.0.0.1. */
+    holder = dial_from("127.0.0.2");
+    CHECK(rtsp(holder, "OPTIONS", "*", "", NULL, 0, NULL) == 200, "127.0.0.2 re-takes slot");
+    other = dial();
+    int status = rtsp(other, "OPTIONS", "*", "", NULL, 0, NULL);
+    CHECK(status == 409, "127.0.0.2 pairing hold must remain active against 127.0.0.1 (got %d, want 409)", status);
+    close(other);
+    close(holder);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Enrolls `ed` via PIN from `src_ip` and persists it with ADMIT_REMEMBER so subsequent connections from
+ * another address (e.g. 127.0.0.1) exercise remembered-phone pair-verify without an active pairing hold. */
+static bool enroll_remembered_client_from(const char *src_ip, const ed25519_key_t *ed) {
+    char pin[8];
+    unsigned char K[40];
+    char line[1024];
+    int fd = dial_from(src_ip);
+    if (fd < 0) return false;
+    bool ok = pin_issue(fd, pin) &&
+              pin_prove(fd, pin, K) == 200 &&
+              pin_step3(fd, ed, K) == 200 &&
+              pair_verify(fd, ed, NULL) == 200 &&
+              setup_request(fd) == 200 &&
+              rx_wait("\"event\":\"client_verified\"", line, sizeof(line), 3000);
+    if (ok) {
+        rx_command("ADMIT_REMEMBER %llu\n", (unsigned long long)epoch_of(line));
+        usleep(300000);
+    }
+    close(fd);
+    if (ok) {
+        ok = rx_wait("\"event\":\"disconnected\"", NULL, 0, 4000);
+    }
+    return ok;
+}
+
+/* A remembered phone in PIN mode must reach SETUP reliably across step 1 -> step 2 -> SETUP even while
+ * another host repeatedly sends OPTIONS (previously 0/20). Enrolls from 127.0.0.3 so 127.0.0.1 has no
+ * pairing hold and is protected strictly by verify_hold + verified_handoff. */
+static void case_remembered_phone_survives_bystander_options(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("remembered-phone");
+    CHECK(enroll_remembered_client_from("127.0.0.3", ed), "initial remembered-client enrollment");
+
+    pid_t spammer = fork();
+    if (spammer == 0) {
+        for (;;) {
+            int s = dial_from("127.0.0.2");
+            if (s >= 0) {
+                (void)rtsp(s, "OPTIONS", "*", "", NULL, 0, NULL);
+                close(s);
+            }
+            usleep(5000);
+        }
+    }
+
+    int successes = 0;
+    for (int i = 0; i < 10; i++) {
+        int phone = dial();
+        unsigned char cpk[32];
+        x25519_key_t *ours = NULL;
+        reply_t rep = {0};
+        int s1 = pair_verify_step1(phone, ed, cpk, &ours, &rep);
+        if (s1 == 200 && ours) {
+            usleep(30000); /* allow bystander OPTIONS to arrive between step 1 and step 2 */
+            int s2 = pair_verify_step2(phone, ed, cpk, ours, &rep, false);
+            x25519_key_destroy(ours);
+            if (s2 == 200) {
+                usleep(30000); /* allow bystander OPTIONS to arrive between step 2 and SETUP */
+                if (setup_request(phone) == 200) {
+                    successes++;
+                }
+            }
+        } else if (ours) {
+            x25519_key_destroy(ours);
+        }
+        close(phone);
+        usleep(30000);
+    }
+
+    kill(spammer, SIGKILL);
+    waitpid(spammer, NULL, 0);
+    CHECK(successes == 10, "remembered phone reached SETUP only %d/10 times under bystander OPTIONS", successes);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Replaying a remembered phone's public key in /pair-verify step 1 with a forged step-2 signature must
+ * immediately drop the step-1 hold and trigger cool-down so the attacker cannot keep blocking the real phone. */
+static void case_spoofed_registered_pk_cannot_hold_slot(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("victim-phone");
+    CHECK(enroll_remembered_client_from("127.0.0.3", ed), "initial remembered-client enrollment");
+
+    /* Attacker replays registered pk in step 1, then fails step 2 with a forged signature -> 470 + cool-down. */
+    int bad = dial_from("127.0.0.2");
+    unsigned char cpk[32];
+    x25519_key_t *ours = NULL;
+    reply_t rep = {0};
+    CHECK(pair_verify_step1(bad, ed, cpk, &ours, &rep) == 200, "attacker step 1 with replayed pk");
+    if (ours) {
+        int s2 = pair_verify_step2(bad, ed, cpk, ours, &rep, true);
+        x25519_key_destroy(ours);
+        CHECK(s2 == 470, "forged step-2 signature must fail with 470 (got %d)", s2);
+    }
+    close(bad);
+
+    /* During cool-down, attacker re-sends step 1 and parks the connection: it must get no hold. */
+    int parked = dial_from("127.0.0.2");
+    ours = NULL;
+    CHECK(pair_verify_step1(parked, ed, cpk, &ours, &rep) == 200, "attacker second step 1 during cool-down");
+    if (ours) x25519_key_destroy(ours);
+
+    int legit = dial();
+    CHECK(pair_verify(legit, ed, NULL) == 200, "real phone must evict attacker parked during verify cool-down");
+    CHECK(setup_request(legit) == 200, "real phone SETUP");
+    close(legit);
+    close(parked);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Slow (~35 s). A connection that finished /pair-verify step 2 in PIN mode but never sends SETUP keeps the
+ * slot only for VERIFIED_SETUP_GRACE (30 s), not forever. */
+static void case_verified_handoff_expires_without_setup(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("slow-handoff");
+    CHECK(enroll_remembered_client_from("127.0.0.3", ed), "initial remembered-client enrollment");
+
+    int phone = dial();
+    CHECK(pair_verify(phone, ed, NULL) == 200, "pair-verify");
+    CHECK(options_from_second_host() == 409, "verified phone must hold slot before SETUP");
+    sleep(32);
+    CHECK(options_from_second_host() == 200, "verified handoff must expire after 30 s without SETUP");
+    close(phone);
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
 /* Slow (about 3.5 minutes). The back-off after wrong PINs keeps doubling: after the 7th wrong PIN the next
  * attempt has to wait 128 s. It used to stop growing at 64 s. (The one-hour ceiling is not waited for.) */
 static void case_pin_backoff_keeps_doubling(void) {
@@ -1298,6 +1576,12 @@ static const struct {
     {"setup_after_teardown", case_setup_after_teardown},
     {"client_that_never_reads", case_client_that_never_reads},
     {"one_pairing_hold_at_a_time", case_one_pairing_hold_at_a_time},
+    {"pin_backoff_isolated_by_address", case_pin_backoff_isolated_by_address},
+    {"pin_backoff_global_ceiling", case_pin_backoff_global_ceiling},
+    {"hold_paired_scoped_to_holder_address", case_hold_paired_scoped_to_holder_address},
+    {"remembered_phone_survives_bystander_options", case_remembered_phone_survives_bystander_options},
+    {"spoofed_registered_pk_cannot_hold_slot", case_spoofed_registered_pk_cannot_hold_slot},
+    {"slow_verified_handoff_expires_without_setup", case_verified_handoff_expires_without_setup},
     {"slow_pin_backoff_keeps_doubling", case_pin_backoff_keeps_doubling},
     {"slow_pin_expires", case_pin_expires},
     {"slow_pairing_hold_ends", case_pairing_hold_ends},

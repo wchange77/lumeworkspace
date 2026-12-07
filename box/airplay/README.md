@@ -43,38 +43,34 @@ Applied in order to the pinned UxPlay checkout by both build scripts.
   client. The RAOP server keeps running after a transient `accept()` error, and after a fatal one the process
   exits (status 7) instead of staying up without a server.
   - PIN: a PIN works once, only after `/pair-pin-start` (refused when PIN pairing is off), only from the
-    address that asked for it, and for 120 s. Each wrong PIN doubles the wait before the next attempt (2 s,
-    4 s, ... up to one hour); requests that never had a PIN to be checked against are not counted. The
-    count lives in memory: restarting the receiver resets it.
+    address that asked for it, and for 120 s. Wrong PINs are tracked per source address (2 s, 4 s, ... up to
+    one hour, 16-peer table) plus a small global ceiling (8 s max) so one bad host cannot lock out legitimate
+    new devices for an hour while rotating addresses still cannot brute-force the 4-digit PIN. A valid PIN
+    clears only the caller's own address and the global short back-off (never another peer's lockout);
+    requests that never had a PIN to be checked against are not counted. The counts live in memory: restarting
+    the receiver resets them.
   - One client slot (without `nohold`, i.e. with consent on): a connection that has reached `SETUP` can be
     replaced only from its own address; everybody else is answered 409. `REJECT` on stdin closes the
     refused client's connections, which frees the slot. A second first `SETUP` on one connection is refused
     while the first one's streams exist (after a `TEARDOWN` of the whole session it starts a new session).
-  - Pairing hold (PIN mode only): the address a PIN was shown to also keeps the slot, for 60 s from that
-    moment, so that a client whose user is typing the PIN is not thrown out by another host. There is one
-    hold for the whole receiver. Nothing restarts, extends or moves a running hold: not a new connection,
-    not another `/pair-pin-start`, from any address. After a hold that ended without a pairing nobody gets
-    a hold for a cool-down: 60 s, twice as long after each further such hold, up to one hour; a correct
-    PIN ends the counting. During a cool-down pairing still works, the client is just not protected from
-    being replaced. So hosts that cannot pair, however many addresses they use, keep the slot for 60 s at a
-    time, with growing gaps (in the long run 60 s per hour). That bounds the hold only: see the first known
-    limit for what a host can do without one.
+  - Pairing hold & remembered-phone verify handoff (PIN mode only): the address a PIN was shown to keeps the
+    slot for 60 s from that moment so another host cannot evict a user typing the PIN. There is one hold for
+    the whole receiver; nothing restarts, extends or moves a running hold, and only the address owning the
+    active hold can mark it paired and reset its failure counter. After an unpaired hold, a 60 s doubling
+    cool-down applies (up to one hour). For remembered phones (and newly paired clients entering `/pair-verify`),
+    step 1 with a registered Ed25519 key starts a non-renewable 5 s verify hold (backed by a 15 s..600 s
+    cool-down if step 2 fails or drops), and a cryptographically verified step 2 grants a bounded 30 s grace
+    window until `SETUP` so bystander `OPTIONS` traffic cannot displace the client mid-handshake.
   - A client that does not read its replies is disconnected when a reply has waited 1 s. The server has
     one thread and sends with a blocking `send()`: it used to wait there, answering nobody else, for as
     long as that client stayed connected.
   - Known limits:
-    - A client that has not reached `SETUP` and has no hold is replaced by the first request of any other
-      host. That is a remembered phone (it needs no PIN, so it never has a hold), every client when PIN
-      pairing is off, and a pairing client during a cool-down. A host that keeps sending requests therefore
-      keeps everybody else from starting a session for as long as it goes on: in a test on a host build a
-      remembered phone reached `SETUP` in 20 of 20 attempts alone, and in 0 of 20 while another host
-      repeated `OPTIONS`. A session that has started is not affected. The same was true before the hold
-      existed; protecting a client from the moment its pair-verify shows a registered key is the planned
-      replacement.
-    - The PIN back-off is one count for the whole receiver: wrong PINs from one host delay PIN pairing for
-      every new device, and about one wrong PIN per hour keeps it at the one-hour ceiling (remembered
-      phones need no PIN and are not affected). Accepted for v0.6.0; a count per address with a small
-      global ceiling is the planned replacement.
+    - When PIN pairing is off (open mode), a client that has not reached `SETUP` has no verify/pairing hold
+      and can still be displaced by another host's first request before `SETUP`; in PIN mode, a remembered
+      phone is protected from registered `/pair-verify` step 1 onward (subject to the 5 s step-1 hold and
+      15 s..600 s abuse cool-down if a spoofed step 1 fails step 2).
+    - PIN back-off keeps up to 16 distinct peer addresses in memory (oldest/expired entries evicted on
+      overflow) and resets when the receiver restarts.
     - The PIN belongs to the exact source address of `/pair-pin-start`. Whether a real iPhone always sends
       `/pair-setup-pin` from that same address (IPv4 or IPv6, or another of its IPv6 addresses) has not
       been verified: if PIN pairing fails with 470 right after the PIN is shown, look here first.

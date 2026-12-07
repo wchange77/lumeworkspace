@@ -37,6 +37,7 @@
   adb -s "$SERIAL" get-state
   # 盒上已有别的签名的包（v0.5.0 调试包、别的机器编的包）时，R1 的覆盖安装会因签名不一致失败。先卸掉（会清空配对数据）：
   adb -s "$SERIAL" uninstall org.lumeworkspace.box || true
+  # 下面两行仅限实验室开发盒无人调试（禁止在发货机运行；发货机必须保持 5555 关闭并通过 --shipping-check）：
   bash tools/hil/rk3566_persist_adb.sh --dry-run --serial "$SERIAL" --pubkey ~/.android/adbkey.pub --port 5555
   bash tools/hil/rk3566_persist_adb.sh --serial "$SERIAL" --pubkey ~/.android/adbkey.pub --port 5555
   ```
@@ -349,7 +350,7 @@
 | X6 | **Moonlight** | 不测 | v0.6.0 未启用（默认构建是 mock），签核表记「未启用」 |
 | X7 | **全栈 30 分钟** | APK + Hub + 至少两路**确实进到盒里**的真实来源（如 AirPlay 镜像 + LumeCast 手机或桌面投屏；R4 的手机 scrcpy 码流不进盒，不算）连续跑 30 分钟，每分钟采一次 App 与 Hub 的内存、fd 数、线程数 | 三项都不单调增长；R3 只是 bench 回放文件，不能代替这一条 |
 | X8 | **发布产物本体** | 从 draft release 页面下载每个平台的包各装一次（R0–R5 装的是本地构建，签名不同，Android 上要先卸载） | 都能安装启动；`apksigner verify --print-certs` 显示两个 Android 包是同一把发布密钥、证书不含 “NOT FOR RELEASE”；App 自报版本是 0.6.0 |
-| X9 | **盒子实际监听端口** | `adb -s "$SERIAL" shell ss -ltnup` | 对照预期清单逐个说明用途；重点看 AirPlay、MediaMTX、ADB 5555，以及不该出现的 DLNA 端口。这一轮没跑持久化脚本，5555 仍可能在听：有的 Rockchip 固件自带「网络 ADB」开关（12-07 在验收用的 RK3566 盒上见到），板级 init 文件里有这条规则时，`persist.internet_adb_enable` 为 `1` 就把 `service.adb.tcp.port` 设成 5555。把这个属性的值一起记下 |
+| X9 | **盒子实际监听端口** | `adb -s "$SERIAL" shell ss -ltnup`（发货前另经 USB 跑 `bash tools/hil/board_smoke.sh --serial "$SERIAL" --shipping-check`） | 对照预期清单逐个说明用途；重点看 AirPlay、MediaMTX、ADB 5555，以及不该出现的 DLNA 端口。开发盒这一轮没跑持久化脚本，5555 仍可能在听：有的 Rockchip 固件自带「网络 ADB」开关（12-07 在验收用的 RK3566 盒上见到），板级 init 文件里有这条规则时，`persist.internet_adb_enable` 为 `1` 就把 `service.adb.tcp.port` 设成 5555。开发盒把这个属性的值一起记下；**发货固件**须默认关闭网络 ADB 并通过 `--shipping-check` 门禁 |
 | X10 | **Android 版本与数据目录** | R0 记下的 Android 版本、`ls -ld /data/user/0` | 应用数据目录经软链到达时 Hub 照样启动（R1 的 Hub 检查通过即证明）。`/data/user/0` 是真目录的设备验不到这种情况，在它上面 R1 通过不算证明（12-07 预检：验收用的 RK3566 盒，Android 11，就是真目录） |
 | X11 | **Windows 显示与安全软件** | 装好虚拟屏驱动后导出各显示路径标识；设成「仅虚拟屏显示」后杀进程、重启；复制模式、144 Hz、HDR、150% 缩放各试一次；开着 Defender 连续配对和撤销 50 次 | 记录虚拟屏是否被正确识别；每种情况下能用 `Win+P` 手动恢复到可用画面；50 次配对撤销全部成功、`trust.json` 可读 |
 

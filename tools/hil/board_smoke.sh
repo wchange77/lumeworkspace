@@ -32,6 +32,8 @@ EVDEV=""
 INPUT_MODE=""
 AUDIO_MODE="platform"
 EMULATOR_MODE="0"
+SHIPPING_CHECK="0"
+SHIPPING_STATUS="skipped"
 SETTLE_SEC=""
 MIN_FREE_MB="512"
 REPORT_PATH=""
@@ -62,6 +64,8 @@ Options:
   --evdev <device>      Explicit RK3566 evdev node (default: auto-detect adc-key*)
   --input-mode <mode>   Input injection mode: evdev | keyevent | auto (default: evdev; auto with --emulator)
   --audio-mode <mode>   AudioFlinger check mode: platform | strict (default: platform; strict requires AAudio/app client)
+  --shipping-check      Fail-closed shipping gate: verify network ADB (5555) is disabled, ro.adb.secure=1,
+                        and no lab lume_adb_persist.rc remains (requires USB ADB serial; incompatible with --emulator)
   --emulator            Enable Android emulator adjustments (AudioFlinger standby check, auto input fallback;
                         on an x86 / x86_64 image the Hub liveness check is skipped with a WARNING)
   --settle-sec <sec>    Seconds to wait after am start before screencap (default: 1.5; 4 with --emulator)
@@ -121,6 +125,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --emulator)
       EMULATOR_MODE="1"
+      shift
+      ;;
+    --shipping-check)
+      SHIPPING_CHECK="1"
       shift
       ;;
     --settle-sec)
@@ -435,6 +443,10 @@ case "$AUDIO_MODE" in
   platform|strict) ;;
   *) die "invalid --audio-mode (expected platform or strict): $AUDIO_MODE" ;;
 esac
+if [[ "$SHIPPING_CHECK" == "1" ]]; then
+  [[ "$EMULATOR_MODE" != "1" ]] || die "--shipping-check cannot be combined with --emulator"
+  [[ "$SERIAL" != *:* ]] || die "--shipping-check requires a USB ADB serial (network TCP serial refused: $SERIAL)"
+fi
 if [[ -z "$SETTLE_SEC" ]]; then
   if [[ "$EMULATOR_MODE" == "1" ]]; then
     SETTLE_SEC="4"
@@ -532,9 +544,14 @@ if [[ "$DRY_RUN" == "1" ]]; then
       PLAN_INPUT="keyevent"
     fi
   fi
-  printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s input_mode=%s audio_mode=%s emulator=%s min_free_mb=%s\n' \
-    "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$PLAN_INPUT" "$AUDIO_MODE" "$EMULATOR_MODE" "$MIN_FREE_MB"
+  printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s input_mode=%s audio_mode=%s emulator=%s shipping_check=%s min_free_mb=%s\n' \
+    "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$PLAN_INPUT" "$AUDIO_MODE" "$EMULATOR_MODE" "$SHIPPING_CHECK" "$MIN_FREE_MB"
   printf '[dry-run] adb -s %s wait-for-device\n' "$SERIAL"
+  if [[ "$SHIPPING_CHECK" == "1" ]]; then
+    printf '[dry-run] adb -s %s shell "getprop persist.internet_adb_enable / persist.adb.tcp.port / service.adb.tcp.port / ro.adb.secure"  # fail-closed shipping network ADB off + ro.adb.secure=1\n' "$SERIAL"
+    printf '[dry-run] adb -s %s shell "ss -ltn || netstat -ltn || /proc/net/tcp*"  # assert no TCP :5555 listener\n' "$SERIAL"
+    printf '[dry-run] adb -s %s shell "test ! -e /vendor/etc/init/lume_adb_persist.rc && test ! -e /data/local/tmp/lume_adb_persist.rc"\n' "$SERIAL"
+  fi
   printf '[dry-run] adb -s %s shell "df -h /data && (df -P -k /data 2>/dev/null || df -k /data)"  # assert >= %s MiB\n' "$SERIAL" "$MIN_FREE_MB"
   if [[ -n "$APK_PATH" ]]; then
     printf '[dry-run] adb -s %s install -r %q\n' "$SERIAL" "$APK_PATH"
@@ -577,16 +594,92 @@ if [[ "$DRY_RUN" == "1" ]]; then
   if [[ "$EMULATOR_MODE" == "1" ]]; then
     EMU_JSON_BOOL="true"
   fi
-  printf '[board_smoke] DRY-RUN summary: {"audio_mode":"%s","dry_run":true,"emulator":%s,"input_mode":"%s","package":"%s","activity":"%s","serial":"%s","steps":7}\n' \
-    "$AUDIO_MODE" "$EMU_JSON_BOOL" "$PLAN_INPUT" "$PACKAGE" "$ACTIVITY" "$SERIAL"
+  SHIPPING_JSON_BOOL="false"
+  if [[ "$SHIPPING_CHECK" == "1" ]]; then
+    SHIPPING_JSON_BOOL="true"
+  fi
+  printf '[board_smoke] DRY-RUN summary: {"audio_mode":"%s","dry_run":true,"emulator":%s,"input_mode":"%s","package":"%s","activity":"%s","serial":"%s","shipping_check":%s,"steps":7}\n' \
+    "$AUDIO_MODE" "$EMU_JSON_BOOL" "$PLAN_INPUT" "$PACKAGE" "$ACTIVITY" "$SERIAL" "$SHIPPING_JSON_BOOL"
   exit 0
 fi
+
+# Fail-closed shipping gate: ensure network ADB (:5555) is disabled and no lab persistence rc remains.
+run_shipping_adb_check() {
+  local prop_internet prop_persist_port prop_service_port prop_secure
+  prop_internet="$(adb -s "$SERIAL" shell "getprop persist.internet_adb_enable" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read persist.internet_adb_enable"
+  prop_persist_port="$(adb -s "$SERIAL" shell "getprop persist.adb.tcp.port" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read persist.adb.tcp.port"
+  prop_service_port="$(adb -s "$SERIAL" shell "getprop service.adb.tcp.port" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read service.adb.tcp.port"
+  prop_secure="$(adb -s "$SERIAL" shell "getprop ro.adb.secure" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read ro.adb.secure"
+
+  case "$prop_internet" in
+    ""|0) ;;
+    *) die "shipping_check: persist.internet_adb_enable must be 0 or unset (got '${prop_internet}')" ;;
+  esac
+  case "$prop_persist_port" in
+    ""|0|-1) ;;
+    *) die "shipping_check: persist.adb.tcp.port must be unset/0/-1 (got '${prop_persist_port}')" ;;
+  esac
+  case "$prop_service_port" in
+    ""|0|-1) ;;
+    *) die "shipping_check: service.adb.tcp.port must be unset/0/-1 (got '${prop_service_port}')" ;;
+  esac
+  [[ "$prop_secure" == "1" ]] || die "shipping_check: ro.adb.secure must be 1 (got '${prop_secure}')"
+
+  local listen_src="" listen_out=""
+  if listen_out="$(adb -s "$SERIAL" shell "ss -ltn" 2>/dev/null | tr -d '\r')" && [[ -n "$listen_out" ]] && printf '%s\n' "$listen_out" | grep -qiE '(^State|LISTEN|Local Address)'; then
+    listen_src="ss"
+  elif listen_out="$(adb -s "$SERIAL" shell "netstat -ltn" 2>/dev/null | tr -d '\r')" && [[ -n "$listen_out" ]] && printf '%s\n' "$listen_out" | grep -qiE '(^Proto|LISTEN|Local Address)'; then
+    listen_src="netstat"
+  elif listen_out="$(adb -s "$SERIAL" shell "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null" | tr -d '\r')" && [[ -n "$listen_out" ]] && printf '%s\n' "$listen_out" | grep -q 'local_address'; then
+    listen_src="proc"
+  else
+    die "shipping_check: unable to inspect listening TCP sockets via ss, netstat, or /proc/net/tcp*"
+  fi
+
+  python3 -c '
+import re, sys
+src = sys.argv[1]
+text = sys.stdin.read()
+if src in ("ss", "netstat"):
+    for line in text.splitlines():
+        if re.search(r"(?:^|[\s:])(?:\*|0\.0\.0\.0|\[::\]|::|127\.0\.0\.1|[0-9a-fA-F.:]+):5555(?:\s|$)", line):
+            print(f"[board_smoke] shipping_check detected :5555 listener ({src}): {line}", file=sys.stderr)
+            sys.exit(1)
+elif src == "proc":
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[3].upper() == "0A" and ":" in parts[1]:
+            port_hex = parts[1].rsplit(":", 1)[1].upper()
+            if port_hex == "15B3":
+                print(f"[board_smoke] shipping_check detected :5555 listener (proc): {line}", file=sys.stderr)
+                sys.exit(1)
+else:
+    sys.exit(1)
+' "$listen_src" <<<"$listen_out" || die "shipping_check: TCP port 5555 (network ADB) is listening on shipping device"
+
+  local rc_state
+  rc_state="$(adb -s "$SERIAL" shell 'if [ -e /vendor/etc/init/lume_adb_persist.rc ] || [ -e /data/local/tmp/lume_adb_persist.rc ]; then echo FOUND; else echo CLEAN; fi' | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to inspect lab ADB persistence init scripts"
+  [[ "$rc_state" == "CLEAN" ]] || die "shipping_check: lab ADB persistence rc file is present on shipping device (got '${rc_state}')"
+
+  SHIPPING_STATUS="passed"
+  printf '[board_smoke] Shipping network-ADB gate PASS (persist.internet_adb_enable=%s, ro.adb.secure=%s, listener_source=%s)\n' \
+    "${prop_internet:-unset}" "$prop_secure" "$listen_src"
+}
 
 # Live RK3566 board smoke execution
 command -v adb >/dev/null 2>&1 || die "adb binary not found in PATH"
 command -v python3 >/dev/null 2>&1 || die "python3 is required for frame analysis"
 
 adb -s "$SERIAL" wait-for-device
+
+if [[ "$SHIPPING_CHECK" == "1" ]]; then
+  run_shipping_adb_check
+fi
 
 # Step 1: Check /data free space (handles both Toybox 6-col and BusyBox wrapped 5-col df)
 DF_HUMAN="$(adb -s "$SERIAL" shell df -h /data | tr -d '\r')"
@@ -1042,7 +1135,7 @@ if [[ -n "$CRASH_HITS" ]]; then
   die "logcat shows a crash or ANR of ${PACKAGE} during the smoke run"
 fi
 
-SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" "$HUB_PID_AFTER" "$HUB_CHECK" <<'PY'
+SUMMARY="$(python3 - "$SERIAL" "$PACKAGE" "$ACTIVITY" "$EVDEV" "$AVAIL_MB" "$PID_AFTER" "$FRAME_JSON" "$AUDIO_JSON" "$RESOLVED_INPUT_MODE" "$EMULATOR_MODE" "$HUB_PID_AFTER" "$HUB_CHECK" "$SHIPPING_STATUS" <<'PY'
 import json
 import sys
 
@@ -1082,6 +1175,7 @@ print(json.dumps({
     "app_pid": sys.argv[6],
     "hub_pid": sys.argv[11],
     "hub_check": sys.argv[12],
+    "shipping_check": sys.argv[13],
     "first_frame": json.loads(sys.argv[7]),
     "audio": json.loads(sys.argv[8]),
     "evdev_sequence": seq,

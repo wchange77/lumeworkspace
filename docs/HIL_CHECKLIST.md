@@ -56,7 +56,7 @@
     --report "$OUT_DIR/rk3566-smoke-report.json"
   ```
 - **通过阈值**：退出码 `0` 且 `$OUT_DIR/rk3566-smoke-report.json` 中 `status == "PASS"`；`data_free_mb ≥ 512`；首帧 `verdict == "valid_frame"`（非全黑、非绿屏）；音频检查默认 `--audio-mode platform`（v0.6.0 盒端 APK 暂未接入音频放音，验 `AudioFlinger` 输出线程健康且采样率/帧计数非零；v0.7.0 接入盒端音频后改用 `--audio-mode strict` 强验 `AAudio/MMAP` 客户端）；自动探测到 `adc-key*` evdev 节点（RK3566 拆分在 `adc-key2s` 与 `adc-keys` 两个节点，脚本按扫描码能力自动双节点路由）并完成全部 7 步原始 `sendevent`（`106/103/108/353/158 长按≥1s/139×2`）后应用 `PID` 不变、无 ANR/闪退。
-- **Hub 真的活着（本版第一次能在 Android 上验）**：报告里 `hub_check == "checked"` 且 `hub_pid` 非空（脚本在真机上强制检查 Hub 进程启动后存在、跑完 PID 不变）；随后用手机扫盒上二维码**完成一次配对**并在 HUD 看到这台设备。Hub 起不来时 `adb logcat -s LumeHub` 里有它自己的报错。
+- **Hub 真的活着（本版第一次能在 Android 上验）**：报告里 `hub_check == "checked"` 且 `hub_pid` 非空（脚本在真机上强制检查 Hub 进程启动后存在、跑完 PID 不变）；随后用手机扫盒上二维码**完成一次配对**并在 HUD 看到这台设备。Hub 起不来时 `adb logcat -s LumeHub` 里有它自己的报错。（2026-12-07 21:18 用户定：眼镜内无法用手机扫码，Hub 配对改为「眼镜显示配对码、手机输入」排进 v0.6.1，本轮 R1 扫码配对暂记为待改。）
 - **预计耗时**：~4 分钟。
 
 ### R2. 真实物理按键全闭环操作（无键鼠，~5 分钟）
@@ -359,12 +359,12 @@
 
 | 编号 | 验收项 | 设备 | 关键实测值 / 报告路径 | 结果（PASS / FAIL / 未启用） |
 | :--- | :--- | :--- | :--- | :--- |
-| R0–R1 | 预检（ADB 持久化这一轮不做）+ `board_smoke.sh`（Hub 存活 + 一次配对 + 真实 `adc-key*` + 音频平台检查） | RK3566 | 12-07 预检：Android 11/4096B/f2fs 763 MiB，持久化：不做；`rk3566-smoke-report-fixed.json` PASS（`hub_check=checked`，`hub_pid=9137`，`evdev=/dev/input/event3,/dev/input/event2`，`platform_audioflinger` 48 kHz，115% 首帧 `valid_frame`）；R1 手机配对未做 | [ ] |
-| R2 | 全无键鼠物理按键闭环 + FIFO 顶出 | RK3566 | 12-07 已确认实体按键响应正常，完整 6 项菜单/OSK/FIFO 顶出未跑 | [ ] |
+| R0–R1 | 预检（ADB 持久化这一轮不做）+ `board_smoke.sh`（Hub 存活 + 一次配对 + 真实 `adc-key*` + 音频平台检查） | RK3566 | 12-07 预检：Android 11/4096B/f2fs 774 MiB，持久化：不做；`rk3566-smoke-report-ae6902d.json` PASS（`hub_check=checked`，`hub_pid=13401`，`evdev=/dev/input/event3,/dev/input/event2`，`platform_audioflinger` 48 kHz）；**115% 屏幕大小目视 PASS**；R1 扫码配对按用户 21:18 决定暂记为待改（v0.6.1 改眼镜显示配对码、手机输入） | [ ] |
+| R2 | 全无键鼠物理按键闭环 + FIFO 顶出 | RK3566 | 12-07 **R2 实体按键实机 PASS**（方向键/确认/菜单响应正常）；完整 6 项菜单/OSK/FIFO 顶出留待补测 | [ ] |
 | R3 | 真实 `OMX.rk` H.264/H.265 恢复 + 30 分钟 4 路烤机 | RK3566 | 12-07 PASS：`OMX.rk.video_decoder.avc/.hevc`，`resumes=29`，`resume_max` 122.3/41.3 ms，30m 59.98/15.00 fps，RSS +0.40%，`cool=0` | [x] PASS |
-| R4–R5 | 断网 ≤3 s 恢复 + 离线热点 + 真机 `scrcpy` + GPL §6 | RK3566 + Android 手机 | 12-07 R5 PASS（卸载旧签包并自编译 v0.6.0 release 包冷启动 973 ms）；R4 未测 | [ ] |
+| R4–R5 | 断网 ≤3 s 恢复 + 离线热点 + 真机 `scrcpy` + GPL §6 | RK3566 + Android 手机 | 12-07 R5 PASS（卸载旧签包并自编译 v0.6.0 release 包冷启动 973 ms / `ae6902d` 1015 ms）；R4 进行中 | [ ] |
 | L1–L4 | 硬件探测 + `box-bench.sh` + 物理采集/卡键/HDMI 拔插/沙箱 + 4 路径断网离线 | NUC / RK3588 | `rk3588-bench/`、四次松键时间 | [ ] |
-| I1–I2 | iPhone AirPlay 镜像（音频 v0.6.0 未启用）/五条对抗场景 + iOS `LumeCast` 侧载/ReplayKit | iPhone ×2 + Box/Hub | 12-07 I1 基础镜像实机 PASS（零安装发现、点允许即出桌面、2.5 min 连续投屏 + 10 次 `498×1080↔1920×884` 旋转不断流）；I1 对抗/PIN 与 I2 未测 | [ ] |
+| I1–I2 | iPhone AirPlay 镜像（音频 v0.6.0 未启用）/五条对抗场景 + iOS `LumeCast` 侧载/ReplayKit | iPhone ×2 + Box/Hub | 12-07 **I1 基础镜像实机 PASS**（零安装发现、点允许即出桌面、2.5 min 连续投屏 + 10 次 `498×1080↔1920×884` 旋转不断流）；I1 PIN/对抗进行中，I2 未测 | [ ] |
 | W1 | Windows `Win+K` `[MS-MICE]` | — | — | 未启用 |
 | W2 | MIT `MttVDD` + `WGC` + `test_msvc.cmd` 真机跑 | Windows PC | | [ ] |
 | G1–G2 | 真实眼镜 IMU 15 分钟静态舒适度 + 时间轴三条 + M2P ≤15 ms / G2G 实测 | AR 眼镜 + 高速相机 | `M2P ms / G2G ms` | [ ] |

@@ -7,7 +7,7 @@ over real TCP/UDP/HTTP sockets:
   2. [MS-MICE] TCP client (UTF-16LE FriendlyName, SourceID, SHA-256 PIN challenge/response)
   3. Wi-Fi Display (WFD) RTSP/1.0 Source TCP server (M1-M7 + M16 keepalive + M8 TEARDOWN)
   4. Live FFmpeg-backed Miracast RTP/MPEG-TS + WFD 0x83 LPCM UDP streamer
-  5. Sunshine-compatible TCP peer (4-digit PIN + HMAC-SHA-256 pairing, live H.264/PCM stream,
+  5. Sunshine-compatible TCP peer (live H.264/PCM stream,
      and ordered input event observer for anti-stuck-key verification)
 """
 

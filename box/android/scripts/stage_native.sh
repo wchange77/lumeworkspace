@@ -216,7 +216,7 @@ if [[ -n $apk ]]; then
     sdk_root=${sdk:-$(dirname -- "$(dirname -- "$ndk")")}
     if [[ -n $release ]]; then
         # The aligned, unsigned package stays next to the signed one, so a release can be
-        # signed in a separate step that alone holds the release key (the release workflow
+        # signed in a separate job that alone holds the release key (the release workflow
         # does this; here the key is used if the environment has it, else a throwaway one).
         install -m 0644 -- "$aligned_apk" "$android/build/lumebox-android-arm64-unsigned.apk"
         bash "$android/scripts/sign_apk.sh" --in "$aligned_apk" --out "$final_apk" --min-sdk 28 --sdk "$sdk_root"

@@ -702,10 +702,13 @@ lat_re = re.compile(
     re.IGNORECASE,
 )
 ts_re = re.compile(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", re.IGNORECASE)
-# Android 11 AudioFlinger Tracks.cpp row (Type may be blank, F0/F1 fast index, none, etc.):
-#   [Type] <Id> <Active:yes|no> <ClientPID> ... <Server:8hex> <FrmCnt> <FrmRdy> <F> <Underruns> <Flushed>
-track_row_re = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9]*\s+)?(\d+)\s+(yes|no)\s+(\d+)\b(.*)$", re.IGNORECASE)
-track_progress_re = re.compile(r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+\s+(\d+)\s+[A-Za-z]\s+\d+\s+\d+\b")
+# Android 11 AudioFlinger Tracks.cpp row:
+#   [FastIdx] [Type] <Id> <Active:yes|no> <ClientPID> ... <Server:8hex> <FrmCnt[r]> <FrmRdy[r]> [F] <Underruns[*]> <Flushed> [Bit] [Smpl]
+# Examples: "F1 S 52 yes 4242 ... 0004A200 960r 960 A 0* 0", "F0 52 yes 4242 ...", "   52 yes 4242 ..."
+track_row_re = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9]*\s+){0,2}(\d+)\s+(yes|no)\s+(\d+)\b(.*)$", re.IGNORECASE)
+track_progress_re = re.compile(
+    r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+[A-Za-z]?\s+(\d+)[A-Za-z]?\s+(?:[A-Za-z]\s+)?\d+\*?\s+\d+(?:\s+\S+){0,2}\s*$"
+)
 inactive_re = re.compile(
     r"\b(?:active\s*[:=]\s*(?:no|false|0)|inactive|paused|stopped|disconnected|closed|idle)\b",
     re.IGNORECASE,

@@ -1023,11 +1023,12 @@ class HilScriptsTest(unittest.TestCase):
             self.assertNotEqual(stalled_target_strict.returncode, 0)
             self.assertIn("strict_aaudio", stalled_target_strict.stderr)
 
-            # Active=yes Android 11 FAST track (F0 prefix) of target PID with non-zero Server counter -> strict PASS.
+            # Active=yes Android 11 FAST static track (F1 S prefix, 960r buffer marker, 0* underrun marker)
+            # of target PID with non-zero Server counter -> strict PASS.
             af_file.write_text(
                 "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
                 "  HAL latency: 18.0 ms\n"
-                "  F0        52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200    960     960 A         0        0\n",
+                "  F1 S      52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200   960r    960r A        0*       0\n",
                 encoding="utf-8",
             )
             active_track_report = td_path / "strict_track_pass.json"
@@ -1047,6 +1048,29 @@ class HilScriptsTest(unittest.TestCase):
             )
             self.assertEqual(active_track_strict.returncode, 0, f"stdout={active_track_strict.stdout}\nstderr={active_track_strict.stderr}")
             self.assertEqual(json.loads(active_track_report.read_text(encoding="utf-8"))["audio"]["audio_mode"], "strict_aaudio")
+
+            # Active=yes F1 S track with Server=00000000 and FrmRdy=0r (zero progress) must still fail strict.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  HAL latency: 18.0 ms\n"
+                "  F1 S      52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 00000000   960r      0r I        0*       0\n",
+                encoding="utf-8",
+            )
+            stalled_fast_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(stalled_fast_strict.returncode, 0)
+            self.assertIn("strict_aaudio", stalled_fast_strict.stderr)
 
             # MMAP/AAudio thread with target PID but NO own stream progress must NOT borrow section HAL latency.
             af_file.write_text(

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Apply checked desktop seams to an isolated upstream build checkout."""
 
 from pathlib import Path
@@ -933,12 +934,127 @@ def hub_pair_bridge(p: Seams) -> None:
     p.replace(app, anchor, pair_dispatch + anchor)
 
 
+WINDOWS_DIAGNOSTICS_CLI_HEADER = r'''// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#ifdef _WIN32
+
+#include "lume_ext/display_topology_win.h"
+#include "lume_ext/host_doctor_win.h"
+#include "lume_ext/window_rescue_win.h"
+
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <string_view>
+
+namespace lume {
+
+inline int RunDoctorCli(int argc, char* argv[]) {
+  bool json_output = false;
+  std::optional<std::filesystem::path> journal;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view flag(argv[i]);
+    if (flag == "--json" && !json_output) {
+      json_output = true;
+    } else if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+      journal = std::filesystem::path(argv[++i]);
+    } else {
+      std::cerr << "Usage: --doctor [--json] [--journal <path>]\n";
+      return 2;
+    }
+  }
+  const auto journal_path =
+      journal ? *journal : lume::display_topology::PreferredJournalPath();
+  const auto probe = lume::host_doctor::CollectWin32HostProbe(journal_path);
+  const auto report = lume::host_doctor::EvaluateHostDoctor(probe);
+  std::cout << (json_output ? lume::host_doctor::FormatDoctorJson(report)
+                            : lume::host_doctor::FormatDoctorText(report));
+  return report.overall_ok ? 0 : 1;
+}
+
+inline int RunRestoreDisplaysCli(int argc, char* argv[]) {
+  std::optional<std::filesystem::path> journal;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view flag(argv[i]);
+    if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+      journal = std::filesystem::path(argv[++i]);
+    } else {
+      std::cerr << "Usage: --restore-displays [--journal <path>]\n";
+      return 2;
+    }
+  }
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  const auto journal_path =
+      journal ? *journal : lume::display_topology::PreferredJournalPath();
+  const auto owner = lume::mit_vdd::RecoveryJournalBinding(journal_path.filename().wstring());
+  lume::display_topology::Win32TopologyBackend topology_backend(owner);
+  lume::display_topology::VerificationReport verify{};
+  const auto res = lume::display_topology::RestoreFromJournalFile(
+      topology_backend, journal_path, &verify, /*remove_journal_on_success=*/owner.empty());
+  if (res.action == "no_journal") {
+    std::cout << "restore_displays=noop action=no_journal journal=\""
+              << lume::display_topology::detail::WideToUtf8(journal_path.wstring()) << "\"\n";
+    return 0;
+  }
+  if (!res.ok) {
+    std::cerr << "restore_displays=failed action=" << res.action
+              << " error=" << res.error << '\n';
+    return 1;
+  }
+  lume::window_rescue::Win32WindowBackend window_backend(owner);
+  const auto rescue = lume::window_rescue::RescueStrandedWindows(window_backend);
+  std::cout << "restore_displays=ok action=" << res.action
+            << " restored_active=" << verify.restored_active
+            << " missing_targets=" << verify.missing_targets
+            << " windows_rescued=" << rescue.moved
+            << " windows_settled=" << rescue.settled_reapplied
+            << " windows_failed=" << rescue.failed << '\n';
+  return 0;
+}
+
+}  // namespace lume
+
+#endif  // _WIN32
+'''
+
+
+def windows_diagnostics(p: Seams) -> None:
+    """Expose read-only --doctor and --restore-displays CLI hooks on lumeworkspace.exe."""
+    p.generated["win_diagnostics_cli.h"] = WINDOWS_DIAGNOSTICS_CLI_HEADER
+    app = SRC + "app/main.cpp"
+    p.after(app, '#include "lume_ext/hub_pair_bridge.h"\n',
+            '#ifdef _WIN32\n#include "lume_ext/win_diagnostics_cli.h"\n#endif\n')
+    anchor = '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n'
+    dispatch = r'''#ifdef _WIN32
+  if (argc > 1 && std::strcmp(argv[1], "--doctor") == 0) {
+    EnsureConsoleForCli();
+    return lume::RunDoctorCli(argc, argv);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--restore-displays") == 0) {
+    EnsureConsoleForCli();
+    return lume::RunRestoreDisplaysCli(argc, argv);
+  }
+#endif
+'''
+    p.replace(app, anchor, dispatch + anchor)
+    targets = "apps/desktop/xmake/targets.lua"
+    desktop_links_anchor = (
+        '            add_links("Advapi32", "Wtsapi32", "Ole32", "Userenv")\n'
+        '            add_deps("wgc_plugin", "crossdesk_service", "crossdesk_session_helper")\n'
+        '            add_syslinks("Dwmapi")\n'
+    )
+    p.after(targets, desktop_links_anchor,
+            '            add_syslinks("Cfgmgr32", "Setupapi", "Dxgi", "Shell32", "Uuid")\n')
+
+
 def apply_extensions(root: Path) -> None:
     provider = Seams(root)
     window_capture(provider)
     input_coexistence(provider)
     virtual_displays(provider)
     hub_pair_bridge(provider)
+    windows_diagnostics(provider)
     windows_service_startup(provider)
     upstream_sponsors(provider)
     provider.replace("deps/thirdparty/slint/xmake.lua",

@@ -1,9 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
 param(
     [Parameter(Mandatory = $true)]
     [string]$Installer
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Get-DisplayTopologyFingerprint {
+    $pnp = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue |
+        Sort-Object InstanceId |
+        ForEach-Object { "$($_.InstanceId)|$($_.Status)" })
+    $vc = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+        Sort-Object DeviceID |
+        ForEach-Object { "$($_.DeviceID)|$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)@$($_.CurrentRefreshRate)" })
+    return (($pnp -join ';') + '||' + ($vc -join ';'))
+}
 $brand = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\branding.json') -Raw | ConvertFrom-Json
 $serviceName = $brand.windows_service_name
 $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
@@ -39,4 +50,25 @@ if (!(Test-Path -LiteralPath $serviceApplication -PathType Leaf)) {
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
+
+# Read-only --doctor --json check must succeed without mutating display topology.
+$beforeTopology = Get-DisplayTopologyFingerprint
+$doctorRaw = (& $application --doctor --json | Out-String).Trim()
+$doctorExit = $LASTEXITCODE
+if ([string]::IsNullOrWhiteSpace($doctorRaw)) {
+    throw 'Read-only --doctor --json returned empty output.'
+}
+$doctor = $doctorRaw | ConvertFrom-Json
+if ($null -eq $doctor.platform -or $null -eq $doctor.ok -or $null -eq $doctor.summary -or
+    $null -eq $doctor.facts -or $null -eq $doctor.checks) {
+    throw 'Read-only --doctor --json payload is missing required top-level fields.'
+}
+if ($doctorExit -ne 0 -or -not $doctor.ok) {
+    throw "Read-only --doctor --json failed (exit=$doctorExit, fail=$($doctor.summary.fail))."
+}
+$afterTopology = Get-DisplayTopologyFingerprint
+if ($afterTopology -ne $beforeTopology) {
+    throw "Read-only --doctor --json altered display topology ($beforeTopology -> $afterTopology)."
+}
+
 Write-Output "$serviceName is installed, configured for boot and running."

@@ -292,6 +292,77 @@ class DesktopReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Legacy name"):
             scan_payload(self.root, self.config)
 
+    @staticmethod
+    def _validate_ps1_encoding(path: Path) -> None:
+        raw = path.read_bytes()
+        try:
+            raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path.name}: PowerShell script is not valid UTF-8") from exc
+        if any(byte >= 0x80 for byte in raw) and not raw.startswith(b"\xef\xbb\xbf"):
+            raise ValueError(
+                f"{path.name}: non-ASCII PowerShell script must include a UTF-8 BOM for Windows PowerShell 5.1"
+            )
+
+    @staticmethod
+    def _repo_ps1_files() -> list[Path]:
+        repo = Path(__file__).resolve().parents[2]
+        excluded = {".git", "build", "target", "node_modules"}
+        return sorted(
+            p for p in repo.rglob("*.ps1")
+            if p.is_file() and not any(part in excluded or part.startswith(".build-") for part in p.relative_to(repo).parts)
+        )
+
+    def test_powershell_scripts_encoding_gate(self):
+        ps1_files = self._repo_ps1_files()
+        names = {p.name for p in ps1_files}
+        self.assertIn("smoke_windows_service.ps1", names)
+        self.assertIn("install_nsis.ps1", names)
+        for ps1 in ps1_files:
+            with self.subTest(script=ps1.name):
+                self._validate_ps1_encoding(ps1)
+
+        smoke_ps1 = (Path(__file__).resolve().parent / "smoke_windows_service.ps1").read_text(encoding="utf-8")
+        self.assertIn("--doctor --json", smoke_ps1)
+        self.assertIn("Get-DisplayTopologyFingerprint", smoke_ps1)
+        self.assertIn("SPDX-License-Identifier: GPL-3.0-only", smoke_ps1)
+
+        # Synthetic encoding gate checks: ASCII passes, UTF-8+BOM passes, bare UTF-8 non-ASCII & invalid fail.
+        ascii_ok = self.root / "ascii.ps1"
+        ascii_ok.write_bytes(b"Write-Output 'ok'\n")
+        self._validate_ps1_encoding(ascii_ok)
+
+        bom_ok = self.root / "bom.ps1"
+        bom_ok.write_bytes(b"\xef\xbb\xbf# \xe4\xb8\xad\xe6\x96\x87\nWrite-Output 'ok'\n")
+        self._validate_ps1_encoding(bom_ok)
+
+        no_bom = self.root / "no_bom.ps1"
+        no_bom.write_bytes("# \u4e2d\u6587\nWrite-Output 'bad'\n".encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, "UTF-8 BOM"):
+            self._validate_ps1_encoding(no_bom)
+
+        invalid_utf8 = self.root / "invalid.ps1"
+        invalid_utf8.write_bytes(b"\xff\xfeWrite-Output 'bad'\n")
+        with self.assertRaisesRegex(ValueError, "valid UTF-8"):
+            self._validate_ps1_encoding(invalid_utf8)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required for .ps1 AST syntax check")
+    def test_powershell_scripts_parse_without_syntax_errors(self):
+        for ps1 in self._repo_ps1_files():
+            with self.subTest(script=ps1.name):
+                result = subprocess.run(
+                    [
+                        "pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                        "$t=$null;$e=$null;"
+                        "[void][System.Management.Automation.Language.Parser]::ParseFile("
+                        "$env:LUME_PS1_PATH,[ref]$t,[ref]$e);"
+                        "if ($e -and $e.Count -gt 0) { $e | ForEach-Object { Write-Error $_.Message }; exit 1 }",
+                    ],
+                    env={**os.environ, "LUME_PS1_PATH": str(ps1)},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

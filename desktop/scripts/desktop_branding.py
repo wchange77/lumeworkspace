@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Branding seams for the real upstream desktop checkout."""
 
 from __future__ import annotations
@@ -98,6 +99,64 @@ def branded_string(value: str, config: dict, *, preserve_wire: bool = False) -> 
     return value
 
 
+def _nsis_display_recovery_block(cli_exe: str, phase: str, indent: str, action: str) -> str:
+    if action == "pre":
+        return (
+            f"{indent}; Best-effort: release virtual displays before stopping service during {phase}.\n"
+            f'{indent}${{If}} ${{FileExists}} "$INSTDIR\\{cli_exe}"\n'
+            f'{indent}    ExecWait \'"$INSTDIR\\{cli_exe}" --virtual-displays 0\' $0\n'
+            f"{indent}${{EndIf}}\n"
+        )
+    return (
+        f"{indent}; Best-effort: restore physical display topology after stopping service during {phase}.\n"
+        f'{indent}${{If}} ${{FileExists}} "$INSTDIR\\{cli_exe}"\n'
+        f'{indent}    ExecWait \'"$INSTDIR\\{cli_exe}" --restore-displays\' $0\n'
+        f"{indent}${{EndIf}}\n"
+    )
+
+
+def _patch_nsis_uninstall_hooks(text: str, cli_exe: str, relative: str) -> str:
+    section_re = re.compile(
+        r'(?im)^([ \t]*Section\s+"?Uninstall"?[ \t]*\n)(.*?)(^[ \t]*SectionEnd[ \t]*(?:\n|$))',
+        re.S,
+    )
+    match = section_re.search(text)
+    if not match:
+        raise ValueError(f"{relative}: upstream uninstall section moved")
+    body = match.group(2)
+    pre_marker = "; Best-effort: release virtual displays before stopping service during uninstall."
+    post_marker = "; Best-effort: restore physical display topology after stopping service during uninstall."
+    if pre_marker in body and post_marker in body:
+        return text
+
+    stop_patterns = (
+        re.compile(r"^([ \t]*)Call\s+un\.Stop\w*\b[^\n]*\n", re.M | re.I),
+        re.compile(r"^([ \t]*)Call\s+un\.(?:Uninstall|Remove)\w*Service\w*\b[^\n]*\n", re.M | re.I),
+        re.compile(
+            r"^([ \t]*)(?:ExecWait|nsExec::\w+|SimpleSC::StopService)\s+[^\n]*"
+            r"(?:--service-(?:stop|uninstall)|\bsc(?:\.exe)?[\"']?\s+(?:stop|delete)"
+            r"|\bnet(?:\.exe)?[\"']?\s+stop)[^\n]*\n",
+            re.M | re.I,
+        ),
+    )
+    stop_match = None
+    for pat in stop_patterns:
+        stop_match = pat.search(body)
+        if stop_match:
+            break
+    if not stop_match:
+        raise ValueError(f"{relative}: upstream uninstall service-stop seam moved")
+
+    indent = stop_match.group(1)
+    wrapped = (
+        _nsis_display_recovery_block(cli_exe, "uninstall", indent, "pre")
+        + stop_match.group(0)
+        + _nsis_display_recovery_block(cli_exe, "uninstall", indent, "post")
+    )
+    new_body = body[:stop_match.start()] + wrapped + body[stop_match.end():]
+    return text[:match.start(2)] + new_body + text[match.end(2):]
+
+
 def transform_script(relative: str, text: str, config: dict) -> str:
     lines = []
     for line in text.splitlines(keepends=True):
@@ -135,12 +194,26 @@ def transform_script(relative: str, text: str, config: dict) -> str:
             text = text.replace(anchor, anchor + licenses, 1)
         text = text.replace("$PROGRAMFILES\\", "$PROGRAMFILES64\\")
         text = re.sub(r"^InstallDirRegKey HKCU [^\n]+\n", "", text, flags=re.M)
+        cli_exe = config["cli_prefix"] + ".exe"
         anchor = "installApp:\n    Call StopInstalledService\n"
-        text = replace_once(
-            text, anchor, "installApp:\n"
+        prev_install_seam = (
+            "installApp:\n"
             f'    StrCpy $INSTDIR "$PROGRAMFILES64\\{config["product_name"]}"\n'
-            "    Call StopInstalledService\n", relative,
+            "    Call StopInstalledService\n"
         )
+        upgraded_install_seam = (
+            "installApp:\n"
+            f'    StrCpy $INSTDIR "$PROGRAMFILES64\\{config["product_name"]}"\n'
+            + _nsis_display_recovery_block(cli_exe, "upgrade", "    ", "pre")
+            + "    Call StopInstalledService\n"
+            + _nsis_display_recovery_block(cli_exe, "upgrade", "    ", "post")
+        )
+        if upgraded_install_seam not in text:
+            if prev_install_seam in text:
+                text = replace_once(text, prev_install_seam, upgraded_install_seam, relative)
+            else:
+                text = replace_once(text, anchor, upgraded_install_seam, relative)
+        text = _patch_nsis_uninstall_hooks(text, cli_exe, relative)
         anchor = "    SetOverwrite on\n"
         bridge_payload = (
             "    !ifdef LUME_HUBBRIDGE\n"

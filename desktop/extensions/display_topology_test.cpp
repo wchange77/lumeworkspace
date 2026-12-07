@@ -452,13 +452,270 @@ void TestRelayoutLimiter() {
   Expect(limiter.TryAcquire(t0 + Ms(17000)) == RelayoutLimiter::Decision::kAllow,
          "event after cooldown should pass");
   Expect(limiter.accepted_count() == 4 && limiter.suppressed_count() == 3 &&
-             limiter.cooldown_trips() == 1,
+             limiter.cooldown_trips() == 1 && !limiter.CircuitOpen(),
          "RelayoutLimiter counters mismatch");
+
+  // Second storm reaches max_cooldown_trips (2) -> circuit opens permanently until Reset().
+  Expect(limiter.TryAcquire(t0 + Ms(17600)) == RelayoutLimiter::Decision::kAllow,
+         "second-wave event 2 should pass");
+  Expect(limiter.TryAcquire(t0 + Ms(18200)) == RelayoutLimiter::Decision::kAllow,
+         "second-wave event 3 should pass");
+  Expect(limiter.TryAcquire(t0 + Ms(18800)) == RelayoutLimiter::Decision::kCircuitOpen,
+         "second storm should trip kCircuitOpen");
+  Expect(limiter.CircuitOpen() && limiter.cooldown_trips() == 2 &&
+             !limiter.InCooldown(t0 + Ms(19000)),
+         "RelayoutLimiter did not enter open-circuit state");
+  Expect(limiter.TryAcquire(t0 + Ms(3600000)) == RelayoutLimiter::Decision::kCircuitOpen,
+         "open circuit must stay tripped until Reset()");
 
   limiter.Reset();
   Expect(limiter.accepted_count() == 0 && limiter.suppressed_count() == 0 &&
+             limiter.cooldown_trips() == 0 && !limiter.CircuitOpen() &&
              !limiter.InCooldown(t0 + Ms(5000)),
          "RelayoutLimiter::Reset did not clear state");
+  Expect(limiter.TryAcquire(t0 + Ms(3600000)) == RelayoutLimiter::Decision::kAllow,
+         "event after Reset() should pass");
+
+  // max_cooldown_trips == 0 disables circuit-open tripping for backward compatibility.
+  RelayoutLimiter::Config unlimited_cfg = cfg;
+  unlimited_cfg.max_cooldown_trips = 0;
+  RelayoutLimiter unlimited(unlimited_cfg);
+  auto cursor = t0;
+  for (int trip = 1; trip <= 3; ++trip) {
+    Expect(unlimited.TryAcquire(cursor) == RelayoutLimiter::Decision::kAllow,
+           "unlimited limiter event 1 failed");
+    Expect(unlimited.TryAcquire(cursor + Ms(600)) == RelayoutLimiter::Decision::kAllow,
+           "unlimited limiter event 2 failed");
+    Expect(unlimited.TryAcquire(cursor + Ms(1200)) == RelayoutLimiter::Decision::kAllow,
+           "unlimited limiter event 3 failed");
+    Expect(unlimited.TryAcquire(cursor + Ms(1800)) == RelayoutLimiter::Decision::kCooldownActive,
+           "unlimited limiter should stay in kCooldownActive, not kCircuitOpen");
+    Expect(!unlimited.CircuitOpen(), "max_cooldown_trips=0 must never open circuit");
+    cursor += Ms(1800) + unlimited_cfg.cooldown + Ms(100);
+  }
+  Expect(unlimited.cooldown_trips() == 3, "unlimited limiter cooldown_trips mismatch");
+}
+
+void TestMultiDeviceRecoveryMatrix() {
+  ScopedTempDir tmp("lume-topo-matrix");
+  const auto journal_path = tmp.path / "matrix.journal";
+
+  // Table-driven device matrix: portrait primary, non-60Hz high refresh, 4K, negative-coord left secondary.
+  struct MatrixCase {
+    const char* name;
+    std::vector<DisplayTarget> saved_targets;
+  };
+  auto make_portrait = [&]() {
+    auto p = MakePhysical(10, 0, true, 0, 1080, 1920, 0x10AC, 0x1001, "\\\\?\\DISPLAY#PORTRAIT#0");
+    p.rotation = Rotation::kRotate90;
+    return p;
+  };
+  auto make_high_hz = [&]() {
+    auto p = MakePhysical(11, 0, true, 0, 2560, 1600, 0x0610, 0x2002, "\\\\?\\DISPLAY#HIGHHZ#0");
+    p.refresh_num = 240000;
+    p.refresh_den = 1000;
+    return p;
+  };
+  auto make_4k = [&]() {
+    auto p = MakePhysical(12, 0, true, 0, 3840, 2160, 0x1E6D, 0x3003, "\\\\?\\DISPLAY#UHD4K#0");
+    p.refresh_num = 144000;
+    p.refresh_den = 1000;
+    return p;
+  };
+  auto make_neg_left_primary = [&]() {
+    return MakePhysical(13, 0, true, 0, 2560, 1440, 0x10AC, 0x4001, "\\\\?\\DISPLAY#RIGHTMAIN#0");
+  };
+  auto make_neg_left_side = [&]() {
+    auto p = MakePhysical(14, 1, false, -1920, 1920, 1080, 0x1E6D, 0x4002, "\\\\?\\DISPLAY#LEFTSIDE#1");
+    p.pos_y = 120;
+    return p;
+  };
+
+  const std::vector<MatrixCase> cases = {
+      {"portrait_primary", {make_portrait()}},
+      {"non60_high_refresh", {make_high_hz()}},
+      {"uhd_4k_primary", {make_4k()}},
+      {"negative_left_secondary", {make_neg_left_primary(), make_neg_left_side()}},
+  };
+
+  for (const auto& tc : cases) {
+    MockTopologyBackend mock;
+    mock.state.targets = tc.saved_targets;
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, tc.name);
+
+    // Scramble live state: disable all physical displays, reset coords/rotation, attach active VDD.
+    for (auto& t : mock.state.targets) {
+      t.active = false;
+      t.primary = false;
+      t.pos_x = 0;
+      t.pos_y = 0;
+      t.rotation = Rotation::kIdentity;
+    }
+    auto vdd = MakeVdd(1, 0, true, 0);
+    vdd.primary = true;
+    mock.state.targets.push_back(vdd);
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(res.ok && res.changed && verify.ok && verify.active_vdd_count == 0, tc.name);
+    Expect(!std::filesystem::exists(journal_path), tc.name);
+    for (size_t i = 0; i < tc.saved_targets.size(); ++i) {
+      Expect(SameLayout(tc.saved_targets[i], mock.state.targets[i], /*strict_refresh=*/true), tc.name);
+    }
+  }
+
+  // Identical dual physical monitors (same EDID): exact connector/path match preserved.
+  {
+    MockTopologyBackend mock;
+    auto left = MakePhysical(21, 1, false, -2560, 2560, 1440, 0x10AC, 0x9999, "\\\\?\\DISPLAY#SAME#PORT1");
+    left.connector_instance = 1;
+    left.stable_key = MakeStableTargetKey(left.device_path, left.edid_mfg_id, left.edid_product_id,
+                                          left.output_technology, left.connector_instance, left.target_id);
+    auto right = MakePhysical(22, 0, true, 0, 2560, 1440, 0x10AC, 0x9999, "\\\\?\\DISPLAY#SAME#PORT2");
+    right.connector_instance = 2;
+    right.stable_key = MakeStableTargetKey(right.device_path, right.edid_mfg_id, right.edid_product_id,
+                                           right.output_technology, right.connector_instance, right.target_id);
+    mock.state.targets = {left, right};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "dual identical snapshot failed");
+
+    // Disable both physical displays and attach VDD; keep distinct paths/connectors.
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].pos_x = 0;
+    mock.state.targets[1].active = false;
+    mock.state.targets[1].primary = false;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(res.ok && verify.ok && verify.restored_active == 2,
+           "identical dual monitors exact match failed");
+    Expect(mock.state.targets[0].pos_x == -2560 && !mock.state.targets[0].primary &&
+               mock.state.targets[1].pos_x == 0 && mock.state.targets[1].primary,
+           "identical dual monitors swapped positions or primary");
+  }
+
+  // Identical dual physical monitors: ambiguous match skipped cleanly without mis-assignment.
+  {
+    MockTopologyBackend mock;
+    auto saved_a = MakePhysical(31, 0, true, 0, 2560, 1440, 0x10AC, 0x8888, "\\\\?\\DISPLAY#SAME#OLD_A");
+    saved_a.connector_instance = 0;
+    saved_a.stable_key = MakeStableTargetKey(saved_a.device_path, saved_a.edid_mfg_id, saved_a.edid_product_id,
+                                             saved_a.output_technology, saved_a.connector_instance, saved_a.target_id);
+    mock.state.targets = {saved_a};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "ambiguous snapshot failed");
+
+    // Live system has two identical monitors with new paths and the same EDID/tech/connector -> pass 1 ambiguous.
+    auto live_1 = MakePhysical(41, 0, false, 0, 2560, 1440, 0x10AC, 0x8888, "\\\\?\\DISPLAY#SAME#NEW_1");
+    live_1.connector_instance = 0;
+    live_1.active = false;
+    live_1.stable_key = MakeStableTargetKey(live_1.device_path, live_1.edid_mfg_id, live_1.edid_product_id,
+                                            live_1.output_technology, live_1.connector_instance, live_1.target_id);
+    auto live_2 = MakePhysical(42, 1, false, 2560, 2560, 1440, 0x10AC, 0x8888, "\\\\?\\DISPLAY#SAME#NEW_2");
+    live_2.connector_instance = 0;
+    live_2.active = false;
+    live_2.stable_key = MakeStableTargetKey(live_2.device_path, live_2.edid_mfg_id, live_2.edid_product_id,
+                                            live_2.output_technology, live_2.connector_instance, live_2.target_id);
+    std::vector<bool> claimed(2, false);
+    const auto ambiguous = display_topology::detail::FindMatchingTargetIndex(
+        saved_a, {live_1, live_2}, claimed, true);
+    Expect(!ambiguous.has_value(), "ambiguous identical monitor pair must be skipped");
+
+    mock.state.targets = {live_1, live_2, MakeVdd(1, 0, true, 0)};
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(res.ok && res.action == "restored_fallback_physical" && verify.ok &&
+               verify.missing_targets == 1 && verify.active_vdd_count == 0,
+           "ambiguous identical monitors did not fall back safely");
+  }
+
+  // Original refresh rate vanished: reject_refresh_match downgrades Hz and verify_restored still passes.
+  {
+    MockTopologyBackend mock;
+    auto panel = MakePhysical(50, 0, true, 0, 2560, 1440, 0x10AC, 0x5050, "\\\\?\\DISPLAY#VRR#0");
+    panel.refresh_num = 165000;
+    panel.refresh_den = 1000;
+    mock.state.targets = {panel};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "refresh downgrade snapshot failed");
+
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].primary = false;
+    mock.state.targets[0].refresh_num = 120000;  // 165Hz mode disappeared; panel now exposes 120Hz.
+    mock.state.targets[0].refresh_den = 1000;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+    mock.reject_refresh_match = true;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(res.ok && res.changed && verify.ok && mock.refresh_fallback_calls == 1,
+           "vanished refresh rate downgrade recovery failed");
+    Expect(!std::filesystem::exists(journal_path),
+           "journal should be removed after verified refresh-downgrade recovery");
+    Expect(mock.state.targets[0].refresh_num == 120000 &&
+               SameLayout(panel, mock.state.targets[0], /*strict_refresh=*/false) &&
+               !SameLayout(panel, mock.state.targets[0], /*strict_refresh=*/true),
+           "SameLayout strict_refresh semantics mismatch");
+  }
+
+  // First fail_apply=true preserves journal -> second retry succeeds and cleans journal.
+  {
+    MockTopologyBackend mock;
+    auto panel = MakePhysical(60, 0, true, 0, 1920, 1080, 0x10AC, 0x6060, "\\\\?\\DISPLAY#RETRY#0");
+    mock.state.targets = {panel};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "retry snapshot failed");
+
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].primary = false;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+    mock.fail_apply = true;
+
+    const auto first = RestoreFromJournalFile(mock, journal_path);
+    Expect(!first.ok && first.action == "apply_failed" && std::filesystem::exists(journal_path),
+           "failed apply must retain journal for retry");
+
+    mock.fail_apply = false;
+    VerificationReport verify{};
+    const auto second = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(second.ok && second.changed && verify.ok && !std::filesystem::exists(journal_path) &&
+               mock.state.targets[0].active && mock.state.targets[0].primary &&
+               !mock.state.targets[1].active,
+           "second retry after transient apply failure did not succeed");
+  }
+
+  // Privileged recovery journal discovery prefers ProgramFiles recovery journal & rejects symlinks.
+  {
+    ScopedTempDir priv("lume-priv-journal");
+    const auto fallback = tmp.path / "local-fallback.journal";
+    Expect(FindPreferredRecoveryJournalInDir(priv.path, fallback) == fallback,
+           "empty privileged dir should fall back to local journal");
+
+    const auto std_journal = priv.path / "vdd-recovery-ROOT~DISPLAY~0001.journal";
+    {
+      std::ofstream out(std_journal);
+      out << "stub\n";
+    }
+    Expect(FindPreferredRecoveryJournalInDir(priv.path, fallback) == std_journal,
+           "FindPreferredRecoveryJournalInDir missed vdd-recovery-*.journal");
+    Expect(mit_vdd::RecoveryJournalBinding(std_journal.filename().wstring()) == L"ROOT\\DISPLAY\\0001",
+           "RecoveryJournalBinding failed on vdd-recovery prefix");
+
+    const auto alt_journal = priv.path / "vdd-mit-recovery-ROOT~DISPLAY~0000.journal";
+    {
+      std::ofstream out(alt_journal);
+      out << "stub\n";
+    }
+    Expect(FindPreferredRecoveryJournalInDir(priv.path, fallback) == alt_journal,
+           "FindPreferredRecoveryJournalInDir missed vdd-mit-recovery-*.journal");
+    Expect(mit_vdd::RecoveryJournalBinding(alt_journal.filename().wstring()) == L"ROOT\\DISPLAY\\0000",
+           "RecoveryJournalBinding failed on vdd-mit-recovery prefix");
+
+#ifndef _WIN32
+    ScopedTempDir sym_dir("lume-priv-sym");
+    const auto sym_journal = sym_dir.path / "vdd-mit-recovery-ROOT~DISPLAY~9999.journal";
+    std::filesystem::create_symlink(alt_journal, sym_journal);
+    Expect(FindPreferredRecoveryJournalInDir(sym_dir.path, fallback) == fallback,
+           "FindPreferredRecoveryJournalInDir must ignore symlinked journals");
+#endif
+  }
 }
 
 void TestWindowRescuePlannerAndExecutor() {
@@ -513,21 +770,113 @@ void TestWindowRescuePlannerAndExecutor() {
   const auto no_phys = RescueStrandedWindows(vdd_only);
   Expect(!no_phys.ok && no_phys.error == "no_primary_physical_work_area",
          "RescueStrandedWindows did not reject missing physical target");
+
+  // Verify batched settle slept once, and reverse Z-order moved bottom window (104) before top (102).
+  Expect(backend.sleep_calls == 1 && backend.total_sleep_ms == 250,
+         "RescueStrandedWindows did not perform single batched settle sleep");
+  Expect(backend.executed_moves.size() == 4 &&
+             backend.executed_moves[0].handle == 104 &&
+             backend.executed_moves[1].handle == 103 &&
+             backend.executed_moves[2].handle == 102 &&
+             backend.executed_moves[3].handle == 102,
+         "PlanWindowRescue reverse Z-order or settle sequence mismatch");
+
+  // Mixed-DPI scaling, owner/own-process/tiny-window filtering, and delayed async resize settle.
+  {
+    MonitorInfo phys_100{1, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, true, false, true};
+    MonitorInfo vdd_150{2, {1920, 0, 4800, 1620}, {1920, 0, 4800, 1580}, 144, false, true, true};
+
+    MockWindowBackend mixed;
+    mixed.monitors = {phys_100, vdd_150};
+    mixed.windows = {
+        // Eligible top window on 150% VDD: 1200x900 at rel (150, 90) -> scales to 800x600 at (100, 60).
+        {301, {2070, 90, 3270, 990}, 2, 144, true, false, false, false, false, true, true, false, false},
+        // Eligible bottom window (exact 40x40 minimum threshold): should be rescued first (reverse Z-order).
+        {302, {2000, 100, 2040, 140}, 2, 96, true, false, false, false, false, true, true, false, false},
+        // Filtered: owned dialog (has_owner=true).
+        {303, {2100, 100, 2700, 500}, 2, 144, true, false, false, false, false, true, true, true, false},
+        // Filtered: own process window (own_process=true).
+        {304, {2100, 100, 2700, 500}, 2, 144, true, false, false, false, false, true, true, false, true},
+        // Filtered: tiny helper windows (< 40x40 on either axis).
+        {305, {2100, 100, 2139, 300}, 2, 144, true, false, false, false, false, true, true, false, false},
+        {306, {2100, 100, 2400, 139}, 2, 144, true, false, false, false, false, true, true, false, false},
+        {307, {2100, 100, 2120, 120}, 2, 144, true, false, false, false, false, true, true, false, false},
+    };
+    // Simulate async app resize during SleepMs that stays inside work area but differs from to_rect!
+    mixed.async_resize_handle = 301;
+    mixed.async_resize_rect = {100, 60, 1600, 960};
+
+    RescueOptions opts{};
+    opts.settle_delay_ms = 250;
+    const auto r = RescueStrandedWindows(mixed, opts);
+    Expect(r.ok && r.planned == 2 && r.moved == 2 && r.skipped_non_eligible == 5 &&
+               r.settled_reapplied == 1 && mixed.sleep_calls == 1 && mixed.total_sleep_ms == 250,
+           "mixed-DPI / filter / async settle report mismatch");
+    // Reverse Z-order: 302 moved before 301, then settle reapplied 301 to exact scaled to_rect!
+    Expect(mixed.executed_moves.size() == 3 &&
+               mixed.executed_moves[0].handle == 302 &&
+               mixed.executed_moves[1].handle == 301 &&
+               mixed.executed_moves[2].handle == 301,
+           "mixed-DPI reverse Z-order or settle execution mismatch");
+    Rect final_301{};
+    Expect(mixed.GetWindowBounds(301, &final_301) && final_301 == Rect({100, 60, 900, 660}),
+           "async in-bounds resize was not pulled back to exact scaled to_rect");
+  }
 }
 
 void TestHostDoctorEvaluationAndJson() {
+  constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+  // Discrete GPU classification matrix.
+  {
+    Expect(IsDiscreteGpu("NVIDIA GeForce RTX 4070", 0x10DE, 12 * kGiB), "NVIDIA dGPU should match");
+    Expect(!IsDiscreteGpu("NVIDIA GeForce GT 710", 0x10DE, 1 * kGiB), "NVIDIA <2GiB must be rejected");
+    Expect(IsDiscreteGpu("Intel(R) Arc(TM) A770 Graphics", 0x8086, 16 * kGiB), "Intel Arc A should match");
+    Expect(IsDiscreteGpu("Intel(R) Arc(TM) B580 Graphics", 0x8086, 12 * kGiB), "Intel Arc B should match");
+    Expect(IsDiscreteGpu("Intel(R) Arc(TM) Pro A60", 0x8086, 12 * kGiB), "Intel Arc Pro A should match");
+    Expect(!IsDiscreteGpu("Intel(R) Arc(TM) Graphics", 0x8086, 4 * kGiB), "Intel Arc iGPU must be rejected");
+    Expect(!IsDiscreteGpu("Intel(R) Arc(TM) 140V GPU", 0x8086, 4 * kGiB), "Intel Arc 140V iGPU must be rejected");
+    Expect(!IsDiscreteGpu("Intel(R) Iris(R) Xe Graphics", 0x8086, 4 * kGiB), "Intel Iris Xe must be rejected");
+    Expect(!IsDiscreteGpu("Intel(R) UHD Graphics 770", 0x8086, 4 * kGiB), "Intel UHD must be rejected");
+    Expect(IsDiscreteGpu("AMD Radeon RX 7800 XT", 0x1002, 16 * kGiB), "AMD RX desktop dGPU should match");
+    Expect(IsDiscreteGpu("AMD Radeon RX 7900M", 0x1002, 16 * kGiB), "AMD 4-digit mobile dGPU should match");
+    Expect(!IsDiscreteGpu("AMD Radeon(TM) Graphics", 0x1002, 4 * kGiB), "AMD Radeon(TM) Graphics iGPU must be rejected");
+    Expect(!IsDiscreteGpu("AMD Radeon(TM) Vega 8 Graphics", 0x1002, 2 * kGiB), "AMD Vega iGPU must be rejected");
+    Expect(!IsDiscreteGpu("AMD Radeon(TM) 780M", 0x1002, 4 * kGiB), "AMD 780M iGPU must be rejected");
+    Expect(!IsDiscreteGpu("AMD Radeon 890M Graphics", 0x1002, 4 * kGiB), "AMD 890M iGPU must be rejected");
+    Expect(!IsDiscreteGpu("AMD Radeon RX 6400", 0x1002, 1 * kGiB), "AMD <2GiB must be rejected");
+    Expect(!IsDiscreteGpu("Microsoft Basic Render Driver", 0x1414, 4 * kGiB), "software adapter must be rejected");
+  }
+
+  // Generalized ROOT\DISPLAY\* conflict detection without brand words.
+  {
+    const DisplayDriverEntry third_party_idd{"Generic Display Adapter", "ROOT\\CUSTOM_IDD", "root\\display\\0003"};
+    const DisplayDriverEntry owned_mttvdd{"MttVDD", "Root\\MttVDD", "ROOT\\DISPLAY\\0000"};
+    const DisplayDriverEntry basic_display{"Microsoft Basic Display Adapter", "ROOT\\BASICDISPLAY", "ROOT\\BASICDISPLAY\\0000"};
+    Expect(host_doctor::detail::IsConflictingVirtualDisplayDriver(third_party_idd),
+           "non-MttVDD ROOT\\DISPLAY\\* must be flagged as conflicting");
+    Expect(!host_doctor::detail::IsConflictingVirtualDisplayDriver(owned_mttvdd),
+           "owned Root\\MttVDD must not be flagged as conflicting");
+    Expect(!host_doctor::detail::IsConflictingVirtualDisplayDriver(basic_display),
+           "ROOT\\BASICDISPLAY must not be flagged as conflicting");
+  }
+
   // Healthy hardened host.
   {
     HostProbeData probe{};
     probe.platform = "windows";
     probe.remote_session = false;
     probe.session_name = "Console";
+    probe.os_build = 22631;
+    probe.smart_app_control = 0;
+    probe.powershell_policy = "RemoteSigned";
+    probe.wgc_supported = true;
     probe.display_drivers = {
         {"NVIDIA GeForce RTX", "PCI\\VEN_10DE&DEV_0001", "PCI\\VEN_10DE\\0001"},
         {"MttVDD Virtual Display", "Root\\MttVDD", "ROOT\\DISPLAY\\0000"},
     };
     probe.gpu_adapters = {
-        {"NVIDIA GeForce RTX", 0x10DE, false, true, true},
+        {"NVIDIA GeForce RTX 4070", 0x10DE, false, true, true, 12 * kGiB},
     };
     probe.active_displays = {
         {"\\\\.\\DISPLAY1", false, 8},
@@ -549,10 +898,21 @@ void TestHostDoctorEvaluationAndJson() {
 
     const auto report = EvaluateHostDoctor(probe);
     Expect(report.overall_ok && report.fail_count == 0 && report.warn_count == 0 &&
-               report.pass_count == 6,
-           "healthy host did not pass all 6 doctor checks");
+               report.pass_count == 10,
+           "healthy host did not pass all 10 doctor checks");
+    Expect(report.facts.os_build == 22631 && report.facts.smart_app_control == 0 &&
+               report.facts.powershell_policy == "RemoteSigned" &&
+               report.facts.wgc_supported == std::optional<bool>(true) &&
+               report.facts.has_discrete_gpu &&
+               report.facts.discrete_gpu_name == "NVIDIA GeForce RTX 4070" &&
+               report.facts.discrete_gpu_vram_bytes == 12 * kGiB,
+           "healthy host doctor facts mismatch");
     const std::string json = FormatDoctorJson(report);
     Expect(json.find("\"ok\": true") != std::string::npos &&
+               json.find("\"facts\": {") != std::string::npos &&
+               json.find("\"os_build\": 22631") != std::string::npos &&
+               json.find("\"has_discrete_gpu\": true") != std::string::npos &&
+               json.find("\"wgc_supported\": true") != std::string::npos &&
                json.find("\"mit_vdd_hardening\"") != std::string::npos,
            "doctor JSON output malformed");
     const std::string text = FormatDoctorText(report);
@@ -560,20 +920,25 @@ void TestHostDoctorEvaluationAndJson() {
            "doctor text output malformed");
   }
 
-  // Host with conflicts, RDP, hybrid GPU mismatch, HDR 10-bit, stale journal, and weak pipe DACL.
+  // Host with conflicts, RDP, hybrid GPU mismatch, HDR 10-bit, stale journal, weak VDD, old OS build,
+  // enforced Smart App Control, Restricted PowerShell policy, and WGC unsupported.
   {
     HostProbeData probe{};
     probe.platform = "windows";
     probe.remote_session = true;
     probe.session_name = "RDP-Tcp#1";
+    probe.os_build = 18363;
+    probe.smart_app_control = 1;
+    probe.powershell_policy = "Restricted";
+    probe.wgc_supported = false;
     probe.display_drivers = {
-        {"Parsec Virtual Display Adapter", "ROOT\\PARSEC_VDD", "ROOT\\DISPLAY\\0001"},
+        {"Generic Indirect Adapter", "ROOT\\OTHER_IDD", "ROOT\\DISPLAY\\0001"},
         {"MttVDD Virtual Display", "Root\\MttVDD", "ROOT\\DISPLAY\\0000"},
         {"MttVDD Virtual Display", "Root\\MttVDD", "ROOT\\DISPLAY\\0002"},
     };
     probe.gpu_adapters = {
-        {"Discrete \"RTX\" \\ GPU", 0x10DE, false, false, true},
-        {"Integrated Graphics", 0x8086, false, true, false},
+        {"Discrete \"RTX\" \\ GPU", 0x10DE, false, false, true, 8 * kGiB},
+        {"AMD Radeon(TM) 780M", 0x1002, false, true, false, 4 * kGiB},
     };
     probe.active_displays = {
         {"\\\\.\\DISPLAY1", true, 10},
@@ -594,13 +959,48 @@ void TestHostDoctorEvaluationAndJson() {
     probe.vdd.binding_matches_present_instance = true;
 
     const auto report = EvaluateHostDoctor(probe);
-    Expect(!report.overall_ok && report.fail_count == 1 && report.warn_count == 5,
+    Expect(!report.overall_ok && report.fail_count == 3 && report.warn_count == 7,
            "faulted host doctor severity counts mismatch");
+    Expect(report.facts.conflicting_idd && report.facts.hybrid_gpu &&
+               report.facts.has_discrete_gpu && report.facts.hdr_active &&
+               report.facts.stale_journal && report.facts.wgc_supported == std::optional<bool>(false),
+           "faulted host doctor facts mismatch");
     const std::string json = FormatDoctorJson(report);
     Expect(json.find("\\\"RTX\\\"") != std::string::npos &&
                json.find("\\\\") != std::string::npos &&
-               json.find("\"ok\": false") != std::string::npos,
+               json.find("\"ok\": false") != std::string::npos &&
+               json.find("\"smart_app_control\": 1") != std::string::npos,
            "doctor JSON escaping failed");
+  }
+
+  // Smart App Control evaluation (2 -> warn), absent (-1 -> pass), AllSigned -> warn.
+  {
+    HostProbeData eval_probe{};
+    eval_probe.platform = "windows";
+    eval_probe.os_build = 19041;
+    eval_probe.smart_app_control = 2;
+    eval_probe.powershell_policy = "AllSigned";
+    eval_probe.wgc_supported = true;
+    const auto rep = EvaluateHostDoctor(eval_probe);
+    auto find_sev = [&](std::string_view id) {
+      for (const auto& c : rep.checks) {
+        if (c.id == id) return c.severity;
+      }
+      Expect(false, "missing expected check id");
+      return Severity::kFail;
+    };
+    Expect(find_sev("os_build") == Severity::kPass, "os_build 19041 should pass");
+    Expect(find_sev("smart_app_control") == Severity::kWarn, "SAC=2 should warn");
+    Expect(find_sev("powershell_policy") == Severity::kWarn, "AllSigned should warn");
+    Expect(find_sev("wgc_supported") == Severity::kPass, "wgc_supported=true should pass");
+
+    eval_probe.smart_app_control = -1;
+    const auto rep_absent = EvaluateHostDoctor(eval_probe);
+    bool sac_passed = false;
+    for (const auto& c : rep_absent.checks) {
+      if (c.id == "smart_app_control") sac_passed = (c.severity == Severity::kPass);
+    }
+    Expect(sac_passed, "absent Smart App Control on Windows should pass");
   }
 
   // Binding parser parity with vdd_mit_win.h.
@@ -623,6 +1023,7 @@ inline void RunAll() {
   TestFullRestoreVerifyAndUndockedFallback();
   TestRestorePreservesForeignDisplays();
   TestRelayoutLimiter();
+  TestMultiDeviceRecoveryMatrix();
   TestWindowRescuePlannerAndExecutor();
   TestHostDoctorEvaluationAndJson();
   std::cout << "Display topology recovery, window rescue, and host doctor tests passed\n";

@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # LumeWorkspace 交接文档
 
-## 当前状态  2026-12-07 15:50 · 机器: mac · agent: agy
+## 当前状态  2026-12-07 16:50 · 机器: mac · agent: claude
+- **v0.7.0 ① AirPlay 声音已接通（只在分支 `feat/v070-android-audio`，从 `integration/wave3-4-pre-hil` 的 `14e7f7b` 拉出，集成分支没动）**：以前接收端会把解出的声音发往 `--audio-socket`，但 App 从没开这个口，iPhone 投屏没声音。现在 `box/audio` 多了 LAF1 本地套接字入口（`lume_audio_laf1.h`，一路声音一个 0600 套接字，只收本用户、只收自己那块屏，坏包即断）；APK 的 `liblume_box_jni.so` 静态链入 `box/audio`（`box_audio_jni.c`：混音 + AAudio 低延迟输出 + 输出设备掉了自动重开）；`BoxAudio.kt` 在 `onStart` 打开、`onStop` 关掉，跟着 Hub 的音频路由和焦点屏走，没有音频输出时 AirPlay 只出画面。测试：box/audio 新增入口测试、JNI 音频测试（假 AAudio）、接收端模块→盒端入口的跨模块测试、JVM `BoxAudioTest` 9 例，mac 和 ubuntu 都过 ASan/UBSan；ubuntu 用 NDK 26.3 打出完整调试 APK（导出符号核对、16 KB 对齐通过）；`audit-public.sh` 通过。**没证明**：真盒 + 真 iPhone 出声（盒上 v0.5.0 没卸，装不上新包）；声音按 iPhone 给的播放时间排队（最多缓 683 ms），时间戳若落后超过 250 ms 会被当过期丢掉而没声——真机上看 `adb logcat -s LumeBoxAudio` 那行的 `last skew`。
 - **项目定位与路线边界确立（12-07 下午）**：本仓专注 **「纯软件 + 手机/电脑/Pad 系统自带投屏（AirPlay / Miracast / DLNA / scrcpy）+ 无网离线投屏 + 最多 1 颗 ESP32 物理反控」** 路线；免装硬件采集豆路线已独立拆仓，互不混杂。从前期原型榨干的 10 类实机避坑经验（单卡 AP/P2P 互斥、Miracast 首包/PES/丢16包陷阱、离线 CA、Edge 0-ICE 本地 TURN、ESP32 串口与刷机、Windows 键鼠并存、Android 15/16 与 macOS 权限/硬编红线）已脱敏沉淀进 `docs/LESSONS_LEARNED.md`。
 - **Android 发布密钥已就位并核验（12-07 15:34）**：`#147` 已合入 `integration/wave3-4-pre-hil`；`gh` 只读核对 `android-release` Environment 确认 3 个 Secret（`ANDROID_RELEASE_KEYSTORE_BASE64`、`ANDROID_RELEASE_KEYSTORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`）与变量 `ANDROID_RELEASE_CERT_SHA256` 均已就位（仅核对名字，不看秘密值）。
 - 12-06 独立审查结论是**暂不合 `main`**（2 个 P0 + 11 组 P1）。修复已全部 squash 合入 `integration/wave3-4-pre-hil`：`#131`–`#147`。`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
@@ -22,11 +23,11 @@
 1. 等「要你动手的事」：发布密钥已就位，约一次到 RK3566 盒子旁边的时间一次性做完必选 HIL 验收。
 2. 照 `docs/HIL_CHECKLIST.md` 第二版做完必选项，**全部通过并留报告后才解除 `#107` 的合并冻结**（清单开头的规定）。今天只做完 R3；Hub 回滚和 AirPlay 回归是清单之外的补充，不顶替 X1、X2、I1。R0 只做了预检（持久化按用户决定不做）。还没做：R1、R2、R4–R5（要在盒上装 v0.6.0 的部分，等你到盒子旁那次先卸 v0.5.0，12-07 定）、L1–L4、I1–I2、W2、G1–G2、X1–X5、X7–X11。
 3. 清单签完后：`#107` 转正式并合 `main`，再打 `v0.6.0` tag（第一次真用发布密钥，两个签名任务要等你在 Actions 页点批准；失败会停在签名任务，不会发出包）。
-4. **v0.7.0 优先补齐主链路断链**（源码审计确认）：① 把已有 `box/audio` 接进 Android APK 与 AirPlay 音频通道；② 打通电脑画面进盒子（优先接通 `box/moonlight` 对接开源 Apollo 或补 `direct/` LAU1 推流）；③ 将 `box/scrcpy` 补齐 Hub TLS 并打包进盒；④ 实测无网 5 GHz 热点 + 单颗 ESP32 物理反控闭环；随后 v0.8.0 接通 Miracast / DLNA / Linux 盒真实渲染。
+4. **v0.7.0 优先补齐主链路断链**（源码审计确认）：① ~~把已有 `box/audio` 接进 Android APK 与 AirPlay 音频通道~~ 已在 `feat/v070-android-audio` 做完，v0.6.0 发出后先进舰桥协作室跨家审（新增本地套接字入口，算安全边界）再合，合后用真 iPhone 在盒上听一次；② 打通电脑画面进盒子（优先接通 `box/moonlight` 对接开源 Apollo 或补 `direct/` LAU1 推流）；③ 将 `box/scrcpy` 补齐 Hub TLS 并打包进盒；④ 实测无网 5 GHz 热点 + 单颗 ESP32 物理反控闭环；随后 v0.8.0 接通 Miracast / DLNA / Linux 盒真实渲染。
 5. 留给 v0.6.1 以后：AirPlay PIN 等待改成按地址计数加较小的全局上限（用户 12-07 07:37 回复第 4 项「安早推荐修复」，我理解为 v0.6.0 不改、留到这里）；沙箱真加固并接进联网适配器；Windows 虚拟屏识别与恢复兜底；Linux 盒真实渲染后端（现在采下来的画面没有任何程序接收）；桌面安装包依赖锁；P2 五条；给模拟器包一个 x86_64 的 Hub（现在没有任何 CI 关验证 Hub 活着）；AirPlay PIN 失败计数重启后清零；Linux Hub 离线模式仍广播带视频能力位的 `_airplay._tcp`；信任库已同步但目录变只读时，第一次撤销才报错；第三方依赖的许可证没有任何一关自动核对（只有手动 `--online`），要补一份仓库内白名单离线对账；AirPlay：还没开始会话的设备会被别的主机一个请求挤掉（实测「记住的手机」在有人不停发请求时 20 次全失败，老问题），正确 PIN 不分地址地清零占位计数；发版里 `choco install nsis` 没有重试，社区源 503 就要手动重跑那个任务；发版没有任何一关核对包里 Hub 自报的版本号（arm64 的 Hub 在 CI 机器上跑不起来，`#144` 是真机查出来的）；版本号的次、补丁位到 100 以上时，发版要到 Gradle 那一步才失败；`lume-rtc-devbench` 运行期间 `dumpsys media.resource_manager` 在盒上会超时；打 DMG 的 `hdiutil create` 没有重试（`desktop/scripts/build_desktop.py`），构建机偶发 `Resource busy` 就要手动重跑那个任务；发货固件默认关掉网络 ADB（5555）：验收盒的固件自带开关 `persist.internet_adb_enable=1`，出厂是不是默认开着不知道（12-07 用户定这一轮不动）。
 
 ## 待你决定
-- 暂无。12-07 下午的三项都已定，见「当前状态」和 `docs/log.tsv`。
+- ubuntu 上 `/home/data_0/tmp/lume-v070-audio-20261207`（891M，本次打 APK 和跑 Linux 测试的源码副本、cargo/gradle 产物、调试 APK）怎么处理：**a（推荐）** 整个挪进 `/home/data_0/_dup_待删除/`，30 天后才真删——全是能重建的东西；b 留到 v0.7.0 上盒验声音那次再清。舰桥连不上（8790 拒绝连接），这张卡没开成。
 
 ## 要你动手的事（不阻塞，回来一起做）
 - ~~生成 Android 发布密钥~~：**已完成并核对（12-07 15:34）**——`android-release` 的 3 个 secret 和 `ANDROID_RELEASE_CERT_SHA256` 均已在 GitHub 就位；你只需确认密码管理器 + 离线 U 盘备份稳妥后再清理本机副本。

@@ -188,7 +188,7 @@ if(LUME_MOONLIGHT_BUILD_TESTS AND NOT ANDROID)
     set_tests_properties(moonlight_gamestream PROPERTIES TIMEOUT 120)
 
     # --- [B] --run runtime against a fake hub, the host stand-in and the mock backend ---
-    add_executable(test_ml_runtime_loopback tests/test_runtime_loopback.c tests/fake_hub.c tests/gs_host_stub.c
+    add_executable(test_ml_runtime_loopback tests/test_runtime_loopback.c tests/fake_hub.c
         ${LUME_REPO_ROOT}/rtc/src/au_receiver.c)
     target_include_directories(test_ml_runtime_loopback PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests

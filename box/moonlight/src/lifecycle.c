@@ -1054,6 +1054,12 @@ int lume_ml_bus_parse_line(const char *line, size_t line_len, LumeMlBusMsg *out)
             return -EBADMSG;
         }
         msg.type = LUME_ML_BUS_TILE_QOS;
+    } else if (strcmp(type_str, "source.ping") == 0) {
+        if ((seen & ~3u) != 0u) return -EBADMSG;
+        msg.type = LUME_ML_BUS_SOURCE_PING;
+    } else if (strcmp(type_str, "source.reset") == 0) {
+        if ((seen & ~3u) != 0u) return -EBADMSG;
+        msg.type = LUME_ML_BUS_SOURCE_RESET;
     } else if (strcmp(type_str, "ack") == 0) {
         if ((seen & ~k_allow_ack) != 0u) return -EBADMSG;
         if (!has_ok) return -EBADMSG;

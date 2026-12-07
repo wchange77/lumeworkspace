@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # LumeWorkspace 交接文档
 
-## 当前状态  2026-12-07 20:20 · 机器: mac · agent: agy
-- **分支与主干**：`main`（`8daffde`）与草稿 PR `#107`（`integration/wave3-4-pre-hil` → `main`）仍保持合并冻结。本轮 RK3566 真机修复在 `fix/v060-hil-rk3566-blockers`（基于 `14e7f7b`），尚未合入集成分支（待 `orca-review` 跨家审）。
+## 当前状态  2026-12-07 20:35 · 机器: mac · agent: agy
+- **分支与主干**：`main`（`8daffde`）与草稿 PR `#107`（`integration/wave3-4-pre-hil` → `main`）仍保持合并冻结。本轮 RK3566 真机 5 项修复已推至 GitHub 开 **PR `#148`**（`fix/v060-hil-rk3566-blockers` → `integration/wave3-4-pre-hil`），待独立只读跨家审通过与 CI 全绿后合入集成分支。
 - **定位与发版准备**：本仓专注纯软件 + 系统自带投屏（AirPlay/Miracast/DLNA/scrcpy）+ 离线直连 + 最多 1 颗 ESP32 物理反控（前期避坑沉淀在 `docs/LESSONS_LEARNED.md`）。GitHub `android-release` 3 个 secret + `ANDROID_RELEASE_CERT_SHA256`、`Protect release tags (v*)` 与本人审批均已就位。
 - **v0.6.0 盒端音频决策（方案 A，用户 12-07 晚定）**：v0.6.0 Android 盒端保持纯视频（`RELEASE_NOTES_v0.6.0.md` 与 `HIL_CHECKLIST.md` 已明示，`board_smoke.sh` 新增 `--audio-mode platform|strict`），盒端放音推迟到 v0.7.0 ①。
 - **v0.7.0 ① 实机音频关键发现（RK3566 + AR 眼镜）**：`feat/v070-android-audio` 的 440 Hz `device_audio_probe` 实跑两遍软件零错（`48 kHz/2ch/low_latency=1/0 xruns`），但**用户眼镜里完全无声**。盒上声卡：`card 0` 为板载喇叭 `rk817`、`card 1` 为 DisplayPort 眼镜音频 `rockchip-cdndp-sound`（`spdif`）、`card 2`（AR 眼镜 USB 音频）**仅麦克风无放音**；Android 11 `AAudio low_latency=1` 大概率路由去了 `card 0`，v0.7.0 ① 必须显式验证/适配 `card 1` DP 音频输出。
@@ -12,16 +12,16 @@
 - **主机全量门禁**：`cargo test`（box 全部）、`rtc` CTest 14/14、JNI 测试、Android `:app:testDebugUnitTest`、`test_hil_scripts.py` 14/14、`verify_contracts.py`、`audit-public.sh` 全绿。
 
 ## 下一步
-1. 对 `fix/v060-hil-rk3566-blockers` 在 `ubuntu` 执行 `orca-review` 跨家审（普通改动 1 家非己方厂商），通过后合入 `integration/wave3-4-pre-hil` 并重跑 `Release Packages` 演练。
+1. 由另一家模型（如空闲的 `codex` / `claude`）对 **PR `#148`**（`fix/v060-hil-rk3566-blockers`）执行独立只读跨家审并确认 GitHub CI 全绿，整改通过后 squash 合入 `integration/wave3-4-pre-hil` 并重跑 `Release Packages` 演练。
 2. 补完 `docs/HIL_CHECKLIST.md` 剩余必选项：R1 配对、R2、R4（断网/热点/真机 scrcpy）、L1–L4、I1 对抗/PIN、I2、W2、G1–G2、X1–X5、X7–X8、X10（软链机）、X11；签完再解除 `#107` 合并冻结、合 `main` 并打 `v0.6.0` tag（Actions 页本人批准两个 Android 签名任务）。
 3. **v0.7.0 优先顺序**：① 接通 `box/audio` 进 Android APK/AirPlay 并修复 RK3566 DP 眼镜 `card 1` 放音路由；② 打通 PC 画面进盒（Moonlight/direct LAU1）；③ `box/scrcpy` 补 Hub TLS 打包进盒；④ 无网 5 GHz 热点一键开关 + ESP32 物理反控 + 眼镜端体验补齐（LumeCast 改为局域网发现 + 手输 6 位码免扫眼镜内二维码；只读画面按确认键开菜单/提示按菜单键）。
 4. v0.6.1+ 技术债沿用 12-07 清单（AirPlay PIN 按地址计数、发货固件默认关网络 ADB 5555、模拟器 x86_64 Hub、DMG `hdiutil` 重试、依赖许可证离线白名单、Linux 盒真渲染后端等，详见 `docs/log.tsv`）。
 
 ## 待你决定
-- **跨家审通道**：12-05 实测 win-laptop Orca 连不上 ubuntu（`remote_runtime_unavailable`）。若 Orca 仍未重连，是否同意本次 `fix/v060-hil-rk3566-blockers` 在 `ubuntu` 走 `orca-review` 的 `--manual` 授权流程由 `codex`（OpenAI）只读审查？（★ 推荐：同意 `--manual` 立即审完收口；备选：先重连 Orca 再审）
-- **剩余 RK3566 项时机**：R4 离线热点 / I1 PIN 对抗是现在顺手测完，还是留到下一窗口？
+- 暂无。12-07 晚间音频方案 A、先收口分支（2A）、以及 `orca-review pack` 命中范围拦截后转 GitHub PR `#148` 交独立跨家审（A）均已定，见 `docs/log.tsv`。
 
 ## 卡点
 - `#107`（→ `main`）按 `HIL_CHECKLIST.md` 规定在剩余必选真机项签核完成前保持冻结。
+- PR `#148` 在 `ubuntu` 跑 `orca-review pack` 时触发受限清单拦截，按红线未探测/未改写绕过，已按用户决定改走 GitHub PR 交独立跨家审（同 12-05 `#115` 先例）。
 - 真实 `android-release` 签名路径（tag 放行 + 解密签名 + 证书校验）要到首次打 `v0.6.0` tag 时才首次实跑。
 - RK3566 接 AR 眼镜在 `AAudio low_latency=1` 下无声（疑似走 `card 0 rk817` 而非 `card 1` DP 声卡），留待 v0.7.0 ① 轨道专攻。

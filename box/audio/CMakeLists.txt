@@ -26,6 +26,7 @@ set(LUME_AUDIO_CORE_SOURCES
     src/ring_buffer.c
     src/audio_bus.c
     src/audio_route_json.c
+    src/laf1_ingress.c
 )
 
 set(LUME_AUDIO_BACKEND_SOURCES
@@ -83,6 +84,12 @@ if(LUME_AUDIO_BUILD_TESTS)
     target_compile_options(test_audio_concurrency PRIVATE ${LUME_AUDIO_WARNINGS})
     add_test(NAME audio_concurrency COMMAND test_audio_concurrency)
     set_tests_properties(audio_concurrency PROPERTIES TIMEOUT 60)
+
+    add_executable(test_audio_laf1_ingress tests/test_audio_laf1_ingress.c)
+    target_link_libraries(test_audio_laf1_ingress PRIVATE lume_audio ${LUME_AUDIO_MATH_LIB})
+    target_compile_options(test_audio_laf1_ingress PRIVATE ${LUME_AUDIO_WARNINGS})
+    add_test(NAME audio_laf1_ingress COMMAND test_audio_laf1_ingress)
+    set_tests_properties(audio_laf1_ingress PROPERTIES TIMEOUT 60)
 
     if(NOT ANDROID)
         # Host test target compiling real src/backend_aaudio.c against the fake AAudio harness

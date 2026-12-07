@@ -39,6 +39,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import java.io.File
 import java.nio.ByteBuffer
 import java.time.Instant
 import java.util.Locale
@@ -49,6 +50,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var renderer: RenderHost
     private lateinit var hub: HubSession
     private lateinit var airplay: AirPlaySession
+    private lateinit var boxAudio: BoxAudio
     private lateinit var surfaceView: SurfaceView
     private lateinit var stereoOverlay: StereoOverlayFrame
     private lateinit var overlayColumn: LinearLayout
@@ -118,6 +120,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val airplayConsent = AirPlayHubConsentCoordinator()
     private val rememberedPeers = LinkedHashMap<Pair<String, String>, RememberedPeer>()
     private var focusedSourceId: Int? = null
+        set(value) {
+            field = value
+            boxAudio.setFocusedTile(value)
+        }
     private var latestAirPlayStatus = AirPlayStatus()
 
     private var buttonRowsStacked = false
@@ -271,6 +277,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         renderRememberedDevices()
         updateSlotLimitButton()
         updateAudioRouteButton()
+        // Before the Hub: its updates move the focused source, which BoxAudio follows.
+        boxAudio = BoxAudio(File(getDir("audio", MODE_PRIVATE), "airplay.sock"))
         hub = HubSession(this) { update ->
             runOnUiThread {
                 if (visible && !isDestroyed) updateHub(update)
@@ -347,6 +355,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         updateHub(HubStatus(HubPhase.STARTING))
         updateUsbImuStatus(renderer.usbImuState)
         renderer.resume()
+        // The receiver gets the socket only when there is an audio output behind it.
+        airplay.setAudioSocket(boxAudio.start())
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
 
@@ -391,6 +401,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         latestAirPlayStatus = AirPlayStatus()
         airplay.setMediaPort(0)
         airplay.stop()
+        boxAudio.stop()
         renderer.pause()
         super.onStop()
     }
@@ -994,6 +1005,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         reconcileFocusedSource(if (state.ready) state.sources else emptyList())
         updateSlotLimitButton()
         updateAudioRouteButton()
+        boxAudio.setRoute(state.audioRoute)
         updateRetryControls()
         updatePairingControls(clearFeedback = pairingEnded)
         if (pairingFailure) showPairingFeedback(getString(hubPhaseText(state.phase)), isError = true)

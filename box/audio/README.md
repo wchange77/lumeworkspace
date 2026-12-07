@@ -40,6 +40,15 @@ Wire envelope (`docs/CONTRACTS.md`):
 
 Master volume (`0.0..1.0`) and mute apply a smooth **10 ms (480-frame)** slew ramp to eliminate zipper noise on `BoxAction::VolumeUp/Down`.
 
+## `LAF1` Socket Ingress (`lume_audio_laf1.h`)
+
+Ingress adapters run in their own processes and send Contract 5 audio over an `AF_UNIX` stream socket as `LAF1` packets: a 32-byte little-endian header (`magic "LAF1"`, version 1, codec `PCM_F32`/`PCM_S16`, 2 channels, 48 kHz, `tile_id`, `frames` 1..8192, `data_bytes`, `CLOCK_MONOTONIC` `pts_us`) followed by interleaved PCM. `lume_audio_laf1_ingress_create(bus, path, tile_id, &in)` listens on `path` (mode `0600`) for one tile and pushes each packet into the bus from its own thread, the tile's only producer.
+
+- Fail-closed: a header that does not decode, or names another tile, closes that connection; a peer running as another user is refused at `accept()`.
+- The newest connection replaces the current one, so a restarted adapter is never stuck behind its dead predecessor.
+- A stale socket at `path` is replaced; any other file there fails with `-EEXIST` and is left alone. Destroy removes the socket.
+- The Android box app (`box/android/jni/box_audio_jni.c`) uses it for the AirPlay receiver's `--audio-socket`.
+
 ## Building & Testing
 
 ### Host Build with ASan + UBSan

@@ -92,6 +92,7 @@ sources=(
     src/ring_buffer.c
     src/audio_bus.c
     src/audio_route_json.c
+    src/laf1_ingress.c
     src/backend_aaudio.c
     src/backend_pipewire.c
     src/backend_alsa.c

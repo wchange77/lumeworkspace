@@ -19,6 +19,9 @@
 #include "cli.h"
 #include "fake_hub.h"
 #include "lume_au_receiver.h"
+#if defined(__linux__)
+#include "lume_local_media_transport.h"
+#endif
 #include "lume_ml_pairing.h"
 #include "lume_rtc_wire.h"
 #include "ml_internal.h"
@@ -262,7 +265,7 @@ typedef struct Laf1Pkt {
 
 typedef struct Laf1Server {
     int listen_fd;
-    char path[160];
+    char path[192];
     pthread_t th;
     atomic_bool stop;
     pthread_mutex_t mu;
@@ -443,7 +446,8 @@ static int fx_setup(Fx *fx, const FxOpts *o) {
     struct sockaddr_un un;
     memset(&un, 0, sizeof(un));
     un.sun_family = AF_UNIX;
-    snprintf(un.sun_path, sizeof(un.sun_path), "%s", fx->laf.path);
+    CHECK(strlen(fx->laf.path) < sizeof(un.sun_path));
+    memcpy(un.sun_path, fx->laf.path, strlen(fx->laf.path) + 1u);
     fx->laf.listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(fx->laf.listen_fd >= 0);
     CHECK(bind(fx->laf.listen_fd, (struct sockaddr *)&un, sizeof(un)) == 0);
@@ -1163,6 +1167,110 @@ static int test_input_gating_and_reset(void) {
     return 0;
 }
 
+#if defined(__linux__)
+/* D2 on Linux: with --media-socket the session's video goes over SOCK_SEQPACKET + memfd to the real
+ * rtc/ local media receiver (the box's own path), not over LAU1. */
+typedef struct D2Cap {
+    pthread_mutex_t mu;
+    uint32_t count;
+    uint8_t first[32];
+    size_t first_len;
+} D2Cap;
+
+static int d2_sink(void *ctx, uint64_t seq, uint64_t capture_ts_us, uint64_t media_pts_us, const uint8_t *au,
+                   size_t len) {
+    (void)seq;
+    (void)capture_ts_us;
+    (void)media_pts_us;
+    D2Cap *c = (D2Cap *)ctx;
+    pthread_mutex_lock(&c->mu);
+    if (c->count == 0u) {
+        c->first_len = len < sizeof(c->first) ? len : sizeof(c->first);
+        memcpy(c->first, au, c->first_len);
+    }
+    c->count++;
+    pthread_mutex_unlock(&c->mu);
+    return 0;
+}
+
+static int test_d2_video_linux(void) {
+    Fx fx;
+    FxOpts o = fx_default_opts();
+    CHECK(fx_setup(&fx, &o) == 0);
+    char d2_path[200];
+    snprintf(d2_path, sizeof(d2_path), "%s/d2.sock", fx.root);
+    LumeLocalMediaReceiverConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.socket_path = d2_path;
+    rcfg.tile_id = TILE;
+    rcfg.codec = LUME_CODEC_H264;
+    rcfg.ring_slots = 4u;
+    LumeLocalMediaReceiver *d2 = NULL;
+    CHECK(lume_local_media_receiver_create(&rcfg, &d2) == 0);
+    D2Cap cap = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    CHECK(lume_local_media_receiver_start_pts(d2, d2_sink, &cap) == 0);
+    fx.cfg.lau1_host = NULL;
+    fx.cfg.lau1_port = 0u;
+    fx.cfg.media_socket = d2_path;
+    CHECK(drive_to_streaming(&fx) == 0);
+
+    static const uint8_t k_sps[] = { 0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F };
+    static const uint8_t k_pps[] = { 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80 };
+    static const uint8_t k_idr[] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21 };
+    LumeMlBufferEntry e_idr = { k_idr, sizeof(k_idr), LUME_ML_BUFFER_TYPE_PICDATA, NULL };
+    LumeMlBufferEntry e_pps = { k_pps, sizeof(k_pps), LUME_ML_BUFFER_TYPE_PPS, &e_idr };
+    LumeMlBufferEntry e_sps = { k_sps, sizeof(k_sps), LUME_ML_BUFFER_TYPE_SPS, &e_pps };
+    LumeMlDecodeUnit du;
+    memset(&du, 0, sizeof(du));
+    du.frame_number = 1;
+    du.frame_type = LUME_ML_FRAME_TYPE_IDR;
+    du.buffer_list = &e_sps;
+    /* The D2 connection is made right after the attach; resend the IDR until it is up. */
+    for (int w = 0; w < 200; w++) {
+        CHECK(lume_ml_mock_inject_video(&fx.mock, &du) == LUME_ML_DR_OK);
+        pthread_mutex_lock(&cap.mu);
+        uint32_t n = cap.count;
+        pthread_mutex_unlock(&cap.mu);
+        if (n > 0u) break;
+        sleep_ms(10);
+    }
+    uint8_t p[] = { 0, 0, 0, 1, 0x41, 0x9A, 0xA0, 0x11 };
+    LumeMlBufferEntry e = { p, sizeof(p), LUME_ML_BUFFER_TYPE_PICDATA, NULL };
+    LumeMlDecodeUnit pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.frame_number = 1000;
+    pd.frame_type = LUME_ML_FRAME_TYPE_PFRAME;
+    pd.buffer_list = &e;
+    pthread_mutex_lock(&cap.mu);
+    uint32_t before = cap.count;
+    pthread_mutex_unlock(&cap.mu);
+    CHECK(before > 0u);
+    CHECK(lume_ml_mock_inject_video(&fx.mock, &pd) == LUME_ML_DR_OK);
+    uint32_t after = before;
+    for (int w = 0; w < 400 && after == before; w++) {
+        sleep_ms(5);
+        pthread_mutex_lock(&cap.mu);
+        after = cap.count;
+        pthread_mutex_unlock(&cap.mu);
+    }
+    CHECK(after > before);
+    pthread_mutex_lock(&cap.mu);
+    CHECK(cap.first_len >= sizeof(k_sps) && memcmp(cap.first, k_sps, sizeof(k_sps)) == 0);
+    pthread_mutex_unlock(&cap.mu);
+    CHECK(au_count(&fx.cap) == 0u); /* nothing went to LAU1 */
+
+    CHECK(fake_hub_send_attach(fx.hub, "{\"v\":1,\"type\":\"source.evict\",\"tile_id\":7,"
+                                       "\"reason\":\"operator_close\",\"replaced_by_tile_id\":0}"));
+    CHECK(fx_wait_done(&fx, 8000));
+    CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_EVICTED);
+    lume_local_media_receiver_stop(d2);
+    lume_local_media_receiver_destroy(d2);
+    (void)unlink(d2_path);
+    fx_teardown(&fx);
+    return 0;
+}
+#endif
+
 int main(void) {
     (void)signal(SIGPIPE, SIG_IGN);
     if (test_state_table() != 0) return 1;
@@ -1179,6 +1287,9 @@ int main(void) {
     if (test_abort_during_connect() != 0) return 1;
     if (test_hub_loss_and_control_close() != 0) return 1;
     if (test_input_gating_and_reset() != 0) return 1;
+#if defined(__linux__)
+    if (test_d2_video_linux() != 0) return 1;
+#endif
     printf("test_runtime_loopback: PASS\n");
     return 0;
 }

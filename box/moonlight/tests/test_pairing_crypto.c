@@ -192,7 +192,7 @@ static int test_pairing_trust_store_and_fail_closed(void) {
 
     /* The file is not followed when it is a symlink (load and save both refuse). */
     {
-        char real_file[300];
+        char real_file[LUME_ML_STORE_PATH_MAX + 8u];
         snprintf(real_file, sizeof(real_file), "%s.real", store.store_file);
         CHECK(rename(store.store_file, real_file) == 0);
         CHECK(symlink(real_file, store.store_file) == 0);

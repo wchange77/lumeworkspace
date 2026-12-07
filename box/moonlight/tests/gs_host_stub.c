@@ -792,7 +792,7 @@ static void launch(GsStub *s, const Req *rq, bool resume, Sb *b) {
     snprintf(rec.tail, sizeof(rec.tail), "%s", tail ? tail + strlen("&gcpersist=0") : "");
     rec.app_id = (uint32_t)strtoul(appid, NULL, 10);
     rec.width = w; rec.height = h; rec.fps = f;
-    snprintf(rec.rikey, sizeof(rec.rikey), "%s", rikey);
+    snprintf(rec.rikey, sizeof(rec.rikey), "%.*s", (int)(sizeof(rec.rikey) - 1u), rikey);
     snprintf(rec.rikeyid, sizeof(rec.rikeyid), "%s", rikeyid);
     rec.rikeyid_value = (int32_t)idv;
     rec.surround_audio_info = (uint32_t)strtoul(surround, NULL, 10);

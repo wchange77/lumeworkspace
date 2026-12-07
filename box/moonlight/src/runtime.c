@@ -532,7 +532,7 @@ static bool rt_step_request(LumeMlRuntime *rt) {
 
     char esc[LUME_ML_REQ_ID_MAX * 2u + 1u];
     (void)lume_ml_json_escape(esc, sizeof(esc), rt->req_id, strlen(rt->req_id));
-    char ev[160];
+    char ev[sizeof(esc) + 48u]; /* fits the escaped id: GCC checks this at -Wformat-truncation */
     snprintf(ev, sizeof(ev), "{\"event\":\"consent.pending\",\"req_id\":\"%s\"}", esc);
     emit_event(cfg->events_fd, ev);
     return true;

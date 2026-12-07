@@ -100,13 +100,22 @@ if(LUME_MOONLIGHT_COMMON_C_DIR OR LUME_MOONLIGHT_OPUS_DIR)
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build upstream libraries static inside the isolated adapter" FORCE)
     set(USE_MBEDTLS OFF CACHE BOOL "moonlight-common-c uses OpenSSL" FORCE)
     add_subdirectory("${LUME_MOONLIGHT_COMMON_C_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/moonlight-common-c" EXCLUDE_FROM_ALL)
+    # Upstream is written for gnu11 (its default standalone build): strict -std=c11, inherited from
+    # this project, hides getaddrinfo, strdup and sigaction in glibc headers.
+    set_target_properties(moonlight-common-c enet PROPERTIES C_EXTENSIONS ON)
 
     set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
     set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
     set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
     set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+    # libopus writes CMAKE_BUILD_TYPE=Release into the cache when none is set (cmake/OpusBuildtype.cmake),
+    # which would quietly turn this whole project, tests included, into an -O3 -DNDEBUG build.
+    set(_lume_ml_build_type "${CMAKE_BUILD_TYPE}")
     add_subdirectory("${LUME_MOONLIGHT_OPUS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
+    if(NOT _lume_ml_build_type)
+        set(CMAKE_BUILD_TYPE "" CACHE STRING "Choose the type of build." FORCE)
+    endif()
 
     target_compile_definitions(lume_moonlight PUBLIC LUME_HAVE_MOONLIGHT_COMMON_C=1 LUME_HAVE_OPUS=1)
     target_link_libraries(lume_moonlight PUBLIC moonlight-common-c opus)

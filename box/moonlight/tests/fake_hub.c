@@ -272,7 +272,7 @@ FakeHub *fake_hub_start(const char *socket_path, const uint8_t seed[32], const F
         fake_hub_stop(h);
         return NULL;
     }
-    snprintf(h->path, sizeof(h->path), "%s", socket_path);
+    memcpy(h->path, socket_path, strlen(socket_path) + 1u); /* length checked above, path is 108 */
     memcpy(un.sun_path, socket_path, strlen(socket_path) + 1u);
     (void)unlink(socket_path);
     h->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);

@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # LumeWorkspace 交接文档
 
-## 当前状态  2026-12-07 15:50 · 机器: mac · agent: agy
+## 当前状态  2026-12-07 20:00 · 机器: mac · agent: claude（本分支 `feat/v070-pc-to-box`；下面第 3 条起是 12-07 15:50 agy 写的集成分支状态，原样保留）
+- **v0.7.0 ② 电脑画面进盒子：适配器做完，在 `feat/v070-pc-to-box`（已推 GitHub，未合并）**。`box/moonlight` 从「没开」变成能用：真 GameStream 配对（PIN 加密挑战 + 双方 RSA 证书互证；之后每次 HTTPS 都钉主机证书指纹，对不上就拒；原自编 HMAC 配对删了）；`--pair` / `--forget` / `--run`（先问 hub 要同意 → `/launch` → moonlight-common-c 拉流 → 视频走 D2 或 LAU1、Opus 解成 PCM 走 LAF1 → 键鼠只在焦点时进、驱逐时先松键再停）；moonlight-common-c + enet + nanors + libopus 1.5.2 钉版本、取回时校验 SHA-256；Contract 6 隔离不变（核心构建文件不引用，`box/scrcpy`、`box/audio`、`rtc`、`hub` 没改）。同意结果从 stdin 收（hub 现在不转 `source.decision`，和 AirPlay 同）。
+- 验证：Mac 和 ubuntu（GCC 13.3，ASan/UBSan，Linux 带 LeakSanitizer）缺库版 / 实时版各 9 组测试全过，含真二进制 `--pair`→`--run` 端到端、Linux D2 推流后驱逐、真 moonlight-common-c 连接被 `QUIT` 0.5 秒打断；`--manifest` 实时版报 `cryptographic`、缺库版报 `none`；Android ARM64 PIE（NDK r26d）5.8M 构建并自检过；`audit-public.sh` 在干净副本上过。e2e_real 全套在 ubuntu 跑不了（没有非特权 netns，退回主机网络后 `127.0.0.1:18888` 被别的服务占着，MediaMTX 起不来；没改系统设置），改在 GitHub 上手动触发一次 CI 跑。**没做**：没对真 Sunshine / Apollo 电脑测过；盒上 App 还不会拉起它、显示 PIN、转同意（等 ① 合并后接）。
 - **项目定位与路线边界确立（12-07 下午）**：本仓专注 **「纯软件 + 手机/电脑/Pad 系统自带投屏（AirPlay / Miracast / DLNA / scrcpy）+ 无网离线投屏 + 最多 1 颗 ESP32 物理反控」** 路线；免装硬件采集豆路线已独立拆仓，互不混杂。从前期原型榨干的 10 类实机避坑经验（单卡 AP/P2P 互斥、Miracast 首包/PES/丢16包陷阱、离线 CA、Edge 0-ICE 本地 TURN、ESP32 串口与刷机、Windows 键鼠并存、Android 15/16 与 macOS 权限/硬编红线）已脱敏沉淀进 `docs/LESSONS_LEARNED.md`。
 - **Android 发布密钥已就位并核验（12-07 15:34）**：`#147` 已合入 `integration/wave3-4-pre-hil`；`gh` 只读核对 `android-release` Environment 确认 3 个 Secret（`ANDROID_RELEASE_KEYSTORE_BASE64`、`ANDROID_RELEASE_KEYSTORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`）与变量 `ANDROID_RELEASE_CERT_SHA256` 均已就位（仅核对名字，不看秘密值）。
 - 12-06 独立审查结论是**暂不合 `main`**（2 个 P0 + 11 组 P1）。修复已全部 squash 合入 `integration/wave3-4-pre-hil`：`#131`–`#147`。`#107`（→ `main`）保持草稿，`main`（`8daffde`）未动。
@@ -10,11 +12,7 @@
 - **用户 12-07 定四项，都按推荐**：盒上 v0.5.0 先不卸；同一台 Mac 上的手机不碰；`android-release` 加「必须本人批准」（已设并读回：审批人是仓库所有者，Environment 只放行 `v*` tag 的部署规则和仓库的 tag 规则都还在，secrets 仍是空的；没实测过任务真的停下等批准；按 GitHub 的规则另一位协作者批不了也绕不过，但拿到所有者本人令牌的人能代批——此前给这一项写的理由「被盗的令牌都会停在这一步」说大了）；清单 R0 的 ADB 持久化不做（清单已标，「重启后自动在线」那条随之不验，预检没重启盒子）。R0 只读预检：Android 11、页大小 4096、`/data` 是 f2fs、可用 768 MiB、`/data/user/0` 是真目录（所以 X10 的软链情况在这台盒上验不到）。顺带看到盒上有进程在听 `*:5555`（`service.adb.tcp.port=5555`，应是 adbd），对应固件自带的「网络 ADB」开关 `persist.internet_adb_enable=1`；本次会话没改过它，是出厂默认还是以前有人打开的不知道。
 - **用户 12-07 下午又定四项，都按推荐**（在新会话里问的）：清理照 1a 做了（下一条）；盒上 v0.5.0 等你到盒子旁那次再卸，和扫码配对一起做；5555 先不动（清单 X9 本来就要求把那个属性的值记下），「发货固件默认关网络 ADB」记进 v0.6.1 以后；发布密钥你现在自己生成并放进 Environment，密钥和密码不经过 agent，放好后只核对名字在不在。
 - **清理（1a）已做**：ubuntu 工作盘 8 个临时目录（约 4.4G）和 Mac 上那个会话的临时目录（2.3G，含 28 个工作树，`git worktree prune` 清了登记）挪进各自盘的待删区 `20261207-lumeworkspace-v060-scratch`，30 天后（2027-01-06 起）才真删；GitHub 上 16 个已合入的 PR 分支删了（46 个剩 30 个），本地删 24 个（含 8 个 `r2/*`，逐个核对过都包含在合入的 PR 里）；盒上 `/data/local/tmp/lume-*` 四个目录（156M）挪进盒上的 `/data/local/tmp/_dup_待删除/20261207-lumeworkspace-v060-scratch/`，没腾出空间（`/data` 可用 767M）。**留着**：共享盘 `lume-hil-r3`、`lume-hil-evidence-1207`（打 tag 后再清）；`probe/env-expr`、`verify/*`（没合入，要清得你明说）；盒上 `hil-hub-scratch/`（卸 v0.5.0 时随 App 数据清掉）。
-- **真机三项都过**（RK3566 盒，Android 11，12-07 上午）。盒上现有 App 和它已有的数据没动，只在它的数据目录里新建了测试目录 `hil-hub-scratch/`：
-  - Hub：拿真实信任名单的副本走 v0.5 → v0.6 → v0.5 → v0.6，8 台设备、2 台撤销始终不变；回滚后在 v0.5 下新撤销的一台，v0.6 认。发布说明写的那条限制也复现了：回滚后不删 `trust.json.bak`、之后主文件又丢了，v0.6 会用旧备份把那台设备带回来。
-  - AirPlay 接收端（取自发布演练包）：默认 25 例跑了两遍都全过（中间隔着慢用例），6 个慢用例全过。
-  - 硬件解码：H.264 / H.265 各 29 次隐藏后恢复全部成功（最慢 122.3 ms / 41.3 ms，上限 150 ms）；4 路 30 分钟 59.98 / 15.00 fps，解码错误 0，内存 +0.40%，线程和 fd 不涨，降频档位一直是 0。解码器是 `OMX.rk.video_decoder.avc` / `.hevc`。和旧基线比两项恢复都慢了一点（H.264 最慢 +8 ms，H.265 中位 +14 ms），没有定过容差。
-  - 真机顺带查出 `#140` 带进来的毛病：演练包里的 Hub 自报 `0.3.0`。`#144` 已修，修后的包在盒上报 `0.6.0`。
+- **真机三项都过**（RK3566 盒，Android 11，12-07 上午）。盒上现有 App 和它已有的数据没动，只在它的数据目录里新建了测试目录 `hil-hub-scratch/`： Hub：拿真实信任名单的副本走 v0.5 → v0.6 → v0.5 → v0.6，8 台设备、2 台撤销始终不变；回滚后在 v0.5 下新撤销的一台，v0.6 认。发布说明写的那条限制也复现了：回滚后不删 `trust.json.bak`、之后主文件又丢了，v0.6 会用旧备份把那台设备带回来。；AirPlay 接收端（取自发布演练包）：默认 25 例跑了两遍都全过（中间隔着慢用例），6 个慢用例全过。；硬件解码：H.264 / H.265 各 29 次隐藏后恢复全部成功（最慢 122.3 ms / 41.3 ms，上限 150 ms）；4 路 30 分钟 59.98 / 15.00 fps，解码错误 0，内存 +0.40%，线程和 fd 不涨，降频档位一直是 0。解码器是 `OMX.rk.video_decoder.avc` / `.hevc`。和旧基线比两项恢复都慢了一点（H.264 最慢 +8 ms，H.265 中位 +14 ms），没有定过容差。；真机顺带查出 `#140` 带进来的毛病：演练包里的 Hub 自报 `0.3.0`。`#144` 已修，修后的包在盒上报 `0.6.0`。
 - 这三项**没有证明**的：盒子 SELinux 是 Permissive（Hub 读 `somaxconn` 和开 netlink 的几条拒绝只因此才放行）；Hub 没开 `--listen`、没有真的配对客户端，Hub 和 AirPlay 都是从 adb 起的二进制，不是 App 自己拉起的；AirPlay 用例走回环地址，没有真 iPhone，没有 ASan；解码压测每项只跑了一次，不出画面，不打开 GOP 影子追帧、瓦片调度、本地传输，30 分钟那段是脱离 adb 在盒上跑的，H.265 走硬解是从解码器名字推断的。
 - `docs/HIL_CHECKLIST.md` 的 R3 命令照实测改过：原来 `pipefail` 那行在 zsh 里是语法错误，整段粘贴时后面的测试根本不跑，逐条执行时失败也显示 `exit=0`。
 
@@ -22,15 +20,17 @@
 1. 等「要你动手的事」：发布密钥已就位，约一次到 RK3566 盒子旁边的时间一次性做完必选 HIL 验收。
 2. 照 `docs/HIL_CHECKLIST.md` 第二版做完必选项，**全部通过并留报告后才解除 `#107` 的合并冻结**（清单开头的规定）。今天只做完 R3；Hub 回滚和 AirPlay 回归是清单之外的补充，不顶替 X1、X2、I1。R0 只做了预检（持久化按用户决定不做）。还没做：R1、R2、R4–R5（要在盒上装 v0.6.0 的部分，等你到盒子旁那次先卸 v0.5.0，12-07 定）、L1–L4、I1–I2、W2、G1–G2、X1–X5、X7–X11。
 3. 清单签完后：`#107` 转正式并合 `main`，再打 `v0.6.0` tag（第一次真用发布密钥，两个签名任务要等你在 Actions 页点批准；失败会停在签名任务，不会发出包）。
-4. **v0.7.0 优先补齐主链路断链**（源码审计确认）：① 把已有 `box/audio` 接进 Android APK 与 AirPlay 音频通道；② 打通电脑画面进盒子（优先接通 `box/moonlight` 对接开源 Apollo 或补 `direct/` LAU1 推流）；③ 将 `box/scrcpy` 补齐 Hub TLS 并打包进盒；④ 实测无网 5 GHz 热点 + 单颗 ESP32 物理反控闭环；随后 v0.8.0 接通 Miracast / DLNA / Linux 盒真实渲染。
+4. **v0.7.0 优先补齐主链路断链**（源码审计确认）：① 把已有 `box/audio` 接进 Android APK 与 AirPlay 音频通道；② 打通电脑画面进盒子（适配器已在 `feat/v070-pc-to-box` 做完；剩：`v0.6.0` 发版后跨家审 2 家再 squash 合入、App 接线、真 PC 实测）；③ 将 `box/scrcpy` 补齐 Hub TLS 并打包进盒；④ 实测无网 5 GHz 热点 + 单颗 ESP32 物理反控闭环；随后 v0.8.0 接通 Miracast / DLNA / Linux 盒真实渲染。
 5. 留给 v0.6.1 以后：AirPlay PIN 等待改成按地址计数加较小的全局上限（用户 12-07 07:37 回复第 4 项「安早推荐修复」，我理解为 v0.6.0 不改、留到这里）；沙箱真加固并接进联网适配器；Windows 虚拟屏识别与恢复兜底；Linux 盒真实渲染后端（现在采下来的画面没有任何程序接收）；桌面安装包依赖锁；P2 五条；给模拟器包一个 x86_64 的 Hub（现在没有任何 CI 关验证 Hub 活着）；AirPlay PIN 失败计数重启后清零；Linux Hub 离线模式仍广播带视频能力位的 `_airplay._tcp`；信任库已同步但目录变只读时，第一次撤销才报错；第三方依赖的许可证没有任何一关自动核对（只有手动 `--online`），要补一份仓库内白名单离线对账；AirPlay：还没开始会话的设备会被别的主机一个请求挤掉（实测「记住的手机」在有人不停发请求时 20 次全失败，老问题），正确 PIN 不分地址地清零占位计数；发版里 `choco install nsis` 没有重试，社区源 503 就要手动重跑那个任务；发版没有任何一关核对包里 Hub 自报的版本号（arm64 的 Hub 在 CI 机器上跑不起来，`#144` 是真机查出来的）；版本号的次、补丁位到 100 以上时，发版要到 Gradle 那一步才失败；`lume-rtc-devbench` 运行期间 `dumpsys media.resource_manager` 在盒上会超时；打 DMG 的 `hdiutil create` 没有重试（`desktop/scripts/build_desktop.py`），构建机偶发 `Resource busy` 就要手动重跑那个任务；发货固件默认关掉网络 ADB（5555）：验收盒的固件自带开关 `persist.internet_adb_enable=1`，出厂是不是默认开着不知道（12-07 用户定这一轮不动）。
 
 ## 待你决定
-- 暂无。12-07 下午的三项都已定，见「当前状态」和 `docs/log.tsv`。
+- **v0.7.0 ② 跨家审走哪条路**：任务说明写「进舰桥协作室」，12-05 起全局规则改成 Orca `orca-review`（旧舰桥协作室不再用）。A. Orca，两家（OpenAI + Google 各一）（推荐：现行规则；本分支是加密配对 + 外联边界的大改动，按规则要 2 家）；B. 照任务说明走舰桥协作室；C. Orca 只审一家。
+- **本轮临时件清理**：Mac 两个子任务工作树 `.claude/worktrees/ml-gamestream`、`ml-runtime` 和本地分支 `wt/v070-ml-gamestream`、`wt/v070-ml-runtime`（都已合进本分支）；ubuntu 工作盘 `lume-v070-pc-to-box/` 下的构建与缓存（`build-linux-*`、`base-14e7f7b`、`e2e-build`、`cache`、`tmp`、`fetchtest`、`src`）。A. 全部挪进待删区，只留 ubuntu 的 `third_party`、`android-work`、`dl`（真 PC 实测时直接用）（推荐）；B. 全部挪走；C. 先都留着。NDK 不在清单里，照用户定的留着。
 
 ## 要你动手的事（不阻塞，回来一起做）
 - ~~生成 Android 发布密钥~~：**已完成并核对（12-07 15:34）**——`android-release` 的 3 个 secret 和 `ANDROID_RELEASE_CERT_SHA256` 均已在 GitHub 就位；你只需确认密码管理器 + 离线 U 盘备份稳妥后再清理本机副本。
 - **到盒子旁边那一次（12-07 定一次做完）**：卸 v0.5.0（会清掉盒上 App 的数据，包括 8 台已配对的设备，`hil-hub-scratch/` 也跟着清掉）→ 装 v0.6.0 → R1（App 冷启动、App 自己拉起 Hub、用手机扫码完成一次配对）、R2 实体键、R5、R4 拔网线与热点、X 里在这台盒上做的项。其余要人的项照清单第二版：L1–L4（Linux 盒）、I1–I2（iPhone）、W2（Windows）、G1–G2（眼镜）、X 各项。R4(a) 的手机投屏要一台能用 adb 的 Android 13+ 手机：Mac 上连着的那台按 12-07 的决定我不碰，由你自己操作或另备一台。X10 要另找一台 `/data/user/0` 是软链的 Android 设备（和 X5 一样不在这台盒上做）。
+- **真 PC 实测 v0.7.0 ②**（第一次真互通）：一台装 Sunshine 或 Apollo 的电脑，在 ubuntu 或盒子上跑 `lume-moonlight --pair --host <PC 地址> --state-dir <目录>`，把打出来的 PIN 输进 PC 的网页，再 `--run` 看画面、声音、键鼠。顺带看三件替身验不到的事：客户端证书生效时间（PC 时钟慢时）、`/unpair` 会不会影响别的客户端、TLS 1.3 下的客户端证书。
 - 发版那天：打 `v0.6.0` tag 后，到 Actions 页给两个 Android 签名任务点批准（`android-release` 现在要你本人批准）。
 
 ## 卡点

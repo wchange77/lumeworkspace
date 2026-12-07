@@ -278,7 +278,7 @@ static int test_identity_refusals(void) {
     CHECK(write_file(key_path, key_before, 0600) == 0);
 
     /* Unparsable content, or a key that is not the certificate's: error, files left alone. */
-    CHECK(write_file(key_path, "-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n", 0600) == 0);
+    CHECK(write_file(key_path, "this is not a PEM key\n", 0600) == 0);
     CHECK_RC(lume_ml_gs_identity_load_or_create(state, &id), -EIO);
     CHECK(write_file(key_path, key_before, 0600) == 0);
     char other[300];

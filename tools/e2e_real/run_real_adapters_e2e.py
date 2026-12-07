@@ -11,7 +11,7 @@ Rust (--locked), pinned MediaMTX v1.22.1, and live FFmpeg:
   - lume-real-stream (box/stream + MediaMTX + FFmpeg RTSP/SRT/HLS + DLNA DMR)
   - lume-real-airplay (box/airplay ALAC/AAC + D2 video + Video URL handoff + trust store)
   - lume-real-miracast (box/miracast [MS-MICE] TCP PIN + WFD RTSP M1-M7/M8 + RTP/MPEG-TS)
-  - lume-real-moonlight (box/moonlight 4-digit PIN/HMAC + trust store + Sunshine TCP + anti-stuck-key)
+  - lume-real-moonlight (box/moonlight trust store + Sunshine TCP + anti-stuck-key; GameStream pairing is in box/moonlight ctest)
 
 Drives 3 concurrent real adapters in the 3-screen surround slots (verifying focus,
 mix_all, and lock audio routing with non-silent RMS and aligned monotonic PTS), then
@@ -444,7 +444,6 @@ def run_self_test() -> Dict[str, Any]:
         mice_decode_frame,
         mice_encode_frame,
         packetize_wfd_lpcm_ts,
-        sunshine_compute_server_hmac,
         wrap_rtp_mp2t,
     )
 
@@ -460,13 +459,11 @@ def run_self_test() -> Dict[str, Any]:
     rtp = wrap_rtp_mp2t(1, b"".join(lpcm_pkts))
     _assert(len(rtp) == 12 + 188 * len(lpcm_pkts) and rtp[1] == 33, "RTP MP2T framing")
 
-    mac = sunshine_compute_server_hmac("7391", b"\xaa" * 16, 42, b"\xbb" * 32, b"\xcc" * 32, b"\xdd" * 32, b"CERT")
-    _assert(len(mac) == 32, "Sunshine HMAC-SHA-256 length")
     return {
         "ok": True,
         "mode": "self-test",
         "mediamtx_version": pin["MEDIAMTX_VERSION"],
-        "checks_passed": 5,
+        "checks_passed": 4,
     }
 
 
@@ -1057,20 +1054,23 @@ def run_live_e2e(args: argparse.Namespace) -> Dict[str, Any]:
         _assert(st_pre_key.get("held_keys") == 1, f"expected held_keys==1 on tile 1 before eviction: {st_pre_key}")
 
         # ---- 6. Scenario D + E (Part 2): 4th Real Adapter (box/moonlight) + FIFO Eviction + Dual-Fence Reuse ----
-        print("[e2e-real] Scenario D + E (Part 2): box/moonlight pairing + 4th-adapter FIFO eviction + dual-fence...", flush=True)
-        sunshine_srv = SunshinePeerServer(media_host, pin="7391", h264_idr_au=sample_idr_bytes)
+        print("[e2e-real] Scenario D + E (Part 2): box/moonlight trust store + 4th-adapter FIFO eviction + dual-fence...", flush=True)
+        sunshine_srv = SunshinePeerServer(media_host, h264_idr_au=sample_idr_bytes)
         sunshine_srv.start()
 
+        # The trust-store entry a successful GameStream pairing writes (the pairing itself, PIN and RSA
+        # proofs over HTTP/HTTPS, runs against a host stand-in in box/moonlight ctest).
         ml_trust_dir = run_dir / "ml_trust"
-        pair_res = moonlight_ad.call(f"PAIR_TCP {media_host} {sunshine_srv.port} pc-sunshine-1 7391 {ml_trust_dir}")
+        pair_res = moonlight_ad.call(
+            f"TRUST_SEED pc-sunshine-1 {sunshine_srv.server_cert_der.hex()} {ml_trust_dir}"
+        )
         _assert(
             pair_res.get("ok") is True
-            and pair_res["wrong_pin_rejected"] is True
             and pair_res["dir_mode"] == 0o700
             and pair_res["file_mode"] == 0o600
             and pair_res["pinned_ok"] is True
             and pair_res["rogue_rejected"] is True,
-            f"Moonlight TCP pairing / trust store failed: {pair_res}",
+            f"Moonlight trust store failed: {pair_res}",
         )
 
         # Open Moonlight session (fail-closed until consent decision) & attach as 4th adapter on lumehub -> FIFO evicts tile 1!
@@ -1229,7 +1229,6 @@ def run_live_e2e(args: argparse.Namespace) -> Dict[str, Any]:
 
         summary["scenarios"]["moonlight_sunshine_anti_stuck_key"] = {
             "ok": True,
-            "wrong_pin_rejected": True,
             "rogue_cert_rejected": True,
             "trust_dir_mode": oct(pair_res["dir_mode"]),
             "trust_file_mode": oct(pair_res["file_mode"]),

@@ -102,7 +102,7 @@ target_link_libraries(lume-real-miracast PRIVATE
 )
 target_compile_options(lume-real-miracast PRIVATE ${LUME_E2E_REAL_WARNINGS})
 
-# 5. Real box/moonlight adapter driver (4-digit PIN + HMAC + 0700/0600 trust store + TCP Sunshine peer + D2/LAF1 + anti-stuck-key).
+# 5. Real box/moonlight adapter driver (0700/0600 trust store + TCP Sunshine peer + D2/LAF1 + anti-stuck-key).
 add_executable(lume-real-moonlight real_moonlight_adapter.c)
 target_include_directories(lume-real-moonlight PRIVATE ${REPO_ROOT}/box/moonlight/src)
 target_link_libraries(lume-real-moonlight PRIVATE

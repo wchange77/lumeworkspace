@@ -2,9 +2,10 @@
 /*
  * Real box/moonlight C11 adapter process for live E2E integration:
  *   - Links real liblume_moonlight.a directly.
- *   - Pairs over real TCP with a local Sunshine-compatible peer stub using
- *     4-digit PIN + CSPRNG salt/nonce + HMAC-SHA-256 + 0700/0600 X.509 cert
- *     SHA-256 trust store (verifying wrong PIN and rogue MITM cert rejection).
+ *   - Seeds the 0700/0600 SHA-256 certificate trust store the way a successful
+ *     GameStream pairing leaves it (the pairing itself, PIN and RSA proofs over
+ *     HTTP/HTTPS, is tested against a host stand-in in box/moonlight ctest) and
+ *     verifies the pinned host certificate is accepted and a rogue one refused.
  *   - Implements a real TCP LumeMlBackendOps streaming live H.264/H.265 video
  *     into LumeMlVideoPipeline (D2 SOCK_SEQPACKET+memfd -> real rtc/) and 48 kHz
  *     stereo PCM audio into LumeMlAudioPipeline (canonical LAF1 -> real box/audio/).
@@ -305,7 +306,14 @@ static int sb_start_connection(void *ctx, const LumeMlStreamConfig *cfg,
         (void)cbs->on_video_setup(cbs->ctx, cfg->codec, cfg->width, cfg->height, cfg->fps);
     }
     if (cbs->on_audio_init) {
-        (void)cbs->on_audio_init(cbs->ctx, LUME_AUDIO_SAMPLE_RATE, LUME_AUDIO_CHANNELS, 240u);
+        /* The Sunshine stereo layout; this peer then sends PCM (is_opus false), not Opus. */
+        const LumeMlOpusConfig oc = {.sample_rate_hz = LUME_AUDIO_SAMPLE_RATE,
+                                     .channels = LUME_AUDIO_CHANNELS,
+                                     .streams = 1u,
+                                     .coupled_streams = 1u,
+                                     .samples_per_frame = 240u,
+                                     .mapping = {0u, 1u}};
+        (void)cbs->on_audio_init(cbs->ctx, &oc);
     }
     if (cbs->on_connection_started) {
         cbs->on_connection_started(cbs->ctx);
@@ -461,36 +469,19 @@ static void cleanup_session(void) {
     }
 }
 
-static int read_tcp_line(int fd, char *buf, size_t cap, int timeout_ms) {
-    size_t used = 0u;
-    uint64_t deadline = mono_ms() + (uint64_t)timeout_ms;
-    while (used + 1u < cap) {
-        uint64_t now = mono_ms();
-        int rem = (now < deadline) ? (int)(deadline - now) : 0;
-        struct pollfd pfd = { fd, POLLIN, 0 };
-        int pr;
-        do {
-            pr = poll(&pfd, 1, rem);
-        } while (pr < 0 && errno == EINTR);
-        if (pr <= 0) return (pr == 0) ? -ETIMEDOUT : -errno;
-        char ch = 0;
-        ssize_t n = recv(fd, &ch, 1u, 0);
-        if (n <= 0) return -EPIPE;
-        if (ch == '\n') break;
-        if (ch != '\r') buf[used++] = ch;
-    }
-    buf[used] = '\0';
-    return (int)used;
-}
-
-static void cmd_pair_tcp(const char *args) {
-    char host[64] = {0}, host_id[65] = {0}, pin[16] = {0}, trust_dir[256] = {0};
-    unsigned port = 0u;
-    if (sscanf(args, "%63s %u %64s %15s %255s", host, &port, host_id, pin, trust_dir) != 5) {
-        printf("{\"ok\":false,\"error\":\"bad PAIR_TCP\"}\n");
+/* TRUST_SEED <host_id> <server_cert_hex> <trust_dir>: writes the trust-store entry a successful
+ * GameStream pairing writes (lume_ml_gs_pair), then checks what the session path relies on. */
+static void cmd_trust_seed(const char *args) {
+    char host_id[65] = {0}, cert_hex[1025] = {0}, trust_dir[256] = {0};
+    if (sscanf(args, "%64s %1024s %255s", host_id, cert_hex, trust_dir) != 3) {
+        printf("{\"ok\":false,\"error\":\"bad TRUST_SEED\"}\n");
         return;
     }
-
+    if (hex_decode(cert_hex, g_pinned_server_cert, sizeof(g_pinned_server_cert), &g_pinned_server_cert_len) != 0 ||
+        g_pinned_server_cert_len == 0u) {
+        printf("{\"ok\":false,\"error\":\"bad server certificate hex\"}\n");
+        return;
+    }
     int rc = lume_ml_trust_store_init(&g_store, trust_dir);
     if (rc != 0) {
         printf("{\"ok\":false,\"error\":\"trust_store_init\",\"rc\":%d}\n", rc);
@@ -499,107 +490,19 @@ static void cmd_pair_tcp(const char *args) {
     g_store_init = true;
 
     static const uint8_t k_cli_cert[] = "LUME-MOONLIGHT-CLIENT-X509-DER-V1";
-    LumeMlPairingCtx pctx;
-    lume_ml_pairing_init(&pctx);
-
-    /* 1. Verify wrong PIN fails closed against real Sunshine TCP peer. */
-    LumeMlPairingChallenge ch_bad;
-    rc = lume_ml_pairing_begin(&pctx, host_id, "Sunshine Host", "0000",
-                               k_cli_cert, sizeof(k_cli_cert) - 1u, &ch_bad);
-    bool wrong_pin_rejected = false;
-    if (rc == 0) {
-        int fd = tcp_connect_ipv4(host, (uint16_t)port);
-        if (fd >= 0) {
-            char salt_hex[33], cch_hex[65], cfp_hex[65], req[512], resp_line[2048];
-            lume_ml_hex_encode(ch_bad.salt, sizeof(ch_bad.salt), salt_hex);
-            lume_ml_hex_encode(ch_bad.client_challenge, sizeof(ch_bad.client_challenge), cch_hex);
-            lume_ml_hex_encode(ch_bad.client_cert_fp, sizeof(ch_bad.client_cert_fp), cfp_hex);
-            int n = snprintf(req, sizeof(req), "PAIR %s %s %s %s %" PRIu64 "\n",
-                             host_id, salt_hex, cch_hex, cfp_hex, ch_bad.nonce);
-            if (write_exact(fd, req, (size_t)n) == 0 &&
-                read_tcp_line(fd, resp_line, sizeof(resp_line), 2000) > 0) {
-                char hmac_h[65] = {0}, sch_h[65] = {0}, cert_h[1025] = {0};
-                uint64_t rnonce = 0u;
-                if (sscanf(resp_line, "PAIR_OK %64s %64s %1024s %" PRIu64,
-                           hmac_h, sch_h, cert_h, &rnonce) == 4) {
-                    LumeMlPairingResponse pr;
-                    memset(&pr, 0, sizeof(pr));
-                    uint8_t cert_raw[512];
-                    size_t clen = 0u, tmp_l = 0u;
-                    if (hex_decode(hmac_h, pr.server_response_hmac, 32u, &tmp_l) == 0 &&
-                        hex_decode(sch_h, pr.server_challenge, 32u, &tmp_l) == 0 &&
-                        hex_decode(cert_h, cert_raw, sizeof(cert_raw), &clen) == 0) {
-                        pr.server_cert_der = cert_raw;
-                        pr.server_cert_der_len = clen;
-                        pr.nonce = rnonce;
-                        wrong_pin_rejected = (lume_ml_pairing_finish(&pctx, &g_store, &pr,
-                                                                     1733356800ull, NULL) == -EACCES);
-                    }
-                }
-            }
-            close(fd);
-        }
-    }
-
-    /* 2. Valid 4-digit PIN pairing over real TCP -> persist 0700/0600 trust store. */
-    LumeMlPairingChallenge ch_ok;
-    rc = lume_ml_pairing_begin(&pctx, host_id, "Sunshine Host", pin,
-                               k_cli_cert, sizeof(k_cli_cert) - 1u, &ch_ok);
-    if (rc != 0) {
-        printf("{\"ok\":false,\"error\":\"pairing_begin\",\"rc\":%d}\n", rc);
+    LumeMlTrustedHost th;
+    memset(&th, 0, sizeof(th));
+    snprintf(th.host_id, sizeof(th.host_id), "%s", host_id);
+    snprintf(th.label, sizeof(th.label), "%s", "Sunshine Host");
+    th.paired_epoch_sec = 1733356800ull;
+    if (lume_ml_cert_fingerprint_hex(k_cli_cert, sizeof(k_cli_cert) - 1u, th.client_cert_fp) != 0 ||
+        lume_ml_cert_fingerprint_hex(g_pinned_server_cert, g_pinned_server_cert_len, th.server_cert_fp) != 0 ||
+        (rc = lume_ml_trust_store_upsert(&g_store, &th)) != 0 || (rc = lume_ml_trust_store_save(&g_store)) != 0) {
+        printf("{\"ok\":false,\"error\":\"trust_store_write\",\"rc\":%d}\n", rc);
         return;
     }
 
-    int fd = tcp_connect_ipv4(host, (uint16_t)port);
-    if (fd < 0) {
-        printf("{\"ok\":false,\"error\":\"tcp_connect\",\"rc\":%d}\n", fd);
-        return;
-    }
-    char salt_hex[33], cch_hex[65], cfp_hex[65], req[512], resp_line[2048];
-    lume_ml_hex_encode(ch_ok.salt, sizeof(ch_ok.salt), salt_hex);
-    lume_ml_hex_encode(ch_ok.client_challenge, sizeof(ch_ok.client_challenge), cch_hex);
-    lume_ml_hex_encode(ch_ok.client_cert_fp, sizeof(ch_ok.client_cert_fp), cfp_hex);
-    int n = snprintf(req, sizeof(req), "PAIR %s %s %s %s %" PRIu64 "\n",
-                     host_id, salt_hex, cch_hex, cfp_hex, ch_ok.nonce);
-    int rlen = -1;
-    if (write_exact(fd, req, (size_t)n) == 0) {
-        rlen = read_tcp_line(fd, resp_line, sizeof(resp_line), 2000);
-    }
-    close(fd);
-    if (rlen <= 0) {
-        printf("{\"ok\":false,\"error\":\"pair_tcp_io\"}\n");
-        return;
-    }
-
-    char hmac_h[65] = {0}, sch_h[65] = {0}, cert_h[1025] = {0};
-    uint64_t rnonce = 0u;
-    if (sscanf(resp_line, "PAIR_OK %64s %64s %1024s %" PRIu64,
-               hmac_h, sch_h, cert_h, &rnonce) != 4) {
-        printf("{\"ok\":false,\"error\":\"pair_resp_parse\"}\n");
-        return;
-    }
-    LumeMlPairingResponse pr;
-    memset(&pr, 0, sizeof(pr));
-    size_t tmp_l = 0u;
-    if (hex_decode(hmac_h, pr.server_response_hmac, 32u, &tmp_l) != 0 ||
-        hex_decode(sch_h, pr.server_challenge, 32u, &tmp_l) != 0 ||
-        hex_decode(cert_h, g_pinned_server_cert, sizeof(g_pinned_server_cert),
-                   &g_pinned_server_cert_len) != 0) {
-        printf("{\"ok\":false,\"error\":\"pair_hex_decode\"}\n");
-        return;
-    }
-    pr.server_cert_der = g_pinned_server_cert;
-    pr.server_cert_der_len = g_pinned_server_cert_len;
-    pr.nonce = rnonce;
-
-    uint8_t cli_proof[LUME_ML_SHA256_BYTES];
-    rc = lume_ml_pairing_finish(&pctx, &g_store, &pr, 1733356800ull, cli_proof);
-    if (rc != 0) {
-        printf("{\"ok\":false,\"error\":\"pairing_finish\",\"rc\":%d}\n", rc);
-        return;
-    }
-
-    /* 3. Verify 0700 dir, 0600 file, reload from disk, and rogue MITM cert rejection (-EACCES). */
+    /* 0700 dir, 0600 file, reload from disk, pinned certificate accepted, rogue MITM certificate refused. */
     struct stat sd, sf;
     int dir_mode = (stat(g_store.store_dir, &sd) == 0) ? (int)(sd.st_mode & 0777) : -1;
     int file_mode = (stat(g_store.store_file, &sf) == 0) ? (int)(sf.st_mode & 0777) : -1;
@@ -619,14 +522,10 @@ static void cmd_pair_tcp(const char *args) {
                                                             k_mitm, sizeof(k_mitm) - 1u,
                                                             NULL) == -EACCES);
 
-    printf("{\"ok\":%s,\"wrong_pin_rejected\":%s,\"dir_mode\":%d,\"file_mode\":%d"
+    printf("{\"ok\":%s,\"dir_mode\":%d,\"file_mode\":%d"
            ",\"reload_ok\":%s,\"pinned_ok\":%s,\"rogue_rejected\":%s,\"server_fp\":\"%s\"}\n",
-           (wrong_pin_rejected && dir_mode == 0700 && file_mode == 0600 &&
-            pinned_ok && rogue_rejected)
-               ? "true"
-               : "false",
-           wrong_pin_rejected ? "true" : "false", dir_mode, file_mode,
-           reload_ok ? "true" : "false", pinned_ok ? "true" : "false",
+           (dir_mode == 0700 && file_mode == 0600 && pinned_ok && rogue_rejected) ? "true" : "false",
+           dir_mode, file_mode, reload_ok ? "true" : "false", pinned_ok ? "true" : "false",
            rogue_rejected ? "true" : "false", verified_fp);
 }
 
@@ -806,8 +705,8 @@ int main(void) {
         }
         if (n == 0u) continue;
 
-        if (strncmp(line, "PAIR_TCP ", 9u) == 0) {
-            cmd_pair_tcp(line + 9);
+        if (strncmp(line, "TRUST_SEED ", 11u) == 0) {
+            cmd_trust_seed(line + 11);
         } else if (strncmp(line, "OPEN_SESSION ", 13u) == 0) {
             cmd_open_session(line + 13);
         } else if (strncmp(line, "BUS_LINE ", 9u) == 0) {

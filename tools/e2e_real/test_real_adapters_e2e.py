@@ -33,7 +33,6 @@ from tools.e2e_real.protocol_peers import (  # noqa: E402
     mice_decode_frame,
     mice_encode_frame,
     packetize_wfd_lpcm_ts,
-    sunshine_compute_server_hmac,
     wrap_rtp_mp2t,
 )
 
@@ -122,36 +121,18 @@ class TestRealAdaptersE2EOffline(unittest.TestCase):
         self.assertEqual(rtp[1], 33)
         self.assertEqual(struct.unpack("!H", rtp[2:4])[0], 7)
 
-    def test_sunshine_peer_pairing_and_hmac(self) -> None:
-        salt = b"\x11" * 16
-        cch = b"\x22" * 32
-        sch = b"\x33" * 32
-        cfp = b"\x44" * 32
-        cert = b"TEST-SERVER-CERT"
-        m1 = sunshine_compute_server_hmac("7391", salt, 99, cch, sch, cfp, cert)
-        m2 = sunshine_compute_server_hmac("0000", salt, 99, cch, sch, cfp, cert)
-        self.assertEqual(len(m1), 32)
-        self.assertNotEqual(m1, m2)
-
-        srv = SunshinePeerServer("127.0.0.1", pin="7391")
+    def test_sunshine_peer_has_no_pairing_shortcut(self) -> None:
+        # Pairing is real GameStream now (box/moonlight ctest); the peer must not answer the old
+        # made-up PAIR handshake.
+        srv = SunshinePeerServer("127.0.0.1")
         srv.start()
         try:
             with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as s:
                 s.settimeout(2.0)
-                s.sendall(f"PAIR pc1 {salt.hex()} {cch.hex()} {cfp.hex()} 99\n".encode("ascii"))
-                line = s.recv(2048).decode("ascii").strip()
-            parts = line.split()
-            self.assertEqual(parts[0], "PAIR_OK")
-            got_mac = bytes.fromhex(parts[1])
-            got_sch = bytes.fromhex(parts[2])
-            got_cert = bytes.fromhex(parts[3])
-            got_nonce = int(parts[4])
-            self.assertEqual(got_nonce, 99)
-            exp_mac = sunshine_compute_server_hmac("7391", salt, 99, cch, got_sch, cfp, got_cert)
-            self.assertEqual(got_mac, exp_mac)
+                s.sendall(b"PAIR pc1 00 00 00 99\n")
+                self.assertEqual(s.recv(2048), b"")
         finally:
             srv.stop()
-
 
 if __name__ == "__main__":
     unittest.main()

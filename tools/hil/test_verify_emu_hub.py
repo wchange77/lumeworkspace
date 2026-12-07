@@ -3,7 +3,10 @@ import subprocess
 import unittest
 from unittest import mock
 
-from hil import verify_emu_hub
+try:
+    from hil import verify_emu_hub
+except ModuleNotFoundError:
+    import verify_emu_hub
 
 
 class VerifyEmuHubTest(unittest.TestCase):

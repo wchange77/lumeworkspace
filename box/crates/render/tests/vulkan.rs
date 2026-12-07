@@ -472,6 +472,40 @@ fn resizes_tile_quad_immediately_when_decoded_frame_rotates() {
         }
         device.borrow_mut().fences[(tick - 1) as usize] = true;
     }
+
+    // Online metadata/slot re-upsert (unchanged declared 1920x1080) must preserve
+    // the active 498x1080 rendered portrait aspect both on a static 0-fps frame and
+    // on a continuing same-size portrait frame (never stretching back to 16:9).
+    renderer
+        .upsert_tile(TileDescriptor::desktop(1, "AirPlay Renamed", 1920, 1080))
+        .unwrap();
+    for (tick, with_frame) in [(5u64, false), (6u64, true)] {
+        let plan = renderer.pacer().plan(tick * INTERVAL).unwrap();
+        let sample_ns = plan.wake_ns / 2_000_000 * 2_000_000;
+        provider.advance_by_ns(sample_ns - provider.current_ts_ns());
+        renderer
+            .render_with_video(
+                plan.vsync_ns,
+                plan.wake_ns,
+                &mut provider,
+                |_| true,
+                |_| {
+                    if with_frame {
+                        Some(lease_sized(&device, tick, 100 + tick as i64, 498, 1080))
+                    } else {
+                        None
+                    }
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let aspect_after_reupsert = *device.borrow().tile_aspects.last().unwrap();
+        assert!(
+            (0.3f32..=0.6f32).contains(&aspect_after_reupsert),
+            "tick {tick}: expected portrait mesh after online re-upsert, got {aspect_after_reupsert}"
+        );
+        device.borrow_mut().fences[(tick - 1) as usize] = true;
+    }
     renderer.quiesce();
 }
 

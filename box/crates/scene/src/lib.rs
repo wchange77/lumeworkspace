@@ -1244,11 +1244,16 @@ impl SpatialScene {
     ) -> Result<(), SceneError> {
         if let Some(existing) = self.tiles.iter_mut().find(|t| t.tile_id == tile.tile_id) {
             let tile_id = tile.tile_id;
+            let clear_render_size = !tile.online
+                || existing.width != tile.width
+                || existing.height != tile.height;
             if !tile.online && self.pending_focus.is_some_and(|(id, _)| id == tile_id) {
                 self.pending_focus = None;
             }
             *existing = tile;
-            self.render_sizes.retain(|(id, _)| *id != tile_id);
+            if clear_render_size {
+                self.render_sizes.retain(|(id, _)| *id != tile_id);
+            }
             return Ok(());
         }
         if self.tiles.len() >= MAX_TILES {

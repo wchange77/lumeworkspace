@@ -13,6 +13,8 @@ Offline default mode (invoked by tools/audit-public.sh, zero network, < 1 s):
      workspace/path/patch targets.
   3. Validates Go go.mod, go.sum, and go.work files for in-repo replace/use
      paths, pinned module versions, and Go 1.17+ SHA-256 (h1:) go.sum coverage.
+  4. Requires the exact external sources, checksums, pins and notice licenses
+     to be reviewed in tools/license_allowlist.tsv.
 
 Optional --online mode (for local/release preflight):
   Runs govulncheck -format json (when installed), cargo-audit (when installed),
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -86,6 +89,10 @@ DOWNLOAD_URL_SUFFIXES = ("_URL", "_URI", "_ARCHIVE", "_TARBALL")
 ALL_URL_SUFFIXES = ("_URL", "_URI", "_ARCHIVE", "_TARBALL", "_REPO", "_SOURCE")
 
 AIRPLAY_BUILD_SCRIPT = "box/airplay/build_android_arm64.sh"
+LICENSE_ALLOWLIST = "tools/license_allowlist.tsv"
+DESKFLOW_SOURCE = "https://github.com/deskflow/deskflow"
+# The existing notice explicitly says Deskflow is separate and never linked.
+DESKFLOW_EXTERNAL_USAGE = "76be3c39b77c6f539a2ac061ec1641755f94877eb0bdc48c5db2c4903c4db0fb"
 AIRPLAY_SCRIPT_PINS = (
     ("UXPLAY_REPO", "UXPLAY_COMMIT"),
     ("LIBPLIST_REPO", "LIBPLIST_COMMIT"),
@@ -165,6 +172,7 @@ GPL3_COMPATIBLE_EXCEPTIONS = frozenset(
         "Unicode-3.0",
     }
 )
+KNOWN_LICENSE_TOKENS = GPL3_COMPATIBLE_LICENSES | GPL3_COMPATIBLE_EXCEPTIONS | {"(", ")", "/", "AND", "OR", "WITH"}
 
 SPDX_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bWITH\b|/|[A-Za-z0-9.+-]+")
 OSV_BATCH_LIMIT = 1000
@@ -176,6 +184,7 @@ class AuditStats:
     cargo_locks: int = 0
     cargo_tomls: int = 0
     go_mods: int = 0
+    offline_license_entries: int = 0
     online_advisories: List[Dict[str, Any]] = field(default_factory=list)
     online_warnings: List[str] = field(default_factory=list)
     cargo_crates_audited: int = 0
@@ -298,6 +307,69 @@ def is_gpl3_compatible_spdx(expr: str) -> bool:
     except ValueError:
         return False
     return result and pos == len(tokens)
+
+
+def _license_fingerprint(data: Any) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class LicenseAllowlist:
+    def __init__(self, root: Path, errors: List[str], root_resolved: Path) -> None:
+        self.errors = errors
+        self.entries: Dict[Tuple[str, ...], str] = {}
+        self.used: Set[Tuple[str, ...]] = set()
+        self.go_versions: Set[Tuple[str, str]] = set()
+        self.go_notices: Set[Tuple[str, str]] = set()
+        raw = _read_text_checked(root / LICENSE_ALLOWLIST, LICENSE_ALLOWLIST, errors, root_resolved)
+        for line_no, line in enumerate((raw or "").splitlines(), 1):
+            if not line or line.startswith("#"):
+                continue
+            key, _, license_ = line.rpartition("\t")
+            identity = tuple(key.split("\t"))
+            label = f"{LICENSE_ALLOWLIST}:{line_no}"
+            if len(identity) != 5 or not all(identity) or identity[0] not in {"cargo", "go", "pin", "notice", "airplay"}:
+                errors.append(f"{label}: malformed license allowlist entry")
+                continue
+            if identity[0] == "go":
+                self.go_notices.add((identity[3], license_))
+                identity = (*identity[:3], "-", identity[4])
+            if identity in self.entries:
+                errors.append(f"{label}: duplicate license allowlist entry for {identity[1]!r}")
+                continue
+            # Deskflow is only an external process, not linked or shipped. Bind
+            # that exception to its exact source, license and usage notice.
+            separate_deskflow = (
+                identity[0] == "notice" and identity[3] == DESKFLOW_SOURCE
+                and license_ == "GPL-2.0-only" and identity[4] == DESKFLOW_EXTERNAL_USAGE
+            )
+            known = KNOWN_LICENSE_TOKENS
+            if identity[:2] == ("notice", "**dnsmasq**"):
+                known = known | {"GPL-2.0-only"}  # notice offers a GPLv3 alternative
+            if not separate_deskflow and (
+                not set(SPDX_TOKEN_RE.findall(license_)) <= known or not is_gpl3_compatible_spdx(license_)
+            ):
+                errors.append(f"{label}: unapproved or GPL-3.0-only incompatible license {license_!r}")
+                continue
+            self.entries[identity] = license_
+            if identity[0] == "go":
+                self.go_versions.add((identity[1], identity[2].removesuffix("/go.mod")))
+        if not self.entries:
+            errors.append(f"{LICENSE_ALLOWLIST}: empty or unreadable license allowlist")
+
+    def check(self, rel: str, key: Tuple[str, ...], declared: Optional[str] = None) -> None:
+        name = f"{key[1]}@{key[2]}" if key[2] != "-" else key[1]
+        if key not in self.entries:
+            self.errors.append(f"{rel}: {name} missing from license allowlist at this source/checksum")
+            return
+        self.used.add(key)
+        if declared is not None and self.entries[key] != declared:
+            self.errors.append(
+                f"{rel}: {name} license {declared!r} does not match license allowlist ({self.entries[key]!r})"
+            )
+
+    def finish(self) -> None:
+        for kind, name, version, _, _ in sorted(self.entries.keys() - self.used):
+            self.errors.append(f"{LICENSE_ALLOWLIST}: unused license allowlist entry: {kind} {name} {version}")
 
 
 def _validate_https_url(url: str, label: str, errors: List[str]) -> bool:
@@ -437,11 +509,10 @@ def _verify_airplay_script_pins(
     notice_rows: Sequence[NoticeRow],
     errors: List[str],
     root_resolved: Path,
+    licenses: LicenseAllowlist,
 ) -> None:
     """Reconcile pinned upstream commits in box/airplay/build_android_arm64.sh with THIRD_PARTY_NOTICES.md."""
     script_path = root / AIRPLAY_BUILD_SCRIPT
-    if not script_path.exists() and not script_path.is_symlink():
-        return
     text = _read_text_checked(script_path, AIRPLAY_BUILD_SCRIPT, errors, root_resolved)
     if text is None:
         return
@@ -470,6 +541,9 @@ def _verify_airplay_script_pins(
             )
             continue
         row = matched[0]
+        licenses.check(
+            AIRPLAY_BUILD_SCRIPT, ("airplay", repo_key, commit, repo, "-"), row.license_cell.strip("`")
+        )
         if not _contains_exact_token(f"{row.component} {row.usage}", commit):
             errors.append(
                 f"{AIRPLAY_BUILD_SCRIPT}: THIRD_PARTY_NOTICES.md row (line {row.line_no}) "
@@ -483,6 +557,7 @@ def _verify_pins_and_notices(
     errors: List[str],
     stats: AuditStats,
     root_resolved: Path,
+    licenses: LicenseAllowlist,
 ) -> None:
     pin_paths = [p for p in all_files if p.name.endswith("PIN.txt")]
     pin_rel_map = {_rel_posix(p, root): p for p in pin_paths}
@@ -492,6 +567,18 @@ def _verify_pins_and_notices(
             errors.append(f"missing expected pin file: {expected_rel}")
 
     notices_text, notice_rows = _parse_notices_table(root / "THIRD_PARTY_NOTICES.md", errors, root_resolved)
+    notice_keys: Set[Tuple[str, str]] = set()
+    for row in notice_rows:
+        label = f"THIRD_PARTY_NOTICES.md:{row.line_no}"
+        pair = (row.component, row.source)
+        if pair in notice_keys:
+            errors.append(f"{label}: duplicate notice component/source {row.component!r}")
+        notice_keys.add(pair)
+        usage = _license_fingerprint(row.usage) if row.source == DESKFLOW_SOURCE else "-"
+        licenses.check(label, ("notice", row.component, "-", row.source, usage), row.license_cell.replace("`", ""))
+    notice_licenses = {(row.component, row.license_cell.replace("`", "")) for row in notice_rows}
+    for component, license_ in sorted(licenses.go_notices - notice_licenses):
+        errors.append(f"THIRD_PARTY_NOTICES.md: Go module notice {component!r} must declare {license_!r} from license allowlist")
 
     for ref in sorted(set(PIN_REF_IN_NOTICE_RE.findall(notices_text))):
         if ref not in pin_rel_map:
@@ -511,6 +598,7 @@ def _verify_pins_and_notices(
                 errors.append(f"{rel}: missing required key {req_key}")
 
         upstream_license = data.get("UPSTREAM_LICENSE", "")
+        licenses.check(rel, ("pin", rel, "-", data.get("UPSTREAM_REPO", "-"), _license_fingerprint(data)), upstream_license)
         if upstream_license and not is_gpl3_compatible_spdx(upstream_license):
             errors.append(
                 f"{rel}: UPSTREAM_LICENSE {upstream_license!r} is not GPL-3.0-only compatible"
@@ -615,7 +703,7 @@ def _verify_pins_and_notices(
                     f"{rel}: THIRD_PARTY_NOTICES.md row (line {row.line_no}) is missing pinned {ckey}={cval!r}"
                 )
 
-    _verify_airplay_script_pins(root, notice_rows, errors, root_resolved)
+    _verify_airplay_script_pins(root, notice_rows, errors, root_resolved, licenses)
 
 
 def _load_toml(path: Path, rel: str, errors: List[str], root_resolved: Path) -> Optional[Dict[str, Any]]:
@@ -783,6 +871,7 @@ def _verify_cargo(
     errors: List[str],
     stats: AuditStats,
     root_resolved: Path,
+    licenses: LicenseAllowlist,
 ) -> List[Tuple[str, str]]:
     """Verify Cargo.toml, .cargo/config*, and Cargo.lock integrity; return external (crate, version) pairs."""
     cargo_tomls = [p for p in all_files if p.name == "Cargo.toml"]
@@ -905,6 +994,7 @@ def _verify_cargo(
             if not isinstance(source, str):
                 errors.append(f"{rel}: package {name}@{version} has non-string source")
                 continue
+            licenses.check(rel, ("cargo", name, version, source, checksum if isinstance(checksum, str) else "-"))
             if source.startswith(("registry+", "sparse+")):
                 registry_url = source.split("+", 1)[1]
                 _validate_https_url(registry_url, f"{rel}:{name}@{version}", errors)
@@ -1208,6 +1298,8 @@ def _verify_go_work(
                 errors.append(f"{label}: local replace target {new_target!r} has no go.mod")
         elif _is_floating_ref(new_ver) or not GO_PINNED_VER_RE.fullmatch(new_ver):
             errors.append(f"{label}: remote replace version must be pinned semver, got {new_ver!r}")
+        else:
+            errors.append(f"{label}: remote go.work replacement is not covered by the license allowlist; use go.mod")
 
 
 def _parse_go_sum(
@@ -1215,6 +1307,7 @@ def _parse_go_sum(
     rel: str,
     errors: List[str],
     root_resolved: Path,
+    licenses: LicenseAllowlist,
 ) -> Set[Tuple[str, str]]:
     raw = _read_text_checked(sum_path, rel, errors, root_resolved)
     if raw is None:
@@ -1243,7 +1336,10 @@ def _parse_go_sum(
                 f"{rel}:{line_no}: go.sum h1 hash for {mod} {ver} decoded to {len(decoded)} bytes (expected 32)"
             )
             continue
+        if (mod, ver) in entries:
+            errors.append(f"{rel}:{line_no}: duplicate go.sum entry for {mod} {ver}")
         entries.add((mod, ver))
+        licenses.check(rel, ("go", mod, ver, "-", digest))
     return entries
 
 
@@ -1253,6 +1349,7 @@ def _verify_go(
     errors: List[str],
     stats: AuditStats,
     root_resolved: Path,
+    licenses: LicenseAllowlist,
 ) -> Tuple[List[Tuple[str, str]], List[Path]]:
     """Verify go.mod, go.sum, and go.work integrity.
 
@@ -1268,6 +1365,9 @@ def _verify_go(
 
     for work_path in sorted(go_works):
         _verify_go_work(work_path, _rel_posix(work_path, root), root_resolved, errors)
+        work_sum = work_path.with_name("go.work.sum")
+        if work_sum.exists() or work_sum.is_symlink():
+            _parse_go_sum(work_sum, _rel_posix(work_sum, root), errors, root_resolved, licenses)
 
     external_go_mods: Set[Tuple[str, str]] = set()
     mods_with_external_deps: List[Path] = []
@@ -1309,6 +1409,8 @@ def _verify_go(
                 errors.append(f"{rel}: require {target_mod} must use pinned semver, got {target_ver!r}")
                 continue
             required_sum_targets.append((target_mod, target_ver, is_indirect))
+            if (target_mod, target_ver) not in licenses.go_versions:
+                errors.append(f"{rel}: {target_mod}@{target_ver} missing from license allowlist")
             external_go_mods.add((target_mod, target_ver))
 
         sum_path = mod_path.parent / "go.sum"
@@ -1318,14 +1420,14 @@ def _verify_go(
             if not sum_path.exists() and not sum_path.is_symlink():
                 errors.append(f"{rel}: missing sibling go.sum required for external modules ({sum_rel})")
                 continue
-            sum_entries = _parse_go_sum(sum_path, sum_rel, errors, root_resolved)
+            sum_entries = _parse_go_sum(sum_path, sum_rel, errors, root_resolved, licenses)
             for mod, ver, is_indirect in required_sum_targets:
                 if (mod, f"{ver}/go.mod") not in sum_entries:
                     errors.append(f"{sum_rel}: missing go.mod checksum entry for {mod} {ver}/go.mod")
                 if not is_indirect and (mod, ver) not in sum_entries:
                     errors.append(f"{sum_rel}: missing module checksum entry for {mod} {ver}")
         elif sum_path.exists() or sum_path.is_symlink():
-            _parse_go_sum(sum_path, sum_rel, errors, root_resolved)
+            _parse_go_sum(sum_path, sum_rel, errors, root_resolved, licenses)
 
     return sorted(external_go_mods), mods_with_external_deps
 
@@ -1694,9 +1796,12 @@ def verify_supply_chain(root: Path, *, online: bool = False) -> Tuple[List[str],
 
     root_resolved = root.resolve()
     all_files = _walk_files(root)
-    _verify_pins_and_notices(root, all_files, errors, stats, root_resolved)
-    external_crates = _verify_cargo(root, all_files, errors, stats, root_resolved)
-    external_go_mods, go_mods_with_ext = _verify_go(root, all_files, errors, stats, root_resolved)
+    licenses = LicenseAllowlist(root, errors, root_resolved)
+    _verify_pins_and_notices(root, all_files, errors, stats, root_resolved, licenses)
+    external_crates = _verify_cargo(root, all_files, errors, stats, root_resolved, licenses)
+    external_go_mods, go_mods_with_ext = _verify_go(root, all_files, errors, stats, root_resolved, licenses)
+    licenses.finish()
+    stats.offline_license_entries = len(licenses.used)
 
     if online:
         _run_online_checks(
@@ -1732,6 +1837,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "cargo_locks": stats.cargo_locks,
             "cargo_tomls": stats.cargo_tomls,
             "go_mods": stats.go_mods,
+            "offline_license_entries": stats.offline_license_entries,
             "cargo_crates_audited": stats.cargo_crates_audited,
             "online_advisories": stats.online_advisories,
             "online_warnings": stats.online_warnings,
@@ -1752,7 +1858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(
         f"[supply-chain] OK — {stats.pin_files} PIN file(s) reconciled with THIRD_PARTY_NOTICES.md, "
         f"{stats.cargo_locks} Cargo.lock(s), {stats.cargo_tomls} Cargo.toml(s), and "
-        f"{stats.go_mods} go.mod(s){extra} verified."
+        f"{stats.go_mods} go.mod(s), {stats.offline_license_entries} offline license entries{extra} verified."
     )
     return 0
 

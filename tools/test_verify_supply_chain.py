@@ -23,7 +23,7 @@ import verify_supply_chain as vsc  # noqa: E402
 
 
 def _is_supply_chain_file(rel: str, name: str, parent_name: str) -> bool:
-    if rel in ("THIRD_PARTY_NOTICES.md", vsc.AIRPLAY_BUILD_SCRIPT):
+    if rel in ("THIRD_PARTY_NOTICES.md", vsc.AIRPLAY_BUILD_SCRIPT, "tools/license_allowlist.tsv"):
         return True
     if name.endswith("PIN.txt"):
         return True
@@ -45,14 +45,57 @@ def clone_supply_chain_fixture(dst: Path, src: Path = REPO_ROOT) -> None:
 
 
 class VerifySupplyChainTest(unittest.TestCase):
+    def test_offline_license_catalogue_rejects_lock_notice_and_pin_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_supply_chain_fixture(root)
+            for rel, old, new in (
+                ("box/Cargo.lock", 'version = "0.10.4"', 'version = "0.10.5"'),
+                ("hub/go.sum", "SqMFp9", "ZqMFp9"),
+                ("hub/go.mod", "v0.10.0", "v0.11.0"),
+                ("THIRD_PARTY_NOTICES.md", "`BSD-3-Clause` | Platform syscall", "`MIT` | Platform syscall"),
+                ("THIRD_PARTY_NOTICES.md", "`GPL-2.0-only` | Optional Tier 2", "`APSL-2.0` | Optional Tier 2"),
+            ):
+                with self.subTest(rel=rel, old=old):
+                    path = root / rel
+                    original = path.read_text(encoding="utf-8")
+                    changed = original.replace(old, new, 1)
+                    self.assertNotEqual(original, changed)
+                    path.write_text(changed, encoding="utf-8")
+                    errors, _ = vsc.verify_supply_chain(root)
+                    self.assertTrue(any(rel in e and "license allowlist" in e for e in errors), errors)
+                    path.write_text(original, encoding="utf-8")
+            pin = root / "desktop/extensions/VDD_MIT_PIN.txt"
+            with pin.open("a", encoding="utf-8") as f:
+                f.write("\nEXTRA_VALUE=1\n")
+            errors, _ = vsc.verify_supply_chain(root)
+            self.assertTrue(any("VDD_MIT_PIN.txt" in e and "license allowlist" in e for e in errors), errors)
+
+    def test_offline_license_catalogue_is_required_and_rejects_unknown_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_supply_chain_fixture(root)
+            allowlist = root / "tools/license_allowlist.tsv"
+            text = allowlist.read_text(encoding="utf-8")
+            allowlist.write_text("", encoding="utf-8")
+            errors, _ = vsc.verify_supply_chain(root)
+            self.assertTrue(any("license allowlist" in e for e in errors), errors)
+            for license_ in ("APSL-2.0", "MIT AND LicenseRef-Proprietary", "MIT OR LicenseRef-Proprietary"):
+                with self.subTest(license=license_):
+                    allowlist.write_text(text.replace("MIT OR Apache-2.0", license_, 1), encoding="utf-8")
+                    errors, _ = vsc.verify_supply_chain(root)
+                    self.assertTrue(any("license_allowlist.tsv" in e and license_ in e for e in errors), errors)
+
     def test_real_repo_passes_offline_under_one_second(self) -> None:
         t0 = time.monotonic()
-        errors, stats = vsc.verify_supply_chain(REPO_ROOT, online=False)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("offline audit used network")):
+            errors, stats = vsc.verify_supply_chain(REPO_ROOT, online=False)
         elapsed = time.monotonic() - t0
         self.assertEqual(errors, [], f"unexpected errors: {errors}")
         self.assertEqual(stats.pin_files, 4)
         self.assertGreaterEqual(stats.cargo_locks, 3)
         self.assertGreaterEqual(stats.go_mods, 4)
+        self.assertGreater(stats.offline_license_entries, 0)
         self.assertLess(elapsed, 1.0, f"offline verification too slow: {elapsed:.3f}s")
 
         proc = subprocess.run(
@@ -348,13 +391,20 @@ class VerifySupplyChainTest(unittest.TestCase):
             orig_sum = go_sum.read_text(encoding="utf-8")
 
             # Go 1.17+ lazy go.sum: // indirect dep with only /go.mod hash MUST PASS.
+            digest = "h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg="
+            source = "https://github.com/golang/text"
+            with (root / "THIRD_PARTY_NOTICES.md").open("a", encoding="utf-8") as f:
+                f.write(f"\n| **golang.org/x/text** | {source} | The Go Authors | `BSD-3-Clause` | Test |\n")
+            with (root / vsc.LICENSE_ALLOWLIST).open("a", encoding="utf-8") as f:
+                f.write(f"notice\t**golang.org/x/text**\t-\t{source}\t-\tBSD-3-Clause\n")
+                f.write(f"go\tgolang.org/x/text\tv0.20.0/go.mod\t**golang.org/x/text**\t{digest}\tBSD-3-Clause\n")
             go_mod.write_text(
                 orig_mod + "\nrequire(\n\tgolang.org/x/text v0.20.0 // indirect\n)\n",
                 encoding="utf-8",
             )
             go_sum.write_text(
                 orig_sum
-                + "golang.org/x/text v0.20.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=\n",
+                + f"golang.org/x/text v0.20.0/go.mod {digest}\n",
                 encoding="utf-8",
             )
             errors_indirect, _ = vsc.verify_supply_chain(root)

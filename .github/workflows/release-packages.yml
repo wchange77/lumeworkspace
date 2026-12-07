@@ -749,6 +749,7 @@ jobs:
               raise SystemExit(f"LumeBox APK missing required entries: {missing}")
           print(f"Verified {len(required)} required entries in {sys.argv[1]}")
           PY
+          python3 tools/verify_hub_version.py --apk "$apk" --abi arm64-v8a --version "$RELEASE_VERSION"
 
       - name: Record the digest of the unsigned LumeBox APK
         id: unsigned

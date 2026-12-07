@@ -36,10 +36,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Run public hygiene audit
+      - name: Run public hygiene and offline license allowlist audit
         run: bash ./tools/audit-public.sh
 
-      - name: Run contract verifier negative-control unit tests
+      - name: Run tools unit tests (including offline licenses and packaged Hub)
         run: python3 -m unittest discover -s tools -p 'test_*.py' -v
 
   desktop-branding:
@@ -459,7 +459,7 @@ jobs:
           tools/hil/rk3566_persist_adb.sh --dry-run --serial CI-TEST-SERIAL --pubkey "$TMP_HIL/adbkey.pub"
           tools/hil/board_smoke.sh --dry-run --serial CI-TEST-SERIAL --apk "$TMP_HIL/box.apk"
           tools/hil/board_smoke.sh --self-test
-          tools/hil/emu_smoke.sh --dry-run --apk "$TMP_HIL/box.apk" --create-avd
+          tools/hil/emu_smoke.sh --dry-run --apk "$TMP_HIL/box.apk" --create-avd --require-native-hub
           tools/hil/emu_scrcpy_gate.sh --self-test
           tools/hil/emu_scrcpy_gate.sh --dry-run --scrcpy-bin "$TMP_HIL/lume-scrcpy" --scrcpy-server "$TMP_HIL/scrcpy-server"
           python3 -m unittest discover -s tools/hil -p 'test_*.py' -v
@@ -578,7 +578,7 @@ jobs:
               android_emu_hil = any_match(
                   changed,
                   prefixes=("box/", "rtc/", "hub/", "tools/hil/", "tools/interop/"),
-                  exact=("docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+                  exact=("docs/CONTRACTS.md", "tools/verify_hub_version.py", ".github/workflows/ci.yml"),
               )
               linux_virt_hw = any_match(
                   changed,
@@ -909,7 +909,7 @@ jobs:
         run: bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"
 
   android-emulator-hil:
-    name: Headless Android Emulator HIL (Box APK + Phase 2 scrcpy Gate)
+    name: Headless Android Emulator HIL (Box APK + native Hub + Phase 2 scrcpy)
     needs: changes
     if: needs.changes.outputs.android_emu_hil == 'true'
     runs-on: ubuntu-24.04
@@ -973,12 +973,12 @@ jobs:
           go-version: stable
           cache: false
 
-      - name: Install Rust stable toolchain (aarch64-linux-android)
+      - name: Install Rust stable toolchain (x86_64-linux-android)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
         with:
-          targets: aarch64-linux-android
+          targets: x86_64-linux-android
 
-      - name: Cache Cargo registry and Android arm64 build artifacts
+      - name: Cache Cargo registry and Android x86_64 build artifacts
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -986,10 +986,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            box/android/build/native/cargo-target/
-          key: ${{ runner.os }}-emu-hil-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
+            box/android/build/native/emulator-x86_64/cargo-target/
+          key: ${{ runner.os }}-emu-hil-x86_64-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-emu-hil-cargo-
+            ${{ runner.os }}-emu-hil-x86_64-cargo-
 
       - name: Install CMake, Ninja, and ffmpeg
         run: |
@@ -997,7 +997,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build ffmpeg
 
-      - name: Install Android SDK components (NDK 26.3, API 34 build tools, emulator + API 32 x86_64 image)
+      - name: Install Android SDK components (NDK 26.3, platform 35, API 32 x86_64 emulator)
         run: |
           set -euo pipefail
           ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -1010,7 +1010,7 @@ jobs:
           PKGS=()
           [[ -x "$ANDROID_ROOT/platform-tools/adb" ]] || PKGS+=('platform-tools')
           [[ -x "$ANDROID_ROOT/emulator/emulator" ]] || PKGS+=('emulator')
-          [[ -d "$ANDROID_ROOT/platforms/android-34" ]] || PKGS+=('platforms;android-34')
+          [[ -d "$ANDROID_ROOT/platforms/android-35" ]] || PKGS+=('platforms;android-35')
           [[ -d "$ANDROID_ROOT/build-tools/34.0.0" ]] || PKGS+=('build-tools;34.0.0')
           [[ -d "$ANDROID_ROOT/ndk/26.3.11579264" ]] || PKGS+=('ndk;26.3.11579264')
           [[ -d "$ANDROID_ROOT/system-images/android-32/google_apis/x86_64" ]] || PKGS+=('system-images;android-32;google_apis;x86_64')
@@ -1020,12 +1020,12 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
 
-      - name: Build box arm64 APK and host lume-scrcpy
+      - name: Build Box x86_64 APK and host lume-scrcpy
         run: |
           set -euo pipefail
           # The release variant (throwaway signature here): the emulator installs and starts
           # the same kind of package that a release publishes, not the debug build.
-          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --apk --release
+          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --emulator-x86_64 --apk --release
           cmake -S box/scrcpy -B "$RUNNER_TEMP/build-scrcpy" -G Ninja
           cmake --build "$RUNNER_TEMP/build-scrcpy"
 
@@ -1039,7 +1039,7 @@ jobs:
             -o "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" "$SCRCPY_SERVER_URL"
           printf '%s  %s\n' "$SCRCPY_SERVER_SHA256" "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" | sha256sum -c -
 
-      - name: Run headless emulator box smoke & Phase 2 scrcpy gate
+      - name: Run emulator Box smoke, native Hub liveness and Phase 2 scrcpy gates
         env:
           ANDROID_AVD_HOME: ${{ runner.temp }}/avd
         run: |
@@ -1048,7 +1048,7 @@ jobs:
           tools/hil/emu_smoke.sh \
             --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
             --avd ci-box-api32 --create-avd \
-            --apk box/android/build/lumebox-android-arm64.apk \
+            --apk box/android/build/lumebox-android-x86_64.apk --require-native-hub \
             --port 5560 --cores 2
           source box/scrcpy/SCRCPY_SERVER_PIN.txt
           tools/hil/emu_scrcpy_gate.sh \

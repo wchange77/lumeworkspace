@@ -692,8 +692,10 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     memcpy(entry.client_cert_fp, id->fp_hex, sizeof(entry.client_cert_fp));
     memcpy(entry.server_cert_fp, server_fp, sizeof(entry.server_cert_fp));
     entry.paired_epoch_sec = (uint64_t)time(NULL);
-    rc = lume_ml_trust_store_upsert(store, &entry);
-    if (rc != 0) goto done;
+    if (lume_ml_trust_store_upsert(store, &entry) != 0) {
+        rc = -EIO; /* the reason (permissions, symlink) is the store's; "cert_mismatch" would mislead */
+        goto done;
+    }
 
     memset(out, 0, sizeof(*out));
     memcpy(out->host_id, info.unique_id, sizeof(out->host_id));

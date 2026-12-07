@@ -476,6 +476,10 @@ static int read_response(GsConn *c, GsHttpResponse *out) {
     int rc = 0;
 
     for (;;) {
+        /* A host that keeps bytes flowing never makes recv() block, so wait_fd() alone would not
+         * notice the deadline or a cancel. */
+        if (c->cancel && *c->cancel != 0) { rc = -ECANCELED; break; }
+        if (lume_ml_mono_ms() >= c->deadline_ms) { rc = -ETIMEDOUT; break; }
         if (!have_headers) {
             const char *term = NULL;
             for (size_t i = 3u; i < len; i++) {

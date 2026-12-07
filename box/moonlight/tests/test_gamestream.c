@@ -513,6 +513,7 @@ static int test_pair_wrong_pin(void) {
     CHECK_RC(fx_pair(&fx, "1234", NULL), -EACCES);
     CHECK(gs_stub_unpair_count(fx.stub) == 1u);
     CHECK(expect_nothing_paired(&fx) == 0);
+    CHECK(gs_stub_request_count(fx.stub, "/pair", false) == 3u); /* the client noticed itself: no proof of its key was sent */
     CHECK(gs_stub_request_count(fx.stub, "/pair", true) == 0u); /* never got to HTTPS */
     /* The right PIN works afterwards: the session was released. */
     fx_close(&fx);
@@ -551,6 +552,7 @@ static int test_pair_https_cert_mismatch(void) {
 
 static int test_pair_refused_at_each_step(void) {
     static const int steps[] = {2, 3, 5, 6};
+    static const uint32_t plain_requests[] = {2u, 3u, 4u, 4u}; /* HTTP /pair requests that happened before the refusal */
     for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
         Fx fx;
         CHECK(fx_open(&fx, NULL, 5000u) == 0);
@@ -560,8 +562,24 @@ static int test_pair_refused_at_each_step(void) {
         CHECK(rc == -EACCES);
         CHECK(gs_stub_unpair_count(fx.stub) == 1u);
         CHECK(expect_nothing_paired(&fx) == 0);
+        /* A refusal ends the attempt on the spot: later steps are not sent. */
+        CHECK(gs_stub_request_count(fx.stub, "/pair", false) == plain_requests[i]);
+        CHECK(gs_stub_request_count(fx.stub, "/pair", true) == (steps[i] == 6 ? 1u : 0u));
         fx_close(&fx);
     }
+    return 0;
+}
+
+static int test_pair_store_failure_is_not_a_pairing(void) {
+    Fx fx;
+    CHECK(fx_open(&fx, NULL, 5000u) == 0);
+    /* The trust file cannot be written (a symlink is never followed). */
+    CHECK(symlink("/nonexistent/elsewhere", fx.store.store_file) == 0);
+    CHECK_RC(fx_pair(&fx, "1234", NULL), -EIO);
+    CHECK(fx.store.count == 0u);
+    CHECK(gs_stub_unpair_count(fx.stub) == 1u); /* the host is told to forget us again */
+    CHECK(!gs_stub_client_is_paired(fx.stub, fx.client_fp));
+    fx_close(&fx);
     return 0;
 }
 
@@ -1249,6 +1267,7 @@ int main(int argc, char **argv) {
         T(test_pair_forged_signature),
         T(test_pair_https_cert_mismatch),
         T(test_pair_refused_at_each_step),
+        T(test_pair_store_failure_is_not_a_pairing),
         T(test_pair_busy),
         T(test_pair_old_host),
         T(test_pair_stall_times_out),

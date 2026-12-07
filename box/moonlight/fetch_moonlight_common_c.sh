@@ -112,7 +112,7 @@ expected_url="https://github.com/moonlight-stream/moonlight-common-c/archive/${c
     die "ENET_URL does not match ENET_COMMIT"
 [[ "$nanors_url" == "https://github.com/sleepybishop/nanors/archive/${nanors_commit}.tar.gz" ]] ||
     die "NANORS_URL does not match NANORS_COMMIT"
-[[ "$opus_url" == "https://downloads.xiph.org/releases/opus/opus-${opus_version}.tar.gz" ]] ||
+[[ "$opus_url" == "https://github.com/xiph/opus/releases/download/v${opus_version}/opus-${opus_version}.tar.gz" ]] ||
     die "OPUS_URL does not match OPUS_VERSION"
 
 if (( dry_run )); then

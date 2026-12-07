@@ -362,19 +362,38 @@ static void transfer_decoder_image(BoxVulkan* gpu, VkImage image, bool acquire) 
         });
 }
 
-static BoxTileImage* find_cached(BoxVulkan* gpu, uint32_t tile) {
+static BoxTileImage* find_cached_readonly(BoxVulkan* gpu, uint32_t tile) {
+    for (unsigned i = 0; i < BOX_MAX_TILES; ++i) {
+        if (gpu->cached_tiles[i].id == tile) return &gpu->cached_tiles[i];
+    }
+    return NULL;
+}
+
+static BoxTileImage* find_or_alloc_cached(BoxVulkan* gpu, uint32_t tile, const LumeBoxDraw* draw) {
     BoxTileImage* free_slot = NULL;
     for (unsigned i = 0; i < BOX_MAX_TILES; ++i) {
         BoxTileImage* entry = &gpu->cached_tiles[i];
         if (entry->id == tile) return entry;
-        if (entry->id == 0) free_slot = entry;
+        if (entry->id == 0 && free_slot == NULL) free_slot = entry;
     }
-    return free_slot;
+    if (free_slot != NULL) return free_slot;
+    /* All slots occupied: reclaim an off-FOV slot only on demand so static screens
+     * keep their last renderer-owned frame across brief head turns away and back. */
+    for (unsigned i = 0; i < BOX_MAX_TILES; ++i) {
+        BoxTileImage* entry = &gpu->cached_tiles[i];
+        bool visible = false;
+        for (unsigned t = 0; t < draw->tile_count; ++t) visible |= draw->tiles[t].tile_id == entry->id;
+        if (!visible) {
+            drop_cached(gpu, entry);
+            return entry;
+        }
+    }
+    return NULL;
 }
 
-static bool update_tile(BoxVulkan* gpu, const LumeBoxTileDraw* tile) {
+static bool update_tile(BoxVulkan* gpu, const LumeBoxTileDraw* tile, const LumeBoxDraw* draw) {
     BoxVideo* video = (BoxVideo*)(uintptr_t)tile->image;
-    BoxTileImage* entry = find_cached(gpu, tile->tile_id);
+    BoxTileImage* entry = find_or_alloc_cached(gpu, tile->tile_id, draw);
     if (entry == NULL) return false;
     if (entry->image.size.width != video->size.width || entry->image.size.height != video->size.height) {
         drop_cached(gpu, entry);
@@ -427,7 +446,7 @@ static bool draw_layer(BoxVulkan* gpu, const LumeBoxDraw* draw, unsigned layer) 
         for (uint32_t i = 0; i < draw->tile_count; ++i) {
             const LumeBoxTileDraw* tile = &draw->tiles[i];
             if (((tile->flags & LUME_BOX_TILE_HEAD_LOCKED) != 0) != (layer != 0)) continue;
-            BoxTileImage* cached = find_cached(gpu, tile->tile_id);
+            BoxTileImage* cached = find_cached_readonly(gpu, tile->tile_id);
             VkDescriptorSet set = cached != NULL ? cached->set : VK_NULL_HANDLE;
             const BoxPipeline* pipe = set == VK_NULL_HANDLE ? &gpu->preview : &gpu->tile;
             LumeBoxTilePush push = tile_push(&draw->eyes[eye], tile->flags);
@@ -443,15 +462,8 @@ int32_t box_vk_submit(void* context, const LumeBoxDraw* draw, uint64_t* fence) {
     BoxVulkan* gpu = context;
     if (draw->eye_count < 1 || draw->eye_count > 2 || gpu->size.width < draw->eye_count ||
         draw->tile_count > BOX_MAX_TILES || !box_vk_begin(gpu)) return -1;
-    for (unsigned i = 0; i < BOX_MAX_TILES; ++i) {
-        BoxTileImage* entry = &gpu->cached_tiles[i];
-        if (entry->id == 0) continue;
-        bool visible = false;
-        for (unsigned t = 0; t < draw->tile_count; ++t) visible |= draw->tiles[t].tile_id == entry->id;
-        if (!visible) drop_cached(gpu, entry);
-    }
     for (uint32_t i = 0; i < draw->tile_count; ++i) {
-        if (draw->tiles[i].image != 0 && !update_tile(gpu, &draw->tiles[i])) return -1;
+        if (draw->tiles[i].image != 0 && !update_tile(gpu, &draw->tiles[i], draw)) return -1;
     }
     BoxStageTiming timing = {0};
     if (!draw_layer(gpu, draw, 0) || !draw_layer(gpu, draw, 1) ||

@@ -132,7 +132,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libssl-dev libavcodec-dev libavutil-dev \
-            libdrm-dev libgbm-dev libegl-dev libgles2-dev
+            libdrm-dev libgbm-dev libegl-dev libgles-dev
 
       - name: Run cargo test (all features)
         working-directory: box

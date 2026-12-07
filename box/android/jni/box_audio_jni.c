@@ -3,7 +3,7 @@
  * Box audio output for the app (BoxAudio.kt): one box/audio LumeAudioBus played
  * through AAudio, fed by a LAF1 ingress socket per audio source (today the
  * AirPlay receiver's tile). Kotlin owns the handle and calls these functions
- * from one thread. The ingress thread is the tile's only producer and the
+ * from one thread; a stale handle is refused. The ingress thread is the tile's only producer and the
  * AAudio data callback the only consumer. When the output device goes away
  * (HDMI or USB audio unplugged), a watchdog thread reopens the stream, since
  * AAudio forbids doing that from its own error callback.
@@ -119,8 +119,52 @@ static void free_audio(BoxAudio* audio, bool watchdog_running) {
     free(audio);
 }
 
-static BoxAudio* get_audio(jlong handle) {
-    return handle > 0 ? (BoxAudio*)(intptr_t)handle : NULL;
+/*
+ * Handles are (generation << 8) | slot: always > 0 and never reused, so a stopped
+ * handle is refused. Never the pointer itself: Android tags the top byte of heap
+ * pointers (0xb4...), which would read as a negative status in Kotlin.
+ */
+enum { AUDIO_SLOTS = 4 };
+static pthread_mutex_t audio_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    BoxAudio* audio;
+    uint64_t generation; /* 0 = free */
+} audio_slots[AUDIO_SLOTS];       /* audio_slots_lock */
+static uint64_t audio_generation; /* audio_slots_lock */
+
+static jlong register_audio(BoxAudio* audio) {
+    jlong handle = LUME_AUDIO_ERR_FULL;
+    pthread_mutex_lock(&audio_slots_lock);
+    for (unsigned slot = 0; slot < AUDIO_SLOTS && audio_generation < ((uint64_t)INT64_MAX >> 8); ++slot) {
+        if (audio_slots[slot].audio == NULL) {
+            audio_slots[slot].audio = audio;
+            audio_slots[slot].generation = ++audio_generation;
+            handle = (jlong)((audio_slots[slot].generation << 8) | (slot + 1u));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&audio_slots_lock);
+    return handle;
+}
+
+/* Caller holds audio_slots_lock. */
+static BoxAudio* find_audio(jlong handle) {
+    uint64_t slot = (uint64_t)handle & 255u;
+    if (handle <= 0 || slot == 0 || slot > AUDIO_SLOTS) return NULL;
+    return audio_slots[slot - 1].generation == (uint64_t)handle >> 8 ? audio_slots[slot - 1].audio : NULL;
+}
+
+/* Unregisters the handle; the caller then owns (and frees) what it returns. */
+static BoxAudio* take_audio(jlong handle) {
+    pthread_mutex_lock(&audio_slots_lock);
+    BoxAudio* audio = find_audio(handle);
+    if (audio != NULL) {
+        uint64_t slot = (uint64_t)handle & 255u;
+        audio_slots[slot - 1].audio = NULL;
+        audio_slots[slot - 1].generation = 0;
+    }
+    pthread_mutex_unlock(&audio_slots_lock);
+    return audio;
 }
 
 /* Returns a handle (> 0) or a negative LUME_AUDIO_ERR_* status. */
@@ -174,34 +218,39 @@ JNIEXPORT jlong JNICALL JNI_AUDIO(nativeAudioStart)(JNIEnv* env, jclass cls, jby
         free_audio(audio, false);
         return status < 0 ? status : LUME_AUDIO_ERR_IO;
     }
-    return (jlong)(intptr_t)audio;
+    jlong handle = register_audio(audio);
+    if (handle < 0) free_audio(audio, true);
+    return handle;
 }
 
 /* Contract 3 audio.route: 0 focus, 1 mix_all, 2 lock (tile > 0 only for lock). */
 JNIEXPORT jint JNICALL JNI_AUDIO(nativeAudioRoute)(JNIEnv* env, jclass cls, jlong handle, jint mode, jint tile) {
     (void)env;
     (void)cls;
-    BoxAudio* audio = get_audio(handle);
-    if (audio == NULL || mode < LUME_AUDIO_ROUTE_FOCUS || mode > LUME_AUDIO_ROUTE_LOCK) {
-        return LUME_AUDIO_ERR_INVALID;
-    }
-    return lume_audio_bus_set_route(audio->bus, (LumeAudioRouteMode)mode, (uint32_t)tile);
+    if (mode < LUME_AUDIO_ROUTE_FOCUS || mode > LUME_AUDIO_ROUTE_LOCK) return LUME_AUDIO_ERR_INVALID;
+    pthread_mutex_lock(&audio_slots_lock);
+    BoxAudio* audio = find_audio(handle);
+    int status = audio == NULL ? LUME_AUDIO_ERR_INVALID
+                               : lume_audio_bus_set_route(audio->bus, (LumeAudioRouteMode)mode, (uint32_t)tile);
+    pthread_mutex_unlock(&audio_slots_lock);
+    return status;
 }
 
 /* The tile the user focused, or 0 for none (silence in focus mode). */
 JNIEXPORT jint JNICALL JNI_AUDIO(nativeAudioFocus)(JNIEnv* env, jclass cls, jlong handle, jint tile) {
     (void)env;
     (void)cls;
-    BoxAudio* audio = get_audio(handle);
-    if (audio == NULL) return LUME_AUDIO_ERR_INVALID;
-    return lume_audio_bus_set_focused_tile(audio->bus, (uint32_t)tile);
+    pthread_mutex_lock(&audio_slots_lock);
+    BoxAudio* audio = find_audio(handle);
+    int status = audio == NULL ? LUME_AUDIO_ERR_INVALID : lume_audio_bus_set_focused_tile(audio->bus, (uint32_t)tile);
+    pthread_mutex_unlock(&audio_slots_lock);
+    return status;
 }
 
 /* Fills STAT_FIELDS longs for the diagnostics log. */
 JNIEXPORT jint JNICALL JNI_AUDIO(nativeAudioStats)(JNIEnv* env, jclass cls, jlong handle, jlongArray out) {
     (void)cls;
-    BoxAudio* audio = get_audio(handle);
-    if (audio == NULL || out == NULL) return LUME_AUDIO_ERR_INVALID;
+    if (out == NULL) return LUME_AUDIO_ERR_INVALID;
     jsize len = (*env)->GetArrayLength(env, out);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -212,16 +261,25 @@ JNIEXPORT jint JNICALL JNI_AUDIO(nativeAudioStats)(JNIEnv* env, jclass cls, jlon
     LumeAudioBackendStats backend;
     LumeAudioLaf1IngressStats ingress;
     LumeAudioTileStats tile;
+    uint_fast64_t restarts;
+    pthread_mutex_lock(&audio_slots_lock);
+    BoxAudio* audio = find_audio(handle);
+    if (audio == NULL) {
+        pthread_mutex_unlock(&audio_slots_lock);
+        return LUME_AUDIO_ERR_INVALID;
+    }
     lume_audio_backend_get_stats(audio->backend, &backend);
     lume_audio_laf1_ingress_get_stats(audio->ingress, &ingress);
     if (lume_audio_bus_get_tile_stats(audio->bus, audio->tile, &tile) != LUME_AUDIO_OK) {
         memset(&tile, 0, sizeof tile);
     }
+    restarts = atomic_load(&audio->restarts);
+    pthread_mutex_unlock(&audio_slots_lock);
     jlong values[STAT_FIELDS] = {
         [STAT_BACKEND_STATE] = backend.state,
         [STAT_FRAMES_RENDERED] = (jlong)backend.frames_rendered,
         [STAT_DISCONNECTS] = (jlong)backend.disconnect_count,
-        [STAT_RESTARTS] = (jlong)atomic_load(&audio->restarts),
+        [STAT_RESTARTS] = (jlong)restarts,
         [STAT_CONNECTIONS] = (jlong)ingress.connections_accepted,
         [STAT_PACKETS] = (jlong)ingress.packets_pushed,
         [STAT_PACKETS_REJECTED] = (jlong)ingress.packets_rejected,
@@ -243,7 +301,7 @@ JNIEXPORT jint JNICALL JNI_AUDIO(nativeAudioStats)(JNIEnv* env, jclass cls, jlon
 JNIEXPORT jint JNICALL JNI_AUDIO(nativeAudioStop)(JNIEnv* env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    BoxAudio* audio = get_audio(handle);
+    BoxAudio* audio = take_audio(handle);
     if (audio == NULL) return LUME_AUDIO_ERR_INVALID;
     free_audio(audio, true);
     return LUME_AUDIO_OK;

@@ -52,3 +52,7 @@ audio="$repo/box/audio"
     -I"$jdk/include" -I"$jdk_md" "$tests/test_box_audio.c" "$audio"/src/*.c \
     "$audio/tests/fake_aaudio/fake_aaudio.c" -lm -ldl -o "$out/test-box-audio"
 ASAN_OPTIONS="$asan_opts" UBSAN_OPTIONS=halt_on_error=1 "$out/test-box-audio"
+# The on-device probe (run_device_audio.sh) needs a device; here it only has to compile.
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wpedantic -fsyntax-only ${audio_cflags[@]+"${audio_cflags[@]}"} \
+    -I"$audio/tests/fake_aaudio/include" -I"$audio/include" -I"$audio/src" -I"$repo/box/airplay" \
+    -I"$jdk/include" -I"$jdk_md" "$tests/device_audio_probe.c"

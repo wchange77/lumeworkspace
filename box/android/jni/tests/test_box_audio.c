@@ -13,6 +13,7 @@
 
 #include "../box_audio_jni.c"
 
+#include "box_audio_env.h"
 #include "fake_aaudio.h"
 
 #include <math.h>
@@ -33,51 +34,6 @@ static int failures;
     } while (0)
 
 enum { TILE = 9001, PACKET_FRAMES = 480 };
-
-/* ---- Minimal JNIEnv: byte and long arrays are {size, data}. ---- */
-typedef struct FakeArray {
-    jsize size;
-    void* data;
-} FakeArray;
-
-static jsize array_length(JNIEnv* env, jarray array) {
-    (void)env;
-    return ((FakeArray*)(void*)array)->size;
-}
-static jboolean exception_check(JNIEnv* env) {
-    (void)env;
-    return JNI_FALSE;
-}
-static void exception_clear(JNIEnv* env) { (void)env; }
-static void byte_region(JNIEnv* env, jbyteArray array, jsize start, jsize len, jbyte* buf) {
-    (void)env;
-    FakeArray* a = (FakeArray*)(void*)array;
-    CHECK(start == 0 && len <= a->size, "byte region in bounds");
-    memcpy(buf, a->data, (size_t)len);
-}
-static void set_longs(JNIEnv* env, jlongArray array, jsize start, jsize len, const jlong* buf) {
-    (void)env;
-    FakeArray* a = (FakeArray*)(void*)array;
-    CHECK(start == 0 && len == a->size, "long region in bounds");
-    memcpy(a->data, buf, (size_t)len * sizeof(jlong));
-}
-static const struct JNINativeInterface_ methods = {
-    .GetArrayLength = array_length, .ExceptionCheck = exception_check,
-    .ExceptionClear = exception_clear, .GetByteArrayRegion = byte_region,
-    .SetLongArrayRegion = set_longs,
-};
-static JNIEnv env_value = &methods;
-static JNIEnv* const env = &env_value;
-
-static jlong start_audio(const char* path, jint tile) {
-    FakeArray bytes = {(jsize)strlen(path), (void*)path};
-    return JNI_AUDIO(nativeAudioStart)(env, NULL, (jbyteArray)(void*)&bytes, tile);
-}
-
-static jint stats(jlong handle, jlong* out) {
-    FakeArray longs = {STAT_FIELDS, out};
-    return JNI_AUDIO(nativeAudioStats)(env, NULL, handle, (jlongArray)(void*)&longs);
-}
 
 /* ---- LAF1 producer playing the AirPlay receiver's part. ---- */
 static void put_le(uint8_t* p, uint64_t v, int bytes) {
@@ -181,6 +137,46 @@ static void test_bad_arguments(const char* path) {
     CHECK(fs.streams_live == 0 && fs.builders_live == 0, "nothing left open after failed start");
 }
 
+/* Handles stay positive (never a tagged heap pointer) and die with stop(). */
+static void test_handles(const char* dir) {
+    fake_aaudio_reset();
+    char paths[AUDIO_SLOTS + 1][128];
+    jlong handles[AUDIO_SLOTS + 1];
+    for (int i = 0; i <= AUDIO_SLOTS; i++) snprintf(paths[i], sizeof paths[i], "%s/h%d.sock", dir, i);
+    for (int i = 0; i < AUDIO_SLOTS; i++) {
+        handles[i] = start_audio(paths[i], TILE);
+        CHECK(handles[i] > 0, "handle is positive");
+        for (int j = 0; j < i; j++) CHECK(handles[i] != handles[j], "handles differ");
+    }
+    CHECK(start_audio(paths[AUDIO_SLOTS], TILE) == LUME_AUDIO_ERR_FULL, "no free slot refused");
+    struct stat st;
+    CHECK(lstat(paths[AUDIO_SLOTS], &st) != 0 && errno == ENOENT, "no socket for the refused start");
+    FakeAAudioStats fs;
+    fake_aaudio_get_stats(&fs);
+    CHECK(fs.streams_live == AUDIO_SLOTS, "refused start closed its stream");
+
+    jlong forged = handles[0] + 256; /* same slot, next generation */
+    jlong out[STAT_FIELDS];
+    CHECK(JNI_AUDIO(nativeAudioFocus)(env, NULL, forged, TILE) == LUME_AUDIO_ERR_INVALID, "wrong generation");
+    CHECK(JNI_AUDIO(nativeAudioFocus)(env, NULL, (jlong)0xb400007206000001ull, TILE) == LUME_AUDIO_ERR_INVALID,
+          "negative (tagged-pointer-like) handle");
+    CHECK(JNI_AUDIO(nativeAudioStop)(env, NULL, handles[0]) == LUME_AUDIO_OK, "stop");
+    CHECK(JNI_AUDIO(nativeAudioStop)(env, NULL, handles[0]) == LUME_AUDIO_ERR_INVALID, "second stop refused");
+    CHECK(JNI_AUDIO(nativeAudioRoute)(env, NULL, handles[0], 1, 0) == LUME_AUDIO_ERR_INVALID, "stale route");
+    CHECK(JNI_AUDIO(nativeAudioFocus)(env, NULL, handles[0], TILE) == LUME_AUDIO_ERR_INVALID, "stale focus");
+    CHECK(stats(handles[0], out) == LUME_AUDIO_ERR_INVALID, "stale stats");
+    jlong again = start_audio(paths[0], TILE);
+    CHECK(again > 0 && again != handles[0] && (again & 255) == (handles[0] & 255), "slot reused, handle not");
+    CHECK(JNI_AUDIO(nativeAudioFocus)(env, NULL, handles[0], TILE) == LUME_AUDIO_ERR_INVALID,
+          "old handle stays dead after its slot is reused");
+    handles[0] = again;
+    for (int i = 0; i < AUDIO_SLOTS; i++) {
+        CHECK(JNI_AUDIO(nativeAudioStop)(env, NULL, handles[i]) == LUME_AUDIO_OK, "stop all");
+    }
+    fake_aaudio_get_stats(&fs);
+    CHECK(fs.streams_live == 0 && fs.bad_calls == 0, "every stream closed");
+}
+
 static void test_airplay_audio_plays(const char* path) {
     fake_aaudio_reset();
     jlong handle = start_audio(path, TILE);
@@ -227,7 +223,7 @@ static void test_airplay_audio_plays(const char* path) {
     CHECK(pump_tail_peak(4800) > 0.2f, "mix_all plays AirPlay");
 
     /* Output device lost (AAudio error callback): the watchdog reopens and plays again. */
-    on_disconnect(get_audio(handle), LUME_AUDIO_ERR_DISCONNECTED);
+    on_disconnect(audio_of(handle), LUME_AUDIO_ERR_DISCONNECTED);
     CHECK(wait_restarts(handle, 1) == 1, "watchdog reopened the stream");
     fake_aaudio_get_stats(&fs);
     CHECK(fs.opens_total == 2 && fs.streams_live == 1 && fs.starts_total == 2, "new stream started");
@@ -236,7 +232,7 @@ static void test_airplay_audio_plays(const char* path) {
 
     /* Device still missing on the first reopen: retried a second later. */
     fake_aaudio_fail_next_open(AAUDIO_ERROR_NO_SERVICE);
-    on_disconnect(get_audio(handle), LUME_AUDIO_ERR_DISCONNECTED);
+    on_disconnect(audio_of(handle), LUME_AUDIO_ERR_DISCONNECTED);
     CHECK(wait_restarts(handle, 2) == 2, "watchdog retried after a failed reopen");
     fake_aaudio_get_stats(&fs);
     CHECK(fs.streams_live == 1 && fs.starts_total == 3, "stream playing after the retry");
@@ -274,6 +270,7 @@ int main(void) {
     snprintf(path, sizeof path, "%s/airplay.sock", dir);
 
     test_bad_arguments(path);
+    test_handles(dir);
     test_airplay_audio_plays(path);
 
     if (rmdir(dir) != 0) {

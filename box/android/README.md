@@ -54,4 +54,12 @@ bash ./tools/audit-public.sh
 
 The C11 host test uses JDK 17 JNI headers, a fake window and the Rust host library. It checks generational handles, wrong-thread and stale access, and the Contract 1 `1/0/error` translation and frame return. The same script runs the audio test against a fake AAudio: AirPlay packets on the socket are heard only when focus or the audio route allows, a lost output device is reopened, and stopping removes the socket.
 
+## Check the sound on a device
+
+```sh
+box/android/jni/tests/run_device_audio.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --serial "$SERIAL"
+```
+
+This builds the app's audio engine with the AirPlay receiver's audio module into one command-line program, runs it over `adb` and plays a quiet 440 Hz tone for about 15 seconds. It needs no APK and leaves nothing on the device. It passes when AAudio opens at 48 kHz stereo, every packet reaches the mixer, AAudio pulls audio in real time and a stop and second start work. It also prints, for audio stamped to play now, 100, 250 and 500 ms ahead, and 400 ms late, how far from its play time the mixer played it (`skew_mid_ms`, positive is late), how often it held or dropped audio (`resyncs`) and how much it queued. To see that the sound reaches the audio driver, compare `Frames written` in `adb shell dumpsys media.audio_flinger` before and during a run. Write that dump to a file and read the file: on the RK3566 box, a reader that stops early, such as `grep -m1`, kills the vendor audio service, and the system's sound restarts.
+
 Run `gradle -p box/android :app:testDebugUnitTest` to check the IMU axis mapping, the QR encoder (each test code is read back through Reed-Solomon syndromes), the panel state rules and how the audio output follows the route and focus on the JVM.

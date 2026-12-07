@@ -14,7 +14,8 @@ usage() {
     echo '  --apk      build the debug variant, signed with the local debug key (development, emulator)'
     echo '  --release  with --apk: build the non-debuggable release variant and sign it through sign_apk.sh'
     echo '             (release key from LUME_RELEASE_KEYSTORE & co., else a throwaway key; see that script)'
-    echo '  LUME_VERSION_NAME=major.minor.patch sets the version the APK reports (version code is derived).'
+    echo '  LUME_VERSION_NAME=major.minor.patch sets the version the APK and the Hub built here report'
+    echo '             (version code is derived); without it both take the default in app/build.gradle.kts.'
 }
 die() { echo "stage_native: $*" >&2; exit 1; }
 
@@ -85,14 +86,14 @@ if [[ -z $rtc_so ]]; then
     rtc_so="$work/rtc/liblume_rtc.so"
 fi
 if [[ -z $hub_bin ]]; then
-    # The Hub reports the version of the package it ships in: the one the APK is built
-    # with, else the default in build.gradle.kts. Without a version this stops, so that
-    # the Hub never ships with the default compiled into it.
+    # A Hub built here reports the version LUME_VERSION_NAME gives the APK, else the
+    # default in build.gradle.kts. Anything but major.minor.patch stops the build: the
+    # Hub must not carry the default compiled into it, nor a word picked up by mistake.
     hub_ver=${LUME_VERSION_NAME:-}
     if [[ -z $hub_ver ]]; then
         hub_ver=$(awk -F'"' '/^[[:space:]]*versionName[[:space:]]*=/ && NF >= 3 { print $2; exit }' "$android/app/build.gradle.kts")
     fi
-    [[ $hub_ver =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] ||
+    [[ $hub_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
         die "cannot tell which version the Hub should report (got '$hub_ver'): set LUME_VERSION_NAME=major.minor.patch"
     hub_ldflags="-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384 -X main.version=$hub_ver"
     (cd -- "$repo/hub" && GOCACHE="$work/go-cache" GOTMPDIR="$TMPDIR" GOOS=android GOARCH=arm64 \

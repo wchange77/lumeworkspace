@@ -76,6 +76,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return identityCommand(args[1:], stdout, stderr)
 		case "netmode":
 			return netmodeCommand(ctx, args[1:], stdout, stderr)
+		case "scrcpy":
+			return scrcpyCommand(ctx, args[1:], stderr)
 		case "relay":
 			return relayCommand(ctx, args[1:], stderr)
 		}
@@ -87,7 +89,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke|device-config|rotate|backup|restore|watch [--help]")
 		fmt.Fprintln(stderr, "Pair from a client with 6-digit code: lumehub scan-pair|enroll-code [--help]")
 		fmt.Fprintln(stderr, "Check local deployment without starting Hub: lumehub doctor [--help]")
-		fmt.Fprintln(stderr, "Other commands: admin, identity, netmode, relay")
+		fmt.Fprintln(stderr, "Other commands: admin, identity, netmode, scrcpy, relay")
 		fs.PrintDefaults()
 	}
 	socket := fs.String("socket", defaultSocketPath(), "path to the local TileControlBus socket or named pipe")
@@ -153,9 +155,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		return err
 	}
 	events := &control.Events{}
+	scrcpyConsent := &bus.ScrcpyConsent{}
 	b, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{
 		RequireSource: true, MaxActiveSlots: *maxSlots, SourceProfile: store.SourceProfile,
 		CanResolveConsent: func(id string) bool { return id == "scene" },
+		OnSourceDecision:  scrcpyConsent.Resolve,
 		OnTileUpsert:      events.Tile, OnQoSDispatch: events.QoS, OnFocusChange: events.Focus,
 		OnViewport: events.Viewport, OnSourceEvict: events.Evict,
 	})
@@ -172,7 +176,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return err
 		}
 	}
-	g := control.NewGateway(store, pairs, id, b, signaler, events)
+	g := control.NewGateway(store, pairs, id, b, signaler, events).WithScrcpyConsent(scrcpyConsent)
 	web := g.Server()
 	var network net.Listener
 	var listenAddr *net.TCPAddr

@@ -58,7 +58,10 @@ typedef enum LumeScrcpyBusMsgType {
     LUME_SCRCPY_BUS_MSG_SOURCE_DECISION = 1,
     LUME_SCRCPY_BUS_MSG_SOURCE_EVICT = 2,
     LUME_SCRCPY_BUS_MSG_INPUT_EVENT = 3,
-    LUME_SCRCPY_BUS_MSG_INPUT_RELEASE_ALL = 4
+    LUME_SCRCPY_BUS_MSG_INPUT_RELEASE_ALL = 4,
+    LUME_SCRCPY_BUS_MSG_ACK,
+    LUME_SCRCPY_BUS_MSG_SOURCE_PING,
+    LUME_SCRCPY_BUS_MSG_TILE_QOS
 } LumeScrcpyBusMsgType;
 
 typedef enum LumeScrcpyConsentAction {
@@ -108,6 +111,11 @@ typedef struct LumeScrcpyBusMsg {
         struct {
             uint32_t tile_id;
         } input_release_all;
+        struct {
+            uint32_t tile_id;
+            bool hidden;
+        } tile_qos;
+        bool ack_ok;
     } data;
 } LumeScrcpyBusMsg;
 
@@ -195,8 +203,16 @@ int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
                                       size_t out_cap,
                                       size_t *out_len);
 
-/* Parses one Contract 3 v0.2 NDJSON line ("source.decision", "source.evict",
- * "input.event", or "input.release_all"). Returns 0 or -EINVAL / -EBADMSG. */
+/* Formats an online tile as a Hub source.attach on the authenticated pipe. */
+int lume_scrcpy_bus_build_source_attach(uint32_t tile_id,
+                                       const char *label,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       bool audio_active,
+                                       char *out,
+                                       size_t out_cap);
+
+/* Parses one NDJSON control frame. Returns 0 or a negative errno. */
 int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out);
 
 /* ---- Adapter lifecycle & anti-stuck-key UHID control ---- */

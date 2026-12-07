@@ -16,6 +16,7 @@
 
 #include "lume_scrcpy_adapter.h"
 #include "lume_scrcpy_protocol.h"
+#include "lume_scrcpy_uhid.h"
 #include "scrcpy_internal.h"
 
 #include <arpa/inet.h>
@@ -40,7 +41,8 @@
 
 typedef enum StdinKind {
     STDIN_HUB_BUS, /* pipe held open by the test, like the hub's Contract 3 bus */
-    STDIN_TERMINAL /* a tty: started by hand, there is no bus */
+    STDIN_TERMINAL, /* a tty: started by hand, there is no bus */
+    STDIN_TLS
 } StdinKind;
 
 typedef struct Session {
@@ -189,11 +191,27 @@ static void start_session(Session *s, StdinKind stdin_kind, const char *req_id) 
     (void)snprintf(adb_port_s, sizeof(adb_port_s), "%u", (unsigned)adb_port);
     (void)snprintf(tunnel_port_s, sizeof(tunnel_port_s), "%u", (unsigned)tunnel_port);
     (void)snprintf(lau1_port_s, sizeof(lau1_port_s), "%u", (unsigned)lau1_port);
-    (void)snprintf(idle_s, sizeof(idle_s), "%u", (unsigned)IDLE_TIMEOUT_MS);
+    (void)snprintf(idle_s, sizeof(idle_s), "%u", stdin_kind == STDIN_TLS ? 10000u : IDLE_TIMEOUT_MS);
 
-    char *argv[32];
+    char *argv[48];
     int argc = 0;
-    argv[argc++] = (char *)LUME_SCRCPY_BIN;
+    if (stdin_kind == STDIN_TLS) {
+        argv[argc++] = getenv("LUME_SCRCPY_HUB_BIN");
+        argv[argc++] = (char *)"scrcpy";
+        argv[argc++] = (char *)"--address";
+        argv[argc++] = getenv("LUME_SCRCPY_TEST_ADDRESS");
+        argv[argc++] = (char *)"--pin";
+        argv[argc++] = getenv("LUME_SCRCPY_TEST_PIN");
+        argv[argc++] = (char *)"--identity";
+        argv[argc++] = getenv("LUME_SCRCPY_TEST_IDENTITY");
+        for (int i = 0; i < argc; i++) CHECK(argv[i] != NULL);
+        argv[argc++] = (char *)"--adapter";
+        argv[argc++] = (char *)LUME_SCRCPY_BIN;
+        argv[argc++] = (char *)"--";
+        argv[argc++] = (char *)"--uhid";
+    } else {
+        argv[argc++] = (char *)LUME_SCRCPY_BIN;
+    }
     argv[argc++] = (char *)"--adb-host";
     argv[argc++] = (char *)"127.0.0.1";
     argv[argc++] = (char *)"--adb-port";
@@ -437,8 +455,48 @@ static void test_unanswered_consent_request_is_reclaimed(void) {
     end_session(&s);
 }
 
-int main(void) {
+static void expect_ctrl(int fd, const uint8_t *expected, size_t len) {
+    uint8_t actual[256];
+    CHECK(len <= sizeof(actual));
+    CHECK(readable_within(fd, STEP_TIMEOUT_MS));
+    CHECK(lume_scrcpy_read_exact(fd, actual, len) == 0);
+    CHECK(memcmp(actual, expected, len) == 0);
+}
+
+static void test_tls_loopback(void) {
+    Session s;
+    start_session(&s, STDIN_TLS, NULL);
+    lume_scrcpy_socket_configure(s.ctrl_fd, STEP_TIMEOUT_MS);
+    const uint8_t reset[] = { LUME_SCRCPY_CTRL_RESET_VIDEO };
+    expect_ctrl(s.ctrl_fd, reset, sizeof(reset));
+    uint8_t msg[256];
+    size_t len = 0u;
+    CHECK(lume_scrcpy_ctrl_encode_start_app("com.android.settings", msg, sizeof(msg), &len) == 0);
+    expect_ctrl(s.ctrl_fd, msg, len);
+    CHECK(lume_scrcpy_ctrl_encode_uhid_create_keyboard(NULL, msg, sizeof(msg), &len) == 0);
+    expect_ctrl(s.ctrl_fd, msg, len);
+    CHECK(lume_scrcpy_ctrl_encode_uhid_create_mouse(NULL, msg, sizeof(msg), &len) == 0);
+    expect_ctrl(s.ctrl_fd, msg, len);
+    expect_ctrl(s.ctrl_fd, reset, sizeof(reset));
+
+    /* Hub input must reach the phone, then FIFO must clear it before destroying UHID. */
+    const uint8_t pressed[] = { LUME_SCRCPY_CTRL_UHID_INPUT, 0, 1, 0, 8, 0, 0, 4, 0, 0, 0, 0, 0 };
+    const uint8_t released[] = { LUME_SCRCPY_CTRL_UHID_INPUT, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t destroyed[] = { LUME_SCRCPY_CTRL_UHID_DESTROY, 0, 1, LUME_SCRCPY_CTRL_UHID_DESTROY, 0, 2 };
+    expect_ctrl(s.ctrl_fd, pressed, sizeof(pressed));
+    expect_ctrl(s.ctrl_fd, released, sizeof(released));
+    expect_ctrl(s.ctrl_fd, destroyed, sizeof(destroyed));
+    CHECK(wait_exit(&s, EXIT_DEADLINE_MS) == 0);
+    end_session(&s);
+    puts("scrcpy TLS loopback: key down, release, UHID_DESTROY");
+}
+
+int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    if (argc == 2 && strcmp(argv[1], "--tls-loopback") == 0) {
+        test_tls_loopback();
+        return 0;
+    }
     test_active_tile_with_static_screen_is_not_reclaimed();
     test_terminal_launch_with_static_screen_is_not_reclaimed();
     test_active_tile_is_reclaimed_after_bus_loss();

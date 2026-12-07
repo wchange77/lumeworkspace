@@ -108,12 +108,14 @@ if [[ -z $airplay_bin && ${LUME_BUILD_AIRPLAY:-0} == 1 ]]; then
         --out "$work/liblumeairplay.so"
     airplay_bin="$work/liblumeairplay.so"
 fi
-for input in "$box_so" "$rtc_so" "$hub_bin" ${airplay_bin:+"$airplay_bin"}; do
+scrcpy_bin="$work/scrcpy/liblumescrcpy.so"
+bash "$repo/box/scrcpy/build_android_arm64.sh" --ndk "$ndk" --work "$work/scrcpy" --out "$scrcpy_bin"
+for input in "$box_so" "$rtc_so" "$hub_bin" "$scrcpy_bin" ${airplay_bin:+"$airplay_bin"}; do
     [[ -f $input ]] || die "missing native input"
     header=$("$llvm/llvm-readelf" -h "$input")
     [[ $header == *ELF64* && $header == *AArch64* && $header == *DYN* ]] || die "expected an Android ARM64 ELF"
 done
-for pie_bin in "$hub_bin" ${airplay_bin:+"$airplay_bin"}; do
+for pie_bin in "$hub_bin" "$scrcpy_bin" ${airplay_bin:+"$airplay_bin"}; do
     segments=$("$llvm/llvm-readelf" -l "$pie_bin")
     [[ $segments == *'[Requesting program interpreter: /system/bin/linker64]'* ]] ||
         die "$(basename -- "$pie_bin") must be an Android PIE executable"
@@ -187,6 +189,7 @@ install -m 0644 -- "$work/liblume_box.so" "$work/liblume_box_jni.so" "$out/"
 if [[ ! $hub_bin -ef "$out/liblumehub.so" ]]; then
     install -m 0755 -- "$hub_bin" "$out/liblumehub.so"
 fi
+install -m 0755 -- "$scrcpy_bin" "$out/liblumescrcpy.so"
 if [[ -n $airplay_bin ]]; then
     if [[ ! $airplay_bin -ef "$out/liblumeairplay.so" ]]; then
         install -m 0755 -- "$airplay_bin" "$out/liblumeairplay.so"
@@ -212,7 +215,7 @@ if [[ -n $apk ]]; then
         ${gradle_args[@]+"${gradle_args[@]}"} -p "$android" "$gradle_task"
     final_apk="$android/build/lumebox-android-arm64.apk"
     aligned_apk="$work/lumebox-aligned-unsigned.apk"
-    # Keep android:extractNativeLibs=true (for PIE liblumehub.so/liblumeairplay.so exec)
+    # Keep android:extractNativeLibs=true for the bundled PIE executables
     # while storing every arm64 .so uncompressed on a 16 KB ZIP boundary for Android 15/16.
     python3 "$android/scripts/verify_16kb_alignment.py" --realign-apk "$raw_apk" "$aligned_apk"
     sdk_root=${sdk:-$(dirname -- "$(dirname -- "$ndk")")}

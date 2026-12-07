@@ -248,7 +248,16 @@ func EnrollWithCode(ctx context.Context, clientIdentity *pairing.Identity, hubAd
 
 const pathTimeout = 450 * time.Millisecond
 
-func (c *Client) request(ctx context.Context, ep failover.Endpoint, upgrade bool) (net.Conn, *bufio.Reader, error) {
+// OpenScrcpy opens one authenticated scrcpy control session without reconnecting.
+func (c *Client) OpenScrcpy(ctx context.Context, address string) (net.Conn, *bufio.Reader, error) {
+	address, err := ValidateHubAddress(address)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.request(ctx, failover.Endpoint{Address: address}, scrcpyPath)
+}
+
+func (c *Client) request(ctx context.Context, ep failover.Endpoint, route string) (net.Conn, *bufio.Reader, error) {
 	ctx, cancel := context.WithTimeout(ctx, pathTimeout)
 	defer cancel()
 	if ep.LocalIP != "" && net.ParseIP(ep.LocalIP) == nil {
@@ -271,9 +280,10 @@ func (c *Client) request(ctx context.Context, ep failover.Endpoint, upgrade bool
 	}()
 	dl, _ := ctx.Deadline()
 	_ = conn.SetDeadline(dl)
-	route, want := "/v1/ready", http.StatusNoContent
+	upgrade := route != "/v1/ready"
+	want := http.StatusNoContent
 	if upgrade {
-		route, want = "/v1/source", http.StatusSwitchingProtocols
+		want = http.StatusSwitchingProtocols
 	}
 	target := url.URL{Scheme: "https", Host: ep.Address, Path: route}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -326,7 +336,7 @@ func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile b
 			if ctx.Err() != nil {
 				break
 			}
-			conn, reader, err := c.request(ctx, ep, true)
+			conn, reader, err := c.request(ctx, ep, "/v1/source")
 			if err != nil {
 				plan.Fail(ep, time.Now())
 				continue
@@ -393,7 +403,7 @@ func (c *Client) watchPreferred(ctx context.Context, paths *failover.Registry, a
 		if !plan.Ready(ep, time.Now()) {
 			return errors.New("path is cooling down")
 		}
-		conn, _, err := c.request(ctx, ep, false)
+		conn, _, err := c.request(ctx, ep, "/v1/ready")
 		if err == nil {
 			conn.Close()
 		}

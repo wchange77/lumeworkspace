@@ -20,20 +20,45 @@ Pure portable C11 + POSIX sockets thin client for upstream **`Genymobile/scrcpy`
 
 ## Host Build & Sanitizer Tests (Linux / macOS)
 ```bash
-cmake -S box/scrcpy -B /tmp/lume-scrcpy-asan -DLUME_SCRCPY_ENABLE_SANITIZERS=ON
-cmake --build /tmp/lume-scrcpy-asan
-ctest --test-dir /tmp/lume-scrcpy-asan --output-on-failure -V
+cmake -S box/scrcpy -B box/scrcpy/build -DLUME_SCRCPY_ENABLE_SANITIZERS=ON
+cmake --build box/scrcpy/build
+ctest --test-dir box/scrcpy/build --output-on-failure -V
 ```
 
 ## Android ARM64 PIE Cross-Compile
 ```bash
-bash box/scrcpy/build_android_arm64.sh --ndk "$ANDROID_NDK_HOME" --out /tmp/lume-scrcpy-android/liblumescrcpy.so
+bash box/scrcpy/build_android_arm64.sh --ndk "$ANDROID_NDK_HOME"
 ```
 
-## CLI Usage
+The [Box staging script](../android/scripts/stage_native.sh) builds and checks the ARM64 PIE and stages it next to `liblumehub.so`. Gradle copies the pin into `assets/SCRCPY_SERVER_PIN.txt`. Verify the separately downloaded phone server against the pinned SHA-256 before deploying it.
+
+## Hub session
+
+Open the Hub pairing window and enroll a dedicated adapter key. Use the Hub pin printed by enrollment when starting the session.
+
+```bash
+lumehub enroll-code --addr "$HUB_ADDRESS" --code "$PAIR_CODE" \
+  --identity "$SCRCPY_IDENTITY" --kind scrcpy --label "Box scrcpy"
+lumehub scrcpy --address "$HUB_ADDRESS" --pin "$HUB_PIN" --identity "$SCRCPY_IDENTITY" \
+  --adapter /path/to/lume-scrcpy -- --new-display 1920x1080/320 --start-app com.example.app \
+  --serial "$PHONE_SERIAL" --tile-id 1 --lau1-host 127.0.0.1 --lau1-port 5001 --uhid
+```
+
+Omit `--adapter` to use the packaged Hub's sibling `liblumescrcpy.so`. The Hub executable authenticates both sides over TLS 1.3 before starting the C adapter on private pipes. The owner approves each phone session once. Hidden tiles stop sending new frames and request a fresh IDR on resume. Loss of TLS closes the control pipe and releases input. Start a fresh session to reconnect. LAU1 stays on a local Unix socket or IPv4 loopback in this mode.
+
+## Native TLS loopback
+
+Build the host adapter and sanitizer tests first. The loopback runs the Hub, the real C child and mock ADB, scrcpy and LAU1 endpoints.
+
+```bash
+(cd hub && go build -o ../box/scrcpy/build/lumehub ./cmd/lumehub)
+export LUME_SCRCPY_HUB_BIN="$PWD/box/scrcpy/build/lumehub"
+export LUME_SCRCPY_LOOPBACK="$PWD/box/scrcpy/build/test_idle_reclaim"
+(cd hub && go test ./cmd/lumehub -run '^TestScrcpy' -v)
+```
+
+## Standalone diagnostics
 ```bash
 lume-scrcpy --list-devices
 lume-scrcpy --list-apps --serial <SERIAL>
-lume-scrcpy --new-display 1920x1080/320 --start-app com.example.app \
-  --serial <SERIAL> --tile-id 1 --lau1-host 127.0.0.1 --lau1-port 5001 --uhid --screen-off
 ```

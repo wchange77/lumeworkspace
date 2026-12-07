@@ -785,7 +785,7 @@ func KeyID(pub ed25519.PublicKey) string {
 
 func RemoteKind(kind string) bool {
 	switch kind {
-	case "desktop", "android", "ios", "miracast":
+	case "desktop", "android", "ios", "miracast", "scrcpy":
 		return true
 	}
 	return false

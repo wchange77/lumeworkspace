@@ -358,7 +358,8 @@ int lume_scrcpy_bus_build_source_request(const char *req_id,
         req_id, peer_id, label, LUME_SCRCPY_DEFAULT_AUTH_STRENGTH, out, out_cap, out_len);
 }
 
-int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
+static int build_tile(const char *type,
+                                      uint32_t tile_id,
                                       const char *label,
                                       uint32_t width,
                                       uint32_t height,
@@ -383,10 +384,11 @@ int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
     int n = snprintf(
         out,
         out_cap,
-        "{\"v\":%u,\"type\":\"tile.upsert\",\"tile_id\":%u,\"kind\":\"scrcpy\","
+        "{\"v\":%u,\"type\":\"%s\",\"tile_id\":%u,\"kind\":\"scrcpy\","
         "\"label\":\"%s\",\"width\":%u,\"height\":%u,\"online\":%s,"
         "\"audio_active\":%s,\"single_window\":true}",
         LUME_SCRCPY_BUS_VERSION,
+        type,
         tile_id,
         esc_label,
         width,
@@ -401,6 +403,30 @@ int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
         *out_len = (size_t)n;
     }
     return 0;
+}
+
+int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
+                                      const char *label,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      bool online,
+                                      bool audio_active,
+                                      char *out,
+                                      size_t out_cap,
+                                      size_t *out_len) {
+    return build_tile("tile.upsert", tile_id, label, width, height, online, audio_active,
+                      out, out_cap, out_len);
+}
+
+int lume_scrcpy_bus_build_source_attach(uint32_t tile_id,
+                                       const char *label,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       bool audio_active,
+                                       char *out,
+                                       size_t out_cap) {
+    return build_tile("source.attach", tile_id, label, width, height, true, audio_active,
+                      out, out_cap, NULL);
 }
 
 /* ---- Minimal strict JSON object reader for Contract 3 NDJSON frames ---- */
@@ -704,6 +730,9 @@ int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out) {
     double ny = 0.0;
     uint32_t code = 0u;
     bool down = false;
+    bool has_ok = false;
+    bool ok = false;
+    char visibility[16] = {0};
 
     bool has_text = false;
     char text_buf[1025];
@@ -762,6 +791,11 @@ int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out) {
             rc = parse_json_u32(&p, &code);
         } else if (strcmp(key, "down") == 0) {
             rc = parse_json_bool(&p, &down);
+        } else if (strcmp(key, "ok") == 0) {
+            rc = parse_json_bool(&p, &ok);
+            has_ok = true;
+        } else if (strcmp(key, "visibility") == 0) {
+            rc = parse_json_string(&p, visibility, sizeof(visibility));
         } else if (strcmp(key, "text") == 0) {
             rc = parse_json_string(&p, text_buf, sizeof(text_buf));
             has_text = true;
@@ -874,9 +908,28 @@ int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out) {
         return 0;
     }
 
-    if (strcmp(type_str, "input.release_all") == 0) {
+    if (strcmp(type_str, "input.release_all") == 0 || strcmp(type_str, "source.reset") == 0) {
         out->type = LUME_SCRCPY_BUS_MSG_INPUT_RELEASE_ALL;
         out->data.input_release_all.tile_id = tile_id;
+        return 0;
+    }
+    if (strcmp(type_str, "ack") == 0 && has_ok) {
+        out->type = LUME_SCRCPY_BUS_MSG_ACK;
+        out->data.ack_ok = ok;
+        return 0;
+    }
+    if (strcmp(type_str, "source.ping") == 0) {
+        out->type = LUME_SCRCPY_BUS_MSG_SOURCE_PING;
+        return 0;
+    }
+    if (strcmp(type_str, "tile.qos") == 0 && tile_id != 0u) {
+        bool hidden = strcmp(visibility, "hidden") == 0;
+        if (!hidden && strcmp(visibility, "focus") != 0 && strcmp(visibility, "peripheral") != 0) {
+            return -EBADMSG;
+        }
+        out->type = LUME_SCRCPY_BUS_MSG_TILE_QOS;
+        out->data.tile_qos.tile_id = tile_id;
+        out->data.tile_qos.hidden = hidden;
         return 0;
     }
 

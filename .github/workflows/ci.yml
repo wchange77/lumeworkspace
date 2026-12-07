@@ -230,6 +230,21 @@ jobs:
           bash -n box/scrcpy/build_android_arm64.sh
           python3 -c 'import json; m=json.load(open("box/scrcpy/adapter-manifest.json")); assert m=={"adapter":"scrcpy","activation":"on_demand","isolation":"separate_process","idle_timeout_ms":30000,"heartbeat_interval_ms":2000,"max_rss_mb":128,"max_fds":128,"auth_strength":"none"}'
 
+      - name: Set up Go for the scrcpy loopback
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.sum
+
+      - name: Run the native scrcpy adapter through the Hub TLS loopback
+        working-directory: hub
+        run: |
+          set -euo pipefail
+          go build -mod=readonly -o "$RUNNER_TEMP/lumehub-scrcpy" ./cmd/lumehub
+          LUME_SCRCPY_HUB_BIN="$RUNNER_TEMP/lumehub-scrcpy" \
+          LUME_SCRCPY_LOOPBACK="$GITHUB_WORKSPACE/box/scrcpy/build/test_idle_reclaim" \
+            go test -mod=readonly ./cmd/lumehub -run '^TestScrcpy' -v
+
   box-audio:
     name: Box Audio Mixer (C11 ASan/UBSan)
     runs-on: ubuntu-latest

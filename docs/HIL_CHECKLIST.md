@@ -55,7 +55,7 @@
     --apk box/android/build/lumebox-android-arm64.apk \
     --report "$OUT_DIR/rk3566-smoke-report.json"
   ```
-- **通过阈值**：退出码 `0` 且 `$OUT_DIR/rk3566-smoke-report.json` 中 `status == "PASS"`；`data_free_mb ≥ 512`；首帧 `verdict == "valid_frame"`（非全黑、非绿屏）；真实 `AAudio/MMAP` 命中且 `latency_ms > 0`；自动探测到 `adc-key*` evdev 节点并完成全部 7 步原始 `sendevent`（`106/103/108/353/158 长按≥1s/139×2`）后应用 `PID` 不变、无 ANR/闪退。
+- **通过阈值**：退出码 `0` 且 `$OUT_DIR/rk3566-smoke-report.json` 中 `status == "PASS"`；`data_free_mb ≥ 512`；首帧 `verdict == "valid_frame"`（非全黑、非绿屏）；音频检查默认 `--audio-mode platform`（v0.6.0 盒端 APK 暂未接入音频放音，验 `AudioFlinger` 输出线程健康且采样率/帧计数非零；v0.7.0 接入盒端音频后改用 `--audio-mode strict` 强验 `AAudio/MMAP` 客户端）；自动探测到 `adc-key*` evdev 节点（RK3566 拆分在 `adc-key2s` 与 `adc-keys` 两个节点，脚本按扫描码能力自动双节点路由）并完成全部 7 步原始 `sendevent`（`106/103/108/353/158 长按≥1s/139×2`）后应用 `PID` 不变、无 ANR/闪退。
 - **Hub 真的活着（本版第一次能在 Android 上验）**：报告里 `hub_check == "checked"` 且 `hub_pid` 非空（脚本在真机上强制检查 Hub 进程启动后存在、跑完 PID 不变）；随后用手机扫盒上二维码**完成一次配对**并在 HUD 看到这台设备。Hub 起不来时 `adb logcat -s LumeHub` 里有它自己的报错。
 - **预计耗时**：~4 分钟。
 
@@ -144,7 +144,7 @@
   - 拔插物理网线或切换 Wi-Fi 后活跃会话 **≤ 3 s** 恢复，且不波及无关瓦片；
   - 路由器断电下开启 Android 盒热点，手机直连投屏成功；
   - 真实品牌手机锁屏状态下 `scrcpy` 虚拟屏出流正常、UHID 键鼠可控；画面静止 **2 分钟**后适配器仍在（修复前 30 秒会把自己当空闲回收）；
-  - 至少两路盒上确实能出画的来源并发时（如 AirPlay 镜像 + 桌面主机投屏；流收藏点了不会播放，不算一路），`focus` 音频切换 30 ms 淡入淡出无爆音、肉眼口型同步无明显漂移。
+  - 至少两路盒上确实能出画的来源并发时（如 AirPlay 镜像 + 桌面主机投屏；流收藏点了不会播放，不算一路），两路画面流畅不互相干扰；盒端音频放音与 `focus` 音频切换在 v0.6.0 未启用（留 v0.7.0 验收）。
 - **本项证明不了的**：(a) 的命令把码流发到**主机**的 `127.0.0.1:15002`，没有任何东西把它转进盒子。它只证明「真机手机锁屏出流 + UHID 可控」；「手机码流进盒硬解」v0.6.0 没有任何一关覆盖。从终端这样启动的适配器不会被空闲回收，用 Ctrl-C 结束。
 - **预计耗时**：~8 分钟。
 
@@ -251,7 +251,7 @@
   # 若同时接 Linux Hub 控制面，同步观测 Contract 3 授权/焦点事件：
   lumehub watch
   ```
-- **通过阈值**：零安装发现 `LumeBox`；眼镜内弹出 Accept/Reject 授权卡（拒绝即 0 帧断流，确认后正常出画）；竖屏↔横屏旋转原位刷新不断流；AAC/ALAC 音频与画面口型同步；未绑 ESP-HID 时严格 View-Only。
+- **通过阈值**：零安装发现 `LumeBox`；眼镜内弹出 Accept/Reject 授权卡（拒绝即 0 帧断流，确认后立即出桌面画面）；竖屏↔横屏旋转原位刷新不断流且画面比例自动跟随；未绑 ESP-HID 时严格 View-Only。（盒端 AAC/ALAC 音频放音在 v0.6.0 未启用，留 v0.7.0 验收。）
 - **对抗场景**（A 机正在镜像时由 B 机或电脑发起，每条都要过；前两条用电脑发原始请求，请求内容照抄 `box/airplay/test_airplay_preauth.c` 里的同名用例，端口用 `adb -s "$SERIAL" shell ss -ltn` 对比打开 AirPlay 开关前后多出来的 TCP 端口）：
   - B 向盒子的 AirPlay 端口发 `POST /play`（带一个视频地址）：盒子**不播放、不弹卡**，A 的镜像不受影响；
   - B 发带 `Session-ID` 的畸形请求：AirPlay 接收进程不崩；万一崩了，首次约 **1 秒**后自动重启（连续崩溃时间隔翻倍，最多 30 秒），A 能重新连上；
@@ -359,15 +359,15 @@
 
 | 编号 | 验收项 | 设备 | 关键实测值 / 报告路径 | 结果（PASS / FAIL / 未启用） |
 | :--- | :--- | :--- | :--- | :--- |
-| R0–R1 | 预检（ADB 持久化这一轮不做）+ `board_smoke.sh`（Hub 存活 + 一次配对 + 真实 `adc-key*` + `AAudio` MMAP） | RK3566 | `rk3566-smoke-report.json`（`hub_check`、`hub_pid`） | [ ] |
-| R2 | 全无键鼠物理按键闭环 + FIFO 顶出 | RK3566 | | [ ] |
-| R3 | 真实 `OMX.rk` H.264/H.265 恢复 + 30 分钟 4 路烤机 | RK3566 | `exit / resume_max / fps / thermal-rss` | [ ] |
-| R4–R5 | 断网 ≤3 s 恢复 + 离线热点 + 真机 `scrcpy` + 声画同步 + GPL §6 | RK3566 + Android 手机 | | [ ] |
+| R0–R1 | 预检（ADB 持久化这一轮不做）+ `board_smoke.sh`（Hub 存活 + 一次配对 + 真实 `adc-key*` + 音频平台检查） | RK3566 | 12-07 预检：Android 11/4096B/f2fs 763 MiB，持久化：不做；`rk3566-smoke-report-fixed.json` PASS（`hub_check=checked`，`hub_pid=9137`，`evdev=/dev/input/event3,/dev/input/event2`，`platform_audioflinger` 48 kHz，115% 首帧 `valid_frame`）；R1 手机配对未做 | [ ] |
+| R2 | 全无键鼠物理按键闭环 + FIFO 顶出 | RK3566 | 12-07 已确认实体按键响应正常，完整 6 项菜单/OSK/FIFO 顶出未跑 | [ ] |
+| R3 | 真实 `OMX.rk` H.264/H.265 恢复 + 30 分钟 4 路烤机 | RK3566 | 12-07 PASS：`OMX.rk.video_decoder.avc/.hevc`，`resumes=29`，`resume_max` 122.3/41.3 ms，30m 59.98/15.00 fps，RSS +0.40%，`cool=0` | [x] PASS |
+| R4–R5 | 断网 ≤3 s 恢复 + 离线热点 + 真机 `scrcpy` + GPL §6 | RK3566 + Android 手机 | 12-07 R5 PASS（卸载旧签包并自编译 v0.6.0 release 包冷启动 973 ms）；R4 未测 | [ ] |
 | L1–L4 | 硬件探测 + `box-bench.sh` + 物理采集/卡键/HDMI 拔插/沙箱 + 4 路径断网离线 | NUC / RK3588 | `rk3588-bench/`、四次松键时间 | [ ] |
-| I1–I2 | iPhone AirPlay 镜像/音频/五条对抗场景 + iOS `LumeCast` 侧载/ReplayKit | iPhone ×2 + Box/Hub | | [ ] |
+| I1–I2 | iPhone AirPlay 镜像（音频 v0.6.0 未启用）/五条对抗场景 + iOS `LumeCast` 侧载/ReplayKit | iPhone ×2 + Box/Hub | 12-07 I1 基础镜像实机 PASS（零安装发现、点允许即出桌面、2.5 min 连续投屏 + 10 次 `498×1080↔1920×884` 旋转不断流）；I1 对抗/PIN 与 I2 未测 | [ ] |
 | W1 | Windows `Win+K` `[MS-MICE]` | — | — | 未启用 |
 | W2 | MIT `MttVDD` + `WGC` + `test_msvc.cmd` 真机跑 | Windows PC | | [ ] |
 | G1–G2 | 真实眼镜 IMU 15 分钟静态舒适度 + 时间轴三条 + M2P ≤15 ms / G2G 实测 | AR 眼镜 + 高速相机 | `M2P ms / G2G ms` | [ ] |
 | X1–X5 | 原地升级、回滚、断电 20 次、写满、16 KB 页设备 | RK3566 / Linux Hub / Android 15+ | | [ ] |
 | X6 | Moonlight | — | — | 未启用 |
-| X7–X11 | 全栈 30 分钟、发布产物本体、监听端口、数据目录、Windows 显示与 Defender | 各平台 | | [ ] |
+| X7–X11 | 全栈 30 分钟、发布产物本体、监听端口、数据目录、Windows 显示与 Defender | 各平台 | 12-07 X9 已记（`persist.internet_adb_enable=1`，`*:5555` adbd、`*:8443` Hub、`35789` AirPlay，无本仓 DLNA/MediaMTX）；X10 记为 Android 11 真目录（本机验不到软链）；X7/X8/X11 未测 | [ ] |

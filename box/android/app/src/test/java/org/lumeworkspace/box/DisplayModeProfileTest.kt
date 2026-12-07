@@ -138,6 +138,12 @@ class DisplayModeProfileTest {
         for (stop in WORKSPACE_ZOOM_STOPS) {
             assertTrue(stop in 0.25f..3.0f)
         }
+
+        // Legacy v3 migration: upgrade untouched 0.80 default to 1.15, preserve custom choices, respect explicit v4.
+        assertEquals(1.15f, WorkspaceZoomController.migrateFromLegacyPref(null, null), 1e-4f)
+        assertEquals(1.15f, WorkspaceZoomController.migrateFromLegacyPref(null, "0.80"), 1e-4f)
+        assertEquals(1.50f, WorkspaceZoomController.migrateFromLegacyPref(null, "1.50"), 1e-4f)
+        assertEquals(0.80f, WorkspaceZoomController.migrateFromLegacyPref("0.80", "1.50"), 1e-4f)
     }
 
     @Test fun extractProfileFovDegParsesExternalGlassesProfilesSafely() {

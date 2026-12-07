@@ -1019,6 +1019,7 @@ pub struct SpatialScene {
     config: ArcLayoutConfig,
     qos_policy: QosPolicy,
     tiles: Vec<TileDescriptor>,
+    render_sizes: Vec<(u32, (u32, u32))>,
     workspace: Workspace,
     head_tiles: Vec<u32>,
     focused_tile_id: Option<u32>,
@@ -1036,6 +1037,7 @@ impl SpatialScene {
             config,
             qos_policy,
             tiles: Vec::with_capacity(MAX_TILES),
+            render_sizes: Vec::with_capacity(MAX_TILES),
             workspace: Workspace::new(config.radius_m),
             head_tiles: Vec::new(),
             focused_tile_id: None,
@@ -1241,10 +1243,12 @@ impl SpatialScene {
         allow_drop_local: bool,
     ) -> Result<(), SceneError> {
         if let Some(existing) = self.tiles.iter_mut().find(|t| t.tile_id == tile.tile_id) {
-            if !tile.online && self.pending_focus.is_some_and(|(id, _)| id == tile.tile_id) {
+            let tile_id = tile.tile_id;
+            if !tile.online && self.pending_focus.is_some_and(|(id, _)| id == tile_id) {
                 self.pending_focus = None;
             }
             *existing = tile;
+            self.render_sizes.retain(|(id, _)| *id != tile_id);
             return Ok(());
         }
         if self.tiles.len() >= MAX_TILES {
@@ -1350,22 +1354,61 @@ impl SpatialScene {
         self.upsert_tile_storage(tile, false)
     }
 
-    /// Updates an existing tile's source pixel dimensions in place (for example when
-    /// an adaptive video stream switches orientation in-band) without disturbing its
-    /// slot, anchor, online flag, or QoS history. Returns `true` when the size changed.
-    pub fn update_tile_size(&mut self, tile_id: u32, width: u32, height: u32) -> bool {
+    /// Updates an existing tile's rendered frame dimensions (for example when an
+    /// adaptive video stream switches orientation in-band) for curved quad geometry
+    /// ONLY, leaving the source's declared [`TileDescriptor`] dimensions intact so
+    /// [`QosPolicy`] retains the full focus resolution ceiling after peripheral
+    /// downscaling. Returns `true` when the rendered dimensions changed.
+    pub fn update_tile_render_size(&mut self, tile_id: u32, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
         }
-        let Some(tile) = self.tiles.iter_mut().find(|t| t.tile_id == tile_id) else {
+        let Some(tile) = self.tiles.iter().find(|t| t.tile_id == tile_id) else {
             return false;
         };
-        if tile.width == width && tile.height == height {
+        let current = self
+            .render_sizes
+            .iter()
+            .find(|(id, _)| *id == tile_id)
+            .map(|(_, size)| *size)
+            .unwrap_or((tile.width, tile.height));
+        if current == (width, height) {
             return false;
         }
-        tile.width = width;
-        tile.height = height;
+        if let Some((_, size)) = self.render_sizes.iter_mut().find(|(id, _)| *id == tile_id) {
+            *size = (width, height);
+        } else {
+            self.render_sizes.push((tile_id, (width, height)));
+        }
         true
+    }
+
+    /// Recomputes curved tile geometry fields in an existing [`SceneEvaluation`]
+    /// after an in-frame [`Self::update_tile_render_size`] change while preserving
+    /// each tile's committed visibility, focus, and QoS state for that frame.
+    pub fn recompute_geometry_in_place(&self, pose: &LumePoseSample, scene: &mut SceneEvaluation) {
+        let geoms = self.compute_geometries(pose.orientation());
+        for placement in &mut scene.placements {
+            let Some(geom) = geoms.iter().find(|g| g.tile_id == placement.tile_id) else {
+                continue;
+            };
+            placement.slot_index = geom.slot_index;
+            placement.center_yaw_rad = geom.center_yaw_rad;
+            placement.angular_width_rad = geom.angular_width_rad;
+            placement.width_m = geom.width_m;
+            placement.height_m = geom.height_m;
+            placement.radius_m = geom.radius_m;
+            placement.vertical_offset_m = geom.vertical_offset_m;
+            placement.anchor = geom.anchor;
+            placement.world_from_layout = geom.world_from_layout;
+            placement.center_pos = geom.world_from_layout.rotate_vec3(cylinder_point(
+                geom.radius_m,
+                geom.center_yaw_rad,
+                geom.vertical_offset_m,
+            ));
+            placement.orientation =
+                geom.world_from_layout * Quat::from_axis_angle(Vec3::Y, geom.center_yaw_rad);
+        }
     }
 
     /// Removes a tile by `tile_id`, returning `true` if it existed.
@@ -1383,20 +1426,27 @@ impl SpatialScene {
             }
             self.head_tiles.retain(|&id| id != tile_id);
             self.last_emitted_qos.retain(|(id, _)| *id != tile_id);
+            self.render_sizes.retain(|(id, _)| *id != tile_id);
         }
         removed
     }
 
     fn tile_dimensions(&self, tile: &TileDescriptor) -> (f32, f32, f32) {
         let height = self.config.tile_height_m;
-        if !self.config.preserve_aspect_ratio || tile.width == 0 || tile.height == 0 {
+        let (pixel_w, pixel_h) = self
+            .render_sizes
+            .iter()
+            .find(|(id, _)| *id == tile.tile_id)
+            .map(|(_, size)| *size)
+            .unwrap_or((tile.width, tile.height));
+        if !self.config.preserve_aspect_ratio || pixel_w == 0 || pixel_h == 0 {
             return (
                 self.config.default_tile_width_m,
                 height,
                 self.config.default_tile_width_m,
             );
         }
-        let aspect = tile.width as f32 / tile.height as f32;
+        let aspect = pixel_w as f32 / pixel_h as f32;
         let height = height.min(self.config.max_tile_width_m / aspect);
         let width = height * aspect;
         (width, height, width.max(self.config.min_tile_width_m))
@@ -2676,24 +2726,43 @@ mod tests {
     }
 
     #[test]
-    fn update_tile_size_tracks_live_orientation_without_moving_slot() {
+    fn update_tile_render_size_tracks_live_orientation_and_preserves_qos_ceiling() {
         let mut scene = SpatialScene::default();
         let outcome = scene
-            .upsert_tile_fifo(TileDescriptor::desktop(9001, "AirPlay", 498, 1080))
+            .upsert_tile_fifo(TileDescriptor::desktop(9001, "AirPlay", 1920, 1080))
             .unwrap();
-        let portrait = scene.evaluate(&LumePoseSample::identity(0, 0));
-        let p0 = portrait.placement(9001).unwrap();
-        assert!(p0.width_m < p0.height_m);
+        let initial = scene.evaluate(&LumePoseSample::identity(0, 0));
+        let p0 = initial.placement(9001).unwrap();
+        assert_eq!(p0.qos.max_width, 1920);
 
-        assert!(!scene.update_tile_size(9001, 498, 1080));
-        assert!(!scene.update_tile_size(9001, 0, 1080));
-        assert!(!scene.update_tile_size(42, 1920, 884));
-        assert!(scene.update_tile_size(9001, 1920, 884));
+        assert!(!scene.update_tile_render_size(9001, 1920, 1080));
+        assert!(!scene.update_tile_render_size(9001, 0, 1080));
+        assert!(!scene.update_tile_render_size(42, 1920, 884));
 
-        let landscape = scene.evaluate(&LumePoseSample::identity(0, 0));
-        let p1 = landscape.placement(9001).unwrap();
-        assert_eq!(p1.slot_index, outcome.slot_index);
-        assert!(p1.width_m > p1.height_m);
-        assert!(((p1.width_m / p1.height_m) - (1920.0 / 884.0)).abs() < 1e-3);
+        // Peripheral downscale to 1280x720 must NOT reduce declared focus QoS ceiling.
+        assert!(scene.update_tile_render_size(9001, 1280, 720));
+        let refocused = scene.evaluate(&LumePoseSample::identity(0, 0));
+        let p_refocus = *refocused.placement(9001).unwrap();
+        assert_eq!(p_refocus.qos.max_width, 1920);
+        assert_eq!(scene.tiles()[0].width, 1920);
+        assert_eq!(scene.tiles()[0].height, 1080);
+
+        // Portrait <-> landscape in-band rotation updates rendered quad aspect without moving slot.
+        assert!(scene.update_tile_render_size(9001, 498, 1080));
+        let mut rotated = refocused;
+        scene.recompute_geometry_in_place(&LumePoseSample::identity(0, 0), &mut rotated);
+        let p_port = rotated.placement(9001).unwrap();
+        assert_eq!(p_port.slot_index, outcome.slot_index);
+        assert_eq!(p_port.visibility, p_refocus.visibility);
+        assert_eq!(p_port.qos, p_refocus.qos);
+        assert!(p_port.width_m < p_port.height_m);
+
+        assert!(scene.update_tile_render_size(9001, 1920, 884));
+        scene.recompute_geometry_in_place(&LumePoseSample::identity(0, 0), &mut rotated);
+        let p_land = rotated.placement(9001).unwrap();
+        assert_eq!(p_land.slot_index, outcome.slot_index);
+        assert!(p_land.width_m > p_land.height_m);
+        assert!(((p_land.width_m / p_land.height_m) - (1920.0 / 884.0)).abs() < 1e-3);
+        assert_eq!(scene.tiles()[0].width, 1920);
     }
 }

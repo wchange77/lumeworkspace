@@ -775,7 +775,7 @@ class HilScriptsTest(unittest.TestCase):
                 '      "am start"*) printf "Status: ok\\nActivity: org.lumeworkspace.box/.MainActivity\\n" ;;\n'
                 '      "pidof org.lumeworkspace.box"*) printf "4242\\n" ;;\n'
                 '      "pgrep -f "*) printf "4243\\n" ;;\n'
-                '      "dumpsys media.audio_flinger") printf "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\\n  Sample rate: 48000 Hz\\n  HAL frame count: 1024\\n" ;;\n'
+                '      "dumpsys media.audio_flinger") cat "$state/audio_flinger.txt" ;;\n'
                 '      *"/proc/bus/input/devices"*) printf "N: Name=\\"adc-keys\\"\\nH: Handlers=kbd event2\\n" ;;\n'
                 '      *"getevent -p"*) cat "$state/caps.txt" ;;\n'
                 '      "test -w /dev/input/event"*) printf "yes\\n" ;;\n'
@@ -786,6 +786,13 @@ class HilScriptsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             stub.chmod(0o755)
+            af_file = td_path / "audio_flinger.txt"
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  Sample rate: 48000 Hz\n"
+                "  HAL frame count: 1024\n",
+                encoding="utf-8",
+            )
             env = {**os.environ, "PATH": f"{td_path}:{os.environ.get('PATH', '')}"}
 
             # Default --audio-mode platform passes on v0.6.0 box without AAudio client and routes split evdev nodes.
@@ -830,6 +837,192 @@ class HilScriptsTest(unittest.TestCase):
             )
             self.assertNotEqual(strict_fail.returncode, 0)
             self.assertIn("strict_aaudio", strict_fail.stderr)
+
+            # --emulator --audio-mode strict must NOT fall back to emulator_audioflinger.
+            emu_strict_fail = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--emulator",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(emu_strict_fail.returncode, 0)
+            self.assertIn("strict_aaudio", emu_strict_fail.stderr)
+
+            # Held-key '*' suffix in Android getevent -p (e.g. 0161*) must still route to event3.
+            (td_path / "caps.txt").write_text(
+                'add device 1: /dev/input/event2\n'
+                '  name:     "adc-keys"\n'
+                '  events:\n'
+                '    KEY (0001): 008b  009e*\n'
+                'add device 2: /dev/input/event3\n'
+                '  name:     "adc-key2s"\n'
+                '  events:\n'
+                '    KEY (0001): 0067  006a  006c  0161*\n',
+                encoding="utf-8",
+            )
+            send_log.unlink()
+            held_ok = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(held_ok.returncode, 0, f"stdout={held_ok.stdout}\nstderr={held_ok.stderr}")
+            held_sent = send_log.read_text(encoding="utf-8")
+            self.assertIn("sendevent /dev/input/event3 1 353 1", held_sent)
+            self.assertIn("sendevent /dev/input/event2 1 158 1", held_sent)
+
+            # Missing required capability fails in evdev mode (no silent misroute) and falls back in auto mode.
+            (td_path / "caps.txt").write_text(
+                'add device 1: /dev/input/event2\n'
+                '  name:     "adc-keys"\n'
+                '  events:\n'
+                '    KEY (0001): 008b  009e\n'
+                'add device 2: /dev/input/event3\n'
+                '  name:     "adc-key2s"\n'
+                '  events:\n'
+                '    KEY (0001): 0067  006a  006c\n',
+                encoding="utf-8",
+            )
+            missing_evdev = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                    "--input-mode", "evdev",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(missing_evdev.returncode, 0)
+            self.assertIn("353", missing_evdev.stderr)
+
+            missing_auto_report = td_path / "missing_auto.json"
+            missing_auto = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                    "--input-mode", "auto",
+                    "--report", str(missing_auto_report),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(missing_auto.returncode, 0, f"stdout={missing_auto.stdout}\nstderr={missing_auto.stderr}")
+            self.assertEqual(json.loads(missing_auto_report.read_text(encoding="utf-8"))["input_mode"], "keyevent")
+
+            # Strict mode must reject unrelated process AAudio log + global HAL latency when target app has no stream,
+            # and must reject target client on one thread borrowing latency from a different thread.
+            (td_path / "logcat.txt").write_text(
+                _CLEAN_LOGCAT + "12-06 10:00:02.100  9999  9999 I AAudio  : unrelated app opened AAudio\n",
+                encoding="utf-8",
+            )
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  Sample rate: 48000 Hz\n"
+                "  HAL frame count: 1024\n"
+                "  HAL latency: 20.0 ms\n"
+                "  Tracks:\n"
+                "    none 12 yes 9999 44 10\n",
+                encoding="utf-8",
+            )
+            unrelated_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(unrelated_strict.returncode, 0)
+            self.assertIn("strict_aaudio", unrelated_strict.stderr)
+
+            # Target client on thread 0x2 with NO timebase must not borrow HAL latency from thread 0x1.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  HAL latency: 20.0 ms\n"
+                "Output thread 0x2, name AudioOut_M, tid 102, type 5 (MMAP)\n"
+                "  pid=4242 org.lumeworkspace.box\n",
+                encoding="utf-8",
+            )
+            cross_thread_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(cross_thread_strict.returncode, 0)
+            self.assertIn("strict_aaudio", cross_thread_strict.stderr)
+
+            # Target app owns client in thread 0x2 with its own HAL latency -> strict PASS.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  Sample rate: 48000 Hz\n"
+                "  HAL frame count: 1024\n"
+                "Output thread 0x2, name AudioOut_M, tid 102, type 5 (MMAP)\n"
+                "  HAL latency: 12.5 ms\n"
+                "  pid=4242 org.lumeworkspace.box framePosition=4096\n",
+                encoding="utf-8",
+            )
+            strict_report = td_path / "strict_pass.json"
+            strict_ok = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                    "--report", str(strict_report),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(strict_ok.returncode, 0, f"stdout={strict_ok.stdout}\nstderr={strict_ok.stderr}")
+            strict_parsed = json.loads(strict_report.read_text(encoding="utf-8"))
+            self.assertEqual(strict_parsed["audio"]["audio_mode"], "strict_aaudio")
+            self.assertAlmostEqual(strict_parsed["audio"]["latency_ms"], 12.5)
+
+            # --dry-run distinguishes platform vs strict audio criteria.
+            dry_platform = _run([str(BOARD_SMOKE), "--dry-run", "--serial", "RK3566-TEST", "--audio-mode", "platform"])
+            dry_strict = _run([str(BOARD_SMOKE), "--dry-run", "--serial", "RK3566-TEST", "--audio-mode", "strict"])
+            self.assertEqual(dry_platform.returncode, 0, dry_platform.stderr)
+            self.assertEqual(dry_strict.returncode, 0, dry_strict.stderr)
+            self.assertIn("audio_mode=platform", dry_platform.stdout)
+            self.assertIn("platform AudioFlinger output thread", dry_platform.stdout)
+            self.assertIn("audio_mode=strict", dry_strict.stdout)
+            self.assertIn("no platform fallback", dry_strict.stdout)
 
     def test_hil_scripts_have_zero_private_ips_or_personal_paths(self) -> None:
         # Build regexes dynamically so this test file itself never embeds forbidden literals.

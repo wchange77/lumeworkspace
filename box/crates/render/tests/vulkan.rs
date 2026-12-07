@@ -433,19 +433,20 @@ fn resizes_tile_quad_immediately_when_decoded_frame_rotates() {
     let device = Rc::new(RefCell::new(Device::default()));
     let (mut renderer, mut provider) = runtime(&device);
     renderer
-        .upsert_tile(TileDescriptor::desktop(1, "AirPlay", 498, 1080))
+        .upsert_tile(TileDescriptor::desktop(1, "AirPlay", 1920, 1080))
         .unwrap();
 
-    // Frame 1: portrait 498x1080
-    for (tick, w, h, expect_landscape) in [
-        (1u64, 498u32, 1080u32, false),
-        (2u64, 1920u32, 884u32, true),
-        (3u64, 498u32, 1080u32, false),
+    // Frame 1: portrait 498x1080 -> landscape 1920x884 -> peripheral downscale 1280x720 -> portrait 498x1080
+    for (tick, w, h, min_aspect, max_aspect) in [
+        (1u64, 498u32, 1080u32, 0.3f32, 0.6f32),
+        (2u64, 1920u32, 884u32, 1.8f32, 2.5f32),
+        (3u64, 1280u32, 720u32, 1.6f32, 1.9f32),
+        (4u64, 498u32, 1080u32, 0.3f32, 0.6f32),
     ] {
         let plan = renderer.pacer().plan(tick * INTERVAL).unwrap();
         let sample_ns = plan.wake_ns / 2_000_000 * 2_000_000;
         provider.advance_by_ns(sample_ns - provider.current_ts_ns());
-        renderer
+        let drawn = renderer
             .render_with_video(
                 plan.vsync_ns,
                 plan.wake_ns,
@@ -456,13 +457,19 @@ fn resizes_tile_quad_immediately_when_decoded_frame_rotates() {
             .unwrap()
             .unwrap();
         let aspect = *device.borrow().tile_aspects.last().unwrap();
-        if expect_landscape {
-            assert!(aspect > 1.8, "expected landscape mesh on tick {tick}, got {aspect}");
+        assert!(
+            (min_aspect..=max_aspect).contains(&aspect),
+            "tick {tick} ({w}x{h}): expected aspect in [{min_aspect}, {max_aspect}], got {aspect}"
+        );
+        // Declared descriptor dimensions and focus QoS ceiling remain 1920x1080 even after 1280x720 frames.
+        assert_eq!(renderer.scene().tiles()[0].width, 1920);
+        assert_eq!(renderer.scene().tiles()[0].height, 1080);
+        if tick == 1 {
+            assert_eq!(drawn.qos_changes.len(), 1);
+            assert_eq!(drawn.qos_changes[0].max_width, 1920);
         } else {
-            assert!(aspect < 0.6, "expected portrait mesh on tick {tick}, got {aspect}");
+            assert!(drawn.qos_changes.is_empty(), "tick {tick}: unexpected QoS change {:?}", drawn.qos_changes);
         }
-        assert_eq!(renderer.scene().tiles()[0].width, w);
-        assert_eq!(renderer.scene().tiles()[0].height, h);
         device.borrow_mut().fences[(tick - 1) as usize] = true;
     }
     renderer.quiesce();

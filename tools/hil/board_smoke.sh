@@ -532,8 +532,8 @@ if [[ "$DRY_RUN" == "1" ]]; then
       PLAN_INPUT="keyevent"
     fi
   fi
-  printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s input_mode=%s emulator=%s min_free_mb=%s\n' \
-    "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$PLAN_INPUT" "$EMULATOR_MODE" "$MIN_FREE_MB"
+  printf '[board_smoke] DRY-RUN plan for serial=%s package=%s activity=%s evdev=%s input_mode=%s audio_mode=%s emulator=%s min_free_mb=%s\n' \
+    "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$PLAN_INPUT" "$AUDIO_MODE" "$EMULATOR_MODE" "$MIN_FREE_MB"
   printf '[dry-run] adb -s %s wait-for-device\n' "$SERIAL"
   printf '[dry-run] adb -s %s shell "df -h /data && (df -P -k /data 2>/dev/null || df -k /data)"  # assert >= %s MiB\n' "$SERIAL" "$MIN_FREE_MB"
   if [[ -n "$APK_PATH" ]]; then
@@ -544,10 +544,12 @@ if [[ "$DRY_RUN" == "1" ]]; then
     printf '[dry-run] adb -s %s shell getprop ro.product.cpu.abi  # x86_64 or x86: the arm64 Hub runs under ARM translation and cannot stay up, so Hub liveness is NOT checked (WARNING + hub_check=not_checked_translated_abi); any other answer keeps both Hub checks\n' "$SERIAL"
   fi
   printf '[dry-run] adb -s %s exec-out screencap -p > frame.png && frame_analyzer(non-green, non-black)\n' "$SERIAL"
-  if [[ "$EMULATOR_MODE" == "1" ]]; then
-    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or emulator AudioOut output thread (sample rate + HAL frame count)\n' "$SERIAL"
+  if [[ "$AUDIO_MODE" == "strict" ]]; then
+    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && require target app/PID audio client + non-zero timestamp/latency on same AudioFlinger thread/stream (strict, no platform fallback)\n' "$SERIAL"
+  elif [[ "$EMULATOR_MODE" == "1" ]]; then
+    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check target app audio client or emulator AudioOut output thread (sample rate + HAL frame count)\n' "$SERIAL"
   else
-    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check AAudio/MMAP or app stream + same-line non-zero timestamp/latency\n' "$SERIAL"
+    printf '[dry-run] adb -s %s shell dumpsys media.audio_flinger > audio_flinger.txt && check target app audio client or platform AudioFlinger output thread (sample rate + HAL frame count)\n' "$SERIAL"
   fi
   if [[ "$PLAN_INPUT" == "keyevent" ]]; then
     send_keyevent_tap "KEYCODE_DPAD_RIGHT" "KEYCODE_DPAD_RIGHT (22): switch tile focus"
@@ -575,8 +577,8 @@ if [[ "$DRY_RUN" == "1" ]]; then
   if [[ "$EMULATOR_MODE" == "1" ]]; then
     EMU_JSON_BOOL="true"
   fi
-  printf '[board_smoke] DRY-RUN summary: {"dry_run":true,"emulator":%s,"input_mode":"%s","package":"%s","activity":"%s","serial":"%s","steps":7}\n' \
-    "$EMU_JSON_BOOL" "$PLAN_INPUT" "$PACKAGE" "$ACTIVITY" "$SERIAL"
+  printf '[board_smoke] DRY-RUN summary: {"audio_mode":"%s","dry_run":true,"emulator":%s,"input_mode":"%s","package":"%s","activity":"%s","serial":"%s","steps":7}\n' \
+    "$AUDIO_MODE" "$EMU_JSON_BOOL" "$PLAN_INPUT" "$PACKAGE" "$ACTIVITY" "$SERIAL"
   exit 0
 fi
 
@@ -687,18 +689,66 @@ package = sys.argv[4].strip()
 emulator_mode = sys.argv[5].strip() == "1"
 requested_mode = sys.argv[6].strip() or "platform"
 
-has_aaudio_mmap = bool(re.search(r"\b(AAudio|MMAP)\b", af, re.IGNORECASE)) or bool(
-    re.search(r"\b(AAudio|lume_audio)\b", log, re.IGNORECASE)
+# Split AudioFlinger dump by thread/stream sections so strict mode verifies that
+# the target app owns a client AND that its latency/timebase comes from the same
+# AudioFlinger thread/stream (preventing unrelated processes from faking strict PASS).
+sections = re.split(
+    r"(?m)^(?=(?:Output thread\s+0x|Mmap(?:Playback)?Thread|PlaybackThread|DirectOutputThread|OffloadThread|AAudio\b))",
+    af,
 )
-has_app_audio_client = (
-    bool(app_pid and re.search(rf"(?:\bpid[=:\s]+{re.escape(app_pid)}\b|\b{re.escape(app_pid)}\b.*(?:track|client|stream|audio))", af, re.IGNORECASE))
-    or bool(package and package in af)
+lat_re = re.compile(
+    r"(?:HAL latency|Output latency|latency)[^\n0-9]*([1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)\s*ms",
+    re.IGNORECASE,
 )
-lat_matches = re.findall(r"(?:HAL latency|Output latency|latency)[^\n0-9]*([1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)\s*ms", af, re.IGNORECASE)
-ts_matches = re.findall(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", af, re.IGNORECASE)
-latency_ms = float(lat_matches[0]) if lat_matches else 0.0
-has_nonzero_ts = bool(ts_matches) or latency_ms > 0.0
-strict_ok = (has_aaudio_mmap or has_app_audio_client) and has_nonzero_ts
+ts_re = re.compile(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", re.IGNORECASE)
+pid_re = (
+    re.compile(
+        rf"(?:\b(?:pid|client)[=:\s]+{re.escape(app_pid)}\b"
+        rf"|^\s*\S+\s+\d+\s+(?:yes|no)\s+{re.escape(app_pid)}\b"
+        rf"|\b{re.escape(app_pid)}\b[^\n]*(?:track|client|stream|audio|mmap|aaudio))",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if app_pid
+    else None
+)
+
+def section_owns_app(sec: str) -> bool:
+    if package and package in sec:
+        return True
+    if pid_re is not None and pid_re.search(sec):
+        return True
+    return False
+
+app_sections = [sec for sec in sections if sec.strip() and section_owns_app(sec)]
+app_valid_sections = []
+app_latencies = []
+for sec in app_sections:
+    sec_lats = lat_re.findall(sec)
+    sec_tss = ts_re.findall(sec)
+    if sec_lats or sec_tss:
+        app_valid_sections.append(sec)
+        if sec_lats:
+            app_latencies.append(float(sec_lats[0]))
+
+has_app_audio_client = bool(app_sections)
+has_aaudio_mmap = any(bool(re.search(r"\b(AAudio|MMAP)\b", sec, re.IGNORECASE)) for sec in app_valid_sections) or (
+    bool(app_valid_sections) and bool(re.search(r"\b(AAudio|lume_audio)\b", log, re.IGNORECASE))
+)
+global_lat_matches = lat_re.findall(af)
+global_ts_matches = ts_re.findall(af)
+if app_latencies:
+    latency_ms = app_latencies[0]
+elif requested_mode == "strict":
+    latency_ms = 0.0
+else:
+    latency_ms = float(global_lat_matches[0]) if global_lat_matches else 0.0
+
+if requested_mode == "strict":
+    has_nonzero_ts = bool(app_valid_sections)
+else:
+    has_nonzero_ts = bool(app_valid_sections) or bool(global_ts_matches) or latency_ms > 0.0
+
+strict_ok = bool(app_valid_sections)
 
 # Headless ranchu emulator and v0.6.0 box (no in-app audio client yet) verify that
 # AudioFlinger owns a healthy output thread with sample rate + HAL frame count.
@@ -710,7 +760,7 @@ platform_output_ok = bool(out_thread_matches) and bool(sr_matches) and bool(hal_
 if strict_ok:
     ok = True
     audio_mode = "strict_aaudio"
-elif emulator_mode and platform_output_ok:
+elif requested_mode == "platform" and emulator_mode and platform_output_ok:
     ok = True
     audio_mode = "emulator_audioflinger"
 elif requested_mode == "platform" and platform_output_ok:
@@ -718,10 +768,10 @@ elif requested_mode == "platform" and platform_output_ok:
     audio_mode = "platform_audioflinger"
 else:
     ok = False
-    if emulator_mode:
-        audio_mode = "emulator_audioflinger"
-    elif requested_mode == "strict":
+    if requested_mode == "strict":
         audio_mode = "strict_aaudio"
+    elif emulator_mode:
+        audio_mode = "emulator_audioflinger"
     else:
         audio_mode = "platform_audioflinger"
 
@@ -733,7 +783,7 @@ res = {
     "latency_ms": latency_ms,
     "nonzero_timebase_detected": has_nonzero_ts,
 }
-if emulator_mode or requested_mode == "platform":
+if requested_mode == "platform":
     res["output_thread_detected"] = bool(out_thread_matches)
     res["sample_rate_hz"] = int(sr_matches[0]) if sr_matches else 0
     res["hal_frame_count"] = int(hal_fc_matches[0]) if hal_fc_matches else 0
@@ -798,13 +848,16 @@ for line in caps_text.splitlines():
     m_key = re.match(r"^\s*KEY\s*\(0001\):\s*(.*)$", line)
     if m_key and cur_dev:
         in_key = True
-        for tok in m_key.group(1).split():
+        for raw_tok in m_key.group(1).split():
+            # Android getevent -p appends '*' to keys currently held down (e.g. 0161*).
+            tok = raw_tok.rstrip("*")
             if re.fullmatch(r"[0-9a-fA-F]+", tok):
                 cur_keys.add(int(tok, 16))
         continue
     if in_key:
         if re.match(r"^\s{6,}[0-9a-fA-F]", line):
-            for tok in line.split():
+            for raw_tok in line.split():
+                tok = raw_tok.rstrip("*")
                 if re.fullmatch(r"[0-9a-fA-F]+", tok):
                     cur_keys.add(int(tok, 16))
         else:
@@ -814,19 +867,33 @@ if cur_dev:
 
 keypads = [(d, k) for d, n, k in devices if name_re.search(n)]
 resolved = []
-for code in codes:
-    dev = next((d for d, k in keypads if code in k), "")
-    if not dev:
-        dev = fallback or (keypads[0][0] if keypads else "")
-    resolved.append(dev)
+missing = []
+if devices:
+    for code in codes:
+        dev = next((d for d, k in keypads if code in k), "")
+        if not dev:
+            missing.append(str(code))
+        resolved.append(dev)
+else:
+    for _code in codes:
+        resolved.append(fallback)
 unique = []
 for d in resolved:
     if d and d not in unique:
         unique.append(d)
-print("\t".join([",".join(unique)] + resolved))
+print("|".join([",".join(unique), ",".join(missing)] + resolved))
 PY
 )"
-    IFS=$'\t' read -r EVDEV DEV_RIGHT DEV_UP DEV_DOWN DEV_SELECT DEV_BACK DEV_MENU <<< "$SPLIT_MAP"
+    IFS='|' read -r EVDEV MISSING_KEYS DEV_RIGHT DEV_UP DEV_DOWN DEV_SELECT DEV_BACK DEV_MENU <<< "$SPLIT_MAP"
+    if [[ -n "$MISSING_KEYS" ]]; then
+      if [[ "$RESOLVED_INPUT_MODE" == "auto" ]]; then
+        printf '[board_smoke] Auto-detected evdev keypad node(s) missing required scan code(s) (%s); falling back to input keyevent.\n' "$MISSING_KEYS"
+        EVDEV="input:keyevent"
+        RESOLVED_INPUT_MODE="keyevent"
+      else
+        die "auto-detected evdev keypad node(s) missing required scan code(s): ${MISSING_KEYS} (pass --evdev <path> or --input-mode keyevent)"
+      fi
+    fi
   else
     DEV_RIGHT="$EVDEV"
     DEV_UP="$EVDEV"
@@ -835,7 +902,9 @@ PY
     DEV_BACK="$EVDEV"
     DEV_MENU="$EVDEV"
   fi
-  if [[ -n "$EVDEV" ]]; then
+  if [[ "$RESOLVED_INPUT_MODE" == "keyevent" ]]; then
+    :
+  elif [[ -n "$EVDEV" ]]; then
     UNWRITABLE_DEV=""
     IFS=',' read -r -a EVDEV_LIST <<< "$EVDEV"
     for node in "${EVDEV_LIST[@]}"; do

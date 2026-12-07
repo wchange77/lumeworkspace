@@ -31,6 +31,7 @@
 #define WARMUP_INPUTS 32u
 #define WARMUP_TIMEOUT_US 100000u
 #define INPUT_BACKPRESSURE_TIMEOUT_US 100000u
+#define INPUT_RETRY_SLICE_US 4000u /* matches MediaCodec MC_INPUT_TIMEOUT_US */
 /* Short warm-standby grace for a single recently active HEVC tile: avoids the
  * ~70-95 ms OMX.rk.video_decoder.hevc reopen cost across brief hides, while
  * reclaiming on long hide or immediately when another tile needs a decoder. */
@@ -887,8 +888,11 @@ int lume_decode_ingress_push_au_pts(LumeDecodeIngress* in, uint64_t seq, uint64_
             }
             break;
         }
-        if (rc == -EAGAIN && mono_us() < deadline) {
-            continue;
+        if (rc == -EAGAIN) {
+            uint64_t now = mono_us();
+            if (now < deadline && deadline - now >= INPUT_RETRY_SLICE_US) {
+                continue;
+            }
         }
         if (rc != 0) {
             act = decode_error(in, true, rc == -EIO);
@@ -1244,6 +1248,16 @@ bool lume_decode_ingress_get_shadow_stats(LumeDecodeIngress* in, LumeGopShadowSt
     lume_gop_shadow_get_stats(in->shadow, out);
     pthread_mutex_unlock(&in->io_mu);
     return true;
+}
+
+void lume_decode_ingress_request_stop(LumeDecodeIngress* in) {
+    if (in == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&in->io_mu);
+    atomic_store(&in->quit, true);
+    pthread_cond_broadcast(&in->io_cv);
+    pthread_mutex_unlock(&in->io_mu);
 }
 
 void lume_decode_ingress_stop(LumeDecodeIngress* in) {

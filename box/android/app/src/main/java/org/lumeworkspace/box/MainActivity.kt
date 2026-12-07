@@ -237,7 +237,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             resources.displayMetrics.widthPixels,
             resources.displayMetrics.heightPixels,
         )
-        workspaceZoom = WorkspaceZoomController(WorkspaceZoomController.fromPref(prefs.getString(PREF_CANVAS_SCALE, null)))
+        val savedV4Scale = prefs.getString(PREF_CANVAS_SCALE, null)
+        val savedV3Scale = if (savedV4Scale == null) prefs.getString(PREF_CANVAS_SCALE_V3, null) else null
+        workspaceZoom = WorkspaceZoomController(
+            WorkspaceZoomController.migrateFromLegacyPref(savedV4Scale, savedV3Scale),
+        )
+        if (savedV4Scale == null && savedV3Scale != null) {
+            prefs.edit().putString(PREF_CANVAS_SCALE, workspaceZoom.prefValue()).apply()
+        }
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
         consentGate = ConsentGateController()
@@ -2961,6 +2968,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_mode_v2"
         private const val PREF_CANVAS_SCALE = "workspace_zoom_v4"
+        private const val PREF_CANVAS_SCALE_V3 = "workspace_zoom_v3"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
         private const val PREF_REMEMBERED_PEERS = "consent_remembered_peers_v1"

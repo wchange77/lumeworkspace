@@ -237,7 +237,10 @@ impl Compositor {
                     let frame_size = (lease.descriptor().width, lease.descriptor().height);
                     if stream.last_frame_size != Some(frame_size) {
                         stream.last_frame_size = Some(frame_size);
-                        if self.scene.update_tile_size(tile.tile_id, frame_size.0, frame_size.1) {
+                        if self
+                            .scene
+                            .update_tile_render_size(tile.tile_id, frame_size.0, frame_size.1)
+                        {
                             resized = true;
                         }
                     }
@@ -246,9 +249,10 @@ impl Compositor {
             }
         }
         if resized {
-            // Recompute curved tile geometry on the same frame so portrait <-> landscape
-            // adaptive decoder changes never render stretched onto the previous aspect.
-            scene = self.scene.evaluate(&pose);
+            // Recompute curved tile geometry in place on the same frame so portrait <-> landscape
+            // adaptive decoder changes never render stretched while keeping this frame's
+            // already-committed visibility and QoS directives consistent.
+            self.scene.recompute_geometry_in_place(&pose, &mut scene);
         }
 
         self.last_vsync_ns = Some(vsync_ns);

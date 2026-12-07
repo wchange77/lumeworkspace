@@ -59,6 +59,7 @@ internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
 // fills ~91% of the 40.6 deg x 23.5 deg glasses FOV for crisp 1:1 1080p legibility matching
 // the NUC glasses-view sizing while keeping clean curved margins and 3-screen 3DoF panning.
 internal const val DEFAULT_WORKSPACE_SCALE = 1.15f
+internal const val LEGACY_V3_DEFAULT_WORKSPACE_SCALE = 0.80f
 internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.65f, 0.80f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
 /**
@@ -137,6 +138,21 @@ internal class WorkspaceZoomController(
             if (preset != null) return preset.scale
             val parsed = value.toFloatOrNull()
             return if (parsed != null && parsed.isFinite()) snapScale(parsed) else DEFAULT_WORKSPACE_SCALE
+        }
+
+        /**
+         * Preserves any user-customized v3 zoom stop on upgrade while upgrading untouched
+         * legacy defaults (`0.80`) and fresh installs to the new `1.15` full-FOV default.
+         */
+        fun migrateFromLegacyPref(v4Value: String?, v3Value: String?): Float {
+            if (v4Value != null) return fromPref(v4Value)
+            if (v3Value != null) {
+                val legacy = fromPref(v3Value)
+                if (kotlin.math.abs(legacy - LEGACY_V3_DEFAULT_WORKSPACE_SCALE) > EPSILON) {
+                    return legacy
+                }
+            }
+            return DEFAULT_WORKSPACE_SCALE
         }
 
         fun snapScale(value: Float): Float {

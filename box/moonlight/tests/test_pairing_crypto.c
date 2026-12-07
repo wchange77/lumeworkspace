@@ -34,18 +34,31 @@ static int failing_rng(uint8_t *out, size_t len) {
     return -EIO;
 }
 
-static int test_sha256_and_hmac_vectors(void) {
+static int test_sha256_and_hex(void) {
     uint8_t digest[LUME_ML_SHA256_BYTES];
     char hex[LUME_ML_SHA256_HEX_LEN + 1u];
     lume_ml_sha256((const uint8_t *)"abc", 3u, digest);
     lume_ml_hex_encode(digest, sizeof(digest), hex);
     CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
 
-    uint8_t mac[LUME_ML_SHA256_BYTES];
-    lume_ml_hmac_sha256((const uint8_t *)"Jefe", 4u,
-                        (const uint8_t *)"what do ya want for nothing?", 28u, mac);
-    lume_ml_hex_encode(mac, sizeof(mac), hex);
-    CHECK(strcmp(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") == 0);
+    /* NIST: the empty message, and a multi-block message (56 bytes forces a second block). */
+    lume_ml_sha256(NULL, 0u, digest);
+    lume_ml_hex_encode(digest, sizeof(digest), hex);
+    CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    const char *two_block = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    lume_ml_sha256((const uint8_t *)two_block, strlen(two_block), digest);
+    lume_ml_hex_encode(digest, sizeof(digest), hex);
+    CHECK(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+
+    uint8_t back[4];
+    CHECK(lume_ml_hex_decode("00ff10Ab", 8u, back, sizeof(back)) == 0);
+    CHECK(back[0] == 0x00u && back[1] == 0xffu && back[2] == 0x10u && back[3] == 0xabu);
+    CHECK(lume_ml_hex_decode("0g", 2u, back, sizeof(back)) == -EINVAL);
+    CHECK(lume_ml_hex_decode("abc", 3u, back, sizeof(back)) == -EINVAL);
+    CHECK(lume_ml_hex_decode("0011223344", 10u, back, sizeof(back)) == -ENOBUFS);
+
+    CHECK(lume_ml_consttime_eq((const uint8_t *)"abcd", (const uint8_t *)"abcd", 4u));
+    CHECK(!lume_ml_consttime_eq((const uint8_t *)"abcd", (const uint8_t *)"abce", 4u));
     return 0;
 }
 
@@ -95,6 +108,11 @@ static int test_pairing_trust_store_and_fail_closed(void) {
     CHECK(!lume_ml_valid_pin("123"));
     CHECK(!lume_ml_valid_pin("12345"));
     CHECK(!lume_ml_valid_pin("12ab"));
+    CHECK(!lume_ml_valid_pin(NULL));
+    CHECK(!lume_ml_valid_host_id(""));
+    CHECK(!lume_ml_valid_host_id(".."));
+    CHECK(!lume_ml_valid_host_id("a..b"));
+    CHECK(lume_ml_valid_host_id("7F0E5C4A-1B2C-4D3E-8F90-A1B2C3D4E5F6"));
     CHECK(lume_ml_valid_pin("0492"));
 
     /* Symlink trust directory (both with and without trailing '/') rejected fail-closed */
@@ -120,52 +138,37 @@ static int test_pairing_trust_store_and_fail_closed(void) {
     static const uint8_t k_srv_cert[] = "SERVER-X509-DER-BYTES-TEST-001";
     static const uint8_t k_mitm_cert[] = "MITM-ATTACKER-X509-DER-BYTES!!";
 
-    LumeMlPairingCtx pctx;
-    lume_ml_pairing_init(&pctx);
-
-    /* Wrong PIN rejected, nothing persisted */
-    LumeMlPairingChallenge ch1;
-    CHECK(lume_ml_pairing_begin(&pctx, "host-alpha", "Gaming PC", "7391",
-                                k_cli_cert, sizeof(k_cli_cert) - 1u, &ch1) == 0);
-    uint8_t srv_ch1[LUME_ML_CHALLENGE_BYTES];
-    uint8_t bad_hmac[LUME_ML_SHA256_BYTES];
-    CHECK(lume_ml_random_bytes(srv_ch1, sizeof(srv_ch1)) == 0);
-    CHECK(lume_ml_pairing_compute_server_hmac("0000", &ch1, k_srv_cert, sizeof(k_srv_cert) - 1u,
-                                              srv_ch1, bad_hmac) == 0);
-    LumeMlPairingResponse bad_resp = {0};
-    memcpy(bad_resp.server_response_hmac, bad_hmac, sizeof(bad_hmac));
-    memcpy(bad_resp.server_challenge, srv_ch1, sizeof(srv_ch1));
-    bad_resp.server_cert_der = k_srv_cert;
-    bad_resp.server_cert_der_len = sizeof(k_srv_cert) - 1u;
-    bad_resp.nonce = ch1.nonce;
-    CHECK(lume_ml_pairing_finish(&pctx, &store, &bad_resp, 1733356800ULL, NULL) == -EACCES);
+    /* Unpaired host: nothing to verify against. */
     CHECK(lume_ml_trust_store_find(&store, "host-alpha") == NULL);
+    CHECK(lume_ml_trust_verify_server_cert(&store, "host-alpha", k_srv_cert,
+                                           sizeof(k_srv_cert) - 1u, NULL) == -EACCES);
 
-    /* Valid 4-digit PIN pairing succeeds and writes 0600 file */
-    LumeMlPairingChallenge ch2;
-    CHECK(lume_ml_pairing_begin(&pctx, "host-alpha", "Gaming PC", "7391",
-                                k_cli_cert, sizeof(k_cli_cert) - 1u, &ch2) == 0);
-    CHECK(ch2.nonce != ch1.nonce);
+    /* Malformed entries are refused before anything is written. */
+    LumeMlTrustedHost entry;
+    memset(&entry, 0, sizeof(entry));
+    snprintf(entry.host_id, sizeof(entry.host_id), "%s", "host-alpha");
+    snprintf(entry.label, sizeof(entry.label), "%s", "Gaming\tPC\nX");
+    CHECK(lume_ml_trust_store_upsert(&store, &entry) == -EINVAL); /* fingerprints missing */
+    CHECK(lume_ml_cert_fingerprint_hex(k_cli_cert, sizeof(k_cli_cert) - 1u, entry.client_cert_fp) == 0);
+    CHECK(lume_ml_cert_fingerprint_hex(k_srv_cert, sizeof(k_srv_cert) - 1u, entry.server_cert_fp) == 0);
+    entry.paired_epoch_sec = 1733356800ULL;
+    snprintf(entry.host_id, sizeof(entry.host_id), "%s", "../escape");
+    CHECK(lume_ml_trust_store_upsert(&store, &entry) == -EINVAL);
+    CHECK(store.count == 0u);
+    CHECK(stat(store.store_file, &st) != 0); /* nothing persisted */
 
-    uint8_t srv_ch2[LUME_ML_CHALLENGE_BYTES];
-    uint8_t good_hmac[LUME_ML_SHA256_BYTES];
-    CHECK(lume_ml_random_bytes(srv_ch2, sizeof(srv_ch2)) == 0);
-    CHECK(lume_ml_pairing_compute_server_hmac("7391", &ch2, k_srv_cert, sizeof(k_srv_cert) - 1u,
-                                              srv_ch2, good_hmac) == 0);
+    /* A valid entry is persisted; tabs and newlines cannot leak into the TSV label. */
+    snprintf(entry.host_id, sizeof(entry.host_id), "%s", "host-alpha");
+    CHECK(lume_ml_trust_store_upsert(&store, &entry) == 0);
+    CHECK(store.count == 1u);
+    CHECK(strchr(lume_ml_trust_store_find(&store, "host-alpha")->label, '\t') == NULL);
+    CHECK(strchr(lume_ml_trust_store_find(&store, "host-alpha")->label, '\n') == NULL);
 
-    LumeMlPairingResponse good_resp = {0};
-    memcpy(good_resp.server_response_hmac, good_hmac, sizeof(good_hmac));
-    memcpy(good_resp.server_challenge, srv_ch2, sizeof(srv_ch2));
-    good_resp.server_cert_der = k_srv_cert;
-    good_resp.server_cert_der_len = sizeof(k_srv_cert) - 1u;
-    good_resp.nonce = ch2.nonce;
-
-    uint8_t cli_proof[LUME_ML_SHA256_BYTES];
-    CHECK(lume_ml_pairing_finish(&pctx, &store, &good_resp, 1733356800ULL, cli_proof) == 0);
-    CHECK(pctx.state == LUME_ML_PAIR_PAIRED);
-
-    /* Replaying the exact same response MUST fail closed */
-    CHECK(lume_ml_pairing_finish(&pctx, &store, &good_resp, 1733356801ULL, NULL) == -EPERM);
+    /* Re-pairing the same host replaces the entry instead of adding a second one. */
+    entry.paired_epoch_sec = 1733356900ULL;
+    CHECK(lume_ml_trust_store_upsert(&store, &entry) == 0);
+    CHECK(store.count == 1u);
+    CHECK(lume_ml_trust_store_find(&store, "host-alpha")->paired_epoch_sec == 1733356900ULL);
 
     /* Verify persisted file permissions are 0600 */
     CHECK(stat(store.store_file, &st) == 0);
@@ -184,14 +187,32 @@ static int test_pairing_trust_store_and_fail_closed(void) {
     /* Strict 0700 dir + 0600 file loads cleanly */
     CHECK(lume_ml_trust_store_load(&reloaded) == 0);
     CHECK(reloaded.count == 1u);
+    CHECK(strcmp(reloaded.entries[0].server_cert_fp, entry.server_cert_fp) == 0);
+    CHECK(reloaded.entries[0].paired_epoch_sec == 1733356900ULL);
+
+    /* The file is not followed when it is a symlink (load and save both refuse). */
+    {
+        char real_file[300];
+        snprintf(real_file, sizeof(real_file), "%s.real", store.store_file);
+        CHECK(rename(store.store_file, real_file) == 0);
+        CHECK(symlink(real_file, store.store_file) == 0);
+        CHECK(lume_ml_trust_store_load(&reloaded) == -EPERM);
+        CHECK(lume_ml_trust_store_save(&reloaded) == -EPERM);
+        CHECK(unlink(store.store_file) == 0);
+        CHECK(rename(real_file, store.store_file) == 0);
+        CHECK(lume_ml_trust_store_load(&reloaded) == 0);
+        CHECK(reloaded.count == 1u);
+    }
 
     char verified_fp[LUME_ML_SHA256_HEX_LEN + 1u];
     CHECK(lume_ml_trust_verify_server_cert(&reloaded, "host-alpha", k_srv_cert,
                                            sizeof(k_srv_cert) - 1u, verified_fp) == 0);
     CHECK(lume_ml_trust_verify_server_cert(&reloaded, "host-alpha", k_mitm_cert,
                                            sizeof(k_mitm_cert) - 1u, NULL) == -EACCES);
+    CHECK(strcmp(verified_fp, entry.server_cert_fp) == 0);
     CHECK(lume_ml_trust_verify_server_cert(&reloaded, "host-unknown", k_srv_cert,
                                            sizeof(k_srv_cert) - 1u, NULL) == -EACCES);
+    CHECK(lume_ml_trust_verify_server_cert(&reloaded, "host-alpha", NULL, 0u, NULL) == -EINVAL);
 
     /* Adapter fail-closed consent gate + CSPRNG check + req_id matching */
     LumeMlMockBackend mock;
@@ -279,9 +300,16 @@ static int test_pairing_trust_store_and_fail_closed(void) {
     lume_ml_adapter_destroy(&ad_rng);
 
     /* Revoke host -> next session attempt fails closed */
+    CHECK(lume_ml_trust_store_revoke(&reloaded, "nobody") == -ENOENT);
     CHECK(lume_ml_trust_store_revoke(&reloaded, "host-alpha") == 0);
     CHECK(lume_ml_trust_verify_server_cert(&reloaded, "host-alpha", k_srv_cert,
                                            sizeof(k_srv_cert) - 1u, NULL) == -EACCES);
+    {
+        LumeMlTrustStore after;
+        CHECK(lume_ml_trust_store_init(&after, store_dir) == 0);
+        CHECK(lume_ml_trust_store_load(&after) == 0);
+        CHECK(after.count == 0u); /* the revocation is on disk, not only in memory */
+    }
 
     lume_ml_adapter_teardown(&ad, LUME_ML_STOP_SIGNAL, 5020ULL);
     lume_ml_adapter_destroy(&ad);
@@ -294,7 +322,7 @@ static int test_pairing_trust_store_and_fail_closed(void) {
 }
 
 int main(void) {
-    if (test_sha256_and_hmac_vectors() != 0) return 1;
+    if (test_sha256_and_hex() != 0) return 1;
     if (test_stream_config_prepare() != 0) return 1;
     if (test_pairing_trust_store_and_fail_closed() != 0) return 1;
     printf("test_pairing_crypto: PASS\n");

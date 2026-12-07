@@ -40,7 +40,9 @@ int lume_ml_run_self_test(void) {
         return 1;
     }
 
-    /* 2. Cryptographic pairing + 0700/0600 trust store + fail-closed cert mismatch rejection. */
+    /* 2. 0700/0600 trust store + SHA-256 certificate pinning + fail-closed mismatch rejection.
+     * The certificates are made-up byte strings and nothing touches the network: this checks
+     * the store and the pin comparison, not a real pairing (that needs a host, see --pair). */
     char dir_tmpl[] = "/tmp/lume_ml_selftest_XXXXXX";
     char *tmp_dir = mkdtemp(dir_tmpl);
     if (!tmp_dir) {
@@ -50,8 +52,6 @@ int lume_ml_run_self_test(void) {
 
     int rc = 1;
     LumeMlTrustStore store;
-    LumeMlPairingCtx pctx;
-    lume_ml_pairing_init(&pctx);
 
     static const uint8_t k_client_cert[] = "LUME-SELFTEST-CLIENT-CERT-DER-V1";
     static const uint8_t k_server_cert[] = "LUME-SELFTEST-SERVER-CERT-DER-V1";
@@ -59,31 +59,29 @@ int lume_ml_run_self_test(void) {
 
     if (lume_ml_trust_store_init(&store, tmp_dir) != 0) goto cleanup_dir;
 
-    LumeMlPairingChallenge ch;
-    if (lume_ml_pairing_begin(&pctx, "sunshine-selftest", "DevPC", "4829",
-                              k_client_cert, sizeof(k_client_cert) - 1u, &ch) != 0) {
+    LumeMlTrustedHost th;
+    memset(&th, 0, sizeof(th));
+    snprintf(th.host_id, sizeof(th.host_id), "%s", "sunshine-selftest");
+    snprintf(th.label, sizeof(th.label), "%s", "DevPC");
+    th.paired_epoch_sec = 1733356800ULL;
+    if (lume_ml_cert_fingerprint_hex(k_client_cert, sizeof(k_client_cert) - 1u, th.client_cert_fp) != 0 ||
+        lume_ml_cert_fingerprint_hex(k_server_cert, sizeof(k_server_cert) - 1u, th.server_cert_fp) != 0 ||
+        lume_ml_trust_store_upsert(&store, &th) != 0) {
+        fprintf(stderr, "self-test: trust store write failed\n");
         goto cleanup_dir;
     }
-
-    uint8_t srv_chal[LUME_ML_CHALLENGE_BYTES];
-    uint8_t srv_hmac[LUME_ML_SHA256_BYTES];
-    if (lume_ml_random_bytes(srv_chal, sizeof(srv_chal)) != 0 ||
-        lume_ml_pairing_compute_server_hmac("4829", &ch, k_server_cert,
-                                            sizeof(k_server_cert) - 1u, srv_chal, srv_hmac) != 0) {
-        goto cleanup_dir;
-    }
-
-    LumeMlPairingResponse resp;
-    memset(&resp, 0, sizeof(resp));
-    memcpy(resp.server_response_hmac, srv_hmac, sizeof(srv_hmac));
-    memcpy(resp.server_challenge, srv_chal, sizeof(srv_chal));
-    resp.server_cert_der = k_server_cert;
-    resp.server_cert_der_len = sizeof(k_server_cert) - 1u;
-    resp.nonce = ch.nonce;
-
-    uint8_t cli_proof[LUME_ML_SHA256_BYTES];
-    if (lume_ml_pairing_finish(&pctx, &store, &resp, 1733356800ULL, cli_proof) != 0) {
-        goto cleanup_dir;
+    {
+        LumeMlTrustStore reread;
+        if (lume_ml_trust_store_init(&reread, tmp_dir) != 0 || lume_ml_trust_store_load(&reread) != 0 ||
+            lume_ml_trust_verify_server_cert(&reread, "sunshine-selftest", k_server_cert,
+                                             sizeof(k_server_cert) - 1u, NULL) != 0 ||
+            lume_ml_trust_verify_server_cert(&reread, "sunshine-selftest", k_rogue_cert,
+                                             sizeof(k_rogue_cert) - 1u, NULL) != -EACCES ||
+            lume_ml_trust_verify_server_cert(&reread, "other-host", k_server_cert,
+                                             sizeof(k_server_cert) - 1u, NULL) != -EACCES) {
+            fprintf(stderr, "self-test: certificate pinning check failed\n");
+            goto cleanup_dir;
+        }
     }
 
     /* 3. Adapter fail-closed open + input.release_all before source.evict + dual-fence reclaim. */

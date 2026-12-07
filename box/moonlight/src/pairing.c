@@ -48,7 +48,7 @@ bool lume_ml_valid_pin(const char *pin) {
     return true;
 }
 
-static bool path_is_safe(const char *path) {
+bool lume_ml_state_path_is_safe(const char *path) {
     if (!path || path[0] == '\0') return false;
     size_t len = strlen(path);
     if (len >= LUME_ML_STORE_PATH_MAX - 32u) return false;
@@ -114,8 +114,9 @@ int lume_ml_cert_fingerprint_hex(const uint8_t *cert_bytes,
     return 0;
 }
 
-static int open_trusted_dir_nofollow(const char *dir_path, bool create_if_missing,
-                                     bool enforce_strict_mode) {
+enum { DIR_FORCE_0700 = 0, DIR_REQUIRE_0700 = 1, DIR_REFUSE_OTHER_WRITABLE = 2 };
+
+static int open_trusted_dir_nofollow(const char *dir_path, bool create_if_missing, int policy) {
     int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     int dir_fd = open(dir_path, flags);
     if (dir_fd < 0) {
@@ -143,8 +144,13 @@ static int open_trusted_dir_nofollow(const char *dir_path, bool create_if_missin
         close(dir_fd);
         return -EPERM;
     }
-    if (enforce_strict_mode) {
+    if (policy == DIR_REQUIRE_0700) {
         if ((st.st_mode & 0077) != 0) {
+            close(dir_fd);
+            return -EPERM;
+        }
+    } else if (policy == DIR_REFUSE_OTHER_WRITABLE) {
+        if ((st.st_mode & 0022) != 0) {
             close(dir_fd);
             return -EPERM;
         }
@@ -158,10 +164,15 @@ static int open_trusted_dir_nofollow(const char *dir_path, bool create_if_missin
     return dir_fd;
 }
 
-int lume_ml_trust_store_init(LumeMlTrustStore *store, const char *dir_path) {
-    if (!store || !path_is_safe(dir_path)) return -EINVAL;
+int lume_ml_open_state_dir(const char *dir_path, bool create_if_missing) {
+    if (!lume_ml_state_path_is_safe(dir_path)) return -EINVAL;
+    return open_trusted_dir_nofollow(dir_path, create_if_missing, DIR_REFUSE_OTHER_WRITABLE);
+}
 
-    int dir_fd = open_trusted_dir_nofollow(dir_path, true, false);
+int lume_ml_trust_store_init(LumeMlTrustStore *store, const char *dir_path) {
+    if (!store || !lume_ml_state_path_is_safe(dir_path)) return -EINVAL;
+
+    int dir_fd = open_trusted_dir_nofollow(dir_path, true, DIR_FORCE_0700);
     if (dir_fd < 0) return dir_fd;
     close(dir_fd);
 
@@ -179,7 +190,7 @@ int lume_ml_trust_store_load(LumeMlTrustStore *store) {
     if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
     store->count = 0u;
 
-    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, true);
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_REQUIRE_0700);
     if (dir_fd < 0) return dir_fd;
 
     int fd = openat(dir_fd, "trusted_hosts.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -285,7 +296,7 @@ static int write_all_exact(int fd, const char *buf, size_t len) {
 int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
     if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
 
-    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, false);
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_FORCE_0700);
     if (dir_fd < 0) return dir_fd;
 
     struct stat target_st;
@@ -452,241 +463,6 @@ int lume_ml_trust_store_revoke(LumeMlTrustStore *store, const char *host_id) {
         }
     }
     return -ENOENT;
-}
-
-void lume_ml_pairing_init(LumeMlPairingCtx *ctx) {
-    if (!ctx) return;
-    lume_ml_secure_zero(ctx, sizeof(*ctx));
-    ctx->state = LUME_ML_PAIR_IDLE;
-}
-
-void lume_ml_pairing_reset(LumeMlPairingCtx *ctx) {
-    if (!ctx) return;
-    /* Preserve seen_nonces across resets to block cross-attempt replay attacks! */
-    uint64_t saved_nonces[LUME_ML_MAX_SEEN_NONCES];
-    size_t saved_count = ctx->seen_nonce_count;
-    size_t saved_cursor = ctx->seen_nonce_cursor;
-    memcpy(saved_nonces, ctx->seen_nonces, sizeof(saved_nonces));
-
-    lume_ml_secure_zero(ctx, sizeof(*ctx));
-    memcpy(ctx->seen_nonces, saved_nonces, sizeof(saved_nonces));
-    ctx->seen_nonce_count = saved_count;
-    ctx->seen_nonce_cursor = saved_cursor;
-    ctx->state = LUME_ML_PAIR_IDLE;
-}
-
-static bool nonce_was_seen(const LumeMlPairingCtx *ctx, uint64_t nonce) {
-    for (size_t i = 0u; i < ctx->seen_nonce_count; i++) {
-        if (ctx->seen_nonces[i] == nonce) return true;
-    }
-    return false;
-}
-
-static void record_seen_nonce(LumeMlPairingCtx *ctx, uint64_t nonce) {
-    if (ctx->seen_nonce_count < LUME_ML_MAX_SEEN_NONCES) {
-        ctx->seen_nonces[ctx->seen_nonce_count++] = nonce;
-    } else {
-        ctx->seen_nonces[ctx->seen_nonce_cursor] = nonce;
-        ctx->seen_nonce_cursor = (ctx->seen_nonce_cursor + 1u) % LUME_ML_MAX_SEEN_NONCES;
-    }
-}
-
-static void derive_pair_key(const uint8_t salt[LUME_ML_SALT_BYTES],
-                            const char pin[LUME_ML_PIN_LEN],
-                            uint8_t out_key[LUME_ML_SHA256_BYTES]) {
-    uint8_t material[LUME_ML_SALT_BYTES + LUME_ML_PIN_LEN];
-    memcpy(material, salt, LUME_ML_SALT_BYTES);
-    memcpy(material + LUME_ML_SALT_BYTES, pin, LUME_ML_PIN_LEN);
-    lume_ml_sha256(material, sizeof(material), out_key);
-    lume_ml_secure_zero(material, sizeof(material));
-}
-
-int lume_ml_pairing_compute_server_hmac(const char *pin,
-                                        const LumeMlPairingChallenge *ch,
-                                        const uint8_t *server_cert_der,
-                                        size_t server_cert_len,
-                                        const uint8_t server_challenge[LUME_ML_CHALLENGE_BYTES],
-                                        uint8_t out_hmac[LUME_ML_SHA256_BYTES]) {
-    if (!lume_ml_valid_pin(pin) || !ch || !server_cert_der || server_cert_len == 0u ||
-        !server_challenge || !out_hmac) {
-        return -EINVAL;
-    }
-
-    uint8_t key[LUME_ML_SHA256_BYTES];
-    derive_pair_key(ch->salt, pin, key);
-
-    uint8_t srv_fp[LUME_ML_SHA256_BYTES];
-    lume_ml_sha256(server_cert_der, server_cert_len, srv_fp);
-
-    /* Transcript = "LUME-ML-SRV-V1" || nonce_be64 || client_challenge || server_challenge ||
-     *              client_cert_fp || server_cert_fp */
-    uint8_t transcript[14u + 8u + LUME_ML_CHALLENGE_BYTES * 2u + LUME_ML_SHA256_BYTES * 2u];
-    size_t off = 0u;
-    memcpy(transcript + off, "LUME-ML-SRV-V1", 14u);
-    off += 14u;
-    lume_ml_put_be64(transcript + off, ch->nonce);
-    off += 8u;
-    memcpy(transcript + off, ch->client_challenge, LUME_ML_CHALLENGE_BYTES);
-    off += LUME_ML_CHALLENGE_BYTES;
-    memcpy(transcript + off, server_challenge, LUME_ML_CHALLENGE_BYTES);
-    off += LUME_ML_CHALLENGE_BYTES;
-    memcpy(transcript + off, ch->client_cert_fp, LUME_ML_SHA256_BYTES);
-    off += LUME_ML_SHA256_BYTES;
-    memcpy(transcript + off, srv_fp, LUME_ML_SHA256_BYTES);
-    off += LUME_ML_SHA256_BYTES;
-
-    lume_ml_hmac_sha256(key, sizeof(key), transcript, off, out_hmac);
-    lume_ml_secure_zero(key, sizeof(key));
-    lume_ml_secure_zero(srv_fp, sizeof(srv_fp));
-    lume_ml_secure_zero(transcript, sizeof(transcript));
-    return 0;
-}
-
-int lume_ml_pairing_begin(LumeMlPairingCtx *ctx,
-                          const char *host_id,
-                          const char *label,
-                          const char *pin,
-                          const uint8_t *client_cert_der,
-                          size_t client_cert_len,
-                          LumeMlPairingChallenge *out_challenge) {
-    if (!ctx || !lume_ml_valid_host_id(host_id) || !lume_ml_valid_pin(pin) ||
-        !client_cert_der || client_cert_len == 0u || !out_challenge) {
-        return -EINVAL;
-    }
-
-    lume_ml_pairing_reset(ctx);
-
-    if (lume_ml_random_bytes(ctx->salt, sizeof(ctx->salt)) != 0 ||
-        lume_ml_random_bytes(ctx->client_challenge, sizeof(ctx->client_challenge)) != 0) {
-        ctx->state = LUME_ML_PAIR_FAILED;
-        return -EIO;
-    }
-
-    uint64_t nonce = 0u;
-    for (int attempt = 0; attempt < 8; attempt++) {
-        uint8_t nbuf[8];
-        if (lume_ml_random_bytes(nbuf, sizeof(nbuf)) != 0) {
-            ctx->state = LUME_ML_PAIR_FAILED;
-            return -EIO;
-        }
-        nonce = ((uint64_t)lume_ml_get_be32(nbuf) << 32) | (uint64_t)lume_ml_get_be32(nbuf + 4);
-        if (nonce != 0u && !nonce_was_seen(ctx, nonce)) {
-            break;
-        }
-        nonce = 0u;
-    }
-    if (nonce == 0u) {
-        ctx->state = LUME_ML_PAIR_FAILED;
-        return -EIO;
-    }
-
-    lume_ml_sha256(client_cert_der, client_cert_len, ctx->client_cert_fp);
-    snprintf(ctx->host_id, sizeof(ctx->host_id), "%s", host_id);
-    sanitize_tsv_label(ctx->label, sizeof(ctx->label), label);
-    memcpy(ctx->pin, pin, LUME_ML_PIN_LEN + 1u);
-    ctx->pin_active = true;
-    ctx->active_nonce = nonce;
-    ctx->state = LUME_ML_PAIR_CHALLENGE_SENT;
-
-    memset(out_challenge, 0, sizeof(*out_challenge));
-    snprintf(out_challenge->host_id, sizeof(out_challenge->host_id), "%s", ctx->host_id);
-    memcpy(out_challenge->salt, ctx->salt, sizeof(ctx->salt));
-    memcpy(out_challenge->client_challenge, ctx->client_challenge, sizeof(ctx->client_challenge));
-    memcpy(out_challenge->client_cert_fp, ctx->client_cert_fp, sizeof(ctx->client_cert_fp));
-    out_challenge->nonce = nonce;
-    return 0;
-}
-
-int lume_ml_pairing_finish(LumeMlPairingCtx *ctx,
-                           LumeMlTrustStore *store,
-                           const LumeMlPairingResponse *resp,
-                           uint64_t now_epoch_sec,
-                           uint8_t out_client_proof[LUME_ML_SHA256_BYTES]) {
-    if (!ctx || !store || !resp || !resp->server_cert_der || resp->server_cert_der_len == 0u) {
-        return -EINVAL;
-    }
-    if (ctx->state != LUME_ML_PAIR_CHALLENGE_SENT || !ctx->pin_active) {
-        return -EPERM;
-    }
-    if (resp->nonce == 0u || resp->nonce != ctx->active_nonce || nonce_was_seen(ctx, resp->nonce)) {
-        /* Replay or mismatched nonce: fail closed and burn active challenge. */
-        lume_ml_secure_zero(ctx->pin, sizeof(ctx->pin));
-        ctx->pin_active = false;
-        ctx->state = LUME_ML_PAIR_FAILED;
-        return -EPERM;
-    }
-
-    LumeMlPairingChallenge ch;
-    memset(&ch, 0, sizeof(ch));
-    snprintf(ch.host_id, sizeof(ch.host_id), "%s", ctx->host_id);
-    memcpy(ch.salt, ctx->salt, sizeof(ch.salt));
-    memcpy(ch.client_challenge, ctx->client_challenge, sizeof(ch.client_challenge));
-    memcpy(ch.client_cert_fp, ctx->client_cert_fp, sizeof(ch.client_cert_fp));
-    ch.nonce = ctx->active_nonce;
-
-    uint8_t expected_hmac[LUME_ML_SHA256_BYTES];
-    int rc = lume_ml_pairing_compute_server_hmac(ctx->pin, &ch, resp->server_cert_der,
-                                                 resp->server_cert_der_len,
-                                                 resp->server_challenge, expected_hmac);
-    if (rc != 0) {
-        lume_ml_secure_zero(ctx->pin, sizeof(ctx->pin));
-        ctx->pin_active = false;
-        ctx->state = LUME_ML_PAIR_FAILED;
-        return rc;
-    }
-
-    bool valid = lume_ml_consttime_eq(expected_hmac, resp->server_response_hmac, sizeof(expected_hmac));
-    lume_ml_secure_zero(expected_hmac, sizeof(expected_hmac));
-
-    /* Consume nonce unconditionally so neither valid nor invalid responses can be replayed. */
-    record_seen_nonce(ctx, ctx->active_nonce);
-
-    if (!valid) {
-        lume_ml_secure_zero(ctx->pin, sizeof(ctx->pin));
-        ctx->pin_active = false;
-        ctx->state = LUME_ML_PAIR_FAILED;
-        return -EACCES;
-    }
-
-    /* Compute client confirmation proof before wiping the pairing PIN. */
-    lume_ml_sha256(resp->server_cert_der, resp->server_cert_der_len, ctx->server_cert_fp);
-    if (out_client_proof) {
-        uint8_t key[LUME_ML_SHA256_BYTES];
-        derive_pair_key(ctx->salt, ctx->pin, key);
-        uint8_t msg[14u + 8u + LUME_ML_CHALLENGE_BYTES + LUME_ML_SHA256_BYTES];
-        size_t off = 0u;
-        memcpy(msg + off, "LUME-ML-CLI-V1", 14u);
-        off += 14u;
-        lume_ml_put_be64(msg + off, ctx->active_nonce);
-        off += 8u;
-        memcpy(msg + off, resp->server_challenge, LUME_ML_CHALLENGE_BYTES);
-        off += LUME_ML_CHALLENGE_BYTES;
-        memcpy(msg + off, ctx->server_cert_fp, LUME_ML_SHA256_BYTES);
-        off += LUME_ML_SHA256_BYTES;
-        lume_ml_hmac_sha256(key, sizeof(key), msg, off, out_client_proof);
-        lume_ml_secure_zero(key, sizeof(key));
-        lume_ml_secure_zero(msg, sizeof(msg));
-    }
-
-    lume_ml_secure_zero(ctx->pin, sizeof(ctx->pin));
-    ctx->pin_active = false;
-
-    LumeMlTrustedHost entry;
-    memset(&entry, 0, sizeof(entry));
-    snprintf(entry.host_id, sizeof(entry.host_id), "%s", ctx->host_id);
-    snprintf(entry.label, sizeof(entry.label), "%s", ctx->label);
-    lume_ml_hex_encode(ctx->client_cert_fp, LUME_ML_SHA256_BYTES, entry.client_cert_fp);
-    lume_ml_hex_encode(ctx->server_cert_fp, LUME_ML_SHA256_BYTES, entry.server_cert_fp);
-    entry.paired_epoch_sec = now_epoch_sec;
-
-    rc = lume_ml_trust_store_upsert(store, &entry);
-    if (rc != 0) {
-        ctx->state = LUME_ML_PAIR_FAILED;
-        return rc;
-    }
-
-    ctx->state = LUME_ML_PAIR_PAIRED;
-    return 0;
 }
 
 int lume_ml_trust_verify_server_cert(const LumeMlTrustStore *store,

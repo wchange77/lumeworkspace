@@ -111,6 +111,7 @@ struct Device {
     imported: usize,
     fences: Vec<bool>,
     events: Vec<Event>,
+    tile_aspects: Vec<f32>,
     fail_submit: bool,
     fail_poll: bool,
 }
@@ -165,6 +166,21 @@ impl VulkanBackend for Backend {
             .filter_map(|tile| tile.image().map(|(_, image)| image.serial))
             .collect();
         device.events.push(Event::Read(images));
+        if let Some(tile) = frame.tiles.first() {
+            let verts = &tile.mesh.vertices;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for v in verts {
+                min_x = min_x.min(v.position[0]);
+                max_x = max_x.max(v.position[0]);
+                min_y = min_y.min(v.position[1]);
+                max_y = max_y.max(v.position[1]);
+            }
+            let h = (max_y - min_y).max(1e-6);
+            device.tile_aspects.push((max_x - min_x) / h);
+        }
         let fence = device.fences.len();
         device.fences.push(false);
         Ok(fence)
@@ -184,7 +200,13 @@ impl VulkanBackend for Backend {
     }
 }
 
-fn lease(device: &Rc<RefCell<Device>>, seq: u64, raw_handle: i64) -> FrameLease {
+fn lease_sized(
+    device: &Rc<RefCell<Device>>,
+    seq: u64,
+    raw_handle: i64,
+    width: u32,
+    height: u32,
+) -> FrameLease {
     unsafe extern "C" fn release(ctx: *mut c_void, seq: u64) {
         // The test owns the device state until every lease retires.
         unsafe { &*ctx.cast::<RefCell<Device>>() }
@@ -197,10 +219,10 @@ fn lease(device: &Rc<RefCell<Device>>, seq: u64, raw_handle: i64) -> FrameLease 
         frame_seq: seq,
         capture_ts_us: seq,
         decode_done_ts_us: seq,
-        width: 800,
-        height: 480,
-        stride: [800, 800],
-        offset: [0, 800 * 480],
+        width,
+        height,
+        stride: [width, width],
+        offset: [0, width * height],
         modifier: 0,
         format: LUME_FMT_NV12,
         handle_kind: LUME_HANDLE_AHARDWAREBUFFER,
@@ -210,6 +232,10 @@ fn lease(device: &Rc<RefCell<Device>>, seq: u64, raw_handle: i64) -> FrameLease 
         media_pts_us: 0,
     };
     unsafe { FrameLease::from_descriptor(descriptor) }
+}
+
+fn lease(device: &Rc<RefCell<Device>>, seq: u64, raw_handle: i64) -> FrameLease {
+    lease_sized(device, seq, raw_handle, 800, 480)
 }
 
 fn runtime(device: &Rc<RefCell<Device>>) -> (VulkanCompositor<Backend>, SyntheticPoseProvider) {
@@ -400,6 +426,46 @@ fn an_unidentified_import_is_not_cached_and_failed_submit_releases_the_slot() {
         .borrow()
         .events
         .ends_with(&[Event::Destroy(2), Event::Release(2)]));
+}
+
+#[test]
+fn resizes_tile_quad_immediately_when_decoded_frame_rotates() {
+    let device = Rc::new(RefCell::new(Device::default()));
+    let (mut renderer, mut provider) = runtime(&device);
+    renderer
+        .upsert_tile(TileDescriptor::desktop(1, "AirPlay", 498, 1080))
+        .unwrap();
+
+    // Frame 1: portrait 498x1080
+    for (tick, w, h, expect_landscape) in [
+        (1u64, 498u32, 1080u32, false),
+        (2u64, 1920u32, 884u32, true),
+        (3u64, 498u32, 1080u32, false),
+    ] {
+        let plan = renderer.pacer().plan(tick * INTERVAL).unwrap();
+        let sample_ns = plan.wake_ns / 2_000_000 * 2_000_000;
+        provider.advance_by_ns(sample_ns - provider.current_ts_ns());
+        renderer
+            .render_with_video(
+                plan.vsync_ns,
+                plan.wake_ns,
+                &mut provider,
+                |_| true,
+                |_| Some(lease_sized(&device, tick, 100 + tick as i64, w, h)),
+            )
+            .unwrap()
+            .unwrap();
+        let aspect = *device.borrow().tile_aspects.last().unwrap();
+        if expect_landscape {
+            assert!(aspect > 1.8, "expected landscape mesh on tick {tick}, got {aspect}");
+        } else {
+            assert!(aspect < 0.6, "expected portrait mesh on tick {tick}, got {aspect}");
+        }
+        assert_eq!(renderer.scene().tiles()[0].width, w);
+        assert_eq!(renderer.scene().tiles()[0].height, h);
+        device.borrow_mut().fences[(tick - 1) as usize] = true;
+    }
+    renderer.quiesce();
 }
 
 #[cfg(feature = "native-vulkan")]

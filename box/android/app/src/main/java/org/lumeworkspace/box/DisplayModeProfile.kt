@@ -55,15 +55,15 @@ internal enum class WorkspaceFillPreset(
 }
 
 internal const val DEFAULT_WORKSPACE_DISTANCE_M = 2.0f
-// Default 80% (~27.5 deg x 15.5 deg per 16:9 tile at 2.0 m) matches the 3-screen surround
-// framing where the center screen stays crisp inside the optical sweet spot while the left
-// and right permanent screens remain visible in peripheral vision.
-internal const val DEFAULT_WORKSPACE_SCALE = 0.80f
+// Default 115% (WorkspaceFillPreset.FILL: ~39.5 deg x 22.0 deg per 16:9 tile at 2.0 m)
+// fills ~91% of the 40.6 deg x 23.5 deg glasses FOV for crisp 1:1 1080p legibility matching
+// the NUC glasses-view sizing while keeping clean curved margins and 3-screen 3DoF panning.
+internal const val DEFAULT_WORKSPACE_SCALE = 1.15f
 internal val WORKSPACE_ZOOM_STOPS = floatArrayOf(0.65f, 0.80f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
 /**
  * Multi-stop workspace zoom controller matching the continuous-scroll / hotkey ladder
- * (`65% .. 300%`, default `80%` 3-screen surround framing under 46-deg diag glasses FOV)
+ * (`65% .. 300%`, default `115%` full-FOV framing under 46-deg diag glasses FOV)
  * within native runtime `[0.25, 3.0]` bounds.
  */
 internal class WorkspaceZoomController(

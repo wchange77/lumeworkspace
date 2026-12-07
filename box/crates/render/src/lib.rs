@@ -67,6 +67,7 @@ pub enum SubmitError {
 struct TileStream {
     hidden: bool,
     newest_seq: Option<u64>,
+    last_frame_size: Option<(u32, u32)>,
     pending: Option<FrameLease>,
 }
 
@@ -152,6 +153,7 @@ impl Compositor {
             let stream = self.streams.entry(tile_id).or_default();
             stream.pending = None;
             stream.newest_seq = None;
+            stream.last_frame_size = None;
         }
         Ok(())
     }
@@ -214,11 +216,12 @@ impl Compositor {
         };
 
         let pose = provider.predicted_pose(plan.scanout_midpoint_ns)?;
-        let (scene, qos_changes) = self.scene.evaluate_qos_changes(&pose);
+        let (mut scene, qos_changes) = self.scene.evaluate_qos_changes(&pose);
         if !before_video(&qos_changes) {
             return Ok(None);
         }
         let mut updates: VideoUpdates = std::array::from_fn(|_| None);
+        let mut resized = false;
         for (update, tile) in updates.iter_mut().zip(&scene.placements) {
             let stream = self.streams.entry(tile.tile_id).or_default();
             stream.hidden = tile.visibility == TileVisibility::Hidden;
@@ -230,8 +233,22 @@ impl Compositor {
                         let _ = stream.submit(lease);
                     }
                 }
-                *update = stream.pending.take();
+                if let Some(lease) = stream.pending.take() {
+                    let frame_size = (lease.descriptor().width, lease.descriptor().height);
+                    if stream.last_frame_size != Some(frame_size) {
+                        stream.last_frame_size = Some(frame_size);
+                        if self.scene.update_tile_size(tile.tile_id, frame_size.0, frame_size.1) {
+                            resized = true;
+                        }
+                    }
+                    *update = Some(lease);
+                }
             }
+        }
+        if resized {
+            // Recompute curved tile geometry on the same frame so portrait <-> landscape
+            // adaptive decoder changes never render stretched onto the previous aspect.
+            scene = self.scene.evaluate(&pose);
         }
 
         self.last_vsync_ns = Some(vsync_ns);

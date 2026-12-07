@@ -30,6 +30,7 @@ HUB_PGREP='/[l]iblumehub\.so'
 HUB_CHECK="checked"
 EVDEV=""
 INPUT_MODE=""
+AUDIO_MODE="platform"
 EMULATOR_MODE="0"
 SETTLE_SEC=""
 MIN_FREE_MB="512"
@@ -60,6 +61,7 @@ Options:
   --activity <name>     Launch activity name (default: .MainActivity)
   --evdev <device>      Explicit RK3566 evdev node (default: auto-detect adc-key*)
   --input-mode <mode>   Input injection mode: evdev | keyevent | auto (default: evdev; auto with --emulator)
+  --audio-mode <mode>   AudioFlinger check mode: platform | strict (default: platform; strict requires AAudio/app client)
   --emulator            Enable Android emulator adjustments (AudioFlinger standby check, auto input fallback;
                         on an x86 / x86_64 image the Hub liveness check is skipped with a WARNING)
   --settle-sec <sec>    Seconds to wait after am start before screencap (default: 1.5; 4 with --emulator)
@@ -110,6 +112,11 @@ while [[ $# -gt 0 ]]; do
     --input-mode)
       [[ $# -ge 2 ]] || die "--input-mode requires a value"
       INPUT_MODE="$2"
+      shift 2
+      ;;
+    --audio-mode)
+      [[ $# -ge 2 ]] || die "--audio-mode requires a value"
+      AUDIO_MODE="$2"
       shift 2
       ;;
     --emulator)
@@ -424,6 +431,10 @@ case "$INPUT_MODE" in
   evdev|keyevent|auto) ;;
   *) die "invalid --input-mode (expected evdev, keyevent, or auto): $INPUT_MODE" ;;
 esac
+case "$AUDIO_MODE" in
+  platform|strict) ;;
+  *) die "invalid --audio-mode (expected platform or strict): $AUDIO_MODE" ;;
+esac
 if [[ -z "$SETTLE_SEC" ]]; then
   if [[ "$EMULATOR_MODE" == "1" ]]; then
     SETTLE_SEC="4"
@@ -663,7 +674,7 @@ AF_FILE="${TMP_DIR}/audio_flinger.txt"
 LOG_FILE="${TMP_DIR}/logcat.txt"
 adb -s "$SERIAL" shell dumpsys media.audio_flinger | tr -d '\r' > "$AF_FILE" || true
 adb -s "$SERIAL" logcat -d -t 200 2>/dev/null | tr -d '\r' > "$LOG_FILE" || true
-AUDIO_JSON="$(python3 - "$AF_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" "$EMULATOR_MODE" <<'PY'
+AUDIO_JSON="$(python3 - "$AF_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" "$EMULATOR_MODE" "$AUDIO_MODE" <<'PY'
 import json
 import re
 import sys
@@ -674,6 +685,7 @@ log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
 app_pid = sys.argv[3].strip()
 package = sys.argv[4].strip()
 emulator_mode = sys.argv[5].strip() == "1"
+requested_mode = sys.argv[6].strip() or "platform"
 
 has_aaudio_mmap = bool(re.search(r"\b(AAudio|MMAP)\b", af, re.IGNORECASE)) or bool(
     re.search(r"\b(AAudio|lume_audio)\b", log, re.IGNORECASE)
@@ -688,21 +700,30 @@ latency_ms = float(lat_matches[0]) if lat_matches else 0.0
 has_nonzero_ts = bool(ts_matches) or latency_ms > 0.0
 strict_ok = (has_aaudio_mmap or has_app_audio_client) and has_nonzero_ts
 
-# Headless ranchu emulator AudioFlinger has a standby MIXER output thread without hardware MMAP/latency lines.
+# Headless ranchu emulator and v0.6.0 box (no in-app audio client yet) verify that
+# AudioFlinger owns a healthy output thread with sample rate + HAL frame count.
 out_thread_matches = re.findall(r"Output thread\s+0x[0-9a-fA-F]+,\s*name\s+(\S+).*?type\s+\d+\s*\((MIXER|DIRECT|OFFLOAD|MMAP)\)", af)
 sr_matches = re.findall(r"Sample rate:\s*([1-9][0-9]*)\s*Hz", af)
 hal_fc_matches = re.findall(r"HAL frame count:\s*([1-9][0-9]*)", af)
-emu_output_ok = bool(out_thread_matches) and bool(sr_matches) and bool(hal_fc_matches)
+platform_output_ok = bool(out_thread_matches) and bool(sr_matches) and bool(hal_fc_matches)
 
 if strict_ok:
     ok = True
     audio_mode = "strict_aaudio"
-elif emulator_mode and emu_output_ok:
+elif emulator_mode and platform_output_ok:
     ok = True
     audio_mode = "emulator_audioflinger"
+elif requested_mode == "platform" and platform_output_ok:
+    ok = True
+    audio_mode = "platform_audioflinger"
 else:
     ok = False
-    audio_mode = "emulator_audioflinger" if emulator_mode else "strict_aaudio"
+    if emulator_mode:
+        audio_mode = "emulator_audioflinger"
+    elif requested_mode == "strict":
+        audio_mode = "strict_aaudio"
+    else:
+        audio_mode = "platform_audioflinger"
 
 res = {
     "ok": ok,
@@ -712,7 +733,7 @@ res = {
     "latency_ms": latency_ms,
     "nonzero_timebase_detected": has_nonzero_ts,
 }
-if emulator_mode:
+if emulator_mode or requested_mode == "platform":
     res["output_thread_detected"] = bool(out_thread_matches)
     res["sample_rate_hz"] = int(sr_matches[0]) if sr_matches else 0
     res["hal_frame_count"] = int(hal_fc_matches[0]) if hal_fc_matches else 0
@@ -722,8 +743,16 @@ PY
 )" || die "AAudio / AudioFlinger verification FAILED: ${AUDIO_JSON:-no output}"
 printf '[board_smoke] AAudio/AudioFlinger check PASS: %s\n' "$AUDIO_JSON"
 
-# Step 6: Detect RK3566 evdev keypad node or use input keyevent fallback when configured
+# Step 6: Detect RK3566 evdev keypad node(s) or use input keyevent fallback when configured.
+# RK3566 boards can split buttons across multiple nodes (e.g., adc-keys for MENU/BACK and
+# adc-key2s for DPAD/SELECT); route each scancode to the node whose KEY capabilities match.
 RESOLVED_INPUT_MODE="$INPUT_MODE"
+DEV_RIGHT="$EVDEV"
+DEV_UP="$EVDEV"
+DEV_DOWN="$EVDEV"
+DEV_SELECT="$EVDEV"
+DEV_BACK="$EVDEV"
+DEV_MENU="$EVDEV"
 if [[ "$RESOLVED_INPUT_MODE" == "evdev" || "$RESOLVED_INPUT_MODE" == "auto" ]]; then
   if [[ -z "$EVDEV" ]]; then
     EVDEV="$(adb -s "$SERIAL" shell "cat /proc/bus/input/devices 2>/dev/null || true" | tr -d '\r' | awk '
@@ -735,17 +764,95 @@ if [[ "$RESOLVED_INPUT_MODE" == "evdev" || "$RESOLVED_INPUT_MODE" == "auto" ]]; 
         }
       }
     ')"
+    GETEVENT_CAPS="${TMP_DIR}/getevent_caps.txt"
+    adb -s "$SERIAL" shell "getevent -p 2>/dev/null || true" | tr -d '\r' > "$GETEVENT_CAPS" || true
+    SPLIT_MAP="$(python3 - "$GETEVENT_CAPS" "$EVDEV" "$KEY_RIGHT" "$KEY_UP" "$KEY_DOWN" "$KEY_SELECT" "$KEY_BACK" "$KEY_MENU" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+caps_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+fallback = sys.argv[2].strip()
+codes = [int(c) for c in sys.argv[3:]]
+name_re = re.compile(r"adc-key|rk.*key|keypad|gpio-key", re.IGNORECASE)
+
+devices = []
+cur_dev = None
+cur_name = ""
+in_key = False
+cur_keys = set()
+for line in caps_text.splitlines():
+    m_dev = re.match(r"^\s*add device \d+:\s*(/dev/input/event\d+)\s*$", line)
+    if m_dev:
+        if cur_dev:
+            devices.append((cur_dev, cur_name, cur_keys))
+        cur_dev = m_dev.group(1)
+        cur_name = ""
+        in_key = False
+        cur_keys = set()
+        continue
+    m_name = re.match(r'^\s*name:\s*"(.*)"\s*$', line)
+    if m_name and cur_dev:
+        cur_name = m_name.group(1)
+        continue
+    m_key = re.match(r"^\s*KEY\s*\(0001\):\s*(.*)$", line)
+    if m_key and cur_dev:
+        in_key = True
+        for tok in m_key.group(1).split():
+            if re.fullmatch(r"[0-9a-fA-F]+", tok):
+                cur_keys.add(int(tok, 16))
+        continue
+    if in_key:
+        if re.match(r"^\s{6,}[0-9a-fA-F]", line):
+            for tok in line.split():
+                if re.fullmatch(r"[0-9a-fA-F]+", tok):
+                    cur_keys.add(int(tok, 16))
+        else:
+            in_key = False
+if cur_dev:
+    devices.append((cur_dev, cur_name, cur_keys))
+
+keypads = [(d, k) for d, n, k in devices if name_re.search(n)]
+resolved = []
+for code in codes:
+    dev = next((d for d, k in keypads if code in k), "")
+    if not dev:
+        dev = fallback or (keypads[0][0] if keypads else "")
+    resolved.append(dev)
+unique = []
+for d in resolved:
+    if d and d not in unique:
+        unique.append(d)
+print("\t".join([",".join(unique)] + resolved))
+PY
+)"
+    IFS=$'\t' read -r EVDEV DEV_RIGHT DEV_UP DEV_DOWN DEV_SELECT DEV_BACK DEV_MENU <<< "$SPLIT_MAP"
+  else
+    DEV_RIGHT="$EVDEV"
+    DEV_UP="$EVDEV"
+    DEV_DOWN="$EVDEV"
+    DEV_SELECT="$EVDEV"
+    DEV_BACK="$EVDEV"
+    DEV_MENU="$EVDEV"
   fi
   if [[ -n "$EVDEV" ]]; then
-    EVDEV_WRITABLE="$(adb -s "$SERIAL" shell "test -w ${EVDEV} && echo yes || echo no" | tr -d '\r[:space:]')"
-    if [[ "$EVDEV_WRITABLE" == "yes" ]]; then
+    UNWRITABLE_DEV=""
+    IFS=',' read -r -a EVDEV_LIST <<< "$EVDEV"
+    for node in "${EVDEV_LIST[@]}"; do
+      NODE_WRITABLE="$(adb -s "$SERIAL" shell "test -w ${node} && echo yes || echo no" | tr -d '\r[:space:]')"
+      if [[ "$NODE_WRITABLE" != "yes" ]]; then
+        UNWRITABLE_DEV="$node"
+        break
+      fi
+    done
+    if [[ -z "$UNWRITABLE_DEV" ]]; then
       RESOLVED_INPUT_MODE="evdev"
     elif [[ "$RESOLVED_INPUT_MODE" == "auto" ]]; then
-      printf '[board_smoke] evdev node %s not writable by adb shell; falling back to input keyevent.\n' "$EVDEV"
+      printf '[board_smoke] evdev node %s not writable by adb shell; falling back to input keyevent.\n' "$UNWRITABLE_DEV"
       EVDEV="input:keyevent"
       RESOLVED_INPUT_MODE="keyevent"
     else
-      die "evdev node ${EVDEV} is not writable by adb shell (run adb root or use --input-mode keyevent)"
+      die "evdev node ${UNWRITABLE_DEV} is not writable by adb shell (run adb root or use --input-mode keyevent)"
     fi
   else
     if [[ "$RESOLVED_INPUT_MODE" == "auto" ]]; then
@@ -778,19 +885,19 @@ if [[ "$RESOLVED_INPUT_MODE" == "keyevent" ]]; then
   sleep 0.25
 else
   printf '[board_smoke] Injecting RK3566 evdev sequence on %s...\n' "$EVDEV"
-  send_key_tap "$EVDEV" "$KEY_RIGHT" "KEY_RIGHT"
+  send_key_tap "$DEV_RIGHT" "$KEY_RIGHT" "KEY_RIGHT"
   sleep 0.25
-  send_key_tap "$EVDEV" "$KEY_UP" "KEY_UP (focus zoom)"
+  send_key_tap "$DEV_UP" "$KEY_UP" "KEY_UP (focus zoom)"
   sleep 0.35
-  send_key_tap "$EVDEV" "$KEY_DOWN" "KEY_DOWN (zoom out)"
+  send_key_tap "$DEV_DOWN" "$KEY_DOWN" "KEY_DOWN (zoom out)"
   sleep 0.35
-  send_key_tap "$EVDEV" "$KEY_SELECT" "KEY_SELECT (enter TileControl)"
+  send_key_tap "$DEV_SELECT" "$KEY_SELECT" "KEY_SELECT (enter TileControl)"
   sleep 0.25
-  send_key_long_press "$EVDEV" "$KEY_BACK" "1.2" "KEY_BACK long-press (>=1s: reclaim BoxNav + release_all)"
+  send_key_long_press "$DEV_BACK" "$KEY_BACK" "1.2" "KEY_BACK long-press (>=1s: reclaim BoxNav + release_all)"
   sleep 0.25
-  send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (open HUD)"
+  send_key_tap "$DEV_MENU" "$KEY_MENU" "KEY_MENU (open HUD)"
   sleep 0.25
-  send_key_tap "$EVDEV" "$KEY_MENU" "KEY_MENU (close HUD)"
+  send_key_tap "$DEV_MENU" "$KEY_MENU" "KEY_MENU (close HUD)"
   sleep 0.25
 fi
 

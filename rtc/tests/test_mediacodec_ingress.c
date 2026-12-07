@@ -952,6 +952,45 @@ static void test_warmup_no_lock_inversion(void) {
     check_no_leaks("warmup hide responsive");
 }
 
+/* RK3566 OMX has 4 input buffers and stalls ~60-80 ms on in-band resolution
+ * changes (e.g. AirPlay portrait <-> landscape) well after warm-up ends.
+ * Steady-state -EAGAIN backpressure within the bounded retry budget must not
+ * close the QoS gate or drop open-GOP P-frames. */
+static void test_steady_state_backpressure_no_gate(void) {
+    fake_ndk_reset();
+    fake_ndk_set_decode_us(1000);
+    LumeFramePool* pool = NULL;
+    CHECK(lume_frame_pool_create(TILE, LUME_FRAME_POOL_MAX_IN_FLIGHT, &pool) == LUME_POOL_OK);
+    Sender s;
+    memset(&s, 0, sizeof s);
+    pthread_mutex_init(&s.mu, NULL);
+    s.seq = 1;
+    LumeDecodeIngressConfig cfg = config(&s, LUME_CODEC_H264, W, H, LUME_TILE_FOCUS);
+    CHECK(lume_decode_ingress_create_paced(&cfg, pool, NULL, NULL, &s.in) == 0);
+    /* Push past WARMUP_INPUTS (32) so steady-state backpressure path is exercised. */
+    for (int i = 0; i < 36; ++i) {
+        CHECK(lume_decode_ingress_push_au(s.in, s.seq++, now_us(), i == 0 ? g_key : g_p,
+                                          i == 0 ? g_key_len : g_p_len) == 0);
+    }
+    LumeDecodeIngressStats st;
+    WAIT_FOR((lume_decode_ingress_get_stats(s.in, &st), st.frames_submitted == 36));
+    uint32_t idr_before = requests(&s, LUME_QOS_IDR_DECODE_ERROR);
+
+    /* Simulate a 35 ms RK3566 OMX stall (> 4 ms put_au slice) across FAKE_OUT_BUFS=4. */
+    fake_ndk_set_decode_us(35000);
+    for (int i = 0; i < 6; ++i) {
+        CHECK(lume_decode_ingress_push_au(s.in, s.seq++, now_us(), g_p, g_p_len) == 0);
+    }
+    WAIT_FOR((lume_decode_ingress_get_stats(s.in, &st), st.frames_submitted == 42));
+    CHECK(st.qos.decode_errors == 0 && st.decoder_rejected == 0);
+    CHECK(requests(&s, LUME_QOS_IDR_DECODE_ERROR) == idr_before);
+    lume_decode_ingress_stop(s.in);
+    lume_frame_pool_destroy(pool);
+    CHECK(lume_decode_ingress_destroy(s.in) == 0);
+    pthread_mutex_destroy(&s.mu);
+    check_no_leaks("steady state backpressure");
+}
+
 /* Issue #42: short-grace warm decoder retention for recently active HEVC tiles. */
 extern _Atomic uint64_t lume_decode_ingress_test_warm_grace_us;
 
@@ -1163,6 +1202,7 @@ int main(void) {
     test_low_latency_fallback();
     test_low_latency_retry_rejects_software_codec();
     test_warmup_no_lock_inversion();
+    test_steady_state_backpressure_no_gate();
     test_start_hidden();
     test_hevc_warm_resume();
     test_hevc_warm_grace_expiry();

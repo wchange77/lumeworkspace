@@ -1350,6 +1350,24 @@ impl SpatialScene {
         self.upsert_tile_storage(tile, false)
     }
 
+    /// Updates an existing tile's source pixel dimensions in place (for example when
+    /// an adaptive video stream switches orientation in-band) without disturbing its
+    /// slot, anchor, online flag, or QoS history. Returns `true` when the size changed.
+    pub fn update_tile_size(&mut self, tile_id: u32, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let Some(tile) = self.tiles.iter_mut().find(|t| t.tile_id == tile_id) else {
+            return false;
+        };
+        if tile.width == width && tile.height == height {
+            return false;
+        }
+        tile.width = width;
+        tile.height = height;
+        true
+    }
+
     /// Removes a tile by `tile_id`, returning `true` if it existed.
     pub fn remove_tile(&mut self, tile_id: u32) -> bool {
         let before = self.tiles.len();
@@ -2655,5 +2673,27 @@ mod tests {
         assert_eq!(remaining[0].attached_seq, 3);
         assert_eq!(remaining[1].attached_seq, 4);
         assert_eq!(remaining[2].attached_seq, 5);
+    }
+
+    #[test]
+    fn update_tile_size_tracks_live_orientation_without_moving_slot() {
+        let mut scene = SpatialScene::default();
+        let outcome = scene
+            .upsert_tile_fifo(TileDescriptor::desktop(9001, "AirPlay", 498, 1080))
+            .unwrap();
+        let portrait = scene.evaluate(&LumePoseSample::identity(0, 0));
+        let p0 = portrait.placement(9001).unwrap();
+        assert!(p0.width_m < p0.height_m);
+
+        assert!(!scene.update_tile_size(9001, 498, 1080));
+        assert!(!scene.update_tile_size(9001, 0, 1080));
+        assert!(!scene.update_tile_size(42, 1920, 884));
+        assert!(scene.update_tile_size(9001, 1920, 884));
+
+        let landscape = scene.evaluate(&LumePoseSample::identity(0, 0));
+        let p1 = landscape.placement(9001).unwrap();
+        assert_eq!(p1.slot_index, outcome.slot_index);
+        assert!(p1.width_m > p1.height_m);
+        assert!(((p1.width_m / p1.height_m) - (1920.0 / 884.0)).abs() < 1e-3);
     }
 }

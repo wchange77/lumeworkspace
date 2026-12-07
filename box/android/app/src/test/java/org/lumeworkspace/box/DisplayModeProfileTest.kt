@@ -104,20 +104,16 @@ class DisplayModeProfileTest {
     }
 
     @Test fun workspaceZoomControllerStepsScrollsPersistsAndSupportsLegacyPrefs() {
-        assertEquals(0.80f, WorkspaceZoomController.fromPref(null), 1e-4f)
+        assertEquals(1.15f, WorkspaceZoomController.fromPref(null), 1e-4f)
         assertEquals(1.00f, WorkspaceZoomController.fromPref("compact"), 1e-4f)
         assertEquals(1.15f, WorkspaceZoomController.fromPref("fill"), 1e-4f)
         assertEquals(1.50f, WorkspaceZoomController.fromPref("cinema"), 1e-4f)
         assertEquals(2.50f, WorkspaceZoomController.fromPref("2.50"), 1e-4f)
         assertEquals(3.00f, WorkspaceZoomController.fromPref("9.0"), 1e-4f)
         assertEquals(0.65f, WorkspaceZoomController.fromPref("0.10"), 1e-4f)
-        assertEquals(0.80f, WorkspaceZoomController.fromPref("NaN"), 1e-4f)
+        assertEquals(1.15f, WorkspaceZoomController.fromPref("NaN"), 1e-4f)
 
         val zoom = WorkspaceZoomController()
-        assertEquals(80, zoom.percent)
-        assertTrue(zoom.step(1))
-        assertEquals(100, zoom.percent)
-        assertTrue(zoom.step(1))
         assertEquals(115, zoom.percent)
         assertTrue(zoom.step(1))
         assertEquals(125, zoom.percent)
@@ -129,8 +125,12 @@ class DisplayModeProfileTest {
         assertTrue(zoom.applyScroll(-1.0f)) // opposite scroll resets accum and zooms out 1 stop
         assertEquals(150, zoom.percent)
         assertTrue(zoom.resetToDefault())
+        assertEquals(115, zoom.percent)
+        assertEquals("1.15", zoom.prefValue())
+        assertTrue(zoom.step(-1))
+        assertEquals(100, zoom.percent)
+        assertTrue(zoom.step(-1))
         assertEquals(80, zoom.percent)
-        assertEquals("0.80", zoom.prefValue())
         assertTrue(zoom.step(-1))
         assertEquals(65, zoom.percent)
         assertTrue(!zoom.canZoomOut)

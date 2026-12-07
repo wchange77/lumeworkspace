@@ -739,6 +739,98 @@ class HilScriptsTest(unittest.TestCase):
         gate_src = EMU_SCRCPY_GATE.read_text(encoding="utf-8")
         self.assertNotRegex(gate_src, r"\$\{[A-Za-z0-9_]+:-\{\}\}")
 
+    def test_board_smoke_split_evdev_and_audio_mode_selection(self) -> None:
+        split_caps = (
+            "add device 1: /dev/input/event2\n"
+            '  name:     "adc-keys"\n'
+            "  events:\n"
+            "    KEY (0001): 0072  0073  008b  009e  00a7  00ac\n"
+            "add device 2: /dev/input/event3\n"
+            '  name:     "adc-key2s"\n'
+            "  events:\n"
+            "    KEY (0001): 0067  0069  006a  006c  0161\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "valid.png").write_bytes(_make_png(32, 24))
+            (td_path / "logcat.txt").write_text(_CLEAN_LOGCAT, encoding="utf-8")
+            (td_path / "caps.txt").write_text(split_caps, encoding="utf-8")
+            send_log = td_path / "sendevents.log"
+            stub = td_path / "adb"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"state={shlex.quote(str(td_path))}\n"
+                "shift 2\n"
+                'cmd="${1:-}"; shift || true\n'
+                'case "$cmd" in\n'
+                "  wait-for-device) exit 0 ;;\n"
+                '  exec-out) cat "$state/valid.png" ;;\n'
+                '  logcat) cat "$state/logcat.txt" ;;\n'
+                "  shell)\n"
+                '    case "$*" in\n'
+                '      "date "*) printf "12-06 10:00:00.000\\n" ;;\n'
+                '      "df -h /data") printf "Filesystem Size Used Avail Use%% Mounted on\\n/dev/dm-3 24G 5G 19G 22%% /data\\n" ;;\n'
+                '      *"df -P -k /data"*) printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/dm-3 24576000 5242880 19333120 22%% /data\\n" ;;\n'
+                '      "am start"*) printf "Status: ok\\nActivity: org.lumeworkspace.box/.MainActivity\\n" ;;\n'
+                '      "pidof org.lumeworkspace.box"*) printf "4242\\n" ;;\n'
+                '      "pgrep -f "*) printf "4243\\n" ;;\n'
+                '      "dumpsys media.audio_flinger") printf "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\\n  Sample rate: 48000 Hz\\n  HAL frame count: 1024\\n" ;;\n'
+                '      *"/proc/bus/input/devices"*) printf "N: Name=\\"adc-keys\\"\\nH: Handlers=kbd event2\\n" ;;\n'
+                '      *"getevent -p"*) cat "$state/caps.txt" ;;\n'
+                '      "test -w /dev/input/event"*) printf "yes\\n" ;;\n'
+                '      sendevent*) printf "%s\\n" "$*" >> "$state/sendevents.log" ;;\n'
+                "      *) exit 0 ;;\n"
+                "    esac ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{td_path}:{os.environ.get('PATH', '')}"}
+
+            # Default --audio-mode platform passes on v0.6.0 box without AAudio client and routes split evdev nodes.
+            report_path = td_path / "rk3566_split.json"
+            ok = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                    "--report", str(report_path),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, f"stdout={ok.stdout}\nstderr={ok.stderr}")
+            parsed = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["status"], "PASS")
+            self.assertEqual(parsed["audio"]["audio_mode"], "platform_audioflinger")
+            self.assertEqual(parsed["evdev"], "/dev/input/event3,/dev/input/event2")
+            sent = send_log.read_text(encoding="utf-8")
+            self.assertIn("sendevent /dev/input/event3 1 106 1", sent)
+            self.assertIn("sendevent /dev/input/event3 1 103 1", sent)
+            self.assertIn("sendevent /dev/input/event3 1 108 1", sent)
+            self.assertIn("sendevent /dev/input/event3 1 353 1", sent)
+            self.assertIn("sendevent /dev/input/event2 1 158 1", sent)
+            self.assertIn("sendevent /dev/input/event2 1 139 1", sent)
+
+            # --audio-mode strict still fails cleanly when no AAudio/app client is open.
+            strict_fail = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(strict_fail.returncode, 0)
+            self.assertIn("strict_aaudio", strict_fail.stderr)
+
     def test_hil_scripts_have_zero_private_ips_or_personal_paths(self) -> None:
         # Build regexes dynamically so this test file itself never embeds forbidden literals.
         p_rfc1918 = re.compile(

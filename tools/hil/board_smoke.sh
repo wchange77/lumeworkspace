@@ -702,9 +702,9 @@ lat_re = re.compile(
     re.IGNORECASE,
 )
 ts_re = re.compile(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", re.IGNORECASE)
-# Android 11 AudioFlinger Tracks.cpp row:
+# Android 11 AudioFlinger Tracks.cpp row (Type may be blank, F0/F1 fast index, none, etc.):
 #   [Type] <Id> <Active:yes|no> <ClientPID> ... <Server:8hex> <FrmCnt> <FrmRdy> <F> <Underruns> <Flushed>
-track_row_re = re.compile(r"^\s*(?:[A-Za-z]+\s+)?(\d+)\s+(yes|no)\s+(\d+)\b(.*)$", re.IGNORECASE)
+track_row_re = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9]*\s+)?(\d+)\s+(yes|no)\s+(\d+)\b(.*)$", re.IGNORECASE)
 track_progress_re = re.compile(r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+\s+(\d+)\s+[A-Za-z]\s+\d+\s+\d+\b")
 inactive_re = re.compile(
     r"\b(?:active\s*[:=]\s*(?:no|false|0)|inactive|paused|stopped|disconnected|closed|idle)\b",
@@ -737,7 +737,6 @@ for sec in sections:
     header_line = sec.splitlines()[0]
     if re.match(r"^(?:Input thread\s+0x|RecordThread|MmapCaptureThread)", header_line, re.IGNORECASE):
         continue
-    sec_is_mmap_or_aaudio = bool(re.search(r"\b(MMAP|AAudio)\b", header_line, re.IGNORECASE))
     sec_has_zero_active_clients = bool(re.search(r"Active clients:\s*0\b", sec, re.IGNORECASE))
     sec_lats = lat_re.findall(sec)
     sec_valid = False
@@ -768,8 +767,6 @@ for sec in sections:
             sec_valid = True
             if line_lats:
                 sec_line_lats.append(float(line_lats[0]))
-        elif sec_is_mmap_or_aaudio and (sec_lats or ts_re.search(sec)):
-            sec_valid = True
 
     if sec_valid:
         app_valid_sections.append(sec)

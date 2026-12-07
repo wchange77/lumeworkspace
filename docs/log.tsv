@@ -93,3 +93,4 @@
 2026-12-07 18:38	win-desktop·codex	发版	固定 Xmake 依赖索引，拒绝非目录工具路径；只重试 DMG 忙和 NSIS 503	避免依赖漂移、工具误选和瞬态故障造成偶发打包失败	desktop/upstream.json，desktop/scripts/test_desktop_release.py	锁定、重试上限、非瞬态直退及版本 99/100 边界测试通过；签名和 tag 保护未动
 2026-12-07 19:15	win-desktop·codex	构建	升级已生成的 Windows 助手时替换旧 VDD 代码片段	重用构建目录时新旧片段叠加会导致重新声明错误	desktop/scripts/desktop_extensions.py，desktop/scripts/test_desktop_layers.py	复用旧源码树后各接点只剩一份；Windows 桌面与会话助手实际链接通过
 2026-12-07 19:15	win-desktop·codex	验收	在 D 盘构建并独立核验 Windows x64 标准安装包，不安装桌面服务或重启驱动	验收实际产物，同时不改变本机显示或远程控制状态	lumeworkspace-win-x64-0.6.1.exe SHA-256:586d83d6c9fbd67faf504b93b3a8669fbffe5d21622db8653eccc6a7f28dcfab	安装包冒烟与校验和通过；MSVC 两种标准、83 项 Python 测试（1 项按平台跳过）、公开合规检查通过
+2026-12-07 19:16	win-desktop·codex	收尾	还原收工工具自动加的仓库根目录属性文件	本分支只交付桌面变更和两份交接文档	git diff --name-only 14e7f7b HEAD	最终分支内容不含 .gitattributes 变更；保留提交历史，不强推

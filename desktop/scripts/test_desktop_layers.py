@@ -414,6 +414,14 @@ class DesktopLayersTest(unittest.TestCase):
                 'Call un.StopInstalledService',
             ),
             (
+                "call_un_unregister_service",
+                'Section "Uninstall"\n'
+                '    Call un.UnregisterInstalledService\n'
+                '    Delete "$INSTDIR\\crossdesk.exe"\n'
+                'SectionEnd\n',
+                'Call un.UnregisterInstalledService',
+            ),
+            (
                 "inline_service_uninstall",
                 'Section Uninstall\n'
                 '    ExecWait \'"$INSTDIR\\crossdesk.exe" --service-uninstall\' $0\n'

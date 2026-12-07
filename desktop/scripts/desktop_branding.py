@@ -131,7 +131,7 @@ def _patch_nsis_uninstall_hooks(text: str, cli_exe: str, relative: str) -> str:
 
     stop_patterns = (
         re.compile(r"^([ \t]*)Call\s+un\.Stop\w*\b[^\n]*\n", re.M | re.I),
-        re.compile(r"^([ \t]*)Call\s+un\.(?:Uninstall|Remove)\w*Service\w*\b[^\n]*\n", re.M | re.I),
+        re.compile(r"^([ \t]*)Call\s+un\.(?:Unregister|Uninstall|Remove)\w*Service\w*\b[^\n]*\n", re.M | re.I),
         re.compile(
             r"^([ \t]*)(?:ExecWait|nsExec::\w+|SimpleSC::StopService)\s+[^\n]*"
             r"(?:--service-(?:stop|uninstall)|\bsc(?:\.exe)?[\"']?\s+(?:stop|delete)"

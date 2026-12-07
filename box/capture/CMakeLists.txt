@@ -33,6 +33,7 @@ set(LUME_CAPTURE_SHARED_RTC_SOURCES
 
 set(LUME_CAPTURE_SHARED_ESPHID_SOURCES
     ${LUME_REPO_ROOT}/hw/esp-hid/src/lume_ehid_frame.c
+    ${LUME_REPO_ROOT}/hw/esp-hid/src/lume_ehid_hid.c
     ${LUME_REPO_ROOT}/hw/esp-hid/src/lume_ehid_bridge.c
 )
 

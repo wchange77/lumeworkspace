@@ -104,6 +104,7 @@ func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
 	if got := receive(current, CmdKeyboard).Payload; !bytes.Equal(got, []byte{0, 0, 4, 0, 0, 0, 0, 0}) {
 		t.Fatalf("stale input survived reconnect: %x", got)
 	}
+	var reports []Frame
 	for _, ev := range []bus.InputEvent{
 		input(bus.InputKindPointerAbs, 0, false, .5, .5),
 		input(bus.InputKindMouseBtn, 0, true, 0, 0),
@@ -113,10 +114,10 @@ func checkReleaseOnDisconnect(t *testing.T, trigger func(*net.TCPConn) error) {
 		if err := bridge.Input(ctx, ev); err != nil {
 			t.Fatal(err)
 		}
-		receive(current, CmdHIDReport)
+		reports = append(reports, receive(current, CmdHIDReport))
 	}
-	if f := receive(current, CmdHIDReport); !bytes.Equal(f.Payload, []byte{reportRelative, 0, 0, 0, 0}) {
-		t.Fatalf("absolute release left the wheel report's button pressed: %x", f.Payload)
+	if !bytes.Equal(reports[2].Payload, []byte{reportRelative, 0, 0, 0, 1}) {
+		t.Fatalf("wheel during absolute drag leaked button press onto relative report: %x", reports[2].Payload)
 	}
 }
 
@@ -140,6 +141,9 @@ func TestInvalidHIDInputPreservesSixHeldKeys(t *testing.T) {
 	for _, invalid := range []bus.InputEvent{
 		text,
 		input(bus.InputKindMouseBtn, 3, true, 0, 0),
+		input(bus.InputKindPointerRel, 0, false, -999, 0),
+		input(bus.InputKindWheel, 0, false, 0, 128),
+		input(bus.InputKindKey, 0xa5, true, 0, 0),
 		input(bus.InputKindKey, 10, true, 0, 0),
 	} {
 		if err := b.Input(ctx, invalid); !errors.Is(err, bus.ErrPhysicalInputRejected) {

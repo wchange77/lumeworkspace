@@ -430,6 +430,57 @@ static int test_strerror(void) {
     return 0;
 }
 
+
+/* Hostile bytes must end in an error code, never in an out-of-bounds read (ASan checks that). */
+static int test_xml_mutation_robustness(void) {
+    const char *base =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><hostname>H &amp; &#x41;</hostname>"
+        "<appversion>7.1.431.-1</appversion><uniqueid>ABC-1</uniqueid><App><AppTitle>Desktop</AppTitle><ID>5</ID></App>"
+        "<paired>1</paired><plaincert>00ff</plaincert><sessionUrl0>rtsp://1.2.3.4:5</sessionUrl0><x/></root>";
+    size_t base_len = strlen(base);
+    uint32_t seed = 12345u;
+    static const char *tags[] = {"hostname", "appversion", "uniqueid", "App", "AppTitle", "ID", "paired", "plaincert", "sessionUrl0", "x", "root", "nope"};
+    for (int iter = 0; iter < 4000; iter++) {
+        char doc[512];
+        memcpy(doc, base, base_len + 1u);
+        size_t len = base_len;
+        int edits = 1 + (int)(seed % 4u);
+        for (int e = 0; e < edits; e++) {
+            seed = seed * 1664525u + 1013904223u;
+            size_t pos = (seed >> 8) % len;
+            seed = seed * 1664525u + 1013904223u;
+            switch ((seed >> 16) % 4u) {
+            case 0: doc[pos] = (char)(seed >> 24); break;                      /* random byte */
+            case 1: len = pos; doc[len] = '\0'; break;                          /* truncate */
+            case 2: if (len + 1u < sizeof(doc) && pos < len) { memmove(doc + pos + 1, doc + pos, len - pos + 1u); doc[pos] = '&'; len++; } break;
+            default: doc[pos] = "<>&;\"/#x"[(seed >> 24) % 8u]; break;
+            }
+            if (len == 0u) break;
+        }
+        char out[96];
+        int status;
+        const char *blk;
+        size_t bl, cur = 0;
+        for (size_t t = 0; t < sizeof(tags) / sizeof(tags[0]); t++) {
+            int rc = gs_xml_text(doc, len, tags[t], out, sizeof(out));
+            CHECK(rc == 0 || rc == -ENOENT || rc == -EBADMSG || rc == -EOVERFLOW);
+            rc = gs_xml_raw(doc, len, tags[t], &blk, &bl);
+            CHECK(rc == 0 || rc == -ENOENT || rc == -EBADMSG);
+            if (rc == 0) CHECK(blk >= doc && blk + bl <= doc + len);
+        }
+        int rc = gs_xml_root_status(doc, len, &status);
+        CHECK(rc == 0 || rc == -EBADMSG);
+        cur = 0;
+        for (int guard = 0; guard < 8; guard++) {
+            rc = gs_xml_next_block(doc, len, "App", &cur, &blk, &bl);
+            CHECK(rc == 0 || rc == -ENOENT || rc == -EBADMSG);
+            if (rc != 0) break;
+            CHECK(blk >= doc && blk + bl <= doc + len && cur <= len);
+        }
+    }
+    return 0;
+}
+
 /* ---- pairing ---- */
 
 static int test_pair_success(void) {
@@ -1261,6 +1312,7 @@ int main(int argc, char **argv) {
         T(test_aes_key_and_ecb_kat),
         T(test_xml_and_url_helpers),
         T(test_strerror),
+        T(test_xml_mutation_robustness),
         T(test_pair_success),
         T(test_pair_waits_for_the_pin),
         T(test_pair_wrong_pin),

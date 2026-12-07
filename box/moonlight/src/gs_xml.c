@@ -8,6 +8,7 @@
 #include "ml_internal.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 static const char *find_bytes(const char *p, const char *end, const char *needle, size_t nlen) {

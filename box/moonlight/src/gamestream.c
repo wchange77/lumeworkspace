@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 #include <time.h>
 
 #define CHALLENGE_BYTES 16u
@@ -406,7 +407,8 @@ int lume_ml_gs_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, cons
 
 /* ---- pairing ---- */
 
-typedef struct PairSecrets {
+/* Everything pairing keeps between steps, on the heap and zeroed (secrets included) at the end. */
+typedef struct PairState {
     uint8_t salt[GS_SALT_BYTES];
     uint8_t aes_key[GS_AES_KEY_BYTES];
     uint8_t client_challenge[CHALLENGE_BYTES];
@@ -414,8 +416,17 @@ typedef struct PairSecrets {
     uint8_t server_challenge[CHALLENGE_BYTES];
     uint8_t server_secret[SECRET_BYTES];
     uint8_t server_hash[LUME_ML_SHA256_BYTES];
-    uint8_t buf[GS_PEM_MAX + 64u];
-} PairSecrets;
+    uint8_t chal_resp[3u * CHALLENGE_BYTES];
+    uint8_t secret_blob[SECRET_BYTES + SIG_MAX];
+    uint8_t pem[GS_PEM_MAX];
+    uint8_t server_der[LUME_ML_GS_MAX_CERT_DER];
+    uint8_t msg[CHALLENGE_BYTES + SERVER_CERT_SIG_MAX + SECRET_BYTES];
+    char salt_hex[2u * GS_SALT_BYTES + 1u];
+    char name_enc[3u * 64u + 1u];
+    char hex[2u * (SECRET_BYTES + SIG_MAX) + 1u];
+    char server_fp[LUME_ML_SHA256_HEX_LEN + 1u];
+    LumeMlGsServerInfo info;
+} PairState;
 
 static int get_paired(const GsHttpResponse *r) {
     char t[8];
@@ -440,16 +451,38 @@ static int pair_step(const LumeMlGsHost *host, const char *extra, uint32_t wait_
     return xml_call(host, false, NULL, NULL, "pair", extra, wait_ms, cancel, resp);
 }
 
+/* SHA256(first || sig || last) into digest; first and last are 16 bytes, sig is a certificate signature. */
+static int challenge_hash(PairState *st, const uint8_t *first, const uint8_t *sig, size_t sig_len,
+                          const uint8_t *last, uint8_t digest[LUME_ML_SHA256_BYTES]) {
+    if (sig_len > SERVER_CERT_SIG_MAX) return -EBADMSG;
+    size_t m = 0u;
+    memcpy(st->msg + m, first, CHALLENGE_BYTES);
+    m += CHALLENGE_BYTES;
+    memcpy(st->msg + m, sig, sig_len);
+    m += sig_len;
+    memcpy(st->msg + m, last, SECRET_BYTES);
+    m += SECRET_BYTES;
+    lume_ml_sha256(st->msg, m, digest);
+    lume_ml_secure_zero(st->msg, m);
+    return 0;
+}
+
 static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const char *pin, const char *device_name,
                    uint32_t pin_wait_ms, const volatile int *cancel, LumeMlTrustStore *store,
                    LumeMlGsPairResult *out, bool *started) {
-    PairSecrets *s = calloc(1u, sizeof(*s));
-    char *extra = malloc(2u * GS_PEM_MAX + 1024u);
+    const size_t extra_cap = 2u * GS_PEM_MAX + 1024u;
+    PairState *st = calloc(1u, sizeof(*st));
+    char *extra = malloc(extra_cap);
     X509 *server_cert = NULL;
+    EVP_PKEY *server_key = NULL; /* borrowed from server_cert */
+    const uint8_t *server_sig = NULL, *client_sig = NULL;
+    size_t server_sig_len = 0u, client_sig_len = 0u;
+    uint8_t digest[LUME_ML_SHA256_BYTES];
+    uint8_t enc[LUME_ML_SHA256_BYTES];
     GsHttpResponse resp;
     memset(&resp, 0, sizeof(resp));
-    int rc;
-    if (!s || !extra) {
+    int rc = -EIO;
+    if (!st || !extra) {
         rc = -ENOMEM;
         goto done;
     }
@@ -457,35 +490,31 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     /* 0. The host's identity card: unauthenticated, only used to decide whether to go on. */
     rc = xml_call(host, false, NULL, NULL, "serverinfo", "", 0u, cancel, &resp);
     if (rc != 0) goto done;
-    LumeMlGsServerInfo info;
-    rc = parse_serverinfo(&resp, &info);
+    rc = parse_serverinfo(&resp, &st->info);
     gs_http_response_free(&resp);
     if (rc != 0) goto done;
-    if (app_version_major(info.app_version) < 7u) {
+    if (app_version_major(st->info.app_version) < 7u) {
         rc = -EPROTO; /* GFE 6 and older pair with SHA-1; Sunshine and Apollo never do */
         goto done;
     }
-
-    char name_enc[3u * 64u + 1u];
-    if (gs_url_encode(device_name, name_enc, sizeof(name_enc)) < 0) {
+    if (gs_url_encode(device_name, st->name_enc, sizeof(st->name_enc)) < 0) {
         rc = -EINVAL;
         goto done;
     }
 
     /* 1. Salt and client certificate; the host answers when its user has typed the PIN. */
     *started = true;
-    if (lume_ml_random_bytes(s->salt, sizeof(s->salt)) != 0 ||
-        lume_ml_random_bytes(s->client_challenge, sizeof(s->client_challenge)) != 0 ||
-        lume_ml_random_bytes(s->client_secret, sizeof(s->client_secret)) != 0) {
+    if (lume_ml_random_bytes(st->salt, sizeof(st->salt)) != 0 ||
+        lume_ml_random_bytes(st->client_challenge, sizeof(st->client_challenge)) != 0 ||
+        lume_ml_random_bytes(st->client_secret, sizeof(st->client_secret)) != 0) {
         rc = -EIO;
         goto done;
     }
-    gs_derive_aes_key(s->salt, pin, s->aes_key);
-    char salt_hex[2u * GS_SALT_BYTES + 1u];
-    lume_ml_hex_encode(s->salt, sizeof(s->salt), salt_hex);
-    int n = snprintf(extra, 2u * GS_PEM_MAX + 1024u, "&devicename=%s&updateState=1&phrase=getservercert&salt=%s&clientcert=",
-                     name_enc, salt_hex);
-    if (n <= 0 || (size_t)n + 2u * id->cert_pem_len + 1u > 2u * GS_PEM_MAX + 1024u) {
+    gs_derive_aes_key(st->salt, pin, st->aes_key);
+    lume_ml_hex_encode(st->salt, sizeof(st->salt), st->salt_hex);
+    int n = snprintf(extra, extra_cap, "&devicename=%s&updateState=1&phrase=getservercert&salt=%s&clientcert=",
+                     st->name_enc, st->salt_hex);
+    if (n <= 0 || (size_t)n + 2u * id->cert_pem_len + 1u > extra_cap) {
         rc = -EIO;
         goto done;
     }
@@ -493,73 +522,51 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     rc = pair_step(host, extra, pin_wait_ms ? pin_wait_ms : LUME_ML_GS_DEFAULT_PIN_WAIT_MS, cancel, &resp);
     if (rc != 0) goto done;
 
-    uint8_t *pem = malloc(GS_PEM_MAX);
-    if (!pem) {
-        rc = -ENOMEM;
-        goto done;
-    }
-    ssize_t pem_len = get_hex(&resp, "plaincert", pem, GS_PEM_MAX);
+    ssize_t pem_len = get_hex(&resp, "plaincert", st->pem, sizeof(st->pem));
     int paired = get_paired(&resp);
     gs_http_response_free(&resp);
     if (pem_len == -ENOENT) {
-        free(pem);
         rc = paired < 0 ? -EBADMSG : -EBUSY; /* no certificate: another pairing is in progress */
         goto done;
     }
     if (pem_len < 0 || paired < 0) {
-        free(pem);
         rc = -EBADMSG;
         goto done;
     }
     if (paired != 1) {
-        free(pem);
         rc = -EACCES;
         goto done;
     }
-    BIO *pem_bio = BIO_new_mem_buf(pem, (int)pem_len);
+    BIO *pem_bio = BIO_new_mem_buf(st->pem, (int)pem_len);
     server_cert = pem_bio ? PEM_read_bio_X509(pem_bio, NULL, NULL, NULL) : NULL;
     BIO_free(pem_bio);
-    free(pem);
     ERR_clear_error();
     if (!server_cert) {
         rc = -EBADMSG;
         goto done;
     }
-    EVP_PKEY *server_key = X509_get0_pubkey(server_cert); /* borrowed from server_cert */
-    uint8_t server_der[LUME_ML_GS_MAX_CERT_DER];
+    server_key = X509_get0_pubkey(server_cert);
+    unsigned char *dp = st->server_der;
     int der_len = i2d_X509(server_cert, NULL);
-    unsigned char *dp = server_der;
     if (!server_key || EVP_PKEY_get_base_id(server_key) != EVP_PKEY_RSA || EVP_PKEY_get_bits(server_key) < 2048 ||
-        der_len <= 0 || (size_t)der_len > sizeof(server_der) || i2d_X509(server_cert, &dp) != der_len) {
+        der_len <= 0 || (size_t)der_len > sizeof(st->server_der) || i2d_X509(server_cert, &dp) != der_len ||
+        cert_signature(server_cert, &server_sig, &server_sig_len) != 0 || server_sig_len > SERVER_CERT_SIG_MAX ||
+        cert_signature(id->cert, &client_sig, &client_sig_len) != 0 || client_sig_len > SERVER_CERT_SIG_MAX ||
+        lume_ml_cert_fingerprint_hex(st->server_der, (size_t)der_len, st->server_fp) != 0) {
         rc = -EBADMSG;
-        goto done;
-    }
-    const uint8_t *server_sig, *client_sig;
-    size_t server_sig_len, client_sig_len;
-    if (cert_signature(server_cert, &server_sig, &server_sig_len) != 0 || server_sig_len > SERVER_CERT_SIG_MAX ||
-        cert_signature(id->cert, &client_sig, &client_sig_len) != 0 || client_sig_len > SERVER_CERT_SIG_MAX) {
-        rc = -EBADMSG;
-        goto done;
-    }
-    char server_fp[LUME_ML_SHA256_HEX_LEN + 1u];
-    if (lume_ml_cert_fingerprint_hex(server_der, (size_t)der_len, server_fp) != 0) {
-        rc = -EIO;
         goto done;
     }
 
     /* 2. Encrypted client challenge; the host proves it knows the PIN by answering under the same key. */
-    uint8_t enc16[CHALLENGE_BYTES];
-    char hex[2u * LUME_ML_SHA256_BYTES + 1u];
-    if (gs_aes128_ecb(s->aes_key, s->client_challenge, sizeof(enc16), enc16, true) != 0) {
+    if (gs_aes128_ecb(st->aes_key, st->client_challenge, CHALLENGE_BYTES, enc, true) != 0) {
         rc = -EIO;
         goto done;
     }
-    lume_ml_hex_encode(enc16, sizeof(enc16), hex);
-    snprintf(extra, 256u, "&updateState=1&clientchallenge=%s", hex);
+    lume_ml_hex_encode(enc, CHALLENGE_BYTES, st->hex);
+    snprintf(extra, extra_cap, "&updateState=1&clientchallenge=%s", st->hex);
     rc = pair_step(host, extra, 0u, cancel, &resp);
     if (rc != 0) goto done;
-    uint8_t chal_resp[3u * CHALLENGE_BYTES];
-    ssize_t cr_len = get_hex(&resp, "challengeresponse", chal_resp, sizeof(chal_resp));
+    ssize_t cr_len = get_hex(&resp, "challengeresponse", st->chal_resp, sizeof(st->chal_resp));
     paired = get_paired(&resp);
     gs_http_response_free(&resp);
     if (paired < 0) {
@@ -570,42 +577,31 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
         rc = -EACCES; /* the host dropped the pairing session */
         goto done;
     }
-    if (cr_len != (ssize_t)sizeof(chal_resp)) {
+    if (cr_len != (ssize_t)sizeof(st->chal_resp)) {
         rc = -EBADMSG;
         goto done;
     }
-    uint8_t dec[sizeof(chal_resp)];
-    if (gs_aes128_ecb(s->aes_key, chal_resp, sizeof(chal_resp), dec, false) != 0) {
+    uint8_t dec[3u * CHALLENGE_BYTES];
+    if (gs_aes128_ecb(st->aes_key, st->chal_resp, sizeof(dec), dec, false) != 0) {
         rc = -EIO;
         goto done;
     }
-    memcpy(s->server_hash, dec, LUME_ML_SHA256_BYTES);
-    memcpy(s->server_challenge, dec + LUME_ML_SHA256_BYTES, CHALLENGE_BYTES);
+    memcpy(st->server_hash, dec, LUME_ML_SHA256_BYTES);
+    memcpy(st->server_challenge, dec + LUME_ML_SHA256_BYTES, CHALLENGE_BYTES);
     lume_ml_secure_zero(dec, sizeof(dec));
 
     /* 3. Our answer: SHA256(server challenge || our certificate's signature || our secret). */
-    {
-        uint8_t msg[CHALLENGE_BYTES + SERVER_CERT_SIG_MAX + SECRET_BYTES];
-        uint8_t digest[LUME_ML_SHA256_BYTES], enc32[LUME_ML_SHA256_BYTES];
-        size_t m = 0u;
-        memcpy(msg + m, s->server_challenge, CHALLENGE_BYTES); m += CHALLENGE_BYTES;
-        memcpy(msg + m, client_sig, client_sig_len); m += client_sig_len;
-        memcpy(msg + m, s->client_secret, SECRET_BYTES); m += SECRET_BYTES;
-        lume_ml_sha256(msg, m, digest);
-        lume_ml_secure_zero(msg, sizeof(msg));
-        int arc = gs_aes128_ecb(s->aes_key, digest, sizeof(digest), enc32, true);
-        lume_ml_secure_zero(digest, sizeof(digest));
-        if (arc != 0) {
-            rc = -EIO;
-            goto done;
-        }
-        lume_ml_hex_encode(enc32, sizeof(enc32), hex);
+    rc = challenge_hash(st, st->server_challenge, client_sig, client_sig_len, st->client_secret, digest);
+    if (rc != 0) goto done;
+    if (gs_aes128_ecb(st->aes_key, digest, sizeof(digest), enc, true) != 0) {
+        rc = -EIO;
+        goto done;
     }
-    snprintf(extra, 256u, "&updateState=1&serverchallengeresp=%s", hex);
+    lume_ml_hex_encode(enc, sizeof(enc), st->hex);
+    snprintf(extra, extra_cap, "&updateState=1&serverchallengeresp=%s", st->hex);
     rc = pair_step(host, extra, 0u, cancel, &resp);
     if (rc != 0) goto done;
-    uint8_t secret_blob[SECRET_BYTES + SIG_MAX];
-    ssize_t sb_len = get_hex(&resp, "pairingsecret", secret_blob, sizeof(secret_blob));
+    ssize_t sb_len = get_hex(&resp, "pairingsecret", st->secret_blob, sizeof(st->secret_blob));
     paired = get_paired(&resp);
     gs_http_response_free(&resp);
     if (paired < 0) {
@@ -620,43 +616,32 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
         rc = -EBADMSG;
         goto done;
     }
-    memcpy(s->server_secret, secret_blob, SECRET_BYTES);
+    memcpy(st->server_secret, st->secret_blob, SECRET_BYTES);
 
     /* 4. The host's signature first (a forged one means we are talking to somebody else), then the
      * PIN check: only a host that typed the same PIN derives the same hash. */
-    if (rsa_verify(server_key, s->server_secret, SECRET_BYTES, secret_blob + SECRET_BYTES,
+    if (rsa_verify(server_key, st->server_secret, SECRET_BYTES, st->secret_blob + SECRET_BYTES,
                    (size_t)sb_len - SECRET_BYTES) != 0) {
         rc = -EBADMSG;
         goto done;
     }
-    {
-        uint8_t msg[CHALLENGE_BYTES + SERVER_CERT_SIG_MAX + SECRET_BYTES];
-        uint8_t expected[LUME_ML_SHA256_BYTES];
-        size_t m = 0u;
-        memcpy(msg + m, s->client_challenge, CHALLENGE_BYTES); m += CHALLENGE_BYTES;
-        memcpy(msg + m, server_sig, server_sig_len); m += server_sig_len;
-        memcpy(msg + m, s->server_secret, SECRET_BYTES); m += SECRET_BYTES;
-        lume_ml_sha256(msg, m, expected);
-        bool pin_ok = lume_ml_consttime_eq(expected, s->server_hash, sizeof(expected));
-        lume_ml_secure_zero(msg, sizeof(msg));
-        lume_ml_secure_zero(expected, sizeof(expected));
-        if (!pin_ok) {
-            rc = -EACCES;
-            goto done;
-        }
+    rc = challenge_hash(st, st->client_challenge, server_sig, server_sig_len, st->server_secret, digest);
+    if (rc != 0) goto done;
+    if (!lume_ml_consttime_eq(digest, st->server_hash, sizeof(digest))) {
+        rc = -EACCES;
+        goto done;
     }
 
     /* 5. Our proof of owning the client key. */
     {
-        uint8_t blob[SECRET_BYTES + SIG_MAX];
         size_t sig_len = 0u;
-        memcpy(blob, s->client_secret, SECRET_BYTES);
-        if (rsa_sign(id->key, s->client_secret, SECRET_BYTES, blob + SECRET_BYTES, SIG_MAX, &sig_len) != 0) {
+        memcpy(st->secret_blob, st->client_secret, SECRET_BYTES);
+        if (rsa_sign(id->key, st->client_secret, SECRET_BYTES, st->secret_blob + SECRET_BYTES, SIG_MAX, &sig_len) != 0) {
             rc = -EIO;
             goto done;
         }
-        n = snprintf(extra, 256u, "&updateState=1&clientpairingsecret=");
-        lume_ml_hex_encode(blob, SECRET_BYTES + sig_len, extra + n);
+        n = snprintf(extra, extra_cap, "&updateState=1&clientpairingsecret=");
+        lume_ml_hex_encode(st->secret_blob, SECRET_BYTES + sig_len, extra + n);
     }
     rc = pair_step(host, extra, 0u, cancel, &resp);
     if (rc != 0) goto done;
@@ -670,9 +655,8 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     /* 6. First HTTPS request with our certificate; the host's certificate must be the one it handed
      * us in step 1. This is also the pin every later request uses. */
     LumeMlGsHost tls_host = *host;
-    if (tls_host.https_port == 0u && info.https_port != 0u) tls_host.https_port = info.https_port; /* as moonlight-qt */
-    rc = xml_call(&tls_host, true, id, server_fp, "pair", "&updateState=1&phrase=pairchallenge", 0u, cancel, &resp);
-    if (rc == -EBADMSG) goto done;
+    if (tls_host.https_port == 0u && st->info.https_port != 0u) tls_host.https_port = st->info.https_port; /* as moonlight-qt */
+    rc = xml_call(&tls_host, true, id, st->server_fp, "pair", "&updateState=1&phrase=pairchallenge", 0u, cancel, &resp);
     if (rc != 0) {
         if (rc == -EPROTO) rc = -EACCES; /* handshake refused after a pin match: not paired */
         goto done;
@@ -687,10 +671,10 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     /* 7. Remember the host. */
     LumeMlTrustedHost entry;
     memset(&entry, 0, sizeof(entry));
-    snprintf(entry.host_id, sizeof(entry.host_id), "%s", info.unique_id);
-    snprintf(entry.label, sizeof(entry.label), "%s", info.hostname);
+    snprintf(entry.host_id, sizeof(entry.host_id), "%s", st->info.unique_id);
+    snprintf(entry.label, sizeof(entry.label), "%s", st->info.hostname);
     memcpy(entry.client_cert_fp, id->fp_hex, sizeof(entry.client_cert_fp));
-    memcpy(entry.server_cert_fp, server_fp, sizeof(entry.server_cert_fp));
+    memcpy(entry.server_cert_fp, st->server_fp, sizeof(entry.server_cert_fp));
     entry.paired_epoch_sec = (uint64_t)time(NULL);
     if (lume_ml_trust_store_upsert(store, &entry) != 0) {
         rc = -EIO; /* the reason (permissions, symlink) is the store's; "cert_mismatch" would mislead */
@@ -698,18 +682,20 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     }
 
     memset(out, 0, sizeof(*out));
-    memcpy(out->host_id, info.unique_id, sizeof(out->host_id));
-    memcpy(out->hostname, info.hostname, sizeof(out->hostname));
-    memcpy(out->server_cert_fp, server_fp, sizeof(out->server_cert_fp));
+    memcpy(out->host_id, st->info.unique_id, sizeof(out->host_id));
+    memcpy(out->hostname, st->info.hostname, sizeof(out->hostname));
+    memcpy(out->server_cert_fp, st->server_fp, sizeof(out->server_cert_fp));
     rc = 0;
 
 done:
     gs_http_response_free(&resp);
     X509_free(server_cert);
-    if (extra) free(extra);
-    if (s) {
-        lume_ml_secure_zero(s, sizeof(*s));
-        free(s);
+    lume_ml_secure_zero(digest, sizeof(digest));
+    lume_ml_secure_zero(enc, sizeof(enc));
+    free(extra);
+    if (st) {
+        lume_ml_secure_zero(st, sizeof(*st));
+        free(st);
     }
     return rc;
 }

@@ -26,6 +26,7 @@ internal data class AirPlayStatus(
     val phase: AirPlayPhase = AirPlayPhase.UNAVAILABLE,
     val displayName: String = "LumeBox",
     val pinCode: String? = null,
+    val pinSeq: Long = 0L,
     val clientDeviceId: String? = null,
     val clientVerifiedPkFp: String? = null,
     val clientAuthStrength: AuthStrength = AuthStrength.NONE,
@@ -128,8 +129,10 @@ internal fun reduceAirPlayEvent(
     }
     is AirPlayEvent.Pin -> AirPlayTransition(
         status = currentStatus.copy(
+            connected = false,
             phase = AirPlayPhase.PIN_PROMPT,
             pinCode = event.code,
+            pinSeq = currentStatus.pinSeq + 1L,
             message = "AirPlay PIN: ${event.code}",
             failed = false,
         ),
@@ -168,6 +171,7 @@ internal fun reduceAirPlayEvent(
         AirPlayTransition(
             status = currentStatus.copy(
                 phase = nextPhase,
+                pinCode = null,
                 clientDeviceId = cleanDid,
                 clientVerifiedPkFp = verifiedFp,
                 clientAuthStrength = authStrength,
@@ -247,17 +251,20 @@ internal fun reduceAirPlayEvent(
             val nextSeq = if (hadClientPrompt) currentSeq + 1L else currentSeq
             val nextStatusSeq = if (hadClientPrompt) nextSeq else currentStatus.clientSeq
             val nextEpoch = if (event.epoch > 0L) event.epoch else currentStatus.clientEpoch
+            val preservePinPrompt = pinRequired &&
+                currentStatus.phase == AirPlayPhase.PIN_PROMPT &&
+                !currentStatus.pinCode.isNullOrBlank()
             AirPlayTransition(
                 status = currentStatus.copy(
-                    connected = true,
-                    phase = AirPlayPhase.CONNECTED,
-                    pinCode = null,
+                    connected = !preservePinPrompt,
+                    phase = if (preservePinPrompt) AirPlayPhase.PIN_PROMPT else AirPlayPhase.CONNECTED,
+                    pinCode = if (preservePinPrompt) currentStatus.pinCode else null,
                     clientVerifiedPkFp = null,
                     clientAuthStrength = AuthStrength.NONE,
                     clientRememberable = false,
                     clientSeq = nextStatusSeq,
                     clientEpoch = nextEpoch,
-                    message = msg,
+                    message = if (preservePinPrompt) currentStatus.message else msg,
                     failed = false,
                 ),
                 clientSeq = nextSeq,
@@ -315,6 +322,9 @@ internal fun reduceAirPlayEvent(
         )
     }
     AirPlayEvent.Disconnected -> {
+        val preservePinPrompt = pinRequired &&
+            currentStatus.phase == AirPlayPhase.PIN_PROMPT &&
+            !currentStatus.pinCode.isNullOrBlank()
         val suffix = if (pinRequired) " · PIN on" else ""
         AirPlayTransition(
             status = AirPlayStatus(
@@ -322,9 +332,11 @@ internal fun reduceAirPlayEvent(
                 enabled = true,
                 pinRequired = pinRequired,
                 running = true,
-                phase = AirPlayPhase.READY,
+                phase = if (preservePinPrompt) AirPlayPhase.PIN_PROMPT else AirPlayPhase.READY,
                 displayName = displayName,
-                message = "AirPlay ready · $displayName$suffix",
+                pinCode = if (preservePinPrompt) currentStatus.pinCode else null,
+                pinSeq = currentStatus.pinSeq,
+                message = if (preservePinPrompt) currentStatus.message else "AirPlay ready · $displayName$suffix",
             ),
             clientSeq = currentSeq,
             clientEpoch = 0L,
@@ -356,6 +368,13 @@ internal fun reduceAirPlayEvent(
 }
 
 internal const val AIRPLAY_TILE_ID = 9001
+
+/** Matches `PIN_LIFETIME = 120` in `0002-uxplay-preauth-hardening.patch`. */
+internal const val AIRPLAY_PIN_LIFETIME_MS = 120_000L
+
+/** Formats a 4-digit AirPlay PIN with wide spacing for instant legibility in AR glasses. */
+internal fun formatAirPlayPinDigits(code: String): String =
+    code.trim().toCharArray().joinToString("  ")
 
 /**
  * Command line for the `liblumeairplay.so` child process.

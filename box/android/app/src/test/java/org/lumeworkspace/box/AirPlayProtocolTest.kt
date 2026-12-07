@@ -412,6 +412,87 @@ class AirPlayProtocolTest {
         assertEquals(AIRPLAY_RESTART_BASE_DELAY_MS, airPlayRestartPlan(-5, ranMs = 0L).delayMs)
     }
 
+    @Test fun pinPromptSurvivesPreAuthDisconnectAndReconnectUntilVerifiedOrEvicted() {
+        val ready = AirPlayStatus(
+            available = true,
+            enabled = true,
+            pinRequired = true,
+            running = true,
+            phase = AirPlayPhase.READY,
+            displayName = "LumeBox",
+        )
+
+        // 1. iPhone opens TCP #1 and calls /pair-pin-start -> emits Pin("4821").
+        val conn1 = reduceAirPlayEvent(ready, 0L, false, pinRequired = true, "LumeBox", AirPlayEvent.Connected(epoch = 1L))
+        val pin1 = reduceAirPlayEvent(conn1.status, conn1.clientSeq, conn1.approved, pinRequired = true, "LumeBox", AirPlayEvent.Pin("4821"))
+        assertEquals(AirPlayPhase.PIN_PROMPT, pin1.status.phase)
+        assertEquals("4821", pin1.status.pinCode)
+        assertEquals(1L, pin1.status.pinSeq)
+        assertFalse(pin1.status.connected)
+        assertEquals("4  8  2  1", formatAirPlayPinDigits(pin1.status.pinCode!!))
+
+        // 2. While user types PIN on iPhone, iOS closes TCP #1 (Disconnected) and opens TCP #2 (Connected) for /pair-setup-pin.
+        //    PIN MUST remain visible across both events while staying fail-closed (approved=false, sendZeroPort=true).
+        val afterDisc = reduceAirPlayEvent(pin1.status, pin1.clientSeq, pin1.approved, pinRequired = true, "LumeBox", AirPlayEvent.Disconnected)
+        assertEquals(AirPlayPhase.PIN_PROMPT, afterDisc.status.phase)
+        assertEquals("4821", afterDisc.status.pinCode)
+        assertEquals(1L, afterDisc.status.pinSeq)
+        assertFalse(afterDisc.status.connected)
+        assertFalse(afterDisc.approved)
+        assertTrue(afterDisc.sendZeroPort)
+
+        val conn2 = reduceAirPlayEvent(afterDisc.status, afterDisc.clientSeq, afterDisc.approved, pinRequired = true, "LumeBox", AirPlayEvent.Connected(epoch = 2L))
+        assertEquals(AirPlayPhase.PIN_PROMPT, conn2.status.phase)
+        assertEquals("4821", conn2.status.pinCode)
+        assertEquals(2L, conn2.clientEpoch)
+        assertFalse(conn2.status.connected)
+        assertFalse(conn2.approved)
+        assertTrue(conn2.sendZeroPort)
+
+        // 3. A second /pair-pin-start increments pinSeq even if the 4 digits repeat.
+        val pin2 = reduceAirPlayEvent(conn2.status, conn2.clientSeq, conn2.approved, pinRequired = true, "LumeBox", AirPlayEvent.Pin("4821"))
+        assertEquals(2L, pin2.status.pinSeq)
+
+        // 4. Once Ed25519 pair-verify + SETUP completes (ClientVerified), PIN clears immediately and consent proceeds.
+        val fp = "0123456789abcdef".repeat(4)
+        val verified = reduceAirPlayEvent(
+            pin2.status,
+            pin2.clientSeq,
+            pin2.approved,
+            pinRequired = true,
+            "LumeBox",
+            AirPlayEvent.ClientVerified(pkFp = fp, deviceId = "02:11:22:33:44:55", name = "My iPhone", epoch = 2L),
+        )
+        assertEquals(AirPlayPhase.CONNECTING, verified.status.phase)
+        assertNull(verified.status.pinCode)
+        assertEquals(fp, verified.status.clientVerifiedPkFp)
+        assertTrue(verified.status.clientRememberable)
+        assertFalse(verified.approved)
+        assertTrue(verified.sendZeroPort)
+
+        // 5. Client, Resized, Evicted, Ready, or PIN-off Disconnected all clear pinCode immediately.
+        val clearedByClient = reduceAirPlayEvent(
+            pin2.status,
+            pin2.clientSeq,
+            pin2.approved,
+            pinRequired = true,
+            "LumeBox",
+            AirPlayEvent.Client(name = "Guest", model = "iPhone", deviceId = "", epoch = 3L),
+        )
+        assertNull(clearedByClient.status.pinCode)
+
+        val clearedByPinOffDisc = reduceAirPlayEvent(
+            pin2.status,
+            pin2.clientSeq,
+            pin2.approved,
+            pinRequired = false,
+            "LumeBox",
+            AirPlayEvent.Disconnected,
+        )
+        assertEquals(AirPlayPhase.READY, clearedByPinOffDisc.status.phase)
+        assertNull(clearedByPinOffDisc.status.pinCode)
+    }
+
     @Test fun formatsLocallyAdministeredUnicastMacAddress() {
         val mac = formatLocallyAdministeredMac(byteArrayOf(0x01, 0x4C, 0x55, 0x4D, 0x45, 0x09))
         assertEquals("02:4C:55:4D:45:09", mac)

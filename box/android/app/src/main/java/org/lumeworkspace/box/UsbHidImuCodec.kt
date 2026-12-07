@@ -46,11 +46,15 @@ private const val MIN_MS_DELTA = 1L
 private const val MAX_MS_DELTA = 100L
 private const val MAX_STEP_NS = 250_000_000L
 private const val MAX_ACCUMULATED_NS = Long.MAX_VALUE / 2L
+private const val CLOCK_CAL_INITIAL_WINDOW_NS = 250_000_000L
+private const val CLOCK_CAL_INITIAL_MIN_PACKETS = 50
 private const val CLOCK_CAL_WINDOW_NS = 1_000_000_000L
 private const val CLOCK_CAL_MIN_PACKETS = 150
-private const val CLOCK_CAL_MAX_JITTER_NS = 25_000_000L
+private const val CLOCK_CAL_MAX_JITTER_NS = 50_000_000L
 private const val MIN_NS_PER_TICK = 1.0
 private const val MAX_NS_PER_TICK = 10_000_000.0
+private const val CLOCK_CAL_EARLY_EMA_ALPHA = 0.35
+private const val CLOCK_CAL_EARLY_UPDATES = 3
 private const val CLOCK_CAL_EMA_ALPHA = 0.15
 private const val CLOCK_CAL_MAX_REL_STEP = 0.25
 private const val MAX_COUNTER_FALLBACK_STEP = 250
@@ -272,6 +276,7 @@ internal class UsbHidAgmDecoder {
     private var nsPerTick = 0.0
     private var nominalSampleNs = DEFAULT_NOMINAL_SAMPLE_NS
     private var clockCalibrated = false
+    private var calUpdateCount = 0
     private var calStartRecvNs = 0L
     private var calPrevRecvNs = 0L
     private var calAccumTicks = 0L
@@ -323,6 +328,7 @@ internal class UsbHidAgmDecoder {
         nsPerTick = 0.0
         nominalSampleNs = DEFAULT_NOMINAL_SAMPLE_NS
         clockCalibrated = false
+        calUpdateCount = 0
         calStartRecvNs = 0L
         calPrevRecvNs = 0L
         calAccumTicks = 0L
@@ -709,7 +715,9 @@ internal class UsbHidAgmDecoder {
         calAccumTicks += deltaTicks
         calPackets++
         val elapsedRecvNs = recvNs - calStartRecvNs
-        if (elapsedRecvNs >= CLOCK_CAL_WINDOW_NS && calPackets >= CLOCK_CAL_MIN_PACKETS && calAccumTicks > 0L) {
+        val targetWindowNs = if (clockCalibrated) CLOCK_CAL_WINDOW_NS else CLOCK_CAL_INITIAL_WINDOW_NS
+        val minPackets = if (clockCalibrated) CLOCK_CAL_MIN_PACKETS else CLOCK_CAL_INITIAL_MIN_PACKETS
+        if (elapsedRecvNs >= targetWindowNs && calPackets >= minPackets && calAccumTicks > 0L) {
             val measured = elapsedRecvNs.toDouble() / calAccumTicks.toDouble()
             val measuredSampleNs = elapsedRecvNs.toDouble() / calPackets.toDouble()
             if (measured.isFinite() && measured in MIN_NS_PER_TICK..MAX_NS_PER_TICK) {
@@ -719,13 +727,16 @@ internal class UsbHidAgmDecoder {
                         nominalSampleNs = measuredSampleNs
                     }
                     clockCalibrated = true
+                    calUpdateCount = 0
                 } else {
                     val relDiff = abs(measured - nsPerTick) / nsPerTick
                     if (relDiff <= CLOCK_CAL_MAX_REL_STEP) {
-                        nsPerTick = nsPerTick * (1.0 - CLOCK_CAL_EMA_ALPHA) + measured * CLOCK_CAL_EMA_ALPHA
+                        val alpha = if (calUpdateCount < CLOCK_CAL_EARLY_UPDATES) CLOCK_CAL_EARLY_EMA_ALPHA else CLOCK_CAL_EMA_ALPHA
+                        nsPerTick = nsPerTick * (1.0 - alpha) + measured * alpha
                         if (measuredSampleNs in 200_000.0..50_000_000.0) {
-                            nominalSampleNs = nominalSampleNs * (1.0 - CLOCK_CAL_EMA_ALPHA) + measuredSampleNs * CLOCK_CAL_EMA_ALPHA
+                            nominalSampleNs = nominalSampleNs * (1.0 - alpha) + measuredSampleNs * alpha
                         }
+                        calUpdateCount++
                     }
                 }
             }

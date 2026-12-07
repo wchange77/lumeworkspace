@@ -114,6 +114,26 @@ internal class AirPlaySession(
         hubEnrolled = false
     }
 
+    /** Clears a displayed pre-auth PIN prompt after expiry or manual dismissal without stopping AirPlay. */
+    fun dismissPinPrompt(expectedPinSeq: Long = 0L) = post {
+        val status = currentStatus
+        if (status.phase != AirPlayPhase.PIN_PROMPT) return@post
+        if (expectedPinSeq != 0L && status.pinSeq != expectedPinSeq) return@post
+        val suffix = if (desiredPinRequired) " · PIN on" else ""
+        publish(
+            AirPlayStatus(
+                available = status.available,
+                enabled = status.enabled,
+                pinRequired = desiredPinRequired,
+                running = status.running,
+                phase = AirPlayPhase.READY,
+                displayName = status.displayName,
+                pinSeq = status.pinSeq,
+                message = "AirPlay ready · ${status.displayName}$suffix",
+            ),
+        )
+    }
+
     private fun enrollLocked(publicKey: String) {
         hub.enrollLocalSource("airplay", "AirPlay", publicKey) { ok ->
             post {

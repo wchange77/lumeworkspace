@@ -152,6 +152,53 @@ class ExternalPoseBridgeTest {
         )
     }
 
+    @Test fun arbiterSuppressesInternalFallbackDuringUsbStallWhileHardwareAttachedAndReanchorsOnResume() {
+        val arbiter = ImuStreamArbiter(externalTimeoutNs = 500_000_000L)
+        val t0 = 20_000_000_000L
+        arbiter.reset(initialTimestampNs = t0 - 1_000_000L)
+        arbiter.setExternalHardwareAttached(true)
+
+        val first = arbiter.acceptExternal(
+            0f, 0.1f, 0f, 0f, 9.81f, 0f,
+            sampleNs = 2_000_000L,
+            recvNs = t0,
+            nowNs = t0,
+        )
+        assertEquals(t0, first)
+
+        // Simulate a 1.5 s USB HID stall (e.g. RK3566 AudioHardwareTiny close device):
+        // internal pocket-box gyro/gravity MUST stay suppressed even past the 500 ms timeout.
+        val duringStallNs = t0 + 1_500_000_000L
+        assertTrue(arbiter.isExternalActive(duringStallNs))
+        assertNull(arbiter.acceptInternal(0.5f, 0.5f, 0f, 0f, 0f, 9.81f, duringStallNs, duringStallNs))
+
+        // When USB HID packets resume after the 1.5 s stall, external timestamps re-anchor cleanly.
+        val resumeRecvNs = t0 + 1_502_000_000L
+        val resumed1 = arbiter.acceptExternal(
+            0f, 0.2f, 0f, 0f, 9.81f, 0f,
+            sampleNs = 1_504_000_000L,
+            recvNs = resumeRecvNs,
+            nowNs = resumeRecvNs,
+        )
+        assertEquals(resumeRecvNs, resumed1)
+        val resumed2 = arbiter.acceptExternal(
+            0f, 0.2f, 0f, 0f, 9.81f, 0f,
+            sampleNs = 1_506_000_000L,
+            recvNs = resumeRecvNs + 2_000_000L,
+            nowNs = resumeRecvNs + 2_000_000L,
+        )
+        assertEquals(resumeRecvNs + 2_000_000L, resumed2)
+
+        // Once USB glasses detach (hardwareAttached=false) and >500 ms pass, internal fallback resumes.
+        arbiter.setExternalHardwareAttached(false)
+        val afterDetachNs = resumeRecvNs + 600_000_000L
+        assertFalse(arbiter.isExternalActive(afterDetachNs))
+        assertEquals(
+            afterDetachNs,
+            arbiter.acceptInternal(0f, 0f, 0f, 0f, 9.81f, 0f, afterDetachNs, afterDetachNs),
+        )
+    }
+
     @Test fun arbiterAlignsIndependentExternalClockDomainAndPreservesSampleDelta() {
         val arbiter = ImuStreamArbiter()
         arbiter.reset(initialTimestampNs = 500_000_000_000L)

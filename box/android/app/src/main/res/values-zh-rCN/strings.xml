@@ -123,6 +123,11 @@
     <string name="airplay_ready">已就绪 · 在「屏幕镜像」中选择“%1$s”。</string>
     <string name="airplay_ready_pin">已就绪 · 选择“%1$s”（需输入 PIN 码）。</string>
     <string name="airplay_pin_code">AirPlay PIN 码：%1$s</string>
+    <string name="airplay_pin_overlay_title">AirPlay 配对码</string>
+    <string name="airplay_pin_overlay_hint">请在 iPhone / iPad 的 AirPlay 弹窗中输入此 4 位验证码。</string>
+    <string name="airplay_pin_overlay_countdown">剩余 %1$s · 按返回键隐藏</string>
+    <string name="airplay_pin_overlay_hide">隐藏</string>
+    <string name="airplay_pin_code_description">AirPlay 配对码 %1$s</string>
     <string name="airplay_connecting">正在连接 · %1$s</string>
     <string name="airplay_connected">镜像中 · %1$s</string>
     <string name="airplay_streaming">镜像中 · %1$s · %2$d×%3$d</string>

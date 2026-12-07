@@ -477,6 +477,189 @@ static void test_bad_sample_preserves_timestamp_unwrap_and_overflow_guard(void)
     printf("  [PASS] bad-sample rollback preserves timestamp unwrap state & UINT64_MAX overflow guard\n");
 }
 
+typedef struct StallFakeHid {
+    int open_calls;
+    int close_calls;
+    int poll_step;
+    LumeDirectImuProfile profile;
+} StallFakeHid;
+
+static int stall_open(void* ctx, const LumeDirectImuProfile* p)
+{
+    (void)p;
+    StallFakeHid* h = (StallFakeHid*)ctx;
+    h->open_calls += 1;
+    return 0;
+}
+
+static void stall_close(void* ctx)
+{
+    StallFakeHid* h = (StallFakeHid*)ctx;
+    h->close_calls += 1;
+}
+
+static int stall_read(void* ctx,
+                      uint8_t* out_buf,
+                      size_t buf_cap,
+                      int timeout_ms,
+                      size_t* out_len,
+                      uint64_t* out_recv_ns)
+{
+    (void)timeout_ms;
+    StallFakeHid* h = (StallFakeHid*)ctx;
+    h->poll_step += 1;
+    const float accel[3] = {0.0f, 0.0f, 1.0f};
+    const float gyro[3] = {0.0f, 0.0f, 0.0f};
+    if (h->poll_step == 1) {
+        assert(lume_direct_imu_encode_report(&h->profile, accel, gyro, 1000u, out_buf, buf_cap, out_len) == LUME_IMU_OK);
+        *out_recv_ns = 1000000000ull;
+        return (int)*out_len;
+    }
+    if (h->poll_step == 2) {
+        /* 5.5 s silent -> below 6 s threshold, must NOT reopen yet. */
+        *out_len = 0u;
+        *out_recv_ns = 6500000000ull;
+        return 0;
+    }
+    if (h->poll_step == 3) {
+        /* 6.1 s silent -> exceeds 6 s threshold, must auto-reopen HID. */
+        *out_len = 0u;
+        *out_recv_ns = 7100000000ull;
+        return 0;
+    }
+    /* Stream resumes cleanly after reopen; seq must remain strictly monotonic. */
+    assert(lume_direct_imu_encode_report(&h->profile, accel, gyro, 3000u, out_buf, buf_cap, out_len) == LUME_IMU_OK);
+    *out_recv_ns = 7200000000ull;
+    return (int)*out_len;
+}
+
+static void test_stall_reopen_q30_drift_and_one_euro(void)
+{
+    /* 1. 6 s silent-stream HID auto-reopen with deterministic clock. */
+    StallFakeHid fake;
+    memset(&fake, 0, sizeof(fake));
+    lume_direct_imu_profile_default(&fake.profile);
+    LumeDirectHidOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx = &fake;
+    ops.open_device = stall_open;
+    ops.read_report = stall_read;
+    ops.close_device = stall_close;
+
+    LumeDirectImu* imu = NULL;
+    assert(lume_direct_imu_create(&fake.profile, &ops, &imu) == LUME_IMU_OK);
+    assert(lume_direct_imu_connect(imu) == LUME_IMU_OK);
+    LumePoseSample p1, p2;
+    assert(lume_direct_imu_poll(imu, 10, &p1) == LUME_IMU_OK);
+    assert(p1.seq == 1u);
+    assert(lume_direct_imu_poll(imu, 10, &p2) == LUME_IMU_NO_DATA);
+    assert(fake.open_calls == 1);
+    assert(lume_direct_imu_poll(imu, 10, &p2) == LUME_IMU_NO_DATA);
+    assert(fake.open_calls == 2);
+    assert(fake.close_calls == 1);
+    assert(lume_direct_imu_poll(imu, 10, &p2) == LUME_IMU_OK);
+    assert(p2.seq == 2u);
+    LumeDirectImuStats st;
+    assert(lume_direct_imu_get_stats(imu, &st) == LUME_IMU_OK);
+    assert(st.stall_reopen_count == 1u);
+    assert(st.reconnect_count == 1u);
+    lume_direct_imu_destroy(imu);
+
+    /* 2. Profile-driven Q30 quaternion parsing (big-endian WXYZ), bad-norm rejection, diff ang_vel & prediction. */
+    const char* q30_json =
+        "{"
+        "\"report_id\": 3,"
+        "\"packet_bytes\": 24,"
+        "\"sample_rate_hz\": 500,"
+        "\"byte_order\": \"big\","
+        "\"report_format\": \"quat_q30\","
+        "\"quat_offset\": 4,"
+        "\"quat_order\": \"wxyz\","
+        "\"timestamp_offset\": 20,"
+        "\"timestamp_tick_ns\": 1000,"
+        "\"axis_map\": [0, 1, 2],"
+        "\"axis_sign\": [1, 1, 1],"
+        "\"checksum_mode\": \"none\","
+        "\"enable_quat_drift_absorber\": true"
+        "}";
+    LumeDirectImuProfile qprof;
+    assert(lume_direct_imu_profile_parse(q30_json, strlen(q30_json), &qprof) == LUME_IMU_OK);
+    assert(qprof.report_format == LUME_IMU_FORMAT_QUAT_Q30);
+    assert(qprof.enable_quat_drift_absorber);
+
+    LumeDirectImu* qimu = NULL;
+    assert(lume_direct_imu_create(&qprof, NULL, &qimu) == LUME_IMU_OK);
+    uint8_t pkt[64];
+    size_t pkt_len = 0u;
+
+    /* Reject diverged / non-unit quaternion (norm^2 = 1.44 > 1 + 0.03). */
+    const float bad_q[4] = {0.0f, 0.0f, 0.0f, 1.2f};
+    assert(lume_direct_imu_encode_quat_q30_report(&qprof, bad_q, 1000u, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_report(qimu, pkt, pkt_len, 1000000ull, &p1) == LUME_IMU_ERR_BAD_PACKET);
+
+    /* Slow yaw drift (-6.6 deg/min = -0.11 deg/s) over 6 s must be absorbed by YawDriftAbsorber. */
+    const float drift_rate = -0.11f * (3.14159265f / 180.0f);
+    for (int i = 0; i <= 300; ++i) {
+        float t_s = (float)i * 0.02f; /* 50 Hz steps -> 6 s */
+        float yaw = drift_rate * t_s;
+        float q_xyzw[4] = {0.0f, sinf(0.5f * yaw), 0.0f, cosf(0.5f * yaw)};
+        uint32_t raw_ts = 10000u + (uint32_t)(i * 20000u);
+        assert(lume_direct_imu_encode_quat_q30_report(&qprof, q_xyzw, raw_ts, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+        assert(lume_direct_imu_push_report(qimu, pkt, pkt_len, 10000000ull + (uint64_t)i * 20000000ull, &p1) == LUME_IMU_OK);
+    }
+    /* Uncorrected drift after 6 s is -0.66 deg (~0.0115 rad); absorbed residual must stay < 0.002 rad (~0.11 deg). */
+    float yaw_after_drift = atan2f(2.0f * (p1.quat_xyzw[3] * p1.quat_xyzw[1] + p1.quat_xyzw[0] * p1.quat_xyzw[2]),
+                                   1.0f - 2.0f * (p1.quat_xyzw[0] * p1.quat_xyzw[0] + p1.quat_xyzw[1] * p1.quat_xyzw[1]));
+    assert(fabsf(yaw_after_drift) < 0.0025f);
+
+    /* Fast real head turn (+30 deg/s for 0.5 s = +15 deg) must pass through AND populate differential ang_vel. */
+    const float turn_rate = 30.0f * (3.14159265f / 180.0f);
+    float base_yaw = drift_rate * 6.0f;
+    for (int i = 1; i <= 25; ++i) {
+        float yaw = base_yaw + turn_rate * ((float)i * 0.02f);
+        float q_xyzw[4] = {0.0f, sinf(0.5f * yaw), 0.0f, cosf(0.5f * yaw)};
+        uint32_t raw_ts = 10000u + (uint32_t)((300 + i) * 20000u);
+        assert(lume_direct_imu_encode_quat_q30_report(&qprof, q_xyzw, raw_ts, pkt, sizeof(pkt), &pkt_len) == LUME_IMU_OK);
+        assert(lume_direct_imu_push_report(qimu, pkt, pkt_len, 10000000ull + (uint64_t)(300 + i) * 20000000ull, &p2) == LUME_IMU_OK);
+    }
+    float yaw_after_turn = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1] + p2.quat_xyzw[0] * p2.quat_xyzw[2]),
+                                  1.0f - 2.0f * (p2.quat_xyzw[0] * p2.quat_xyzw[0] + p2.quat_xyzw[1] * p2.quat_xyzw[1]));
+    assert(fabsf(yaw_after_turn - (15.0f * 3.14159265f / 180.0f)) < 0.015f);
+    assert(fabsf(p2.ang_vel_rad_s[1] - turn_rate) < 0.05f);
+    lume_direct_imu_destroy(qimu);
+
+    /* 3. Opt-in 1-Euro filter attenuates high-frequency jitter when still and tracks fast turns cleanly. */
+    LumeDirectImuProfile oe_prof = qprof;
+    oe_prof.enable_quat_drift_absorber = false;
+    oe_prof.enable_one_euro_filter = true;
+    LumeDirectImu* oe_imu = NULL;
+    assert(lume_direct_imu_create(&oe_prof, NULL, &oe_imu) == LUME_IMU_OK);
+    float max_jitter_out = 0.0f;
+    const float jitter_amp = 0.01f; /* +-0.57 deg alternating noise around 0 */
+    const float q_zero[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    assert(lume_direct_imu_push_quat(oe_imu, q_zero, 1000000ull, &p1) == LUME_IMU_OK);
+    for (int i = 1; i <= 200; ++i) {
+        float yaw = (i % 2 == 0) ? jitter_amp : -jitter_amp;
+        float q_xyzw[4] = {0.0f, sinf(0.5f * yaw), 0.0f, cosf(0.5f * yaw)};
+        assert(lume_direct_imu_push_quat(oe_imu, q_xyzw, 1000000ull + (uint64_t)i * 2000000ull, &p1) == LUME_IMU_OK);
+        if (i >= 20) {
+            float y = atan2f(2.0f * (p1.quat_xyzw[3] * p1.quat_xyzw[1]), 1.0f - 2.0f * (p1.quat_xyzw[1] * p1.quat_xyzw[1]));
+            if (fabsf(y) > max_jitter_out) max_jitter_out = fabsf(y);
+        }
+    }
+    assert(max_jitter_out < jitter_amp * 0.10f);
+    /* Fast 45 deg step settles closely within 150 ms. */
+    const float target_yaw = 45.0f * (3.14159265f / 180.0f);
+    float q_target[4] = {0.0f, sinf(0.5f * target_yaw), 0.0f, cosf(0.5f * target_yaw)};
+    for (int i = 0; i < 75; ++i) {
+        assert(lume_direct_imu_push_quat(oe_imu, q_target, 405000000ull + (uint64_t)i * 2000000ull, &p2) == LUME_IMU_OK);
+    }
+    float y_step = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]), 1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
+    assert(fabsf(y_step - target_yaw) < 0.05f);
+    lume_direct_imu_destroy(oe_imu);
+    printf("  [PASS] 6s stalled-stream HID reopen, Q30 quat decoding, yaw-drift absorber, and 1-Euro filter\n");
+}
+
 int main(void)
 {
     test_contract2_layout_and_profile_parsing();
@@ -485,6 +668,7 @@ int main(void)
     test_bad_packets_and_unplug_recovery();
     test_slow_smooth_turn_does_not_corrupt_bias();
     test_bad_sample_preserves_timestamp_unwrap_and_overflow_guard();
+    test_stall_reopen_q30_drift_and_one_euro();
     printf("[direct] ALL Direct-Plug 3DoF HID IMU tests passed.\n");
     return 0;
 }

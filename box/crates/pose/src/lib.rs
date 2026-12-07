@@ -1174,6 +1174,174 @@ impl PoseProvider for SyntheticPoseProvider {
     }
 }
 
+/// Wraps an angle in radians into `[-PI, PI)`.
+#[inline]
+pub fn wrap_angle_rad(rad: f32) -> f32 {
+    use core::f32::consts::PI;
+    let mut r = (rad + PI) % TAU;
+    if r < 0.0 {
+        r += TAU;
+    }
+    r - PI
+}
+
+/// Slow yaw-drift absorber for magnetometer-free pre-fused quaternion streams.
+///
+/// Measures net yaw change across each `window_s` interval (default `0.5 s`). When the net
+/// angular rate stays below `max_drift_rate_rad_s` (default `0.6 deg/s ≈ 0.01047 rad/s`) and
+/// there was no packet dropout (`span <= 3 * window_s`), the window's drift is absorbed into a
+/// yaw reference offset while genuine head turns pass through untouched.
+#[derive(Clone, Debug)]
+pub struct YawDriftAbsorber {
+    pub max_drift_rate_rad_s: f32,
+    pub window_s: f32,
+    anchor_yaw_rad: Option<f32>,
+    anchor_ts_ns: u64,
+    absorbed_yaw_rad: f32,
+}
+
+impl Default for YawDriftAbsorber {
+    fn default() -> Self {
+        Self::new(0.6_f32.to_radians(), 0.5)
+    }
+}
+
+impl YawDriftAbsorber {
+    pub fn new(max_drift_rate_rad_s: f32, window_s: f32) -> Self {
+        Self {
+            max_drift_rate_rad_s: max_drift_rate_rad_s.max(0.0),
+            window_s: window_s.max(0.01),
+            anchor_yaw_rad: None,
+            anchor_ts_ns: 0,
+            absorbed_yaw_rad: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.anchor_yaw_rad = None;
+        self.anchor_ts_ns = 0;
+        self.absorbed_yaw_rad = 0.0;
+    }
+
+    pub fn absorbed_yaw_rad(&self) -> f32 {
+        self.absorbed_yaw_rad
+    }
+
+    /// Updates the drift offset for `raw` at `ts_ns` and returns `(corrected_quat, absorbed_this_step)`.
+    pub fn update(&mut self, raw: Quat, ts_ns: u64) -> (Quat, bool) {
+        let q = raw.normalized();
+        let mut absorbed_now = false;
+        if self.max_drift_rate_rad_s > 0.0 {
+            let yaw = q.yaw_rad();
+            match self.anchor_yaw_rad {
+                None => {
+                    self.anchor_yaw_rad = Some(yaw);
+                    self.anchor_ts_ns = ts_ns;
+                }
+                Some(anchor_yaw) => {
+                    if ts_ns > self.anchor_ts_ns {
+                        let span_s = (ts_ns - self.anchor_ts_ns) as f32 * 1e-9;
+                        if span_s >= self.window_s {
+                            let dyaw = wrap_angle_rad(yaw - anchor_yaw);
+                            self.anchor_yaw_rad = Some(yaw);
+                            self.anchor_ts_ns = ts_ns;
+                            if span_s <= self.window_s * 3.0
+                                && dyaw.abs() < self.max_drift_rate_rad_s * span_s
+                            {
+                                self.absorbed_yaw_rad = wrap_angle_rad(self.absorbed_yaw_rad + dyaw);
+                                absorbed_now = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let fix = Quat::from_axis_angle(Vec3::Y, -self.absorbed_yaw_rad);
+        ((fix * q).normalized(), absorbed_now)
+    }
+}
+
+/// Casiez 2012 1-Euro adaptive orientation smoother in quaternion tangent space.
+///
+/// Uses `cutoff_hz = min_cutoff_hz + beta * |speed_deg_s|` (defaults `0.4 Hz`, `0.08`, `1.0 Hz`)
+/// to damp stationary micro-jitter while keeping fast head turns responsive.
+#[derive(Clone, Debug)]
+pub struct OneEuroQuatFilter {
+    pub min_cutoff_hz: f32,
+    pub beta: f32,
+    pub d_cutoff_hz: f32,
+    filtered: Option<Quat>,
+    dx_rad_s: Vec3,
+}
+
+impl Default for OneEuroQuatFilter {
+    fn default() -> Self {
+        Self::new(0.4, 0.08, 1.0)
+    }
+}
+
+impl OneEuroQuatFilter {
+    pub fn new(min_cutoff_hz: f32, beta: f32, d_cutoff_hz: f32) -> Self {
+        Self {
+            min_cutoff_hz: min_cutoff_hz.max(1e-3),
+            beta: beta.max(0.0),
+            d_cutoff_hz: d_cutoff_hz.max(1e-3),
+            filtered: None,
+            dx_rad_s: Vec3::ZERO,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.filtered = None;
+        self.dx_rad_s = Vec3::ZERO;
+    }
+
+    #[inline]
+    fn alpha(cutoff_hz: f32, dt_s: f32) -> f32 {
+        if cutoff_hz <= 0.0 || dt_s <= 0.0 {
+            return 1.0;
+        }
+        let tau = 1.0 / (TAU * cutoff_hz);
+        1.0 / (1.0 + tau / dt_s)
+    }
+
+    pub fn step(&mut self, raw: Quat, dt_s: f32) -> Quat {
+        let mut q = raw.normalized();
+        let Some(prev) = self.filtered else {
+            self.filtered = Some(q);
+            self.dx_rad_s = Vec3::ZERO;
+            return q;
+        };
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return prev;
+        }
+        if prev.dot(q) < 0.0 {
+            q = Quat::new(-q.x, -q.y, -q.z, -q.w);
+        }
+        let mut err_q = (prev.conjugate() * q).normalized();
+        if err_q.w < 0.0 {
+            err_q = Quat::new(-err_q.x, -err_q.y, -err_q.z, -err_q.w);
+        }
+        let v = Vec3::new(err_q.x, err_q.y, err_q.z);
+        let vnorm = v.length();
+        let err = if !vnorm.is_finite() || vnorm < 1e-7 {
+            v * 2.0
+        } else {
+            let angle = 2.0 * vnorm.atan2(err_q.w);
+            v * (angle / vnorm)
+        };
+        let a_d = Self::alpha(self.d_cutoff_hz, dt_s);
+        let d_raw = err * (1.0 / dt_s);
+        self.dx_rad_s = self.dx_rad_s * (1.0 - a_d) + d_raw * a_d;
+        let speed_deg_s = self.dx_rad_s.length().to_degrees();
+        let cutoff = self.min_cutoff_hz + self.beta * speed_deg_s;
+        let a = Self::alpha(cutoff, dt_s);
+        let out = (prev * Quat::from_rotation_vector(err * a)).normalized();
+        self.filtered = Some(out);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1454,6 +1622,80 @@ mod tests {
         assert!(
             err < 2e-3,
             "sinusoidal 8 ms prediction error too high: {err} rad"
+        );
+    }
+
+    #[test]
+    fn yaw_drift_absorber_cancels_slow_drift_and_preserves_turns_and_dropouts() {
+        let mut absorber = YawDriftAbsorber::default();
+        // Simulate -6.6 deg/min (-0.11 deg/s) slow sensor yaw drift for 6 seconds.
+        let drift_rad_s = (-0.11_f32).to_radians();
+        let mut last = Quat::IDENTITY;
+        for i in 0..=300u64 {
+            let t_s = i as f32 * 0.02;
+            let raw = Quat::from_axis_angle(Vec3::Y, drift_rad_s * t_s);
+            let (out, _) = absorber.update(raw, i * 20_000_000);
+            last = out;
+        }
+        assert!(
+            last.yaw_rad().abs() < 0.0025,
+            "slow drift not absorbed: residual yaw = {} rad",
+            last.yaw_rad()
+        );
+
+        // A fast 20 deg/s head turn over 0.6 s (+12 deg) must NOT be absorbed.
+        let base_yaw = drift_rad_s * 6.0;
+        let turn_rad_s = 20.0_f32.to_radians();
+        for i in 1..=30u64 {
+            let raw = Quat::from_axis_angle(Vec3::Y, base_yaw + turn_rad_s * (i as f32 * 0.02));
+            let (out, absorbed) = absorber.update(raw, (300 + i) * 20_000_000);
+            assert!(!absorbed, "genuine 20 deg/s turn must not be absorbed");
+            last = out;
+        }
+        let expected_turn = 12.0_f32.to_radians();
+        assert!(
+            (last.yaw_rad() - expected_turn).abs() < 0.015,
+            "turn corrupted: got {} want {}",
+            last.yaw_rad(),
+            expected_turn
+        );
+
+        // Dropout > 3 * window_s (2.0 s gap) must not absorb small delta across the gap.
+        let before = absorber.absorbed_yaw_rad();
+        let gap_q = Quat::from_axis_angle(Vec3::Y, base_yaw + expected_turn + 0.005);
+        let (_, absorbed) = absorber.update(gap_q, 330 * 20_000_000 + 2_000_000_000);
+        assert!(!absorbed);
+        assert!((absorber.absorbed_yaw_rad() - before).abs() < 1e-6);
+    }
+
+    #[test]
+    fn one_euro_quat_filter_damps_jitter_and_tracks_fast_turn() {
+        let mut f = OneEuroQuatFilter::default();
+        let jitter_amp = 0.01_f32;
+        let mut max_out = 0.0_f32;
+        let _ = f.step(Quat::IDENTITY, 0.002);
+        for i in 1..=200 {
+            let yaw = if i % 2 == 0 { jitter_amp } else { -jitter_amp };
+            let out = f.step(Quat::from_axis_angle(Vec3::Y, yaw), 0.002);
+            if i >= 20 {
+                max_out = max_out.max(out.yaw_rad().abs());
+            }
+        }
+        assert!(
+            max_out < jitter_amp * 0.10,
+            "1-Euro failed to damp stationary jitter: max_out={max_out}"
+        );
+
+        let target = 45.0_f32.to_radians();
+        let target_q = Quat::from_axis_angle(Vec3::Y, target);
+        let mut out = Quat::IDENTITY;
+        for _ in 0..75 {
+            out = f.step(target_q, 0.002);
+        }
+        assert!(
+            (out.yaw_rad() - target).abs() < 0.05,
+            "1-Euro lagged on fast 45 deg turn: got {} rad",
+            out.yaw_rad()
         );
     }
 }

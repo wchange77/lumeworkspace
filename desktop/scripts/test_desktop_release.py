@@ -81,6 +81,32 @@ class DesktopReleaseTest(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
                 self.assertEqual(invoke.call_count, attempts + 2)
 
+    def test_dmg_attach_retries_transient_resource_errors_and_is_bounded(self):
+        import smoke_desktop
+
+        unavail = b"hdiutil: attach failed - Resource temporarily unavailable"
+        busy = b"hdiutil: attach failed - Resource busy"
+        for errors, attempts, delays, fails in (
+                ([unavail, busy, None], 3, [2, 4], False),
+                ([unavail, unavail, unavail], 3, [2, 4], True),
+                ([b"hdiutil: attach failed - image not recognized"], 1, [], True)):
+            commands = iter(errors)
+
+            def fake_run(*args, **kwargs):
+                error = next(commands)
+                if error:
+                    raise subprocess.CalledProcessError(1, args, stderr=error)
+
+            with self.subTest(errors=errors), patch("smoke_desktop.run", side_effect=fake_run) as invoke, \
+                    patch("smoke_desktop.time.sleep") as sleep:
+                if fails:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        smoke_desktop._hdiutil_with_retry("attach", "-readonly", self.root / "a.dmg")
+                else:
+                    smoke_desktop._hdiutil_with_retry("attach", "-readonly", self.root / "a.dmg")
+                self.assertEqual(invoke.call_count, attempts)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
+
     def test_release_workflow_rejects_bad_version_before_any_build(self):
         repo = Path(__file__).resolve().parents[2]
         workflow = (repo / ".github/workflows/release-packages.yml").read_text(encoding="utf-8")

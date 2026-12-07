@@ -213,7 +213,10 @@ def package_mac(source: Path, binaries: Path, output: Path, version: str, arch: 
                 diagnostic = (exc.stderr or b"").decode(errors="replace").strip()
                 if diagnostic:
                     print(diagnostic, file=sys.stderr, flush=True)
-                if attempt == 3 or "resource busy" not in diagnostic.casefold():
+                if attempt == 3 or (
+                    "resource busy" not in diagnostic.casefold()
+                    and "resource temporarily unavailable" not in diagnostic.casefold()
+                ):
                     raise
                 delay = 2 ** attempt
                 print(f"hdiutil create busy (attempt {attempt}/3); retrying in {delay}s",

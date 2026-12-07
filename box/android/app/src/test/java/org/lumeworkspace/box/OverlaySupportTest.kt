@@ -148,4 +148,86 @@ class OverlaySupportTest {
         val expectedAddrs = (1..8).joinToString("&") { "addr=198.51.100.$it%3A8443" }
         assertEquals("lume://pair?$expectedAddrs&code=654321&pin=$pin", uri)
     }
+
+    private fun ipv4(a: Int, b: Int, c: Int, d: Int, port: Int = 8443): String = "$a.$b.$c.$d:$port"
+
+    @Test fun selectPrimaryPairingAddressPrefersRfc1918AndFiltersLoopbackAndBlanks() {
+        val lan192 = ipv4(192, 168, 1, 20)
+        val lan10 = ipv4(10, 0, 5, 12, 9443)
+        val lan172 = ipv4(172, 16, 4, 9)
+        val nonPrivate172 = ipv4(172, 32, 0, 1)
+
+        // Prefers RFC 1918 IPv4 over loopback, blanks, IPv6, hostname, and non-private IPv4.
+        assertEquals(
+            lan192,
+            selectPrimaryPairingAddress(
+                listOf(
+                    "",
+                    "   ",
+                    "127.0.0.1:8443",
+                    "[::1]:8443",
+                    "localhost:8443",
+                    "0.0.0.0:8443",
+                    "[2001:db8::1]:8443",
+                    "198.51.100.5:8443",
+                    lan192,
+                    lan10,
+                ),
+            ),
+        )
+        // Recognizes 10/8 and 172.16/12 as RFC 1918, while 172.32/16 is non-private tier 1.
+        assertEquals(lan10, selectPrimaryPairingAddress(listOf("198.51.100.5:8443", lan10)))
+        assertEquals(lan172, selectPrimaryPairingAddress(listOf(nonPrivate172, lan172)))
+
+        // Falls back to non-private IPv4, then global IPv6 / hostname, then link-local.
+        assertEquals(
+            "198.51.100.9:8443",
+            selectPrimaryPairingAddress(listOf("[2001:db8::2]:8443", "198.51.100.9:8443")),
+        )
+        assertEquals(
+            "[2001:db8::2]:8443",
+            selectPrimaryPairingAddress(listOf("[fe80::1%wlan0]:8443", "[2001:db8::2]:8443")),
+        )
+        assertEquals(
+            "lumebox.local:8443",
+            selectPrimaryPairingAddress(listOf("127.0.0.1:8443", "lumebox.local:8443")),
+        )
+
+        // Filters out loopback-only, unspecified, multicast, and empty lists.
+        assertNull(selectPrimaryPairingAddress(emptyList()))
+        assertNull(
+            selectPrimaryPairingAddress(
+                listOf(
+                    "",
+                    "127.0.0.1:8443",
+                    "127.0.1.1:8443",
+                    "[::1]:8443",
+                    "[0:0:0:0:0:0:0:1]:8443",
+                    "[::ffff:127.0.0.1]:8443",
+                    "localhost:8443",
+                    "0.0.0.0:8443",
+                    "[::]:8443",
+                    "224.0.0.1:8443",
+                    "[ff02::1]:8443",
+                ),
+            ),
+        )
+    }
+
+    @Test fun formatPairingMetadataHandlesFullPartialAndEmptyInputs() {
+        assertEquals(
+            "ID a1b2c3d4 · 198.51.100.10:8443",
+            formatPairingMetadata("a1b2c3d4", "198.51.100.10:8443"),
+        )
+        assertEquals(
+            "ID a1b2c3d4 · 198.51.100.10:8443",
+            formatPairingMetadata("  a1b2c3d4 ", " 198.51.100.10:8443 "),
+        )
+        assertEquals("ID a1b2c3d4", formatPairingMetadata("a1b2c3d4", null))
+        assertEquals("ID a1b2c3d4", formatPairingMetadata("a1b2c3d4", "   "))
+        assertEquals("198.51.100.10:8443", formatPairingMetadata(null, "198.51.100.10:8443"))
+        assertEquals("198.51.100.10:8443", formatPairingMetadata("", "198.51.100.10:8443"))
+        assertEquals("", formatPairingMetadata(null, null))
+        assertEquals("", formatPairingMetadata("  ", ""))
+    }
 }

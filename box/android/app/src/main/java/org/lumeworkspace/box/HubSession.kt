@@ -27,7 +27,14 @@ import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
 /** [opened] is when this box asked for the window, used for the countdown bar. */
-internal data class Pairing(val code: String, val uri: Uri?, val expires: Instant, val opened: Instant = Instant.now())
+internal data class Pairing(
+    val code: String,
+    val uri: Uri?,
+    val expires: Instant,
+    val opened: Instant = Instant.now(),
+    val pinPrefix: String? = null,
+    val addresses: List<String> = emptyList(),
+)
 
 internal data class HubDecisionResult(
     val ok: Boolean,
@@ -192,8 +199,16 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             val uri = buildPairingUri(hubPairingUri, code, pin, candidates)?.let(Uri::parse)
             val expires = parsePairingExpiry(info.getString("expires_at"))
                 ?: throw IOException("Invalid pairing expiry")
-            pairing = Pairing(code, uri, expires)
-            pairingPinPrefix = pin.trim().lowercase().takeIf { it.length >= 8 }?.substring(0, 8)
+            val pinPrefix = pin.trim().lowercase(Locale.US).takeIf { it.length >= 8 }?.substring(0, 8)
+            val uniqueCandidates = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            pairingPinPrefix = pinPrefix
+            pairing = Pairing(
+                code = code,
+                uri = uri,
+                expires = expires,
+                pinPrefix = pinPrefix,
+                addresses = uniqueCandidates,
+            )
             syncPairingNsdLocked()
             refresh()
         } catch (_: Exception) {

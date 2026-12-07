@@ -24,8 +24,11 @@
     <string name="pairing_opening">正在开启…</string>
     <string name="pairing_close">停止配对</string>
     <string name="pairing_closing">正在停止…</string>
-    <string name="pairing_off_hint">在这里显示配对码，再用手机扫码。</string>
-    <string name="pairing_scan_hint">用手机相机或 LumeCast 扫码，再核对手机上显示的是这 6 位数字。</string>
+    <string name="pairing_off_hint">在这里开启配对后，在手机 LumeCast 或电脑端输入 6 位配对码。</string>
+    <string name="pairing_scan_hint">在手机 LumeCast 或电脑端输入 6 位配对码</string>
+    <string name="pairing_overlay_title">配对 LumeBox</string>
+    <string name="pairing_show_fullscreen">全屏显示配对码</string>
+    <string name="pairing_overlay_hide">隐藏</string>
     <string name="pairing_no_lan">盒子连上 Wi-Fi 或有线网络后才能显示二维码。</string>
     <string name="pairing_qr_too_long">配对链接太长，放不进二维码。请在「高级选项」里复制链接。</string>
     <string name="pairing_expires_in">%1$s 后失效</string>

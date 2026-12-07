@@ -506,4 +506,58 @@ final class LumeCastCoreXCTests: XCTestCase {
             }
         }
     }
+
+    func testManualAddressParsingAndPakeRouting() throws {
+        let pin = String(repeating: "a1b2c3d4", count: 8)
+
+        XCTAssertEqual(
+            try LumePairURI.parseManualAddress("198.51.100.10"),
+            LumePairURI.ManualEndpoint(host: "198.51.100.10", port: 8443, canonicalAddress: "198.51.100.10:8443")
+        )
+        XCTAssertEqual(
+            try LumePairURI.parseManualAddress("[::1]:8443"),
+            LumePairURI.ManualEndpoint(host: "::1", port: 8443, canonicalAddress: "[::1]:8443")
+        )
+        XCTAssertEqual(
+            try LumePairURI.parseManualAddress("[2001:db8::5]"),
+            LumePairURI.ManualEndpoint(host: "2001:db8::5", port: 8443, canonicalAddress: "[2001:db8::5]:8443")
+        )
+        XCTAssertEqual(
+            try LumePairURI.parseManualAddress("lumebox.local:9443"),
+            LumePairURI.ManualEndpoint(host: "lumebox.local", port: 9443, canonicalAddress: "lumebox.local:9443")
+        )
+
+        for bad in ["", "198.51.100.10:0", "198.51.100.10:65536", "198.51.100.10:", "[::1]:0", "[::1]:70000", "2001:db8::1:8443", "0.0.0.0:8443", "hub.example/evil:8443"] {
+            XCTAssertThrowsError(try LumePairURI.parseManualAddress(bad), "Should reject \(bad)") { err in
+                XCTAssertEqual(err as? LumePairURI.ParseError, .invalidOrDuplicateAddress(bad))
+            }
+        }
+
+        let pake = try LumePairURI.resolveManualPairing(
+            addressInput: "198.51.100.10",
+            codeInput: "482 913",
+            pinInput: ""
+        )
+        XCTAssertEqual(
+            pake,
+            .pake(
+                endpoint: LumePairURI.ManualEndpoint(host: "198.51.100.10", port: 8443, canonicalAddress: "198.51.100.10:8443"),
+                code: "482913"
+            )
+        )
+
+        let pinned = try LumePairURI.resolveManualPairing(
+            addressInput: "198.51.100.10:9443",
+            codeInput: "123456",
+            pinInput: pin
+        )
+        XCTAssertEqual(
+            pinned,
+            .pinnedURI(try LumePairURI(code: "123456", pin: pin, addresses: ["198.51.100.10:9443"]))
+        )
+
+        XCTAssertThrowsError(try LumePairURI.resolveManualPairing(addressInput: "198.51.100.10", codeInput: "12345", pinInput: "")) { err in
+            XCTAssertEqual(err as? LumePairURI.ParseError, .invalidCode)
+        }
+    }
 }

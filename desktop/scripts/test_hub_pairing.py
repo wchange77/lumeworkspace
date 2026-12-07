@@ -242,6 +242,59 @@ class HubPairingTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 hub_pairing.validate_legacy_pairing_uri(bad)
 
+    def test_manual_addr_normalization_and_ui_target_fallback(self):
+        self.assertEqual(
+            hub_pairing.normalize_manual_hub_addr("198.51.100.4"),
+            ("198.51.100.4", 8443, "198.51.100.4:8443"),
+        )
+        self.assertEqual(
+            hub_pairing.normalize_manual_hub_addr(" 198.51.100.4:9443 "),
+            ("198.51.100.4", 9443, "198.51.100.4:9443"),
+        )
+        self.assertEqual(
+            hub_pairing.normalize_manual_hub_addr("[::1]:8443"),
+            ("::1", 8443, "[::1]:8443"),
+        )
+        self.assertEqual(
+            hub_pairing.normalize_manual_hub_addr("[2001:db8::5]"),
+            ("2001:db8::5", 8443, "[2001:db8::5]:8443"),
+        )
+        self.assertEqual(
+            hub_pairing.normalize_manual_hub_addr("lumebox.local"),
+            ("lumebox.local", 8443, "lumebox.local:8443"),
+        )
+        for bad in ("", "   ", "198.51.100.4:0", "198.51.100.4:65536", "0.0.0.0", "[::]:8443", "2001:db8::5:9443", "hub.example/evil:8443"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hub_pairing.normalize_manual_hub_addr(bad)
+
+        discovered = hub_pairing.DiscoveredHub("Box A", "198.51.100.10", 9443, "198.51.100.10:9443", "11111111")
+        self.assertIsNone(hub_pairing.resolve_ui_connect_target(None, ""))
+        self.assertEqual(hub_pairing.resolve_ui_connect_target(discovered, ""), "198.51.100.10:9443")
+        self.assertEqual(hub_pairing.resolve_ui_connect_target(None, "198.51.100.20"), "198.51.100.20:8443")
+        self.assertEqual(hub_pairing.resolve_ui_connect_target(discovered, "[::1]:9443"), "[::1]:9443")
+        with self.assertRaises(ValueError):
+            hub_pairing.resolve_ui_connect_target(None, "198.51.100.20:99999")
+
+        target = hub_pairing.resolve_ui_connect_target(None, "198.51.100.20")
+        enroll_reply = json.dumps({"hub_pin": "a" * 64, "device_id": "b" * 64})
+        with patch("hub_pairing.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, enroll_reply, "")
+            hub_pairing.enroll_code(self.bridge, "482 913", addr=target, label="Desk")
+            self.assertEqual(
+                run.call_args.args[0],
+                [
+                    str(self.bridge),
+                    "enroll-code",
+                    "--code",
+                    "482913",
+                    "--addr",
+                    "198.51.100.20:8443",
+                    "--label",
+                    "Desk",
+                    "--json",
+                ],
+            )
+
     def test_generated_cpp_hub_pair_bridge_compiles_and_forwards_cli(self):
         if sys.platform == "win32":
             self.skipTest("POSIX sibling mock execution test runs on macOS/Linux")

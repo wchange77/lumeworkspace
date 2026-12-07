@@ -27,8 +27,11 @@
     <string name="pairing_opening">Opening…</string>
     <string name="pairing_close">Stop pairing</string>
     <string name="pairing_closing">Stopping…</string>
-    <string name="pairing_off_hint">Show a code here, then scan it with your phone.</string>
-    <string name="pairing_scan_hint">Scan with your phone camera or LumeCast, then check that the phone shows these 6 digits.</string>
+    <string name="pairing_off_hint">Show a 6-digit code here, then enter it in LumeCast on your phone or computer.</string>
+    <string name="pairing_scan_hint">Enter this 6-digit code in LumeCast on your phone or computer.</string>
+    <string name="pairing_overlay_title">Pair with LumeBox</string>
+    <string name="pairing_show_fullscreen">Show pairing code full screen</string>
+    <string name="pairing_overlay_hide">Hide</string>
     <string name="pairing_no_lan">Connect this box to Wi-Fi or Ethernet to show a QR code.</string>
     <string name="pairing_qr_too_long">The pairing link is too long for a QR code. Copy it under Advanced options.</string>
     <string name="pairing_expires_in">Expires in %1$s</string>

@@ -13,6 +13,18 @@ public struct LumePairURI: Equatable, Sendable {
     public static let pinHexLength = 64
     public static let maxAddresses = 8
     public static let maxURILength = 4096
+    public static let defaultHubPort: UInt16 = 8443
+
+    public struct ManualEndpoint: Equatable, Sendable {
+        public let host: String
+        public let port: UInt16
+        public let canonicalAddress: String
+    }
+
+    public enum ManualPairingPlan: Equatable, Sendable {
+        case pake(endpoint: ManualEndpoint, code: String)
+        case pinnedURI(LumePairURI)
+    }
 
     public let code: String
     public let pin: String
@@ -166,6 +178,79 @@ public struct LumePairURI: Equatable, Sendable {
             }
         }
         return lower
+    }
+
+    /// Parses a single manually entered Hub address (`host:port`, `[ipv6]:port`, or `host` / `[ipv6]`
+    /// defaulting to `defaultPort`, e.g. 8443) and validates it against the same rules as `lume://pair`.
+    public static func parseManualAddress(
+        _ raw: String,
+        defaultPort: UInt16 = defaultHubPort
+    ) throws -> ManualEndpoint {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              defaultPort >= 1,
+              trimmed.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }),
+              !trimmed.contains("/"),
+              !trimmed.contains("?"),
+              !trimmed.contains("#"),
+              !trimmed.contains("@"),
+              !trimmed.contains(",") else {
+            throw ParseError.invalidOrDuplicateAddress(trimmed)
+        }
+
+        let candidate: String
+        if trimmed.hasPrefix("[") {
+            guard let closeBracket = trimmed.firstIndex(of: "]"),
+                  closeBracket > trimmed.index(after: trimmed.startIndex) else {
+                throw ParseError.invalidOrDuplicateAddress(trimmed)
+            }
+            let afterBracket = trimmed.index(after: closeBracket)
+            if afterBracket == trimmed.endIndex {
+                candidate = "\(trimmed):\(defaultPort)"
+            } else if trimmed[afterBracket] == ":" {
+                candidate = trimmed
+            } else {
+                throw ParseError.invalidOrDuplicateAddress(trimmed)
+            }
+        } else if trimmed.contains(":") {
+            candidate = trimmed
+        } else {
+            candidate = "\(trimmed):\(defaultPort)"
+        }
+
+        guard isValidPairingAddress(candidate),
+              let (host, port) = splitHostPort(candidate) else {
+            throw ParseError.invalidOrDuplicateAddress(trimmed)
+        }
+        return ManualEndpoint(host: host, port: port, canonicalAddress: candidate)
+    }
+
+    /// Routes manual pairing input: when `pinInput` is blank, validates `host[:port]` (defaulting
+    /// omitted port to 8443) + 6-digit code for zero-QR SPAKE2-P256 enrollment; when `pinInput`
+    /// is non-empty, preserves the 64-hex pinned `LumePairURI` path.
+    public static func resolveManualPairing(
+        addressInput: String,
+        codeInput: String,
+        pinInput: String,
+        defaultPort: UInt16 = defaultHubPort
+    ) throws -> ManualPairingPlan {
+        let trimmedPin = pinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compactCode = codeInput
+            .replacingOccurrences(of: " ", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPin.isEmpty {
+            guard compactCode.utf8.count == Self.codeLength, Self.isASCIIDigits(compactCode) else {
+                throw ParseError.invalidCode
+            }
+            let endpoint = try parseManualAddress(addressInput, defaultPort: defaultPort)
+            return .pake(endpoint: endpoint, code: compactCode)
+        }
+        let addrs = addressInput
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let uri = try LumePairURI(code: compactCode, pin: trimmedPin, addresses: addrs)
+        return .pinnedURI(uri)
     }
 
     public static func isValidPairingAddress(_ addr: String) -> Bool {

@@ -11,7 +11,7 @@ desktop\direct_win\build_msvc.cmd "%LUME_TEST_DIR%" c++17
 "%LUME_TEST_DIR%\lume-direct-win.exe" --capture-display 0 --fps 60 --seconds 3
 ```
 
-Pass `c++20` to build with that standard. `--self-test` uses D3D11 WARP textures and checks each successful NT handle duplication and closure. It works without access to a display. Display indices start at zero with the primary display first. Live capture uses the interactive desktop and opens every published texture on a second D3D11 device on the same adapter.
+Pass `c++20` to build with that standard. `--restore-displays` is a local display-layout repair, not a driver uninstall. If an administrator passes a protected Lume VDD recovery journal with `--journal`, the CLI uses its bound device and leaves the journal in place so the helper can still verify PnP cleanup. No journal is a no-op. `--self-test` uses D3D11 WARP textures and checks each successful NT handle duplication and closure. It works without access to a display. Display indices start at zero with the primary display first. Live capture uses the interactive desktop and opens every published texture on a second D3D11 device on the same adapter.
 
 `fps` measures published frames per second. Capture-to-pool p50 and p99 measure from WGC's compositor timestamp to successful FrameIngress submission. The CLI reports how many timestamps came from after submission and excludes those timestamps from the percentiles. `dropped_frames` counts delivered frames discarded before or inside FrameIngress. `paced_frames` counts frames skipped by software pacing on systems without WGC interval control. `target_shortfall` reports the gap from the requested number of frames. A static display can deliver fewer updates.
 

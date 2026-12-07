@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "vdd_mit_identity_win.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -371,9 +373,16 @@ class MockWindowBackend final : public IWindowBackend {
 #if defined(_WIN32) && !defined(LUME_DISABLE_WIN32_LIVE_BACKENDS)
 class Win32WindowBackend final : public IWindowBackend {
  public:
+  explicit Win32WindowBackend(std::wstring_view bound_instance = {}) : bound_instance_(bound_instance) {}
+
   bool EnumerateMonitors(std::vector<MonitorInfo>* out) override {
     if (!out) return false;
     out->clear();
+    const auto owner = mit_vdd::detail::FindMttVddDevice(bound_instance_);
+    struct MonitorQuery {
+      std::vector<MonitorInfo>* monitors;
+      std::optional<DEVINST> owner;
+    } query{out, owner};
     const auto cb = [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
       MONITORINFOEXW mi{};
       mi.cbSize = sizeof(mi);
@@ -387,30 +396,20 @@ class Win32WindowBackend final : public IWindowBackend {
       const UINT sys_dpi = GetDpiForSystem();
       info.dpi = sys_dpi > 0 ? sys_dpi : 96u;
 
+      const auto& query = *reinterpret_cast<const MonitorQuery*>(data);
       DISPLAY_DEVICEW dev{};
       dev.cb = sizeof(dev);
-      if (EnumDisplayDevicesW(mi.szDevice, 0, &dev, 0)) {
-        const std::wstring_view dev_str(dev.DeviceString);
-        const std::wstring_view dev_id(dev.DeviceID);
-        auto has_vdd = [](std::wstring_view s) {
-          std::wstring lower(s);
-          for (auto& ch : lower) {
-            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-          }
-          return lower.find(L"mttvdd") != std::wstring::npos ||
-                 lower.find(L"virtual display") != std::wstring::npos;
-        };
-        info.is_virtual_vdd = has_vdd(dev_str) || has_vdd(dev_id);
+      if (query.owner && EnumDisplayDevicesW(mi.szDevice, 0, &dev, EDD_GET_DEVICE_INTERFACE_NAME)) {
+        info.is_virtual_vdd = mit_vdd::detail::InterfaceBelongsToDevice(dev.DeviceID, *query.owner);
       }
-
       try {
-        reinterpret_cast<std::vector<MonitorInfo>*>(data)->push_back(info);
+        query.monitors->push_back(info);
         return TRUE;
       } catch (...) {
         return FALSE;
       }
     };
-    return EnumDisplayMonitors(nullptr, nullptr, cb, reinterpret_cast<LPARAM>(out)) != FALSE;
+    return EnumDisplayMonitors(nullptr, nullptr, cb, reinterpret_cast<LPARAM>(&query)) != FALSE;
   }
 
   bool EnumerateWindows(std::vector<WindowInfo>* out) override {
@@ -468,6 +467,9 @@ class Win32WindowBackend final : public IWindowBackend {
     *out = {r.left, r.top, r.right, r.bottom};
     return true;
   }
+
+ private:
+  std::wstring bound_instance_;
 };
 #endif  // _WIN32 && !LUME_DISABLE_WIN32_LIVE_BACKENDS
 

@@ -3,6 +3,7 @@
 
 #define LUME_DISPLAY_TOPOLOGY_TEST_EMBEDDED
 #define LUME_DISABLE_WIN32_LIVE_BACKENDS
+#include "vdd_mit_recovery.h"
 #include "display_topology_test.cpp"
 
 #include <cstdlib>
@@ -73,7 +74,9 @@ void TestPipeReply(int log_count, bool send_pong, DWORD timeout_ms, bool expecte
 #endif
 
 struct TestDevice {
-  std::optional<Status> ReadStatus() const { return status; }
+  std::optional<Status> ReadStatus() const {
+    return readable ? std::optional<Status>(status) : std::nullopt;
+  }
   bool SetEnabled(bool enabled) {
     set_enabled.push_back(enabled);
     if (!enabled && !disable_allowed) return false;
@@ -98,6 +101,7 @@ struct TestDevice {
   Status status{false, 0};
   int preset = 1;
   bool disable_allowed = true;
+  bool readable = true;
   int rejected_count = -1;
   bool pipe_available = true;
   bool require_pipe_dacl = false;
@@ -125,6 +129,69 @@ void TestStrictDevicePolicy() {
   Require(backend.SetOwnedDisplayCount(0, owned, &error) && !device.status.enabled,
           "a rejected pipe prevented disabling the device");
   std::cout << "Strict MIT VDD checks matching counts and preserves offline cleanup\n";
+}
+
+void TestManagedDisplayRecovery() {
+  using namespace lume::display_topology;
+  using namespace lume::display_topology_tests;
+  ScopedTempDir dir("lume-managed-vdd");
+  const auto journal = dir.path / RecoveryJournalName(L"ROOT\\DISPLAY\\0000");
+  Require(RecoveryJournalBinding(journal.filename().wstring()) == L"ROOT\\DISPLAY\\0000",
+          "recovery journal must belong to the same device after a reboot");
+  TestDevice device;
+  Backend driver(device, std::chrono::milliseconds(0));
+  MockTopologyBackend topology;
+  const auto panel = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA001, "\\\\?\\DISPLAY#MAIN#001");
+  topology.state.targets = {panel};
+  const auto persist = [](const auto& path, const auto& snapshot, auto* error) {
+    return SaveJournalAtomic(path, snapshot, error);
+  };
+  int owned = 0;
+  std::string error;
+  const auto set = [&](int target, bool explicit_request = false) {
+    return SetManagedDisplayCount(driver, topology, journal, target, owned, &error, explicit_request, persist);
+  };
+
+  const auto disk_failure = [](const auto&, const auto&, auto*) { return false; };
+  Require(!SetManagedDisplayCount(driver, topology, journal, 2, owned, &error, false, disk_failure) &&
+          device.set_enabled.empty(), "driver changed before the snapshot was written");
+  device.status = {true, 0};
+  Require(!set(2) && !std::filesystem::exists(journal) && device.set_enabled.empty(),
+          "an external or starting driver acquired a recovery journal");
+  device.status = {false, 0};
+  Require(set(2) && owned == 2 && std::filesystem::exists(journal),
+          "could not claim a disabled device with a durable snapshot");
+
+  // The service and driver disappeared. Preserve the snapshot until the exact device returns.
+  auto vdd = MakeVdd(1, 0, true, 0);
+  vdd.primary = true;
+  auto foreign = MakeVdd(2, 0, true, -1920, {500, 0});
+  foreign.is_virtual_vdd = false;
+  auto inactive = panel;
+  inactive.active = false;
+  inactive.primary = false;
+  topology.state.targets = {inactive, foreign, vdd};
+  owned = 0;  // The replacement helper must not depend on in-memory ownership.
+  device.readable = false;
+  Require(!set(0) && topology.state.targets.front().active && std::filesystem::exists(journal),
+          "driver loss must restore the physical layout and retain the journal");
+  Require(!set(1) && error == "vdd_recovery_pending",
+          "another display session overwrote an unresolved recovery");
+  device.readable = true;
+  topology.state.targets.front().target_available = false;
+  Require(!set(0) && device.status.enabled && std::filesystem::exists(journal),
+          "orphan cleanup disabled the driver without any safe physical display");
+  topology.state.targets.front().target_available = true;
+  Require(set(0) && !device.status.enabled && !std::filesystem::exists(journal) &&
+              topology.state.targets[0].primary && topology.state.targets[0].width == panel.width &&
+              topology.state.targets[1].active && topology.state.targets[1].pos_x == foreign.pos_x &&
+              !topology.state.targets[2].active,
+          "restart did not restore the physical layout and clear only the owned orphan");
+  const auto changes = device.set_enabled.size();
+  device.status = {true, 1};
+  Require(set(0) && device.set_enabled.size() == changes,
+          "automated recovery touched an unclaimed device");
+  std::cout << "Durable VDD claim, disconnect and restart recovery passed\n";
 }
 
 void TestDisplayCycles() {
@@ -168,6 +235,21 @@ int main() {
   TestPipeReply(0, false, 50, false);
   TestPipeReply(0, true, 0, false);
 #endif
+  {
+    TestDevice starting;
+    starting.status = {true, 0};
+    Backend backend(starting, std::chrono::milliseconds(0));
+    int owned = 0;
+    Require(!backend.SetOwnedDisplayCount(1, owned, nullptr) && owned == 0 &&
+            starting.commands.empty() && starting.set_enabled.empty(),
+            "a starting or externally enabled VDD must not be taken over");
+  }
+  Require(IsMttVddHardwareId(std::wstring_view(L"rOoT\\MtTvDd")) &&
+          IsMttVddHardwareId(std::string_view("MTTVDD")) &&
+          !IsMttVddHardwareId(std::string_view("ROOT\\MTTVDD_EMULATOR")) &&
+          !IsMttVddHardwareId(std::string_view("Virtual Display")),
+          "MIT hardware ID matching used display labels or partial matches");
+  TestManagedDisplayRecovery();
   TestDisplayCycles();
   TestStrictDevicePolicy();
   const auto strict = ParseDeviceBinding("ROOT\\DISPLAY\\0000\r\nrequire-pipe-dacl\r\n");

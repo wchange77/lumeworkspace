@@ -140,7 +140,14 @@ inline bool ContainsCI(std::string_view haystack, std::string_view needle) {
 }
 
 inline bool IsMttVddEntry(const DisplayDriverEntry& entry) {
-  return ContainsCI(entry.hardware_id, "mttvdd") || ContainsCI(entry.name, "mttvdd");
+  std::string_view ids = entry.hardware_id;
+  while (!ids.empty()) {
+    const auto separator = ids.find(';');
+    if (mit_vdd::IsMttVddHardwareId(ids.substr(0, separator))) return true;
+    if (separator == std::string_view::npos) break;
+    ids.remove_prefix(separator + 1);
+  }
+  return false;
 }
 
 inline bool IsConflictingVirtualDisplayDriver(const DisplayDriverEntry& entry) {

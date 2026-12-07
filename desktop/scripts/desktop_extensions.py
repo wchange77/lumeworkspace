@@ -309,6 +309,22 @@ def virtual_displays(p: Seams) -> None:
 #endif
 ''' + anchor)
     helper = WIN + "service/session_helper_main.cpp"
+    # A prepared checkout can still contain the previous release's VDD snippets.
+    # Drop only those known generated paths before installing the new ones.
+    generated = p.load(SRC + helper)
+    legacy_destructor = (
+        "    std::string error;\n"
+        "    if (manual_monitors && !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
+        '      LOG_WARN("Could not release manual virtual displays: {}", error);\n'
+    )
+    generated = generated.replace(legacy_destructor, "", 1)
+    legacy_call = "lume::SetOwnedDisplayCount(target, owned, error, /*clear_orphans=*/target == 0);"
+    if legacy_call in generated:
+        call = generated.index(legacy_call)
+        start = generated.rindex("\n  if (set_count) {\n", 0, call)
+        end = generated.index("\n  }\n", call) + len("\n  }\n")
+        generated = generated[:start] + generated[end:]
+    p.files[SRC + helper] = generated
     p.header(helper, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_win.h")
     driver = WIN + "virtual_display/usbmmidd_virtual_display.cpp"
     p.header(driver, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_count.h")
@@ -321,7 +337,8 @@ def virtual_displays(p: Seams) -> None:
     p.after(SRC + helper, "  int plugged_by_helper = 0;\n", "  int manual_monitors = 0;\n")
     p.after(SRC + helper, "  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n",
             "    std::string error;\n"
-            "    if (manual_monitors && !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
+            "    if ((manual_monitors || lume::VirtualDisplayRecoveryPending()) &&\n"
+            "        !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
             "      LOG_WARN(\"Could not release manual virtual displays: {}\", error);\n")
     p.replace(SRC + helper, '''  const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();
   Json json;
@@ -349,6 +366,58 @@ def virtual_displays(p: Seams) -> None:
             '  if (ignored) return false;\n')
     p.after(SRC + helper, '      std::filesystem::path(own).parent_path(), ignored);\n',
             '  if (ignored) return false;\n')
+    p.replace(SRC + helper, "std::string HandleVirtualDisplayCommand(", r"""bool UpdateManagedVirtualDisplays(VirtualDisplayJobState* job, int target,
+                                  bool explicit_request, std::string* error) {
+  int owned = 0;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->plugged_by_helper != 0) {
+      *error = "automatic_virtual_display_active";
+      return false;
+    }
+    owned = job->manual_monitors;
+  }
+  if (!explicit_request && !lume::VirtualDisplayNeedsRecovery(owned)) return true;
+  const bool ok = lume::SetOwnedDisplayCount(target, owned, error, explicit_request && target == 0);
+  std::lock_guard<std::mutex> lock(job->mutex);
+  job->manual_monitors = owned;
+  return ok;
+}
+
+bool ShouldRecoverVirtualDisplays(VirtualDisplayJobState* job) {
+  int owned = 0;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->busy || job->plugged_by_helper != 0) return false;
+    owned = job->manual_monitors;
+  }
+  return lume::VirtualDisplayNeedsRecovery(owned);
+}
+
+std::string HandleVirtualDisplayCommand(""")
+    p.after(SRC + helper, "  std::string last_stage;\n",
+            "  ULONGLONG next_vdd_probe = 0;\n"
+            "  bool vdd_recovery_seen = false;\n")
+    p.replace(SRC + helper,
+              "    DWORD wait_result =\n        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);", r"""    const ULONGLONG now = GetTickCount64();
+    if (input_desktop_available && !session_locked && !secure_desktop_active &&
+        !credential_ui_visible && now >= next_vdd_probe) {
+      next_vdd_probe = now + 5000;
+      const bool pending = ShouldRecoverVirtualDisplays(&virtual_display_job);
+      // Two probes keep normal driver restart/hotplug transients out of the recovery job.
+      if (pending && vdd_recovery_seen) {
+        (void)StartVirtualDisplayJob(&virtual_display_job, "recover", [&](std::string* error) {
+          return UpdateManagedVirtualDisplays(&virtual_display_job, 0, false, error);
+        });
+        next_vdd_probe = now + 30000;
+        vdd_recovery_seen = false;
+      } else {
+        vdd_recovery_seen = pending;
+      }
+    }
+
+    DWORD wait_result =
+        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);""")
     p.replace(SRC + helper, "  const bool mutating =\n",
               '  const bool set_count = command.rfind(lume::kSetDisplayCount, 0) == 0;\n'
               '  const bool mutating = set_count ||\n')
@@ -362,19 +431,7 @@ def virtual_displays(p: Seams) -> None:
     if (target < 0) return BuildErrorJson("invalid_virtual_display_count");
     if (const char* invalid = lume::VirtualDisplayBindingError()) return BuildErrorJson(invalid);
     return StartVirtualDisplayJob(job, "set-count", [job, target](std::string* error) {
-      int owned = 0;
-      {
-        std::lock_guard<std::mutex> lock(job->mutex);
-        if (job->plugged_by_helper != 0) {
-          *error = "automatic_virtual_display_active";
-          return false;
-        }
-        owned = job->manual_monitors;
-      }
-      const bool ok = lume::SetOwnedDisplayCount(target, owned, error, /*clear_orphans=*/target == 0);
-      std::lock_guard<std::mutex> lock(job->mutex);
-      job->manual_monitors = owned;
-      return ok;
+      return UpdateManagedVirtualDisplays(job, target, true, error);
     });
   }
 ''')

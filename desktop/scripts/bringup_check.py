@@ -19,6 +19,7 @@ from uuid import UUID
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config
 import vdd_mit_config
+from desktop_release import validate_xmake_lock
 
 JOURNAL_MAGIC = "lume_display_topology_v1"
 JOURNAL_MAX_BYTES = 256 * 1024
@@ -54,8 +55,7 @@ def validate_manifests(brand: dict, locked: dict) -> None:
     for field in ("revision", "minirtc_revision"):
         if not re.fullmatch(r"[0-9a-f]{40}", locked[field]) or locked[field] == "0" * 40:
             raise ValueError(f"upstream.json must pin {field} to a Git commit SHA")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", locked["xmake_version"]):
-        raise ValueError("upstream.json must pin an Xmake version")
+    validate_xmake_lock(locked)
 
     product = brand["product_name"]
     name = brand["config_dir_name"]
@@ -318,7 +318,8 @@ def detect_conflicting_idd_drivers(drivers: Sequence[Mapping[str, str]] | None) 
         hwid = str(drv.get("hardware_id") or "")
         inst = str(drv.get("instance_id") or "")
         combined = f"{name} {hwid}".casefold()
-        if "mttvdd" in combined:
+        hardware_ids = {part.casefold() for part in hwid.split(";")}
+        if hardware_ids & {r"root\mttvdd", "mttvdd"}:
             mttvdd_instances.append(inst or name or "Root\\MttVDD")
             continue
         if (any(needle in combined for needle in CONFLICTING_IDD_NEEDLES)

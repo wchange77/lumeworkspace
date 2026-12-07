@@ -387,6 +387,41 @@ void TestFullRestoreVerifyAndUndockedFallback() {
   }
 }
 
+void TestRestorePreservesForeignDisplays() {
+  ScopedTempDir tmp("lume-foreign-display");
+  const auto journal = tmp.path / "display-topology.journal";
+  const auto physical = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA001,
+                                     "\\\\?\\DISPLAY#MON1#001");
+  auto foreign = MakeVdd(4, 0, true, -1920, {301, 0});
+  foreign.friendly_name = "Virtual Display";
+  foreign.output_technology = 5;  // An indirect driver may advertise HDMI.
+  foreign.is_virtual_vdd = false;
+  const auto vdd = MakeVdd(1, 0, true, 2560);
+  MockTopologyBackend mock;
+  mock.state.targets = {physical};
+  Expect(SnapshotBeforeSession(mock, journal).ok, "could not prepare foreign-display recovery");
+
+  mock.state.targets = {physical, foreign, vdd};
+  Expect(RestoreFromJournalFile(mock, journal).ok, "could not restore while foreign display is active");
+  Expect(mock.state.targets[1].active && mock.state.targets[1].pos_x == foreign.pos_x &&
+             !mock.state.targets[2].active,
+         "recovery shut off or repositioned a foreign virtual display");
+
+  mock.state.targets = {physical};
+  Expect(SnapshotBeforeSession(mock, journal).ok, "could not prepare headless recovery");
+  mock.state.targets = {foreign, vdd};
+  const auto apply_calls = mock.apply_calls;
+  Expect(!RestoreFromJournalFile(mock, journal).ok && mock.apply_calls == apply_calls &&
+             std::filesystem::exists(journal),
+         "a foreign virtual display was used to justify retiring the last owned path");
+
+  mock.state.targets = {physical};
+  mock.state.targets[0].width = 1920;
+  mock.ignore_apply_mutations = true;
+  Expect(!RestoreFromJournalFile(mock, journal).ok && std::filesystem::exists(journal),
+         "unrestored resolution was reported as recovered");
+}
+
 void TestRelayoutLimiter() {
   using Clock = RelayoutLimiter::Clock;
   using Ms = RelayoutLimiter::Duration;
@@ -586,6 +621,7 @@ inline void RunAll() {
   TestJournalAtomicPersistenceAndSecurity();
   TestBlackScreenAndVddCloneRecovery();
   TestFullRestoreVerifyAndUndockedFallback();
+  TestRestorePreservesForeignDisplays();
   TestRelayoutLimiter();
   TestWindowRescuePlannerAndExecutor();
   TestHostDoctorEvaluationAndJson();

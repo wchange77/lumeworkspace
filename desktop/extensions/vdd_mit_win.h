@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "vdd_mit_identity_win.h"
 #include "vdisplay_count.h"
+
+#include <functional>
 
 #include <algorithm>
 #include <chrono>
@@ -105,7 +108,8 @@ class Backend {
       *error = "mit_vdd_owned_device_unavailable";
       return false;
     }
-    if (before->attached != owned && !(target == 0 && clear_orphans)) {
+    if ((before->attached != owned || (target != 0 && owned == 0 && before->enabled)) &&
+        !(target == 0 && clear_orphans)) {
       *error = "virtual_display_topology_changed";
       return false;
     }
@@ -190,36 +194,6 @@ class Backend {
 #ifdef _WIN32
 namespace detail {
 
-struct DeviceList {
-  explicit DeviceList(const GUID& type)
-      : handle(SetupDiGetClassDevsW(&type, nullptr, nullptr, DIGCF_PRESENT)) {}
-  ~DeviceList() { if (handle != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(handle); }
-  DeviceList(const DeviceList&) = delete;
-  DeviceList& operator=(const DeviceList&) = delete;
-  HDEVINFO handle;
-};
-
-inline bool EqualId(std::wstring_view a, std::wstring_view b) {
-  return CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
-                              b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
-}
-
-inline std::optional<bool> IsMttVdd(HDEVINFO list, SP_DEVINFO_DATA& data) {
-  std::array<wchar_t, 2048> ids{};
-  DWORD type = 0;
-  if (!SetupDiGetDeviceRegistryPropertyW(list, &data, SPDRP_HARDWAREID, &type,
-          reinterpret_cast<BYTE*>(ids.data()), static_cast<DWORD>(sizeof(ids)), nullptr)) {
-    if (GetLastError() == ERROR_INVALID_DATA) return false;
-    return std::nullopt;
-  }
-  if (type != REG_MULTI_SZ) return std::nullopt;
-  ids.back() = L'\0';
-  for (auto id = ids.data(); id < &ids.back() && *id; id += std::wcslen(id) + 1) {
-    if (EqualId(id, LR"(Root\MttVDD)") || EqualId(id, L"MttVDD")) return true;
-  }
-  return false;
-}
-
 inline std::optional<int> AttachedMonitors(DEVINST owner) {
   const DeviceList monitors(GUID_DEVCLASS_MONITOR);
   if (monitors.handle == INVALID_HANDLE_VALUE) return std::nullopt;
@@ -227,13 +201,7 @@ inline std::optional<int> AttachedMonitors(DEVINST owner) {
   SP_DEVINFO_DATA data{};
   data.cbSize = sizeof(data);
   for (DWORD i = 0; SetupDiEnumDeviceInfo(monitors.handle, i, &data); ++i) {
-    DEVINST parent = data.DevInst;
-    while (CM_Get_Parent(&parent, parent, 0) == CR_SUCCESS) {
-      if (parent == owner) {
-        ++count;
-        break;
-      }
-    }
+    if (BelongsToDevice(data.DevInst, owner)) ++count;
   }
   if (GetLastError() != ERROR_NO_MORE_ITEMS) return std::nullopt;
   return count;
@@ -306,8 +274,10 @@ class WindowsDevice {
   static_assert(kDeviceInstanceIdLimit == MAX_DEVICE_ID_LEN);
 
   // The service supplies an exact instance ID from its protected install state.
-  explicit WindowsDevice(std::wstring instance_id, bool require_pipe_dacl = false)
-      : instance_id_(std::move(instance_id)), require_pipe_dacl_(require_pipe_dacl) {}
+  explicit WindowsDevice(std::wstring instance_id, bool require_pipe_dacl = false,
+                         std::function<bool()> can_disable = {})
+      : instance_id_(std::move(instance_id)), require_pipe_dacl_(require_pipe_dacl),
+        can_disable_(std::move(can_disable)) {}
 
   std::optional<Status> ReadStatus() const {
     const auto device = FindOwnedDevice();
@@ -323,7 +293,7 @@ class WindowsDevice {
 
   bool SetEnabled(bool enabled) const {
     const auto device = FindOwnedDevice();
-    if (!device) return false;
+    if (!device || (!enabled && (!can_disable_ || !can_disable_()))) return false;
     const CONFIGRET result = enabled ? CM_Enable_DevNode(*device, 0)
                                      : CM_Disable_DevNode(*device, CM_DISABLE_PERSIST);
     return result == CR_SUCCESS;
@@ -376,28 +346,12 @@ class WindowsDevice {
  private:
   std::optional<DEVINST> FindOwnedDevice() const {
     if (instance_id_.empty() || instance_id_.size() >= MAX_DEVICE_ID_LEN) return std::nullopt;
-    const detail::DeviceList adapters(GUID_DEVCLASS_DISPLAY);
-    if (adapters.handle == INVALID_HANDLE_VALUE) return std::nullopt;
-    std::optional<DEVINST> owned;
-    SP_DEVINFO_DATA data{};
-    data.cbSize = sizeof(data);
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(adapters.handle, i, &data); ++i) {
-      const auto matches = detail::IsMttVdd(adapters.handle, data);
-      if (!matches) return std::nullopt;
-      if (!*matches) continue;
-      wchar_t id[MAX_DEVICE_ID_LEN]{};
-      // The stock driver uses one fixed pipe for all instances. Require exactly
-      // one present instance and match it to the installer's recorded ID.
-      if (owned || CM_Get_Device_IDW(data.DevInst, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS ||
-          !detail::EqualId(instance_id_, id)) return std::nullopt;
-      owned = data.DevInst;
-    }
-    if (GetLastError() != ERROR_NO_MORE_ITEMS) return std::nullopt;
-    return owned;
+    return detail::FindMttVddDevice(instance_id_);
   }
 
   std::wstring instance_id_;
   bool require_pipe_dacl_;
+  std::function<bool()> can_disable_;
 };
 
 #endif  // _WIN32

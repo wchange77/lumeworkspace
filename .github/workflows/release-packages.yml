@@ -78,10 +78,12 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          PYTHONPATH=desktop/scripts python3 - <<'PY'
+          import argparse
           import os
           import re
-          import sys
+
+          from desktop_release import normalize_version
 
           event_name = os.environ["EVENT_NAME"]
           ref_full = os.environ["REF_FULL"]
@@ -89,14 +91,10 @@ jobs:
           input_version = os.environ.get("INPUT_VERSION", "").strip()
 
           def normalize(raw: str) -> str:
-              ver = raw.removeprefix("v")
-              if (not re.fullmatch(r"(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}", ver)
-                      or any(int(p) > 65535 for p in ver.split("."))):
-                  raise SystemExit(
-                      f"Invalid release version {raw!r}: expected major.minor.patch "
-                      "(optional leading v, numeric components 0..65535)"
-                  )
-              return ver
+              try:
+                  return normalize_version(raw)
+              except argparse.ArgumentTypeError as error:
+                  raise SystemExit(f"Invalid release version {raw!r}: {error}") from None
 
           # GitHub's startsWith() ignores case, so the jobs below would take refs/tags/V1.2.3
           # for a release tag while this script took it for a branch dry run.
@@ -219,8 +217,7 @@ jobs:
       - name: Windows installer tools
         shell: pwsh
         run: |
-          choco install nsis --version=3.11.0 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./desktop/scripts/install_nsis.ps1
           "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
           "$env:ProgramFiles\7-Zip" >> $env:GITHUB_PATH
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH

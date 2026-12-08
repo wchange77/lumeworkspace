@@ -1076,8 +1076,9 @@ class HilScriptsTest(unittest.TestCase):
             self.assertEqual(partial_underrun_ok.returncode, 0, f"stdout={partial_underrun_ok.stdout}\nstderr={partial_underrun_ok.stderr}")
             self.assertEqual(json.loads(partial_underrun_report.read_text(encoding="utf-8"))["audio"]["audio_mode"], "strict_aaudio")
 
-            # Real Android 11 MmapPlaybackThread (Tracks.cpp#2790 has no framePosition column) paired with
-            # dumpsys media.aaudio: exclusive MMAP endpoint and shared MMAP stream matched by Port Id.
+            # Real Android 11 MmapPlaybackThread (Threads.cpp#8818 & #9428, Tracks.cpp#2790):
+            # endpoint port handle (41) printed in thread internals differs from active app client
+            # track Port Id (52).
             aaudio_file = td_path / "media_aaudio.txt"
             mmap_af_real = (
                 "Output thread 0x2, name AudioMmapOut_1D, tid 102, type 5 (MMAP)\n"
@@ -1085,9 +1086,11 @@ class HilScriptsTest(unittest.TestCase):
                 "  Sample rate: 48000 Hz\n"
                 "  HAL frame count: 192\n"
                 "  HAL latency: 8.0 ms\n"
+                "  Attributes: content type 2 usage 1 source 0\n"
+                "  Session: 105 port Id: 41\n"
                 "  1 Tracks\n"
                 "    Client Session Port Id  Format Chn mask  SRate Flags Usg CT\n"
-                "      4242     105      41 00000001 00000003  48000 0x000   1  2\n"
+                "      4242     105      52 00000001 00000003  48000 0x000   1  2\n"
             )
             af_file.write_text(mmap_af_real, encoding="utf-8")
             # Negative: matching MmapTrack but NO media.aaudio progress (must NOT borrow HAL latency).
@@ -1097,7 +1100,7 @@ class HilScriptsTest(unittest.TestCase):
                 text=True, capture_output=True, env=env, check=False,
             )
             self.assertNotEqual(mmap_no_aaudio.returncode, 0)
-            # Negative: another port's MMAP endpoint has progress, target port 41 has 0.
+            # Negative: another thread's MMAP endpoint (port 99) has progress, target thread endpoint 41 has 0.
             aaudio_file.write_text(
                 "------------ AAudio Service ------------\n"
                 "  MMAP: framesTransferred = 0, HW nanos = 0, port handle = 41, audio data FD = 15\n"
@@ -1109,10 +1112,28 @@ class HilScriptsTest(unittest.TestCase):
                 text=True, capture_output=True, env=env, check=False,
             )
             self.assertNotEqual(mmap_wrong_port.returncode, 0)
-            # Positive 1: Exclusive MMAP endpoint progress on matching port handle 41.
+            # Negative: shared MMAP stream for app port 52 is stalled (Write#=0 Read#=0) while underlying
+            # endpoint 41 has framesTransferred > 0 from another app -> must FAIL (no cross-client borrowing).
             aaudio_file.write_text(
                 "------------ AAudio Service ------------\n"
-                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n",
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52 yes     4      1    96    2      384         0         0       0       0\n",
+                encoding="utf-8",
+            )
+            mmap_stalled_shared = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_stalled_shared.returncode, 0)
+            # Positive 1: Exclusive MMAP endpoint progress on thread endpoint port 41 with DISTINCT
+            # active app client track Port Id 52 (real Android 11 AudioFlinger + AAudio dump).
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    Registered Streams:\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52 yes     4      1    96    2      384\n",
                 encoding="utf-8",
             )
             mmap_excl_report = td_path / "strict_mmap_excl.json"
@@ -1124,11 +1145,11 @@ class HilScriptsTest(unittest.TestCase):
             mmap_excl_json = json.loads(mmap_excl_report.read_text(encoding="utf-8"))["audio"]
             self.assertEqual(mmap_excl_json["audio_mode"], "strict_aaudio")
             self.assertTrue(mmap_excl_json["aaudio_or_mmap_detected"])
-            # Positive 2: Shared MMAP stream progress on matching Port 41 (AAudioServiceStreamShared::dump).
+            # Positive 2: Shared MMAP stream progress on matching client Port 52 (AAudioServiceStreamShared::dump).
             aaudio_file.write_text(
                 "------------ AAudio Service ------------\n"
                 "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
-                "    0x00000001 10132     41 yes     4      1    96    2      384     48000     47904      96       0\n",
+                "    0x00000001 10132     52 yes     4      1    96    2      384     48000     47904      96       0\n",
                 encoding="utf-8",
             )
             mmap_shared_report = td_path / "strict_mmap_shared.json"

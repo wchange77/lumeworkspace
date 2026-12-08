@@ -712,34 +712,54 @@ track_row_re = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9]*\s+){0,2}(\d+)\s+(yes|no)
 track_progress_re = re.compile(
     r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+[A-Za-z]?\s+(\d+)[A-Za-z]?\s+(?:[A-Za-z]\s+)?\d+[*<]?\s+\d+(?:\s+\S+){0,2}\s*$"
 )
+# Android 11 AudioFlinger MmapThread::dumpInternals_l (Threads.cpp#9428):
+#   Session: 105 port Id: 41
+mmap_thread_port_re = re.compile(
+    r"^\s*Session:\s*\d+\s+port\s+Id:\s*(\d+)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 # Android 11 AudioFlinger MmapTrack::appendDump (Tracks.cpp#2790):
 #   Client Session Port Id  Format Chn mask  SRate Flags Usg CT
-#     4242     105      41 00000001 00000003  48000 0x000   1  2
+#     4242     105      52 00000001 00000003  48000 0x000   1  2
 mmap_track_row_re = re.compile(
     r"^\s*(\d+)\s+\d+\s+(\d+)\s+[0-9A-Fa-f]{8}\s+[0-9A-Fa-f]{8}\s+[1-9]\d*\s+0x[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s*$"
 )
 # Android 11 AAudioService dump (dumpsys media.aaudio):
-# - Shared MMAP stream (AAudioServiceStreamShared::dump):
-#     0x00000001 10132     41 yes     4      1    96    2      384     48000     47904      96       0
+# - Shared MMAP stream (AAudioServiceStreamShared::dump, 13 columns with Write#/Read#):
+#     0x00000001 10132     52 yes     4      1    96    2      384     48000     47904      96       0
+# - Base / Exclusive MMAP stream (AAudioServiceStreamBase::dump, 9 columns, no Write#/Read#):
+#     0x00000001 10132     52 yes     4      1    96    2      384
 # - Exclusive MMAP endpoint (AAudioServiceEndpointMMAP::dump):
 #     MMAP: framesTransferred = 48000, HW nanos = ..., port handle = 41, audio data FD = 15
 aaudio_shared_re = re.compile(
     r"^\s*(?:[A-Za-z]\s+)?0x[0-9a-fA-F]+\s+\d+\s+(\d+)\s+(yes|no)\s+\S+\s+\S+\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\d+)\b",
     re.IGNORECASE | re.MULTILINE,
 )
+aaudio_stream_base_re = re.compile(
+    r"^\s*(?:[A-Za-z]\s+)?0x[0-9a-fA-F]+\s+\d+\s+(\d+)\s+(yes|no)\s+\S+\s+\S+\s+\d+\s+\d+\s+\d+\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 aaudio_mmap_ep_re = re.compile(
     r"MMAP:\s*framesTransferred\s*=\s*(\d+)\b[^\n]*\bport handle\s*=\s*(\d+)\b",
     re.IGNORECASE,
 )
-aaudio_active_ports = set()
+aaudio_shared_ports = set()
+aaudio_shared_active_ports = set()
+aaudio_stopped_ports = set()
+aaudio_mmap_ep_active_ports = set()
 for m_sh in aaudio_shared_re.finditer(aaudio):
     port_id, running, write_cnt, read_cnt = m_sh.groups()
+    aaudio_shared_ports.add(port_id)
     if running.lower() == "yes" and (int(write_cnt) > 0 or int(read_cnt) > 0):
-        aaudio_active_ports.add(port_id)
+        aaudio_shared_active_ports.add(port_id)
+for m_st in aaudio_stream_base_re.finditer(aaudio):
+    port_id, running = m_st.groups()
+    if running.lower() != "yes":
+        aaudio_stopped_ports.add(port_id)
 for m_ep in aaudio_mmap_ep_re.finditer(aaudio):
-    frames_xfer, port_id = m_ep.groups()
+    frames_xfer, ep_port = m_ep.groups()
     if int(frames_xfer) > 0:
-        aaudio_active_ports.add(port_id)
+        aaudio_mmap_ep_active_ports.add(ep_port)
 inactive_re = re.compile(
     r"\b(?:active\s*[:=]\s*(?:no|false|0)|inactive|paused|stopped|disconnected|closed|idle)\b",
     re.IGNORECASE,
@@ -772,6 +792,8 @@ for sec in sections:
     if re.match(r"^(?:Input thread\s+0x|RecordThread|MmapCaptureThread)", header_line, re.IGNORECASE):
         continue
     sec_is_mmap = bool(re.search(r"(?:\(\s*MMAP\s*\)|\bMmapPlaybackThread\b)", header_line, re.IGNORECASE))
+    m_ep_port = mmap_thread_port_re.search(sec) if sec_is_mmap else None
+    sec_mmap_endpoint_port = m_ep_port.group(1) if m_ep_port else None
     sec_has_zero_active_clients = bool(re.search(r"(?:Active clients:\s*0\b|\bNo active clients\b)", sec, re.IGNORECASE))
     sec_in_standby = bool(re.search(r"\bStandby:\s*yes\b", sec, re.IGNORECASE))
     sec_lats = lat_re.findall(sec)
@@ -797,8 +819,20 @@ for sec in sections:
                 client_pid, port_id = m_mmap.groups()
                 if app_pid and client_pid == app_pid:
                     has_app_audio_client = True
-                    if not sec_has_zero_active_clients and not sec_in_standby and port_id in aaudio_active_ports:
-                        sec_valid = True
+                    if not sec_has_zero_active_clients and not sec_in_standby:
+                        if port_id in aaudio_shared_ports:
+                            # Shared MMAP stream must show its own running FIFO progress.
+                            if port_id in aaudio_shared_active_ports:
+                                sec_valid = True
+                        elif port_id not in aaudio_stopped_ports:
+                            # Exclusive MMAP: correlate endpoint progress via this MmapPlaybackThread
+                            # endpoint port Id (Threads.cpp#9428), since Android 11 assigns the active
+                            # client track a distinct Port Id (Threads.cpp#8818).
+                            if sec_mmap_endpoint_port is not None:
+                                if sec_mmap_endpoint_port in aaudio_mmap_ep_active_ports:
+                                    sec_valid = True
+                            elif port_id in aaudio_mmap_ep_active_ports:
+                                sec_valid = True
                 continue
 
         owns_line = (bool(package) and package in ln) or (pid_line_re is not None and bool(pid_line_re.search(ln)))

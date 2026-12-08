@@ -81,6 +81,7 @@ typedef struct LumeCaptureEspHidBinder {
     bool open;
     bool bound;
     bool in_nak_recovery;
+    bool pending_nak_unlock;
     uint64_t frames_sent;
     uint64_t input_events_forwarded;
     uint64_t release_all_sent;

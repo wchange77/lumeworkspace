@@ -514,12 +514,126 @@ static void test_pty_nak_not_ready_recovery_after_usb_reenum(void) {
     close(master);
 }
 
+typedef struct NakRetryMock {
+    uint8_t rx_buf[64];
+    size_t rx_len;
+    size_t rx_off;
+    int read_error;
+    int fail_next_writes;
+    uint8_t sent_cmds[16];
+    size_t sent_count;
+} NakRetryMock;
+
+static int nak_retry_open(void* ctx, const char* dev_path) {
+    (void)ctx;
+    (void)dev_path;
+    return 0;
+}
+
+static void nak_retry_close(void* ctx) {
+    (void)ctx;
+}
+
+static ssize_t nak_retry_read(void* ctx, uint8_t* out, size_t cap) {
+    NakRetryMock* m = (NakRetryMock*)ctx;
+    if (m->read_error != 0) {
+        int err = m->read_error;
+        m->read_error = 0;
+        return err;
+    }
+    if (m->rx_off >= m->rx_len) {
+        return 0;
+    }
+    size_t avail = m->rx_len - m->rx_off;
+    if (avail > cap) avail = cap;
+    memcpy(out, m->rx_buf + m->rx_off, avail);
+    m->rx_off += avail;
+    return (ssize_t)avail;
+}
+
+static int nak_retry_write(void* ctx, const uint8_t* frame, size_t len) {
+    NakRetryMock* m = (NakRetryMock*)ctx;
+    if (m->fail_next_writes > 0) {
+        m->fail_next_writes--;
+        return -EAGAIN;
+    }
+    if (len >= 5u && m->sent_count < sizeof(m->sent_cmds)) {
+        m->sent_cmds[m->sent_count++] = frame[3]; /* 0x57 0xAB | addr | cmd */
+    }
+    return 0;
+}
+
+static void test_nak_unlock_persists_across_write_failure_and_surfaces_read_errors(void) {
+    NakRetryMock mock;
+    memset(&mock, 0, sizeof(mock));
+
+    LumeEspHidHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.open_fn = nak_retry_open;
+    hooks.close_fn = nak_retry_close;
+    hooks.read_fn = nak_retry_read;
+    hooks.write_fn = nak_retry_write;
+    hooks.ctx = &mock;
+
+    LumeCaptureEspHidBinder binder;
+    lume_capture_esp_hid_init(&binder, &hooks);
+    CHECK(lume_capture_esp_hid_auto_bind(&binder, 7u, "/dev/ttyACM0") == 0);
+    CHECK(!binder.pending_nak_unlock);
+    mock.sent_count = 0u; /* Ignore initial bind RELEASE_ALL */
+
+    /* Queue one NAK_NOT_READY (reason 5) frame, and fail the next two RELEASE_ALL writes. */
+    uint8_t payload[2] = {LUME_EHID_CMD_KEYBOARD, LUME_EHID_NAK_NOT_READY};
+    size_t flen = lume_ehid_frame_build(LUME_EHID_CMD_NAK, payload, sizeof(payload),
+                                        mock.rx_buf, sizeof(mock.rx_buf));
+    CHECK(flen > 0u);
+    mock.rx_len = flen;
+    mock.rx_off = 0u;
+    mock.fail_next_writes = 2;
+
+    /* 1. First poll consumes NAK 5 from UART, fails RELEASE_ALL write (-EAGAIN), and MUST keep pending_nak_unlock=true. */
+    CHECK(lume_capture_esp_hid_poll_replies(&binder) == -EAGAIN);
+    CHECK(mock.rx_off == mock.rx_len);
+    CHECK(binder.pending_nak_unlock);
+    CHECK(binder.nak_not_ready_recoveries == 0u);
+    CHECK(mock.sent_count == 0u);
+
+    /* 2. Next input attempt retries RELEASE_ALL first (still fails -EAGAIN) and MUST NOT forward the key event. */
+    LumeBusInputEvent key_ev;
+    memset(&key_ev, 0, sizeof(key_ev));
+    key_ev.tile_id = 7u;
+    key_ev.kind = LUME_INPUT_KEY;
+    key_ev.code = 4u;
+    key_ev.down = true;
+    CHECK(lume_capture_esp_hid_send_input(&binder, &key_ev) == -EAGAIN);
+    CHECK(binder.pending_nak_unlock);
+    CHECK(binder.input_events_forwarded == 0u);
+    CHECK(mock.sent_count == 0u);
+
+    /* 3. Once writes succeed again, send_input emits RELEASE_ALL BEFORE the key report and clears pending_nak_unlock. */
+    CHECK(lume_capture_esp_hid_send_input(&binder, &key_ev) == 0);
+    CHECK(!binder.pending_nak_unlock);
+    CHECK(binder.nak_not_ready_recoveries == 1u);
+    CHECK(binder.last_release_reason == LUME_ESPHID_RELEASE_NAK_RECOVERY);
+    CHECK(binder.input_events_forwarded == 1u);
+    CHECK(mock.sent_count == 2u);
+    CHECK(mock.sent_cmds[0] == LUME_EHID_CMD_RELEASE_ALL);
+    CHECK(mock.sent_cmds[1] == LUME_EHID_CMD_KEYBOARD);
+
+    /* 4. Real serial read error (-EIO) must be surfaced, distinct from 0 (no data). */
+    CHECK(lume_capture_esp_hid_poll_replies(&binder) == 0);
+    mock.read_error = -EIO;
+    CHECK(lume_capture_esp_hid_poll_replies(&binder) == -EIO);
+
+    lume_capture_esp_hid_close(&binder);
+}
+
 int main(void) {
     test_path_validation_security();
     test_sysfs_byid_and_macos_discovery();
     test_bind_translate_and_anti_stuck_key_invariant();
     test_audit_regressions_strict_paths_and_json();
     test_pty_nak_not_ready_recovery_after_usb_reenum();
+    test_nak_unlock_persists_across_write_failure_and_surfaces_read_errors();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_esp_hid_binder: %d failure(s)\n", g_failures);

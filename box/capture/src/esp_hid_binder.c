@@ -609,6 +609,9 @@ static ssize_t binder_read_nonblock(LumeCaptureEspHidBinder* binder, uint8_t* bu
         return (prc < 0) ? -errno : 0;
     }
     if ((pfd.revents & POLLIN) == 0) {
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return -EIO;
+        }
         return 0;
     }
     ssize_t n;
@@ -621,6 +624,9 @@ static ssize_t binder_read_nonblock(LumeCaptureEspHidBinder* binder, uint8_t* bu
         }
         return -errno;
     }
+    if (n == 0) {
+        return -EIO;
+    }
     return n;
 }
 
@@ -628,11 +634,15 @@ int lume_capture_esp_hid_poll_replies(LumeCaptureEspHidBinder* binder) {
     if (!binder || !binder->open) {
         return 0;
     }
-    bool saw_not_ready = false;
+    int read_err = 0;
     uint8_t buf[64];
     for (unsigned pass = 0u; pass < 16u; pass++) {
         ssize_t n = binder_read_nonblock(binder, buf, sizeof(buf));
-        if (n <= 0) {
+        if (n < 0) {
+            read_err = (int)n;
+            break;
+        }
+        if (n == 0) {
             break;
         }
         for (ssize_t i = 0; i < n; i++) {
@@ -642,21 +652,23 @@ int lume_capture_esp_hid_poll_replies(LumeCaptureEspHidBinder* binder) {
             int frc = lume_ehid_stream_byte(&binder->rx_stream, buf[i], &cmd, &data, &dlen);
             if (frc > 0 && cmd == LUME_EHID_CMD_NAK && dlen >= 2u &&
                 data[1] == LUME_EHID_NAK_NOT_READY) {
-                saw_not_ready = true;
+                binder->pending_nak_unlock = true;
             }
         }
     }
-    if (saw_not_ready && !binder->in_nak_recovery) {
+    if (binder->pending_nak_unlock && !binder->in_nak_recovery) {
         binder->in_nak_recovery = true;
         int rrc = lume_capture_esp_hid_release_all(binder, LUME_ESPHID_RELEASE_NAK_RECOVERY);
         binder->in_nak_recovery = false;
         if (rrc != 0) {
+            /* Keep pending_nak_unlock true so the next tick/heartbeat/input retries RELEASE_ALL. */
             return rrc;
         }
+        binder->pending_nak_unlock = false;
         binder->nak_not_ready_recoveries++;
-        return 1;
+        return (read_err < 0) ? read_err : 1;
     }
-    return 0;
+    return read_err;
 }
 
 static int binder_write_frame(LumeCaptureEspHidBinder* binder, const uint8_t* frame, size_t len) {
@@ -735,6 +747,7 @@ int lume_capture_esp_hid_auto_bind(LumeCaptureEspHidBinder* binder,
     binder->open = true;
     binder->bound = true;
     binder->bound_tile_id = tile_id;
+    binder->pending_nak_unlock = false;
     (void)snprintf(binder->bound_path, sizeof(binder->bound_path), "%s", chosen_path);
     lume_ehid_bridge_init(&binder->bridge);
     memset(&binder->rx_stream, 0, sizeof(binder->rx_stream));
@@ -743,7 +756,9 @@ int lume_capture_esp_hid_auto_bind(LumeCaptureEspHidBinder* binder,
     uint8_t frame[LUME_EHID_MAX_FRAME];
     size_t flen = 0u;
     if (lume_ehid_bridge_focus_lost(&binder->bridge, frame, sizeof(frame), &flen) == LUME_EHID_BRIDGE_OK) {
-        (void)binder_write_frame(binder, frame, flen);
+        if (binder_write_frame(binder, frame, flen) != 0) {
+            binder->pending_nak_unlock = true;
+        }
     }
     return 0;
 }
@@ -806,6 +821,7 @@ int lume_capture_esp_hid_release_all(LumeCaptureEspHidBinder* binder,
     if (rc == 0) {
         binder->release_all_sent++;
         binder->last_release_reason = reason;
+        binder->pending_nak_unlock = false;
     }
     return rc;
 }

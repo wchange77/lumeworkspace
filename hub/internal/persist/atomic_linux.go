@@ -7,10 +7,61 @@ package persist
 import (
 	"errors"
 	"os"
+	"runtime"
 	"syscall"
-
-	"golang.org/x/sys/unix"
+	"unsafe"
 )
+
+const (
+	linuxAtFdcwd         = -100
+	linuxRenameNoReplace = 1
+)
+
+func linuxRenameat2Syscall() (uintptr, bool) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return 316, true
+	case "arm64", "riscv64":
+		return 276, true
+	case "386":
+		return 353, true
+	case "arm":
+		return 382, true
+	default:
+		return 0, false
+	}
+}
+
+func renameat2NoReplace(oldPath, newPath string) error {
+	sysno, ok := linuxRenameat2Syscall()
+	if !ok {
+		return syscall.ENOSYS
+	}
+	oldBytes, err := syscall.BytePtrFromString(oldPath)
+	if err != nil {
+		return err
+	}
+	newBytes, err := syscall.BytePtrFromString(newPath)
+	if err != nil {
+		return err
+	}
+	atFdcwd := linuxAtFdcwd
+	_, _, errno := syscall.Syscall6(
+		sysno,
+		uintptr(atFdcwd),
+		uintptr(unsafe.Pointer(oldBytes)),
+		uintptr(atFdcwd),
+		uintptr(unsafe.Pointer(newBytes)),
+		uintptr(linuxRenameNoReplace),
+		0,
+	)
+	runtime.KeepAlive(oldBytes)
+	runtime.KeepAlive(newBytes)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
 
 // publishExclusive atomically publishes tmpPath at dstPath without overwriting
 // an existing entry (regular file, directory, or symlink).
@@ -21,7 +72,7 @@ import (
 // If the underlying kernel or filesystem does not support RENAME_NOREPLACE,
 // fall back to os.Link + os.Remove.
 func publishExclusive(tmpPath, dstPath string) error {
-	err := unix.Renameat2(unix.AT_FDCWD, tmpPath, unix.AT_FDCWD, dstPath, unix.RENAME_NOREPLACE)
+	err := renameat2NoReplace(tmpPath, dstPath)
 	if err == nil {
 		return nil
 	}

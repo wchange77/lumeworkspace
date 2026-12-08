@@ -131,6 +131,16 @@
         }
       }
     },
+    "Box fingerprint (optional, 64 hex characters)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "盒子指纹（可选，64 位十六进制）"
+          }
+        }
+      }
+    },
     "Camera access is off": {
       "localizations": {
         "zh-Hans": {
@@ -347,6 +357,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "请输入 1 到 65535 之间的端口。"
+          }
+        }
+      }
+    },
+    "Enter the box address and the 6-digit code to enable Pair.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "填好盒子地址和 6 位配对码后即可配对。"
           }
         }
       }

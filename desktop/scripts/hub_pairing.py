@@ -276,6 +276,9 @@ def validate_hub_addr(raw: str) -> tuple[str, int, str]:
     return host, port, canonical
 
 
+DEFAULT_HUB_PORT = 8443
+
+
 def format_hub_addr(host: str, port: int) -> tuple[str, int, str]:
     if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
         raise ValueError("TCP port out of range")
@@ -286,6 +289,37 @@ def format_hub_addr(host: str, port: int) -> tuple[str, int, str]:
         stripped = stripped[1:-1]
     candidate = f"[{stripped}]:{port}" if ":" in stripped else f"{stripped}:{port}"
     return validate_hub_addr(candidate)
+
+
+def normalize_manual_hub_addr(raw: str, *, default_port: int = DEFAULT_HUB_PORT) -> tuple[str, int, str]:
+    """Parse manual `host[:port]` or `[ipv6][:port]` input, defaulting omitted port to 8443."""
+    if not isinstance(raw, str):
+        raise ValueError("Hub address must be a string")
+    trimmed = raw.strip()
+    if not trimmed:
+        raise ValueError("Hub address must be non-empty")
+    if trimmed.startswith("[") and trimmed.endswith("]") and len(trimmed) > 2:
+        return validate_hub_addr(f"{trimmed}:{default_port}")
+    if ":" not in trimmed:
+        return validate_hub_addr(f"{trimmed}:{default_port}")
+    return validate_hub_addr(trimmed)
+
+
+def resolve_ui_connect_target(
+    selected_hub: DiscoveredHub | None,
+    manual_addr_raw: str,
+) -> str | None:
+    """Resolve the target `host:port` for the desktop pairing dialog.
+
+    Uses the validated manual address when filled; otherwise falls back to the
+    selected discovered Hub, or returns None when neither is available.
+    """
+    if isinstance(manual_addr_raw, str) and manual_addr_raw.strip():
+        _, _, canonical = normalize_manual_hub_addr(manual_addr_raw)
+        return canonical
+    if selected_hub is not None:
+        return selected_hub.addr
+    return None
 
 
 def _is_safe_executable(path: Path, *, platform_name: str = sys.platform) -> bool:
@@ -597,9 +631,11 @@ _UI_STRINGS: dict[str, dict[str, str]] = {
         "one_found": "Found 1 box (selected automatically):",
         "multi_found": "Found {count} boxes. Select the one you want to pair:",
         "code_label": "6-digit pairing code",
+        "manual_addr_label": "Manual address (optional, host:port)",
         "connect": "Connect",
         "connecting": "Connecting…",
-        "select_first": "Select a discovered box first, or click Rescan.",
+        "select_first": "Select a discovered box, enter its address, or click Rescan.",
+        "invalid_addr": "Enter a valid box address, such as lumebox.local:8443.",
         "invalid_code": "Enter the 6-digit code shown on LumeBox.",
         "paired_ok": "Paired with LumeBox (fingerprint {pin}…).",
         "advanced_show": "Legacy QR / lume://pair link",
@@ -619,9 +655,11 @@ _UI_STRINGS: dict[str, dict[str, str]] = {
         "one_found": "发现 1 台盒子（已自动选中）：",
         "multi_found": "发现 {count} 台盒子，请点选要配对的一台：",
         "code_label": "6 位配对码",
+        "manual_addr_label": "手动地址（可选，host:port）",
         "connect": "连接",
         "connecting": "正在连接…",
-        "select_first": "请先选择一台发现的盒子，或点击「重新搜索」。",
+        "select_first": "请先选择发现的盒子、填写手动地址，或点击「重新搜索」。",
+        "invalid_addr": "请输入有效的盒子地址，例如 lumebox.local:8443。",
         "invalid_code": "请输入盒子上显示的 6 位数字配对码。",
         "paired_ok": "配对成功（盒子指纹 {pin}…）。",
         "advanced_show": "旧版二维码 / lume://pair 链接",
@@ -665,8 +703,8 @@ def launch_pairing_ui(
     root = tk.Tk()
     root.title(f"LumeWorkspace — {strings['title']}")
     root.configure(bg=bg)
-    root.geometry("460x520")
-    root.minsize(420, 460)
+    root.geometry("460x580")
+    root.minsize(420, 520)
 
     state: dict[str, Any] = {
         "hubs": [],
@@ -695,6 +733,7 @@ def launch_pairing_ui(
 
     status_var = tk.StringVar(value=strings["scanning"])
     feedback_var = tk.StringVar(value="")
+    manual_addr_var = tk.StringVar(value="")
     code_var = tk.StringVar(value="")
     legacy_var = tk.StringVar(value="")
 
@@ -726,6 +765,7 @@ def launch_pairing_ui(
 
     def select_hub(hub: DiscoveredHub) -> None:
         state["selected"] = hub
+        manual_addr_var.set("")
         render_hubs()
 
     def do_scan() -> None:
@@ -757,7 +797,19 @@ def launch_pairing_ui(
     status_label.pack(fill="x", pady=(6, 4))
     hub_list_frame.pack(fill="x")
 
-    tk.Label(main, text=strings["code_label"], bg=bg, fg=muted_fg, anchor="w").pack(fill="x", pady=(14, 4))
+    tk.Label(main, text=strings["manual_addr_label"], bg=bg, fg=muted_fg, anchor="w").pack(fill="x", pady=(12, 4))
+    manual_addr_entry = tk.Entry(
+        main,
+        textvariable=manual_addr_var,
+        bg="#1c2430",
+        fg=text_fg,
+        insertbackground=text_fg,
+        relief="flat",
+        font=("TkFixedFont", 11),
+    )
+    manual_addr_entry.pack(fill="x", ipady=6)
+
+    tk.Label(main, text=strings["code_label"], bg=bg, fg=muted_fg, anchor="w").pack(fill="x", pady=(10, 4))
     code_entry = tk.Entry(
         main,
         textvariable=code_var,
@@ -769,14 +821,20 @@ def launch_pairing_ui(
         font=("TkFixedFont", 18, "bold"),
     )
     code_entry.pack(fill="x", ipady=8)
+    manual_addr_entry.bind("<Return>", lambda _ev: code_entry.focus_set())
 
     feedback_label = tk.Label(main, textvariable=feedback_var, bg=bg, fg=muted_fg, wraplength=410, justify="left", anchor="w")
 
     def do_connect() -> None:
         if state["busy"] or state["closed"]:
             return
-        hub: DiscoveredHub | None = state["selected"]
-        if hub is None:
+        try:
+            target_addr = resolve_ui_connect_target(state["selected"], manual_addr_var.get())
+        except ValueError:
+            feedback_label.configure(fg=error_fg)
+            feedback_var.set(strings["invalid_addr"])
+            return
+        if target_addr is None:
             feedback_label.configure(fg=error_fg)
             feedback_var.set(strings["select_first"])
             return
@@ -795,7 +853,7 @@ def launch_pairing_ui(
 
         def worker() -> None:
             try:
-                result = enroll_code(bridge, clean_code, addr=hub.addr, label=desktop_label)
+                result = enroll_code(bridge, clean_code, addr=target_addr, label=desktop_label)
                 err_msg = None
             except HubPairingError as exc:
                 result = None

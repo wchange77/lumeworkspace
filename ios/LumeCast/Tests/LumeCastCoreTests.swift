@@ -24,6 +24,7 @@ enum LumeCastCoreTestRunner {
     static func main() {
         run("LumePairURI valid parse and canonical round-trip", testPairURIValid)
         run("LumePairURI strict rejections", testPairURIRejections)
+        run("LumePairURI manual address parsing and PAKE vs pinned routing", testManualAddressAndRouting)
         run("LumeAUFraming 44-byte big-endian wire layout", testAUFramingWireLayout)
         run("LumeAUFraming TCP and UDP fragmentation/reassembly", testAUFramingTCPAndUDP)
         run("LumeAUFraming key-frame request and malformed rejection", testAUFramingKeyRequestsAndErrors)
@@ -205,6 +206,80 @@ enum LumeCastCoreTestRunner {
         ]
         for addr in badAddrs {
             try expect(!LumePairURI.isValidPairingAddress(addr), "Expected invalid address: \(addr)")
+        }
+    }
+
+    private static func testManualAddressAndRouting() throws {
+        // Explicit host:port, IPv6 [::1]:8443, and omitted-port default 8443.
+        let ipv4WithPort = try LumePairURI.parseManualAddress("198.51.100.10:9443")
+        try expectEqual(ipv4WithPort, LumePairURI.ManualEndpoint(host: "198.51.100.10", port: 9443, canonicalAddress: "198.51.100.10:9443"))
+
+        let ipv4DefaultPort = try LumePairURI.parseManualAddress(" 198.51.100.10 ")
+        try expectEqual(ipv4DefaultPort, LumePairURI.ManualEndpoint(host: "198.51.100.10", port: 8443, canonicalAddress: "198.51.100.10:8443"))
+
+        let ipv6Loopback = try LumePairURI.parseManualAddress("[::1]:8443")
+        try expectEqual(ipv6Loopback, LumePairURI.ManualEndpoint(host: "::1", port: 8443, canonicalAddress: "[::1]:8443"))
+
+        let ipv6DefaultPort = try LumePairURI.parseManualAddress("[2001:db8::5]")
+        try expectEqual(ipv6DefaultPort, LumePairURI.ManualEndpoint(host: "2001:db8::5", port: 8443, canonicalAddress: "[2001:db8::5]:8443"))
+
+        let dnsDefaultPort = try LumePairURI.parseManualAddress("lumebox.local")
+        try expectEqual(dnsDefaultPort, LumePairURI.ManualEndpoint(host: "lumebox.local", port: 8443, canonicalAddress: "lumebox.local:8443"))
+
+        // Reject invalid ports, unbracketed IPv6, empty/bad addresses.
+        let badManual = [
+            "",
+            "198.51.100.10:0",
+            "198.51.100.10:65536",
+            "198.51.100.10:abc",
+            "198.51.100.10:",
+            "[::1]:0",
+            "[::1]:70000",
+            "[::1]:",
+            "[::1]extra",
+            "2001:db8::1:8443",
+            "0.0.0.0:8443",
+            "0.0.0.0",
+            "[::]:8443",
+            "hub.example/evil:8443",
+        ]
+        for raw in badManual {
+            try expectThrows(LumePairURI.ParseError.invalidOrDuplicateAddress(raw.trimmingCharacters(in: .whitespacesAndNewlines)), "Should reject manual addr: \(raw)") {
+                _ = try LumePairURI.parseManualAddress(raw)
+            }
+        }
+
+        // Blank pin routes to manual PAKE; non-empty pin preserves pinned LumePairURI.
+        let pakePlan = try LumePairURI.resolveManualPairing(
+            addressInput: "[::1]:8443",
+            codeInput: "482 913",
+            pinInput: "   "
+        )
+        try expectEqual(
+            pakePlan,
+            .pake(
+                endpoint: LumePairURI.ManualEndpoint(host: "::1", port: 8443, canonicalAddress: "[::1]:8443"),
+                code: "482913"
+            )
+        )
+
+        let pinnedPlan = try LumePairURI.resolveManualPairing(
+            addressInput: "198.51.100.10:9443, [2001:db8::5]:9443",
+            codeInput: "042918",
+            pinInput: samplePinUpper
+        )
+        let expectedURI = try LumePairURI(
+            code: "042918",
+            pin: samplePinLower,
+            addresses: ["198.51.100.10:9443", "[2001:db8::5]:9443"]
+        )
+        try expectEqual(pinnedPlan, .pinnedURI(expectedURI))
+
+        try expectThrows(LumePairURI.ParseError.invalidCode) {
+            _ = try LumePairURI.resolveManualPairing(addressInput: "198.51.100.10", codeInput: "12345a", pinInput: "")
+        }
+        try expectThrows(LumePairURI.ParseError.invalidPin) {
+            _ = try LumePairURI.resolveManualPairing(addressInput: "198.51.100.10:8443", codeInput: "123456", pinInput: "short")
         }
     }
 

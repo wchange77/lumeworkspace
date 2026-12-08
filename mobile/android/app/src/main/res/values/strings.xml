@@ -55,7 +55,7 @@
     <string name="quick_connecting">Connecting…</string>
     <string name="quick_select_box_first">Select a discovered box above first, or tap Rescan.</string>
     <string name="quick_code_invalid">Enter the 6-digit pairing code shown on the box.</string>
-    <string name="advanced_qr_hint">You can also scan the box\'s QR code with your phone camera, or paste a lume://pair link below.</string>
+    <string name="advanced_qr_hint">If the box is not found automatically, enter its IP address and 6-digit code below (leave fingerprint blank), or paste a lume://pair link.</string>
     <string name="pair_paste">Paste pairing link</string>
     <string name="pair_button">Pair</string>
     <string name="pair_in_progress">Pairing…</string>
@@ -66,7 +66,7 @@
     <string name="hint_uri">lume://pair link</string>
     <string name="hint_host">Box address or IP</string>
     <string name="hint_port">Box TLS port, such as 8443</string>
-    <string name="hint_pin">Box fingerprint (64 hex characters)</string>
+    <string name="hint_pin">Box fingerprint (optional, 64 hex characters)</string>
     <string name="hint_code">6-digit pairing code</string>
     <string name="hint_label">Name for this phone</string>
     <string name="hint_tile">Tile ID (default 1)</string>

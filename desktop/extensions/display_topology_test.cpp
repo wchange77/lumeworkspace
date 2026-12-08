@@ -836,33 +836,37 @@ void TestMultiDeviceRecoveryMatrix() {
   }
 }
 
+enum TestScanLineOrdering : uint32_t {
+  kUnspecified = 0,
+  kProgressive = 1,
+  kInterlaced = 2,
+};
+
+struct TestRational {
+  uint32_t Numerator = 0;
+  uint32_t Denominator = 0;
+};
+
+struct TestTargetInfo {
+  uint32_t id = 0;
+  TestRational refreshRate{};
+  TestScanLineOrdering scanLineOrdering = TestScanLineOrdering::kUnspecified;
+};
+
+struct TestPathInfo {
+  TestTargetInfo targetInfo{};
+};
+
+struct RecordedCall {
+  uint32_t flags = 0;
+  std::vector<TestPathInfo> paths;
+};
+
 void TestSetDisplayConfigFallbackParametersAndIndependentProtection() {
   // 1. Direct verification of SetDisplayConfig parameters during refresh fallback:
   //    - restored path sets BOTH refreshRate == 0/0 AND scanLineOrdering == UNSPECIFIED
   //    - preserved independent physical path retains exact refreshRate AND scanLineOrdering.
   {
-    enum TestScanLineOrdering : uint32_t {
-      kUnspecified = 0,
-      kProgressive = 1,
-      kInterlaced = 2,
-    };
-    struct TestRational {
-      uint32_t Numerator = 0;
-      uint32_t Denominator = 0;
-    };
-    struct TestTargetInfo {
-      uint32_t id = 0;
-      TestRational refreshRate{};
-      TestScanLineOrdering scanLineOrdering = kUnspecified;
-    };
-    struct TestPathInfo {
-      TestTargetInfo targetInfo{};
-    };
-    struct RecordedCall {
-      uint32_t flags = 0;
-      std::vector<TestPathInfo> paths;
-    };
-
     constexpr uint32_t kValidate = 0x1;
     constexpr uint32_t kApply = 0x2;
 

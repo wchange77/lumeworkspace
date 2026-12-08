@@ -517,3 +517,85 @@ class DesktopLayersTest(unittest.TestCase):
             self.assertIn('#include "lume_ext/window_rescue_win.h"', cli_hdr)
             self.assertIn('#include "lume_ext/host_doctor_win.h"', cli_hdr)
             self.assertIn("PreferredJournalPath()", cli_hdr)
+
+    def test_virtual_displays_recovery_uses_bounded_exponential_backoff(self):
+        legacy_driver_rel = SRC + WIN + "virtual_display/" + "usb" + "mmidd" + "_virtual_display.cpp"
+        legacy_hdr = "usb" + "mmidd" + "_virtual_display.h"
+        files = {
+            "apps/desktop/xmake/options.lua": "function setup_options_and_dependencies(enable_dependencies)\nend\n",
+            "apps/desktop/xmake/targets.lua": (
+                '        target("crossdesk_session_helper")\n'
+                '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n'
+            ),
+            SRC + "app/main.cpp": (
+                '#ifdef _WIN32\n#include "lume_ext/window_capture_win.h"\n#endif\n'
+                'int main(int argc, char* argv[]) {\n'
+                '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n'
+                '    return 0;\n  }\n}\n'
+            ),
+            SRC + WIN + "service/session_helper_main.cpp": (
+                f'#include "{legacy_hdr}"\n'
+                'struct VirtualDisplayJobState {\n'
+                '  int plugged_by_helper = 0;\n'
+                '  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n  }\n};\n'
+                'void status() {\n'
+                '  const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();\n'
+                '  Json json;\n'
+                '  json["ok"] = true;\n'
+                '  json["package_available"] = status.package_available;\n'
+                '  json["package_directory"] = status.package_directory;\n'
+                '  json["driver_installed"] = status.driver_installed;\n'
+                '  json["plugged_monitors"] = status.plugged_monitors;\n'
+                '  std::lock_guard<std::mutex> lock(job->mutex);\n'
+                '  json["busy"] = job->busy;\n'
+                '  json["last_action"] = job->last_action;\n'
+                '  json["last_error"] = job->last_error;\n'
+                '}\n'
+                'void run() {\n'
+                '  std::string last_stage;\n'
+                '    DWORD wait_result =\n'
+                '        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);\n'
+                '}\n'
+                'std::string HandleVirtualDisplayCommand() {\n'
+                '      std::filesystem::weakly_canonical(client.parent_path(), ignored);\n'
+                '      std::filesystem::path(own).parent_path(), ignored);\n'
+                '  const bool mutating =\n'
+                '    return BuildErrorJson("virtual_display_client_not_allowed",\n'
+                '                          ERROR_ACCESS_DENIED);\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n  }\n'
+                '  if (crossdesk::ParseVirtualDisplayPlugCommand(command, &mode)) {\n  }\n'
+                '}\n'
+            ),
+            legacy_driver_rel: (
+                f'#include "{legacy_hdr}"\n'
+                'bool run() {\n'
+                '  std::wstring command_line =\n'
+                '      L"";\n  return true;\n}\n'
+            ),
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            seams = Seams(root)
+            virtual_displays(seams)
+            seams.write()
+
+            helper = (root / SRC / WIN / "service/session_helper_main.cpp").read_text(encoding="utf-8")
+            self.assertIn("lume::mit_vdd::RecoveryRetryState recovery_retry;", helper)
+            self.assertIn("ShouldRecoverVirtualDisplays(&virtual_display_job, now)", helper)
+            self.assertIn("job->recovery_retry.CanAttempt(now)", helper)
+            self.assertIn("job->recovery_retry.RecordFailure(GetTickCount64())", helper)
+            self.assertIn("job->recovery_retry.Exhausted()", helper)
+            self.assertIn("job->recovery_retry.Reset()", helper)
+            self.assertNotIn("next_vdd_probe = now + 30000;", helper)
+
+            recovery_hdr = (root / SRC / "lume_ext" / "vdd_mit_recovery.h").read_text(encoding="utf-8")
+            self.assertIn("struct RecoveryRetryState", recovery_hdr)
+            self.assertIn("kDefaultMaxAttempts = 5", recovery_hdr)
+            self.assertIn("kDefaultInitialBackoffMs = 30000", recovery_hdr)
+            self.assertIn("kDefaultMaxBackoffMs = 480000", recovery_hdr)

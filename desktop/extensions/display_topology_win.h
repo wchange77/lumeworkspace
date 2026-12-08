@@ -152,6 +152,7 @@ class ITopologyBackend {
   virtual ~ITopologyBackend() = default;
   virtual bool QueryTopology(TopologySnapshot* out, std::string* error) = 0;
   virtual bool ApplyTopology(const ApplyRequest& request, std::string* error) = 0;
+  virtual bool LastApplyUsedRefreshFallback() const noexcept { return false; }
 };
 
 namespace detail {
@@ -307,6 +308,21 @@ inline bool TargetsClonedPair(const DisplayTarget& a, const DisplayTarget& b) no
   if (a.clone_group_id != 0 && a.clone_group_id == b.clone_group_id) return true;
   if (a.pos_x == b.pos_x && a.pos_y == b.pos_y && a.width > 0 && b.width > 0) return true;
   return false;
+}
+
+inline bool TargetsOverlap(const DisplayTarget& a, const DisplayTarget& b) noexcept {
+  if (!a.active || !b.active || a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0) {
+    return false;
+  }
+  const int64_t a_left = a.pos_x;
+  const int64_t a_top = a.pos_y;
+  const int64_t a_right = a_left + static_cast<int64_t>(a.width);
+  const int64_t a_bottom = a_top + static_cast<int64_t>(a.height);
+  const int64_t b_left = b.pos_x;
+  const int64_t b_top = b.pos_y;
+  const int64_t b_right = b_left + static_cast<int64_t>(b.width);
+  const int64_t b_bottom = b_top + static_cast<int64_t>(b.height);
+  return a_left < b_right && b_left < a_right && a_top < b_bottom && b_top < a_bottom;
 }
 
 inline uint32_t PickUnusedSourceId(const std::vector<DisplayTarget>& targets, AdapterLuid adapter) {
@@ -1120,22 +1136,67 @@ inline RecoveryResult fix_vdd_clone(ITopologyBackend& backend) {
 }
 
 // (c) Post-restore verification against saved physical topology.
+inline constexpr double kRefreshToleranceHz = 1.0;
+
+enum class RefreshMatchMode {
+  kExact,
+  kTolerant,
+  kAnyValid,
+};
+
+inline bool SameRefreshRate(const DisplayTarget& before, const DisplayTarget& after,
+                            RefreshMatchMode mode = RefreshMatchMode::kExact) noexcept {
+  if (mode == RefreshMatchMode::kAnyValid) {
+    return after.refresh_num > 0 && after.refresh_den > 0;
+  }
+  if (before.refresh_num == 0 || before.refresh_den == 0) {
+    return mode == RefreshMatchMode::kTolerant
+               ? (after.refresh_num > 0 && after.refresh_den > 0)
+               : (after.refresh_num == 0 || after.refresh_den == 0);
+  }
+  if (after.refresh_num == 0 || after.refresh_den == 0) return false;
+  if (static_cast<uint64_t>(before.refresh_num) * after.refresh_den ==
+      static_cast<uint64_t>(after.refresh_num) * before.refresh_den) {
+    return true;
+  }
+  if (mode == RefreshMatchMode::kExact) return false;
+  const double want_hz =
+      static_cast<double>(before.refresh_num) / static_cast<double>(before.refresh_den);
+  const double actual_hz =
+      static_cast<double>(after.refresh_num) / static_cast<double>(after.refresh_den);
+  const double diff_hz = want_hz >= actual_hz ? (want_hz - actual_hz) : (actual_hz - want_hz);
+  return diff_hz <= kRefreshToleranceHz;
+}
+
 inline bool SameLayout(const DisplayTarget& before, const DisplayTarget& after,
-                       bool strict_refresh = true) {
-  return before.active == after.active &&
-         (!before.active || (before.primary == after.primary && before.pos_x == after.pos_x &&
-                            before.pos_y == after.pos_y && before.width == after.width &&
-                            before.height == after.height && before.rotation == after.rotation &&
-                            (!strict_refresh ||
-                             static_cast<uint64_t>(before.refresh_num) * after.refresh_den ==
-                             static_cast<uint64_t>(after.refresh_num) * before.refresh_den)));
+                       RefreshMatchMode refresh_mode,
+                       bool allow_position_normalization = false) noexcept {
+  if (before.active != after.active) return false;
+  if (!before.active) return true;
+  if (before.primary != after.primary || before.width != after.width ||
+      before.height != after.height || before.rotation != after.rotation) {
+    return false;
+  }
+  if (before.primary || !allow_position_normalization) {
+    if (before.pos_x != after.pos_x || before.pos_y != after.pos_y) return false;
+  }
+  return SameRefreshRate(before, after, refresh_mode);
+}
+
+inline bool SameLayout(const DisplayTarget& before, const DisplayTarget& after,
+                       bool strict_refresh = true,
+                       bool allow_position_normalization = false) noexcept {
+  return SameLayout(before, after,
+                    strict_refresh ? RefreshMatchMode::kExact : RefreshMatchMode::kAnyValid,
+                    allow_position_normalization);
 }
 
 inline VerificationReport verify_restored(ITopologyBackend& backend,
                                           const TopologySnapshot& expected,
                                           bool expect_vdd_disabled = true,
                                           const std::vector<DisplayTarget>* planned = nullptr,
-                                          bool strict_refresh = false) {
+                                          const std::vector<bool>* restored_targets = nullptr,
+                                          bool allow_refresh_fallback = false) {
   VerificationReport report{};
   TopologySnapshot live;
   std::string err;
@@ -1196,13 +1257,53 @@ inline VerificationReport verify_restored(ITopologyBackend& backend,
   }
 
   if (planned) {
-    for (const auto& want : *planned) {
+    const bool use_mask = restored_targets && restored_targets->size() == planned->size();
+    for (size_t p_idx = 0; p_idx < planned->size(); ++p_idx) {
+      const auto& want = (*planned)[p_idx];
       if (!want.active || want.is_virtual_vdd) continue;
       const auto found = std::find_if(live.targets.begin(), live.targets.end(), [&](const DisplayTarget& t) {
         return want.adapter_luid == t.adapter_luid && want.target_id == t.target_id;
       });
-      if (found == live.targets.end() || !SameLayout(want, *found, strict_refresh))
+      const bool tolerant = use_mask ? (*restored_targets)[p_idx] : IsPhysicalDisplay(want);
+      const RefreshMatchMode refresh_mode =
+          !tolerant ? RefreshMatchMode::kExact
+                    : (allow_refresh_fallback ? RefreshMatchMode::kAnyValid
+                                              : RefreshMatchMode::kTolerant);
+      if (found == live.targets.end() ||
+          !SameLayout(want, *found, refresh_mode,
+                      /*allow_position_normalization=*/tolerant)) {
         report.issues.push_back("display_layout_not_restored:" + want.stable_key);
+        continue;
+      }
+      if (tolerant && !want.primary &&
+          (found->pos_x != want.pos_x || found->pos_y != want.pos_y)) {
+        const size_t found_idx = static_cast<size_t>(found - live.targets.begin());
+        bool collapsed = false;
+        for (size_t other_idx = 0; other_idx < live.targets.size(); ++other_idx) {
+          if (other_idx == found_idx || !live.targets[other_idx].active) continue;
+          const auto& other_live = live.targets[other_idx];
+          if (!detail::TargetsClonedPair(*found, other_live) &&
+              !detail::TargetsOverlap(*found, other_live)) {
+            continue;
+          }
+          const auto other_want =
+              std::find_if(planned->begin(), planned->end(), [&](const DisplayTarget& p) {
+                return p.active && p.adapter_luid == other_live.adapter_luid &&
+                       p.target_id == other_live.target_id;
+              });
+          const bool already_paired =
+              other_want != planned->end() &&
+              (detail::TargetsClonedPair(want, *other_want) ||
+               detail::TargetsOverlap(want, *other_want));
+          if (!already_paired) {
+            collapsed = true;
+            break;
+          }
+        }
+        if (collapsed) {
+          report.issues.push_back("display_layout_not_restored:" + want.stable_key);
+        }
+      }
     }
   }
 
@@ -1231,12 +1332,14 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
   }
 
   std::vector<bool> claimed(req.desired_targets.size(), false);
+  std::vector<bool> restored_mask(req.desired_targets.size(), false);
   std::vector<std::pair<size_t, const DisplayTarget*>> matches;
   for (const auto& saved_target : saved.targets) {
     if (!IsPhysicalDisplay(saved_target) || !saved_target.active) continue;
     const auto idx = detail::FindMatchingTargetIndex(saved_target, req.desired_targets, claimed, true);
     if (idx) {
       claimed[*idx] = true;
+      restored_mask[*idx] = true;
       matches.emplace_back(*idx, &saved_target);
     }
   }
@@ -1245,7 +1348,8 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
                                       IsActivePhysicalDisplay)) {
     // The saved screens may all be unplugged. Use only available wired targets.
     int32_t next_x = 0;
-    for (auto& t : req.desired_targets) {
+    for (size_t i = 0; i < req.desired_targets.size(); ++i) {
+      auto& t = req.desired_targets[i];
       if (!IsPhysicalDisplay(t) || !t.target_available) continue;
       t.primary = next_x == 0;
       t.pos_x = next_x;
@@ -1262,6 +1366,7 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
       t.active = false;
       t.source_id = detail::PickUnusedSourceId(req.desired_targets, t.adapter_luid);
       t.active = true;
+      restored_mask[i] = true;
       next_x += static_cast<int32_t>(t.width);
     }
   }
@@ -1316,7 +1421,11 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     // New physical screens and displays owned by other software keep their live paths.
     // Do not introduce a second primary or turn one into a clone to restore the journal.
     for (size_t j = 0; j < desired.size(); ++j) {
-      if (i == j || !desired[j].active || SameLayout(live.targets[j], desired[j], /*strict_refresh=*/true)) continue;
+      if (i == j || !desired[j].active ||
+          SameLayout(live.targets[j], desired[j], RefreshMatchMode::kExact,
+                     /*allow_position_normalization=*/false)) {
+        continue;
+      }
       if ((t.primary && desired[j].primary) ||
           (detail::TargetsClonedPair(t, desired[j]) &&
            !detail::TargetsClonedPair(live.targets[i], live.targets[j]))) {
@@ -1326,10 +1435,15 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     if (!IsPhysicalDisplay(t)) req.allow_changes = false;
   }
 
-  const bool changed = !std::equal(live.targets.begin(), live.targets.end(), desired.begin(),
-                                   [](const DisplayTarget& a, const DisplayTarget& b) {
-                                     return SameLayout(a, b, /*strict_refresh=*/true);
-                                   });
+  bool changed = false;
+  for (size_t i = 0; i < desired.size(); ++i) {
+    if (!SameLayout(live.targets[i], desired[i],
+                    restored_mask[i] ? RefreshMatchMode::kTolerant : RefreshMatchMode::kExact,
+                    /*allow_position_normalization=*/false)) {
+      changed = true;
+      break;
+    }
+  }
   if (changed && !backend.ApplyTopology(req, &err)) {
     return {false, false, "apply_failed", err.empty() ? "apply_topology_failed" : err};
   }
@@ -1338,7 +1452,9 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     if (!unclone.ok) return unclone;
   }
 
-  const auto report = verify_restored(backend, saved, disable_vdd, &desired, /*strict_refresh=*/false);
+  const bool refresh_fallback_used = changed && backend.LastApplyUsedRefreshFallback();
+  const auto report = verify_restored(backend, saved, disable_vdd, &desired, &restored_mask,
+                                      refresh_fallback_used);
   if (verification) *verification = report;
   if (!report.ok) {
     return {false, changed, "verification_failed",
@@ -1495,12 +1611,22 @@ class MockTopologyBackend final : public ITopologyBackend {
   bool fail_apply = false;
   bool drop_physical_on_apply = false;
   bool keep_vdd_clone_on_apply = false;
+  bool keep_vdd_active_on_apply = false;
   bool ignore_apply_mutations = false;
   bool reject_refresh_match = false;
+  uint32_t override_physical_refresh_num = 0;
+  uint32_t override_physical_refresh_den = 0;
+  int32_t shift_secondary_x_on_apply = 0;
+  int32_t shift_secondary_y_on_apply = 0;
   size_t query_calls = 0;
   size_t apply_calls = 0;
   size_t refresh_fallback_calls = 0;
+  bool last_apply_used_refresh_fallback = false;
   ApplyRequest last_request{};
+
+  bool LastApplyUsedRefreshFallback() const noexcept override {
+    return last_apply_used_refresh_fallback;
+  }
 
   bool QueryTopology(TopologySnapshot* out, std::string* error) override {
     ++query_calls;
@@ -1519,6 +1645,7 @@ class MockTopologyBackend final : public ITopologyBackend {
   bool ApplyTopology(const ApplyRequest& request, std::string* error) override {
     ++apply_calls;
     last_request = request;
+    last_apply_used_refresh_fallback = false;
     if (fail_apply) {
       if (error) *error = "mock_apply_failed";
       return false;
@@ -1549,7 +1676,33 @@ class MockTopologyBackend final : public ITopologyBackend {
         }
         downgraded = true;
       }
-      if (downgraded) ++refresh_fallback_calls;
+      if (downgraded) {
+        ++refresh_fallback_calls;
+        last_apply_used_refresh_fallback = true;
+      }
+    }
+    if (keep_vdd_active_on_apply) {
+      for (size_t i = 0; i < state.targets.size() && i < previous.size(); ++i) {
+        if (state.targets[i].is_virtual_vdd && previous[i].active) {
+          state.targets[i].active = true;
+        }
+      }
+    }
+    if (override_physical_refresh_num > 0 && override_physical_refresh_den > 0) {
+      for (auto& t : state.targets) {
+        if (t.active && IsPhysicalDisplay(t)) {
+          t.refresh_num = override_physical_refresh_num;
+          t.refresh_den = override_physical_refresh_den;
+        }
+      }
+    }
+    if (shift_secondary_x_on_apply != 0 || shift_secondary_y_on_apply != 0) {
+      for (auto& t : state.targets) {
+        if (t.active && IsPhysicalDisplay(t) && !t.primary) {
+          t.pos_x += shift_secondary_x_on_apply;
+          t.pos_y += shift_secondary_y_on_apply;
+        }
+      }
     }
     if (drop_physical_on_apply) {
       for (auto& t : state.targets) {

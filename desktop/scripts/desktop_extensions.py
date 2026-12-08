@@ -335,7 +335,9 @@ def virtual_displays(p: Seams) -> None:
               "    return false;\n"
               "  }\n"
               "  std::wstring command_line =\n")
-    p.after(SRC + helper, "  int plugged_by_helper = 0;\n", "  int manual_monitors = 0;\n")
+    p.after(SRC + helper, "  int plugged_by_helper = 0;\n",
+            "  int manual_monitors = 0;\n"
+            "  lume::mit_vdd::RecoveryRetryState recovery_retry;\n")
     p.after(SRC + helper, "  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n",
             "    std::string error;\n"
             "    if ((manual_monitors || lume::VirtualDisplayRecoveryPending()) &&\n"
@@ -378,21 +380,53 @@ def virtual_displays(p: Seams) -> None:
     }
     owned = job->manual_monitors;
   }
-  if (!explicit_request && !lume::VirtualDisplayNeedsRecovery(owned)) return true;
+  if (!explicit_request && !lume::VirtualDisplayNeedsRecovery(owned)) {
+    if (!lume::VirtualDisplayRecoveryPending()) {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->recovery_retry.Reset();
+    }
+    return true;
+  }
   const bool ok = lume::SetOwnedDisplayCount(target, owned, error, explicit_request && target == 0);
   std::lock_guard<std::mutex> lock(job->mutex);
   job->manual_monitors = owned;
+  if (ok) {
+    job->recovery_retry.Reset();
+  } else if (!explicit_request) {
+    const uint64_t backoff_ms = job->recovery_retry.RecordFailure(GetTickCount64());
+    if (job->recovery_retry.Exhausted()) {
+      LOG_WARN("Automatic virtual display recovery halted after {} failed attempts: {}",
+               job->recovery_retry.consecutive_failures, error ? *error : "");
+    } else {
+      LOG_WARN("Automatic virtual display recovery attempt {} failed ({}); next retry in {} ms",
+               job->recovery_retry.consecutive_failures, error ? *error : "", backoff_ms);
+    }
+  }
   return ok;
 }
 
-bool ShouldRecoverVirtualDisplays(VirtualDisplayJobState* job) {
+bool ShouldRecoverVirtualDisplays(VirtualDisplayJobState* job, ULONGLONG now) {
   int owned = 0;
+  bool blocked_by_backoff = false;
   {
     std::lock_guard<std::mutex> lock(job->mutex);
     if (job->busy || job->plugged_by_helper != 0) return false;
+    blocked_by_backoff = !job->recovery_retry.CanAttempt(now);
     owned = job->manual_monitors;
   }
-  return lume::VirtualDisplayNeedsRecovery(owned);
+  if (blocked_by_backoff) {
+    if (!lume::VirtualDisplayRecoveryPending()) {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->recovery_retry.Reset();
+    }
+    return false;
+  }
+  if (lume::VirtualDisplayNeedsRecovery(owned)) return true;
+  if (!lume::VirtualDisplayRecoveryPending()) {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job->recovery_retry.Reset();
+  }
+  return false;
 }
 
 std::string HandleVirtualDisplayCommand(""")
@@ -404,13 +438,12 @@ std::string HandleVirtualDisplayCommand(""")
     if (input_desktop_available && !session_locked && !secure_desktop_active &&
         !credential_ui_visible && now >= next_vdd_probe) {
       next_vdd_probe = now + 5000;
-      const bool pending = ShouldRecoverVirtualDisplays(&virtual_display_job);
+      const bool pending = ShouldRecoverVirtualDisplays(&virtual_display_job, now);
       // Two probes keep normal driver restart/hotplug transients out of the recovery job.
       if (pending && vdd_recovery_seen) {
         (void)StartVirtualDisplayJob(&virtual_display_job, "recover", [&](std::string* error) {
           return UpdateManagedVirtualDisplays(&virtual_display_job, 0, false, error);
         });
-        next_vdd_probe = now + 30000;
         vdd_recovery_seen = false;
       } else {
         vdd_recovery_seen = pending;

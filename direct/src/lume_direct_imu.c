@@ -1494,9 +1494,21 @@ LumeImuStatus lume_direct_imu_request_recenter(LumeDirectImu* imu,
         now_ns = imu->latest.sensor_ts_ns;
     }
 
-    /* Target offset aligns current filtered orientation smoothly to identity (forward -Z). */
-    imu->recenter_start = imu->recenter_offset;
-    imu->recenter_target = quat_conjugate(imu->filtered_orientation);
+    /* Snap 1-Euro filter baseline to raw_orientation so post-turn filter lag stops
+     * chasing old motion, while preserving t=0 published-pose continuity via recenter_start. */
+    QuatF raw_q = quat_normalize(imu->raw_orientation);
+    QuatF prev_out = quat_normalize(quat_mul(imu->recenter_offset, imu->filtered_orientation));
+    QuatF raw_conj = quat_conjugate(raw_q);
+    if (imu->profile.enable_one_euro_filter) {
+        imu->one_euro_init = true;
+        imu->one_euro_quat = raw_q;
+        imu->one_euro_dx[0] = 0.0f;
+        imu->one_euro_dx[1] = 0.0f;
+        imu->one_euro_dx[2] = 0.0f;
+    }
+    imu->filtered_orientation = raw_q;
+    imu->recenter_start = quat_normalize(quat_mul(prev_out, raw_conj));
+    imu->recenter_target = raw_conj;
     imu->recenter_start_ns = now_ns;
     imu->recenter_duration_ns = duration_ns;
     imu->recenter_active = true;

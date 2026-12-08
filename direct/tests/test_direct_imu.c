@@ -668,18 +668,49 @@ static void test_stall_reopen_q30_drift_and_one_euro(void)
     float y_step = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]), 1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
     assert(fabsf(y_step - target_yaw) < 0.05f);
 
-    /* 4. Filter-before-recenter: recenter with 1-Euro enabled must publish identity within 15 ms. */
-    uint64_t recenter_t0 = 600000000ull;
-    assert(lume_direct_imu_push_quat(oe_imu, q_target, recenter_t0, &p1) == LUME_IMU_OK);
-    assert(lume_direct_imu_request_recenter(oe_imu, recenter_t0, 12000000ull) == LUME_IMU_OK);
+    /* 4. Filter-before-recenter right after a fast turn (while 1-Euro filter still lags raw pose):
+     *    recenter must reach identity within 12 ms AND stay centered without subsequent filter catch-up drift. */
+    LumeDirectImuProfile lag_prof = oe_prof;
+    lag_prof.one_euro_min_cutoff_hz = 1.0f;
+    lag_prof.one_euro_beta = 0.0f; /* exaggerate lag so filter demonstrably trails raw pose right after turn */
+    LumeDirectImu* lag_imu = NULL;
+    assert(lume_direct_imu_create(&lag_prof, NULL, &lag_imu) == LUME_IMU_OK);
+    assert(lume_direct_imu_push_quat(lag_imu, q_zero, 1000000ull, &p1) == LUME_IMU_OK);
+    /* Rapid 60 deg yaw turn over 20 ms (10 samples @ 2 ms), then sudden stop. */
+    const float post_turn_yaw = 60.0f * (3.14159265f / 180.0f);
+    uint64_t t_ns = 1000000ull;
+    for (int i = 1; i <= 10; ++i) {
+        t_ns += 2000000ull;
+        float yaw = post_turn_yaw * ((float)i / 10.0f);
+        float q_step[4] = {0.0f, sinf(0.5f * yaw), 0.0f, cosf(0.5f * yaw)};
+        assert(lume_direct_imu_push_quat(lag_imu, q_step, t_ns, &p1) == LUME_IMU_OK);
+    }
+    float yaw_before_recenter = atan2f(2.0f * (p1.quat_xyzw[3] * p1.quat_xyzw[1]),
+                                       1.0f - 2.0f * (p1.quat_xyzw[1] * p1.quat_xyzw[1]));
+    /* Confirm 1-Euro filter genuinely lagged behind the 60 deg raw pose by > 30 deg at stop time. */
+    assert(post_turn_yaw - yaw_before_recenter > 0.5f);
+
+    float q_stop[4] = {0.0f, sinf(0.5f * post_turn_yaw), 0.0f, cosf(0.5f * post_turn_yaw)};
+    assert(lume_direct_imu_request_recenter(lag_imu, t_ns, 12000000ull) == LUME_IMU_OK);
     for (int i = 1; i <= 6; ++i) {
-        assert(lume_direct_imu_push_quat(oe_imu, q_target, recenter_t0 + (uint64_t)i * 2000000ull, &p2) == LUME_IMU_OK);
+        t_ns += 2000000ull;
+        assert(lume_direct_imu_push_quat(lag_imu, q_stop, t_ns, &p2) == LUME_IMU_OK);
     }
     assert((p2.flags & LUME_POSE_FLAG_RECENTER_ACK) != 0u);
     float recentered_yaw = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]),
                                   1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
-    assert(fabsf(recentered_yaw) < 0.005f);
-    assert(fabsf(p2.quat_xyzw[0]) < 0.005f && fabsf(p2.quat_xyzw[2]) < 0.005f && fabsf(p2.quat_xyzw[3]) > 0.999f);
+    assert(fabsf(recentered_yaw) < 0.002f);
+    assert(fabsf(p2.quat_xyzw[0]) < 0.002f && fabsf(p2.quat_xyzw[2]) < 0.002f && fabsf(p2.quat_xyzw[3]) > 0.9999f);
+    /* Subsequent 50 steady frames (next 100 ms) must stay centered with zero catch-up drift. */
+    for (int i = 1; i <= 50; ++i) {
+        t_ns += 2000000ull;
+        assert(lume_direct_imu_push_quat(lag_imu, q_stop, t_ns, &p2) == LUME_IMU_OK);
+        float hold_yaw = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]),
+                                1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
+        assert(fabsf(hold_yaw) < 0.002f);
+        assert(fabsf(p2.quat_xyzw[0]) < 0.002f && fabsf(p2.quat_xyzw[2]) < 0.002f && fabsf(p2.quat_xyzw[3]) > 0.9999f);
+    }
+    lume_direct_imu_destroy(lag_imu);
     lume_direct_imu_destroy(oe_imu);
 
     /* 5. Legacy accel/gyro encode_report must reject QUAT_Q30 profiles even with bogus accel/gyro offsets. */

@@ -21,7 +21,8 @@ extern "C" {
 #define LUME_SCRCPY_REQ_ID_MAX 64u
 #define LUME_SCRCPY_PEER_ID_MAX 128u
 #define LUME_SCRCPY_LABEL_MAX 128u
-#define LUME_SCRCPY_BUS_LINE_MAX 4096u
+#define LUME_SCRCPY_BUS_LINE_MAX 8192u
+#define LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS 2000u
 
 /* Contract 6 (AdapterLifecycle) defaults and bounds matching box/scrcpy/adapter-manifest.json */
 #define LUME_SCRCPY_ADAPTER_NAME "scrcpy"

@@ -49,6 +49,9 @@ func scrcpyCommand(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		*adapter = filepath.Join(filepath.Dir(exe), "liblumescrcpy.so")
 	}
+	if _, err := os.Lstat(filepath.Clean(*key)); err != nil {
+		return fmt.Errorf("scrcpy: paired identity %q unavailable: %w", *key, err)
+	}
 	id, err := pairing.LoadIdentity(*key)
 	if err != nil {
 		return err
@@ -77,12 +80,15 @@ func scrcpyCommand(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	defer stdin.Close()
-	cmd.Stdout = scrcpyOutput{conn}
+	cmd.Stdout = scrcpyOutput{conn: conn, cancel: cancel}
 	cmd.Stderr = stderr
 	cmd.Cancel = func() error {
-		// EOF gives the adapter a chance to release held input and destroy UHID.
+		// EOF gives the adapter a chance to release held input and destroy UHID;
+		// SIGTERM interrupts ADB startup before the child polls stdin so
+		// killforward runs immediately instead of waiting for WaitDelay.
 		_ = stdin.Close()
 		_ = conn.SetDeadline(time.Now())
+		_ = terminateScrcpyChild(cmd.Process)
 		return os.ErrProcessDone
 	}
 	cmd.WaitDelay = 8 * time.Second
@@ -101,11 +107,26 @@ func scrcpyCommand(ctx context.Context, args []string, stderr io.Writer) error {
 	return err
 }
 
-type scrcpyOutput struct{ net.Conn }
+type scrcpyOutput struct {
+	conn   net.Conn
+	cancel context.CancelFunc
+}
 
 func (w scrcpyOutput) Write(p []byte) (int, error) {
-	if err := w.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+	if err := w.conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		w.fail()
 		return 0, err
 	}
-	return w.Conn.Write(p)
+	n, err := w.conn.Write(p)
+	if err != nil {
+		w.fail()
+	}
+	return n, err
+}
+
+func (w scrcpyOutput) fail() {
+	_ = w.conn.Close()
+	if w.cancel != nil {
+		w.cancel()
+	}
 }

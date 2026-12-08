@@ -131,6 +131,9 @@ void lume_lau1_gop_queue_clear(LumeLau1GopQueue *q) {
 }
 
 void lume_lau1_gop_queue_pause(LumeLau1GopQueue *q) {
+    if (!q || !q->slots) {
+        return;
+    }
     q->dropped_frames += drop_unsent_frames(q);
     q->awaiting_irap = true;
 }

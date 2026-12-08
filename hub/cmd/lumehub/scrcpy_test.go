@@ -3,14 +3,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,5 +275,134 @@ func TestScrcpyNativeLoopback(t *testing.T) {
 		t.Logf("%s", out)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+type failingDeadlineConn struct {
+	net.Conn
+	deadlineErr error
+	closed      atomic.Bool
+}
+
+func (c *failingDeadlineConn) SetWriteDeadline(time.Time) error { return c.deadlineErr }
+
+func (c *failingDeadlineConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestScrcpyOutputWriteErrorCancelsAndCloses(t *testing.T) {
+	t.Run("write_error", func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		_ = peer.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		out := scrcpyOutput{conn: conn, cancel: cancel}
+		if _, err := out.Write([]byte("{\"v\":1,\"type\":\"ack\",\"ok\":true}\n")); err == nil {
+			t.Fatal("expected write error on closed peer")
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("expected cancel on write error, got ctx.Err()=%v", ctx.Err())
+		}
+		var b [1]byte
+		if _, err := conn.Read(b[:]); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("expected closed conn after write error, got %v", err)
+		}
+	})
+
+	t.Run("deadline_error", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer raw.Close()
+		defer peer.Close()
+		stub := &failingDeadlineConn{Conn: raw, deadlineErr: errors.New("deadline failed")}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		out := scrcpyOutput{conn: stub, cancel: cancel}
+		if _, err := out.Write([]byte("ping\n")); err == nil {
+			t.Fatal("expected SetWriteDeadline error")
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("expected cancel on deadline error, got ctx.Err()=%v", ctx.Err())
+		}
+		if !stub.closed.Load() {
+			t.Fatal("expected conn.Close() on SetWriteDeadline error")
+		}
+	})
+}
+
+func TestScrcpyCommandMissingIdentityDoesNotCreateFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "typo-scrcpy.key")
+	var stderr bytes.Buffer
+	err := scrcpyCommand(context.Background(), []string{
+		"--address", "127.0.0.1:1",
+		"--pin", "deadbeef",
+		"--identity", missing,
+		"--", "--tile-id", "1",
+	}, &stderr)
+	if err == nil {
+		t.Fatal("scrcpyCommand accepted missing --identity file")
+	}
+	if _, statErr := os.Lstat(missing); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("missing identity file should not be created, lstat err=%v", statErr)
+	}
+}
+
+func TestScrcpyCommandCancelSignalsChildPromptly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM startup-cancel test is Unix-specific")
+	}
+	s := testSystem(t)
+	s.start(t, "-max-slots", "1")
+	_, keyPath, pin := s.pair(t, "scrcpy")
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "got-term")
+	ready := filepath.Join(dir, "ready")
+	script := filepath.Join(dir, "mock-adapter.sh")
+	body := "#!/bin/sh\n" +
+		"sleep 30 &\n" +
+		"child=$!\n" +
+		"trap 'kill $child 2>/dev/null; echo term > \"" + marker + "\"; exit 0' TERM\n" +
+		"echo ready > \"" + ready + "\"\n" +
+		"wait $child\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	var stderr bytes.Buffer
+	go func() {
+		done <- scrcpyCommand(ctx, []string{
+			"--address", s.addr,
+			"--pin", pin,
+			"--identity", keyPath,
+			"--adapter", script,
+			"--", "--tile-id", "2",
+		}, &stderr)
+	}()
+
+	waitFor(t, 2*time.Second, "mock adapter startup", func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	})
+	t0 := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("scrcpyCommand hung past SIGTERM teardown (stderr=%q)", stderr.String())
+	}
+	if elapsed := time.Since(t0); elapsed >= 3*time.Second {
+		t.Fatalf("scrcpyCommand took %v to cancel child", elapsed)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(got)) != "term" {
+		t.Fatalf("expected mock adapter to receive SIGTERM, got %q, err=%v", string(got), err)
 	}
 }

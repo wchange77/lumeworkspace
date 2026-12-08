@@ -73,6 +73,7 @@ func (r *scrcpyFrames) Read(p []byte) (int, error) {
 // Serve requires a one-shot consent decision on this authenticated connection
 // before the ordinary source attachment can claim a slot.
 func (c *ScrcpyConsent) Serve(s *Server, conn net.Conn, rw *bufio.ReadWriter, id string, allowed func() bool) {
+	defer conn.Close()
 	reader := bufio.NewReader(&scrcpyFrames{input: rw.Reader, onBeat: func(beat AdapterHeartbeat) {
 		if s.hooks.OnAdapterHeartbeat != nil && allowed() {
 			s.hooks.OnAdapterHeartbeat(id, beat)
@@ -110,12 +111,19 @@ func (c *ScrcpyConsent) Serve(s *Server, conn net.Conn, rw *bufio.ReadWriter, id
 	// channel is buffered so connection closure can always retire the reader.
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Minute))
 	attach := make(chan []byte, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		line, large, err := readLineBounded(reader, maxScrcpyFrame)
 		if err != nil || large {
 			line = nil
 		}
 		attach <- line
+	}()
+	defer func() {
+		_ = conn.SetReadDeadline(time.Now())
+		_ = conn.Close()
+		<-done
 	}()
 	select {
 	case <-attach:
@@ -128,7 +136,9 @@ func (c *ScrcpyConsent) Serve(s *Server, conn net.Conn, rw *bufio.ReadWriter, id
 		}
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if line := <-attach; line != nil {
+	line = <-attach
+	<-done
+	if line != nil {
 		s.attachFrame(conn, reader, rw.Writer, id, TypeSourceAttach, string(TileKindScrcpy), line, allowed)
 	}
 }

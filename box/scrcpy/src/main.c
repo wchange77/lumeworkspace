@@ -588,6 +588,7 @@ static int run_session(const SessionParams *sp) {
     bool bus_lost = false; /* a hub bus was attached on stdin and has gone away */
     uint64_t last_activity_ms = lume_scrcpy_monotonic_ms();
     uint64_t last_heartbeat_ms = last_activity_ms;
+    uint64_t last_hub_rx_ms = last_activity_ms;
     if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
         emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_ACTIVE, 0u, 1u);
     }
@@ -596,6 +597,12 @@ static int run_session(const SessionParams *sp) {
            (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE ||
             adapter.state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING)) {
         uint64_t loop_now = lume_scrcpy_monotonic_ms();
+        if (sp->hub_pipe && upsert_emitted) {
+            uint64_t hub_idle = (loop_now >= last_hub_rx_ms) ? (loop_now - last_hub_rx_ms) : 0u;
+            if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+                goto cleanup;
+            }
+        }
         /* Contract 6 reclaims an idle adapter, i.e. one with no active tile. A tile
          * that is on screen is not idle just because the phone shows a static picture
          * (no video packets) and nobody sends input. Once the hub bus is lost nobody
@@ -666,6 +673,17 @@ static int run_session(const SessionParams *sp) {
         }
 
         int poll_timeout_ms = 250;
+        if (sp->hub_pipe && upsert_emitted) {
+            uint64_t now = lume_scrcpy_monotonic_ms();
+            uint64_t hub_idle = (now >= last_hub_rx_ms) ? (now - last_hub_rx_ms) : 0u;
+            if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+                goto cleanup;
+            }
+            uint64_t remain = (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS - hub_idle;
+            if (remain < (uint64_t)poll_timeout_ms) {
+                poll_timeout_ms = remain > 0u ? (int)remain : 1;
+            }
+        }
         if (sp->idle_timeout_ms > 0u) {
             uint64_t now = lume_scrcpy_monotonic_ms();
             uint64_t elapsed = (now >= last_activity_ms) ? (now - last_activity_ms) : 0u;
@@ -809,6 +827,9 @@ static int run_session(const SessionParams *sp) {
                                 if (sp->hub_pipe && rc != 0) {
                                     goto cleanup;
                                 }
+                                if (sp->hub_pipe) {
+                                    last_hub_rx_ms = lume_scrcpy_monotonic_ms();
+                                }
                                 if (prev_state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING &&
                                     adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
                                     /* Gate forwarder to a fresh IDR and request encoder reset so no
@@ -831,6 +852,7 @@ static int run_session(const SessionParams *sp) {
                                     if (!upsert_emitted) {
                                         if (emit_tile(sp, label, &vmeta, audio_active) != 0) goto cleanup;
                                         upsert_emitted = true;
+                                        last_hub_rx_ms = lume_scrcpy_monotonic_ms();
                                     }
                                     emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_ACTIVE, 0u, 1u);
                                     last_heartbeat_ms = lume_scrcpy_monotonic_ms();

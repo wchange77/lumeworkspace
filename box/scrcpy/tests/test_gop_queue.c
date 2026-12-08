@@ -101,6 +101,9 @@ static void test_pause_preserves_partial_tcp_frame(void) {
     CHECK(q.total_bytes == sizeof(frame) && q.awaiting_irap);
     CHECK(lume_lau1_gop_queue_push(&q, frame, sizeof(frame), false, 3u) == 0);
     lume_lau1_gop_queue_destroy(&q);
+    /* Null / destroyed guards must be safe no-ops matching other public functions. */
+    lume_lau1_gop_queue_pause(NULL);
+    lume_lau1_gop_queue_pause(&q);
 }
 
 static void test_sustained_overflow_bounded_memory(void) {

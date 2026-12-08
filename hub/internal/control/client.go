@@ -246,7 +246,10 @@ func EnrollWithCode(ctx context.Context, clientIdentity *pairing.Identity, hubAd
 	return candidateHubPin, nil
 }
 
-const pathTimeout = 450 * time.Millisecond
+const (
+	pathTimeout   = 450 * time.Millisecond
+	scrcpyTimeout = 2500 * time.Millisecond
+)
 
 // OpenScrcpy opens one authenticated scrcpy control session without reconnecting.
 func (c *Client) OpenScrcpy(ctx context.Context, address string) (net.Conn, *bufio.Reader, error) {
@@ -254,11 +257,11 @@ func (c *Client) OpenScrcpy(ctx context.Context, address string) (net.Conn, *buf
 	if err != nil {
 		return nil, nil, err
 	}
-	return c.request(ctx, failover.Endpoint{Address: address}, scrcpyPath)
+	return c.request(ctx, failover.Endpoint{Address: address}, scrcpyPath, scrcpyTimeout)
 }
 
-func (c *Client) request(ctx context.Context, ep failover.Endpoint, route string) (net.Conn, *bufio.Reader, error) {
-	ctx, cancel := context.WithTimeout(ctx, pathTimeout)
+func (c *Client) request(ctx context.Context, ep failover.Endpoint, route string, timeout time.Duration) (net.Conn, *bufio.Reader, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if ep.LocalIP != "" && net.ParseIP(ep.LocalIP) == nil {
 		return nil, nil, errors.New("control: invalid local interface IP")
@@ -336,7 +339,7 @@ func (c *Client) RunSource(ctx context.Context, paths *failover.Registry, tile b
 			if ctx.Err() != nil {
 				break
 			}
-			conn, reader, err := c.request(ctx, ep, "/v1/source")
+			conn, reader, err := c.request(ctx, ep, "/v1/source", pathTimeout)
 			if err != nil {
 				plan.Fail(ep, time.Now())
 				continue
@@ -403,7 +406,7 @@ func (c *Client) watchPreferred(ctx context.Context, paths *failover.Registry, a
 		if !plan.Ready(ep, time.Now()) {
 			return errors.New("path is cooling down")
 		}
-		conn, _, err := c.request(ctx, ep, "/v1/ready")
+		conn, _, err := c.request(ctx, ep, "/v1/ready", pathTimeout)
 		if err == nil {
 			conn.Close()
 		}

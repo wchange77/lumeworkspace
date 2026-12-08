@@ -181,11 +181,12 @@ func (g *Gateway) serveSource(w http.ResponseWriter, dev pairing.Device) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
 	if !g.track(conn, dev.ID) {
+		_ = conn.Close()
 		return
 	}
 	defer g.untrack(conn)
+	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(time.Second))
 	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + sourceProtocol + "\r\n\r\n"); err != nil {
 		return

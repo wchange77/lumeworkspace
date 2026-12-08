@@ -208,6 +208,22 @@ static void test_contract3_builders_and_fifo_eviction(void) {
               "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false,\"text\":\"A\\u0026B\"}",
               &parsed) == 0);
     CHECK(parsed.type == LUME_SCRCPY_BUS_MSG_INPUT_EVENT && parsed.data.input_event.kind == LUME_SCRCPY_INPUT_TEXT);
+    /* 1024 JSON-escaped bytes (~6.2 KiB wire frame) must fit within LUME_SCRCPY_BUS_LINE_MAX (8192). */
+    {
+        char big_text[LUME_SCRCPY_BUS_LINE_MAX];
+        const char *prefix = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false,\"text\":\"";
+        const char *suffix = "\"}";
+        size_t pos = strlen(prefix);
+        memcpy(big_text, prefix, pos);
+        for (size_t i = 0u; i < 1024u; i++) {
+            memcpy(big_text + pos, "\\u0026", 6u);
+            pos += 6u;
+        }
+        memcpy(big_text + pos, suffix, strlen(suffix) + 1u);
+        CHECK(strlen(big_text) > 4096u && strlen(big_text) < LUME_SCRCPY_BUS_LINE_MAX);
+        CHECK(lume_scrcpy_bus_parse_line(big_text, &parsed) == 0);
+        CHECK(parsed.type == LUME_SCRCPY_BUS_MSG_INPUT_EVENT && parsed.data.input_event.kind == LUME_SCRCPY_INPUT_TEXT);
+    }
     /* P1-4: truncated JSON objects ending in comma or missing '}' must fail */
     CHECK(lume_scrcpy_bus_parse_line("{\"v\":1,\"type\":\"input.release_all\",\"tile_id\":1,", &parsed) == -EBADMSG);
     CHECK(lume_scrcpy_bus_parse_line("{\"v\":1,\"type\":\"source.evict\",\"tile_id\":1,\"reason\":\"fifo_capacity\",", &parsed) == -EBADMSG);

@@ -138,6 +138,7 @@ typedef struct {
     atomic_bool stop;
     atomic_bool tile_hidden;
     atomic_bool media_admitted;
+    bool audio_teardown_flush_pending; /* guarded by audio_mu */
     atomic_uint_least64_t active_epoch;
 } airplay_app_t;
 
@@ -1354,6 +1355,7 @@ static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted, boo
     app->client_admitted = allow_open_admit && !app->cfg.consent_required;
     pthread_mutex_lock(&app->audio_mu);
     atomic_store(&app->media_admitted, app->client_admitted);
+    app->audio_teardown_flush_pending = !allow_open_admit;
     lume_airplay_audio_on_flush(&app->audio);
     pthread_mutex_unlock(&app->audio_mu);
     if (app->cfg.consent_required || !allow_open_admit) {
@@ -1428,12 +1430,6 @@ static int cb_video_size(void *cls, video_codec_t codec, unsigned short ws, unsi
         app->conn_epoch = 1;
         atomic_store(&app->active_epoch, 1);
         ep = 1;
-    }
-    if (!evicted && !app->cfg.consent_required && !app->client_admitted) {
-        app->client_admitted = true;
-        pthread_mutex_lock(&app->audio_mu);
-        atomic_store(&app->media_admitted, true);
-        pthread_mutex_unlock(&app->audio_mu);
     }
     pthread_mutex_unlock(&app->state_mu);
     if (evicted) return 0;
@@ -1513,11 +1509,14 @@ static void cb_audio_flush(void *cls) {
 static void cb_video_flush(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
     if (!app || atomic_load(&app->stop)) return;
-    /* UxPlay invokes video_flush in conn_destroy strictly AFTER raop_rtp_destroy and
-     * raop_rtp_mirror_destroy have joined old RTP threads (raop.c:562-576). Perform final
-     * audio flush here once no old producer can run. */
+    /* UxPlay invokes video_flush on every conn_destroy — including unnotified bystander
+     * connections where patch 0002 suppressed cb_conn_destroy (raop.c:552-576). Flush
+     * audio ONLY when a real session teardown requested the post-join cleanup. */
     pthread_mutex_lock(&app->audio_mu);
-    lume_airplay_audio_on_flush(&app->audio);
+    if (app->audio_teardown_flush_pending && !atomic_load(&app->media_admitted)) {
+        app->audio_teardown_flush_pending = false;
+        lume_airplay_audio_on_flush(&app->audio);
+    }
     pthread_mutex_unlock(&app->audio_mu);
 }
 static double cb_audio_set_client_volume(void *cls) { (void)cls; return 0.0; }
@@ -1544,6 +1543,7 @@ static void cb_audio_format(void *cls, unsigned char *ct, unsigned short *spf, b
     }
     pthread_mutex_lock(&app->audio_mu);
     if (open_readmit) {
+        app->audio_teardown_flush_pending = false;
         atomic_store(&app->media_admitted, true);
     }
     lume_airplay_audio_on_format(&app->audio, ct ? *ct : 0u, spf ? *spf : 0u, af ? *af : 0ull);

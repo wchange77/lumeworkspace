@@ -133,6 +133,19 @@ int lume_scrcpy_socket_set_nonblock(int fd, bool nonblock);
 /* Returns monotonic wall-clock milliseconds via CLOCK_MONOTONIC. */
 uint64_t lume_scrcpy_monotonic_ms(void);
 
+struct LumeScrcpyPacketHeader;
+
+/* Reads exactly len bytes from fd before monotonic deadline_ms (CLOCK_MONOTONIC ms).
+ * Returns 0 on success, -ETIMEDOUT if deadline_ms is reached, or -errno. */
+int lume_scrcpy_read_exact_deadline(int fd, uint8_t *buf, size_t len, uint64_t deadline_ms);
+
+/* Reads one scrcpy packet (header + payload) before a single monotonic deadline_ms. */
+int lume_scrcpy_read_packet_deadline(int fd,
+                                     struct LumeScrcpyPacketHeader *hdr_out,
+                                     uint8_t *payload_buf,
+                                     size_t payload_cap,
+                                     uint64_t deadline_ms);
+
 /* Annex-B H.264/H.265 IRAP NAL detector shared between lau1_bridge and lau1_gop_queue. */
 bool lume_scrcpy_detect_annexb_irap(uint8_t lau1_codec, const uint8_t *data, size_t len);
 

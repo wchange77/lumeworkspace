@@ -21,6 +21,14 @@ When a client does not hold the 64-hex `hub_pin` in advance (LAN discovery or ma
 
 The desktop signaling client presents the same paired key on its WSS connection to `/`. Continue using the upstream consent/password flow for the target session. The native client must not fall back to an ungated public signaling endpoint or an independent unpaired LAN mode.
 
+## scrcpy adapter
+
+Enroll a separate identity with kind `scrcpy` using the same TLS pairing flow. This identity can check `/v1/ready` and upgrade `/v1/scrcpy` with `lume-source-v1`. The route accepts only a paired, unrevoked scrcpy key.
+
+Send a scrcpy `source.request` with `auth_strength: "none"`. The TLS credential identifies the adapter, and the phone's ADB serial is only a label for consent. The Hub gives the owner a connection-specific request ID and returns `source.decision` with the adapter's original ID. Only `allow` on that connection permits a scrcpy `source.attach`. After attachment, the ordinary visibility, input, reset, heartbeat and FIFO eviction exchange applies. Checked `adapter.heartbeat` frames can appear between control replies. The separate local LAU1 socket carries the media.
+
+A Hub build that predates scrcpy enrollment cannot read a trust store containing a scrcpy device. A downgrade needs a compatible trust snapshot.
+
 ## Protected LAN media (LAU1)
 
 On the local owner socket (`bus.sock.admin`), send `{"action":"bind-media","tile_id":1,"port":PORT}`. The Hub dials only `127.0.0.1:PORT` over TCP; configure the LAU1 receiver to listen on loopback only. The binding is in memory and is not restored after a Hub restart. Port 0 removes the binding and immediately closes both sides of any open tunnel.

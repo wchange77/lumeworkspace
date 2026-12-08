@@ -87,7 +87,7 @@ func enrollCodeCommand(ctx context.Context, args []string, out, errOut io.Writer
 	addr := fs.String("addr", "", "Hub TLS host:port (auto-discovers on LAN if omitted)")
 	identityPath := fs.String("identity", filepath.Join(stateDir(), "client.key"), "persistent client identity seed path")
 	label := fs.String("label", "Desktop", "human-readable device label")
-	kind := fs.String("kind", "desktop", "source kind: desktop, android, ios, or miracast")
+	kind := fs.String("kind", "desktop", "source kind: desktop, android, ios, miracast, or scrcpy")
 	timeout := fs.Duration("timeout", defaultScanPairTimeout, "LAN discovery timeout when --addr is omitted")
 	jsonOut := fs.Bool("json", false, "print JSON instead of human-readable output")
 	fs.Usage = func() {
@@ -109,7 +109,7 @@ func enrollCodeCommand(ctx context.Context, args []string, out, errOut io.Writer
 		return errors.New("specify a 6-digit pairing code with --code")
 	}
 	if !pairing.RemoteKind(*kind) {
-		return fmt.Errorf("unsupported --kind %q (expected desktop, android, ios, or miracast)", *kind)
+		return fmt.Errorf("unsupported --kind %q (expected desktop, android, ios, miracast, or scrcpy)", *kind)
 	}
 	cleanLabel := strings.TrimSpace(*label)
 	if cleanLabel == "" {

@@ -4,10 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.android") version "1.9.23"
 }
 
-val licenseAssets = layout.buildDirectory.dir("generated/licenseAssets")
-val copyLicenseAssets by tasks.registering(Sync::class) {
+val metadataAssets = layout.buildDirectory.dir("generated/metadataAssets")
+val copyMetadataAssets by tasks.registering(Sync::class) {
     from(rootProject.file("../../LICENSE"), rootProject.file("../../THIRD_PARTY_NOTICES.md"))
-    into(licenseAssets)
+    from(rootProject.file("../scrcpy/SCRCPY_SERVER_PIN.txt"))
+    into(metadataAssets)
 }
 
 // The release build passes -PlumeVersionName=major.minor.patch; the version code follows from it.
@@ -41,14 +42,15 @@ android {
     sourceSets["main"].apply {
         java.srcDirs("../java", "../../../rtc/android/java")
         jniLibs.srcDir(layout.buildDirectory.dir("generated/lumeNative/jniLibs"))
-        assets.srcDir(licenseAssets)
+        assets.srcDir(metadataAssets)
     }
     packaging {
         jniLibs {
-            // Android extracts the Hub PIE into the read-only, executable native library directory.
+            // Android extracts the PIEs into the read-only, executable native library directory.
             useLegacyPackaging = true
             keepDebugSymbols.add("**/liblumehub.so")
             keepDebugSymbols.add("**/liblumeairplay.so")
+            keepDebugSymbols.add("**/liblumescrcpy.so")
         }
     }
 }
@@ -58,5 +60,5 @@ dependencies {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(copyLicenseAssets)
+    dependsOn(copyMetadataAssets)
 }

@@ -736,11 +736,19 @@ jobs:
               "lib/arm64-v8a/liblume_rtc.so",
               "lib/arm64-v8a/liblumehub.so",
               "lib/arm64-v8a/liblumeairplay.so",
+              "lib/arm64-v8a/liblumescrcpy.so",
               "assets/LICENSE",
               "assets/THIRD_PARTY_NOTICES.md",
+              "assets/SCRCPY_SERVER_PIN.txt",
           }
           with zipfile.ZipFile(sys.argv[1]) as zf:
               names = set(zf.namelist())
+              if "assets/SCRCPY_SERVER_PIN.txt" in names:
+                  with open("box/scrcpy/SCRCPY_SERVER_PIN.txt", "rb") as pin:
+                      if zf.read("assets/SCRCPY_SERVER_PIN.txt") != pin.read():
+                          raise SystemExit("LumeBox APK scrcpy pin differs from the source pin")
+              if any(name.lower().endswith(".jar") or name.rsplit("/", 1)[-1].lower().startswith("scrcpy-server") for name in names):
+                  raise SystemExit("LumeBox APK contains a server JAR")
           missing = sorted(required - names)
           if missing:
               raise SystemExit(f"LumeBox APK missing required entries: {missing}")

@@ -92,6 +92,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var airplaySwitch: Switch
     private lateinit var airplayPinSwitch: Switch
     private lateinit var airplayText: TextView
+    private lateinit var airplayPinOverlay: FrameLayout
+    private lateinit var airplayPinCard: LinearLayout
+    private lateinit var airplayPinCodeText: TextView
+    private lateinit var airplayPinCountdownText: TextView
+    private lateinit var airplayPinDismissButton: Button
     private lateinit var licenseButton: Button
     private lateinit var consentOverlay: FrameLayout
     private lateinit var consentCard: LinearLayout
@@ -131,6 +136,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var airplayPinRequired = false
     private var updatingAirPlaySwitches = false
     private var airplayPinActive = false
+    private var activeAirPlayPinSeq = 0L
+    private var airplayPinExpiresUptimeMs = 0L
+    private var airplayPinTickerRunning = false
+    private var dismissedAirPlayPinOnBackDown = false
     private var displayMode = BoxDisplayMode.MONO_2D
     private var hasExplicitDisplayModePref = false
     private var workspaceZoom = WorkspaceZoomController()
@@ -376,10 +385,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 startPairingTicker()
             }
         }
+        if (visible && airplayPinActive) {
+            syncAirPlayPinOverlay()
+        }
     }
 
     override fun onPause() {
         stopPairingTicker()
+        stopAirPlayPinTicker()
         releaseTransientInputFocus()
         super.onPause()
     }
@@ -387,11 +400,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         visible = false
         stopPairingTicker()
+        stopAirPlayPinTicker()
         mainHandler.removeCallbacks(autoCollapse)
         mainHandler.removeCallbacks(backLongPressRunnable)
         val resetEffects = inputStateMachine.reset()
         if (resetEffects.isNotEmpty()) applyInputEffects(resetEffects)
         hideOskOverlay(returnToHud = false)
+        hideAirPlayPinOverlay()
         updateTileControlBanner(null)
         clearWorkspaceToast()
         clearPairingFeedback()
@@ -414,6 +429,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         stopPairingTicker()
+        stopAirPlayPinTicker()
         mainHandler.removeCallbacksAndMessages(null)
         licenseDialog?.dismiss()
         licenseDialog = null
@@ -444,6 +460,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         noteUserActivity()
         if (licenseDialog?.isShowing == true) {
             return super.dispatchKeyEvent(event)
+        }
+        if (inputStateMachine.layer != BoxInputLayer.CONSENT_CARD &&
+            inputStateMachine.layer != BoxInputLayer.ON_SCREEN_KEYBOARD
+        ) {
+            val isPinDismissKey = event.keyCode == KeyEvent.KEYCODE_BACK ||
+                event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                event.keyCode == KeyEvent.KEYCODE_ENTER
+            if (isPinDismissKey) {
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    event.repeatCount == 0 &&
+                    ::airplayPinOverlay.isInitialized &&
+                    airplayPinOverlay.visibility == View.VISIBLE
+                ) {
+                    dismissedAirPlayPinOnBackDown = true
+                    dismissAirPlayPinOverlay()
+                    return true
+                }
+                if ((event.action == KeyEvent.ACTION_UP || event.isCanceled) && dismissedAirPlayPinOnBackDown) {
+                    dismissedAirPlayPinOnBackDown = false
+                    return true
+                }
+                if (::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE) {
+                    return event.action != KeyEvent.ACTION_UP
+                }
+            } else if (::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE) {
+                // Only swallow presses while the PIN overlay is shown; let key-up pass through so
+                // any key held just before the overlay appeared cannot get stuck on a remote tile.
+                if (event.action != KeyEvent.ACTION_UP) {
+                    return true
+                }
+            }
         }
         val layerBefore = inputStateMachine.layer
         val isModalLayer = layerBefore == BoxInputLayer.CONSENT_CARD ||
@@ -647,6 +695,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             isFocusable = false
             isClickable = false
         }
+        airplayPinOverlay = buildAirPlayPinOverlay()
         consentOverlay = buildConsentOverlay()
         oskOverlay = buildOskOverlay()
         val overlayFrame = FrameLayout(this).apply {
@@ -676,6 +725,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 ).apply {
                     bottomMargin = dp(8)
                 },
+            )
+            addView(
+                airplayPinOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
             )
             addView(
                 oskOverlay,
@@ -963,6 +1019,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 applyButtonRowOrientation(row, shouldStack)
             }
         }
+        if (::airplayPinCard.isInitialized && availableWidth > 0) {
+            val targetPinW = minOf(dp(440), (availableWidth - dp(24)).coerceAtLeast(dp(240)))
+            val lp = airplayPinCard.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != targetPinW) {
+                lp.width = targetPinW
+                airplayPinCard.layoutParams = lp
+            }
+        }
         if (::consentCard.isInitialized && availableWidth > 0) {
             val targetConsentW = minOf(dp(500), (availableWidth - dp(24)).coerceAtLeast(dp(240)))
             val lp = consentCard.layoutParams as FrameLayout.LayoutParams
@@ -1080,14 +1144,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun updateAirPlay(status: AirPlayStatus) {
         latestAirPlayStatus = status
         val hadPin = airplayPinActive
-        airplayPinActive = !status.pinCode.isNullOrBlank()
-        if (airplayPinActive && !panelOpen) {
-            setPanelOpen(true)
-        } else if (hadPin && !airplayPinActive) {
-            lastInteractionMs = SystemClock.uptimeMillis()
+        val pinCode = status.pinCode?.trim()?.ifEmpty { null }
+        airplayPinActive = pinCode != null
+        if (airplayPinActive) {
+            if (!hadPin || status.pinSeq != activeAirPlayPinSeq) {
+                activeAirPlayPinSeq = status.pinSeq
+                airplayPinExpiresUptimeMs = SystemClock.uptimeMillis() + AIRPLAY_PIN_LIFETIME_MS
+            }
+        } else {
+            activeAirPlayPinSeq = 0L
+            airplayPinExpiresUptimeMs = 0L
+            if (hadPin) {
+                lastInteractionMs = SystemClock.uptimeMillis()
+            }
         }
         handleAirPlayConsent(status)
         updateAirPlayControls(status)
+        syncAirPlayPinOverlay()
         scheduleAutoCollapse()
     }
 
@@ -1850,12 +1923,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun updateModalFocusIsolation() {
         if (!::overlayColumn.isInitialized || !::consentOverlay.isInitialized || !::oskOverlay.isInitialized) return
         val modalVisible = consentOverlay.visibility == View.VISIBLE || oskOverlay.visibility == View.VISIBLE
-        overlayColumn.descendantFocusability = if (modalVisible) {
+        if (::airplayPinOverlay.isInitialized) {
+            syncAirPlayPinOverlay()
+        }
+        val pinVisible = ::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE
+        overlayColumn.descendantFocusability = if (modalVisible || pinVisible) {
             ViewGroup.FOCUS_BLOCK_DESCENDANTS
         } else {
             ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
-        if (modalVisible && overlayColumn.hasFocus()) {
+        if ((modalVisible || pinVisible) && overlayColumn.hasFocus()) {
             overlayColumn.clearFocus()
         }
     }
@@ -2032,6 +2109,177 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 ?: source?.let { getString(sourceKindText(it.kind)) }
                 ?: getString(R.string.source_kind_other)
             getString(R.string.audio_route_lock, label)
+        }
+    }
+
+    private val airplayPinTicker = object : Runnable {
+        override fun run() {
+            if (!visible || isDestroyed || !airplayPinActive) {
+                stopAirPlayPinTicker()
+                return
+            }
+            val remainingMs = airplayPinExpiresUptimeMs - SystemClock.uptimeMillis()
+            if (remainingMs <= 0L) {
+                dismissAirPlayPinOverlay()
+                return
+            }
+            updateAirPlayPinCountdownText(remainingMs)
+            mainHandler.postDelayed(this, PAIRING_TICK_MS)
+        }
+    }
+
+    private fun startAirPlayPinTicker() {
+        if (airplayPinTickerRunning) return
+        airplayPinTickerRunning = true
+        mainHandler.postDelayed(airplayPinTicker, PAIRING_TICK_MS)
+    }
+
+    private fun stopAirPlayPinTicker() {
+        if (!airplayPinTickerRunning) return
+        airplayPinTickerRunning = false
+        mainHandler.removeCallbacks(airplayPinTicker)
+    }
+
+    private fun buildAirPlayPinOverlay(): FrameLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+            background = roundedRect(Palette.MODAL_CARD_BG, Palette.ACCENT_BRIGHT, 2, 16)
+        }
+        airplayPinCard = card
+        card.addView(
+            TextView(this).apply {
+                text = getString(R.string.consent_protocol_airplay).uppercase(Locale.US)
+                textSize = 12f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Palette.ACCENT_BRIGHT)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(4))
+            },
+        )
+        card.addView(
+            label(getString(R.string.airplay_pin_overlay_title), size = 20, bold = true).apply {
+                gravity = Gravity.CENTER
+            },
+        )
+        airplayPinCodeText = TextView(this).apply {
+            textSize = 48f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundedRect(Palette.PANEL_SURFACE, Palette.PANEL_BORDER, 1, 12)
+            fontFeatureSettings = "tnum"
+        }
+        card.addView(airplayPinCodeText, fullWidth(top = 10, bottom = 10))
+        card.addView(
+            label(getString(R.string.airplay_pin_overlay_hint), size = 14, color = Palette.TEXT_SECONDARY).apply {
+                gravity = Gravity.CENTER
+            },
+            fullWidth(top = 2, bottom = 4),
+        )
+        airplayPinCountdownText = label("", size = 13, color = Palette.TEXT_WARNING).apply {
+            gravity = Gravity.CENTER
+            fontFeatureSettings = "tnum"
+        }
+        card.addView(airplayPinCountdownText, fullWidth(top = 0, bottom = 10))
+        airplayPinDismissButton = button(getString(R.string.airplay_pin_overlay_hide)) {
+            dismissAirPlayPinOverlay()
+        }.apply {
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+        }
+        card.addView(airplayPinDismissButton, fullWidth(top = 2))
+
+        return FrameLayout(this).apply {
+            setBackgroundColor(Palette.MODAL_SCRIM)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            addView(
+                card,
+                FrameLayout.LayoutParams(dp(440), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                    marginStart = dp(20)
+                    marginEnd = dp(20)
+                },
+            )
+        }
+    }
+
+    private fun updateAirPlayPinCountdownText(remainingMs: Long) {
+        if (!::airplayPinCountdownText.isInitialized) return
+        val remainingSec = ((remainingMs + 999L) / 1000L).coerceAtLeast(0L)
+        airplayPinCountdownText.text = getString(
+            R.string.airplay_pin_overlay_countdown,
+            formatCountdownClock(remainingSec),
+        )
+    }
+
+    private fun syncAirPlayPinOverlay() {
+        if (!::airplayPinOverlay.isInitialized) return
+        val pinCode = latestAirPlayStatus.pinCode?.trim()?.ifEmpty { null }
+        val higherModalVisible = (::consentOverlay.isInitialized && consentOverlay.visibility == View.VISIBLE) ||
+            (::oskOverlay.isInitialized && oskOverlay.visibility == View.VISIBLE)
+        if (!visible || !airplayPinActive || pinCode == null || higherModalVisible) {
+            if (airplayPinOverlay.visibility != View.GONE) {
+                airplayPinOverlay.visibility = View.GONE
+                if (::overlayColumn.isInitialized && !higherModalVisible) {
+                    overlayColumn.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                }
+            }
+            if (!visible || !airplayPinActive || pinCode == null) {
+                stopAirPlayPinTicker()
+            }
+            return
+        }
+        val remainingMs = airplayPinExpiresUptimeMs - SystemClock.uptimeMillis()
+        if (remainingMs <= 0L) {
+            dismissAirPlayPinOverlay()
+            return
+        }
+        airplayPinCodeText.text = formatAirPlayPinDigits(pinCode)
+        airplayPinCodeText.contentDescription = getString(
+            R.string.airplay_pin_code_description,
+            pinCode.toCharArray().joinToString(" "),
+        )
+        updateAirPlayPinCountdownText(remainingMs)
+        val wasVisible = airplayPinOverlay.visibility == View.VISIBLE
+        airplayPinOverlay.visibility = View.VISIBLE
+        if (::overlayColumn.isInitialized) {
+            overlayColumn.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            if (overlayColumn.hasFocus()) overlayColumn.clearFocus()
+        }
+        if (!wasVisible) {
+            releaseTransientInputFocus()
+            airplayPinDismissButton.requestFocus()
+        }
+        startAirPlayPinTicker()
+    }
+
+    private fun hideAirPlayPinOverlay(clearBackLatch: Boolean = true) {
+        stopAirPlayPinTicker()
+        airplayPinActive = false
+        activeAirPlayPinSeq = 0L
+        airplayPinExpiresUptimeMs = 0L
+        if (clearBackLatch) {
+            dismissedAirPlayPinOnBackDown = false
+        }
+        if (::airplayPinOverlay.isInitialized) {
+            airplayPinOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun dismissAirPlayPinOverlay() {
+        val seq = activeAirPlayPinSeq
+        hideAirPlayPinOverlay(clearBackLatch = false)
+        if (latestAirPlayStatus.phase == AirPlayPhase.PIN_PROMPT) {
+            latestAirPlayStatus = latestAirPlayStatus.copy(pinCode = null)
+        }
+        airplay.dismissPinPrompt(expectedPinSeq = seq)
+        updateModalFocusIsolation()
+        if (visible && !isModalOverlayActive()) {
+            if (panelOpen) hideButton.requestFocus() else hudCapsule.requestFocus()
         }
     }
 

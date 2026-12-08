@@ -126,6 +126,11 @@
     <string name="airplay_ready">Ready · Select “%1$s” in Screen Mirroring.</string>
     <string name="airplay_ready_pin">Ready · Select “%1$s” (PIN required).</string>
     <string name="airplay_pin_code">AirPlay PIN: %1$s</string>
+    <string name="airplay_pin_overlay_title">AirPlay PIN</string>
+    <string name="airplay_pin_overlay_hint">Enter this 4-digit code on your iPhone or iPad to pair.</string>
+    <string name="airplay_pin_overlay_countdown">Expires in %1$s · Press Back to hide</string>
+    <string name="airplay_pin_overlay_hide">Hide</string>
+    <string name="airplay_pin_code_description">AirPlay PIN %1$s</string>
     <string name="airplay_connecting">Connecting · %1$s</string>
     <string name="airplay_connected">Mirroring · %1$s</string>
     <string name="airplay_streaming">Mirroring · %1$s · %2$d×%3$d</string>

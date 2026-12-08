@@ -751,6 +751,159 @@ class UsbHidImuTest {
         assertEquals(30.0f, surround.maxYawDeg, 0.5f)
     }
 
+    @Test fun externalHeadAlignmentRejectsWearingSpikesAndLocksBeforeNativeDriftEstimator() {
+        val alignment = ExternalHeadAlignment()
+        alignment.setWorkspaceGeometry(tiles = 3, scale = 1.15f, distanceM = 2.0f, horizontalFovDeg = 40.6, verticalFovDeg = 23.46)
+        val g = STANDARD_GRAVITY_MPS2
+        var ts = 1_000_000_000L
+        val stepNs = 2_000_000L // 500 Hz
+
+        // 1. Settle for 0.25 s at rest -> must already be locked stationary (0.20 s < Rust 0.25 s hold).
+        var lastGy = 1f
+        for (i in 0 until 125) {
+            ts += stepNs
+            alignment.align(0f, 0f, 0f, 0f, g, 0f, ts, streamStart = (i == 0)) { _, gy, _, _, _, _, _ ->
+                lastGy = gy
+            }
+        }
+        assertEquals(0f, lastGy, 1e-6f)
+
+        // 2. While wearing glasses still, inject repeated 1-sample 0.06 rad/s MEMS/heartbeat spikes
+        //    and +/-0.015 rad/s breathing sway: yaw MUST stay rock-solid (zero twitch!).
+        var maxSpikeOutGy = 0f
+        for (i in 0 until 2500) {
+            ts += stepNs
+            val breathing = 0.012f * kotlin.math.sin(i * 0.015f)
+            val rate = if (i % 500 == 100) 0.060f else breathing
+            alignment.align(0f, rate, 0f, 0f, g, 0f, ts, streamStart = false) { _, gy, _, _, _, _, _ ->
+                if (kotlin.math.abs(gy) > maxSpikeOutGy) maxSpikeOutGy = kotlin.math.abs(gy)
+            }
+        }
+        assertEquals("1-sample 0.06 rad/s spike while still must not break stationary lock", 0f, maxSpikeOutGy, 1e-5f)
+        assertEquals(0f, alignment.clampedYawDeg, 1e-4f)
+
+        // 3. After a turn decelerating to slow 0.020 rad/s drift with periodic body-accel bumps (da > 0.30 m/s^2),
+        //    stationary lock MUST still engage well before native HeadTracker's 0.25 s stationary_hold_ns
+        //    (after 0.20 -> 0.020 rad/s, LP settles below 0.025 in ~90 ms and locks by 0.30 s, vs Rust's ~0.56 s).
+        ts += stepNs
+        alignment.align(0f, 0.20f, 0f, 0f, g, 0f, ts, streamStart = false) { _, _, _, _, _, _, _ -> }
+        for (i in 0 until 155) { // 0.31 s at 0.020 rad/s with accel bumps every 40 ms
+            ts += stepNs
+            val bumpedAy = if (i % 20 == 0) g + 0.45f else g
+            alignment.align(0f, 0.020f, 0f, 0f, bumpedAy, 0f, ts, streamStart = false) { _, gy, _, _, _, _, _ ->
+                lastGy = gy
+            }
+        }
+        assertEquals("yawStationary must re-lock before Rust drift estimator even with small accel bumps", 0f, lastGy, 1e-5f)
+
+        // 4. Deliberate head turn (1.0 rad/s) breaks out on the VERY FIRST sample with zero lag.
+        ts += stepNs
+        var turnOutGy = 0f
+        alignment.align(0f, 1.0f, 0f, 0f, g, 0f, ts, streamStart = false) { _, gy, _, _, _, _, _ ->
+            turnOutGy = gy
+        }
+        assertEquals("deliberate turn must break out immediately", 1.0f, turnOutGy, 1e-3f)
+    }
+
+    @Test fun decoderCalibrates900kHzFastAcrossStartupJitterWithout500msSkewJump() {
+        val decoder = UsbHidAgmDecoder()
+        val arbiter = ImuStreamArbiter(externalTimeoutNs = 500_000_000L)
+        val baseRecvNs = 200_000_000_000L
+        arbiter.reset(initialTimestampNs = baseRecvNs - 1_000_000L)
+
+        // Simulate 900 kHz MCU timer with a 35 ms USB scheduling jitter every 300 ms during startup:
+        // must lock to ~900 kHz within 0.5 s and never accumulate a 500 ms skew re-anchor jump.
+        var lastTs = 0L
+        var maxStepNs = 0L
+        for (i in 0..4000) {
+            val rawTs = 5_000_000L + i * 1_800L
+            val recvNs = baseRecvNs + i * 2_000_000L + if (i % 150 == 75) 35_000_000L else 0L
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = i,
+            )
+            val sample = decoder.decode(pkt, recvNs = recvNs)!!
+            val accepted = arbiter.acceptExternal(
+                sample.gx, sample.gy, sample.gz, sample.ax, sample.ay, sample.az,
+                sample.sampleNs, recvNs, recvNs,
+            )!!
+            if (i > 200 && lastTs > 0L) {
+                val step = accepted - lastTs
+                if (step > maxStepNs) maxStepNs = step
+            }
+            lastTs = accepted
+            if (i == 250) {
+                // Must already be calibrated to ~900 kHz by 0.5 s despite startup scheduling jitter.
+                assertEquals(900_000.0, decoder.estimatedTickRateHz, 15_000.0)
+            }
+        }
+        assertEquals(900_000.0, decoder.estimatedTickRateHz, 5_000.0)
+        assertTrue("expected no 500 ms skew jump (<= 50 ms), got $maxStepNs ns", maxStepNs <= 50_000_000L)
+    }
+
+    @Test fun decoderIgnoresPostStallBurstDuringColdStartAndRecoversFromLargeRateShift() {
+        val decoder = UsbHidAgmDecoder()
+        val baseRecvNs = 300_000_000_000L
+        var rawTs = 10_000_000L
+        var counter = 0
+
+        // First 5 packets arrive late/compressed right after a USB stall: warmup must skip them
+        // so cold-start locks accurately to 900 kHz rather than locking a biased rate.
+        val burstDelaysNs = longArrayOf(0L, 45_000_000L, 45_100_000L, 45_200_000L, 80_000_000L)
+        for (delay in burstDelaysNs) {
+            rawTs += 1_800L
+            counter++
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = counter,
+            )
+            decoder.decode(pkt, recvNs = baseRecvNs + delay)
+        }
+
+        var recvNs = baseRecvNs + 100_000_000L
+        for (i in 0 until 200) {
+            rawTs += 1_800L
+            recvNs += 2_000_000L
+            counter++
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = counter,
+            )
+            decoder.decode(pkt, recvNs = recvNs)
+        }
+        assertEquals(900_000.0, decoder.estimatedTickRateHz, 15_000.0)
+
+        // Even if the tick rate later shifts >25% away from the locked estimate (e.g. 900 kHz ->
+        // 500 kHz, >40% delta), two consecutive agreeing windows must self-heal instead of staying stuck.
+        for (i in 0 until 1500) {
+            rawTs += 1_000L // 500 kHz @ 2 ms cadence
+            recvNs += 2_000_000L
+            counter++
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = counter,
+            )
+            decoder.decode(pkt, recvNs = recvNs)
+        }
+        assertEquals(500_000.0, decoder.estimatedTickRateHz, 10_000.0)
+    }
+
     private fun buildAgmPacket(
         order: ByteOrder,
         ax: Float, ay: Float, az: Float,

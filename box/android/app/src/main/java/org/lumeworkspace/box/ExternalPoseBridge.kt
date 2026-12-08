@@ -198,6 +198,7 @@ internal class ImuStreamArbiter(
     private var hasExternalAnchor = false
     private var anchorSampleNs = 0L
     private var anchorRecvNs = 0L
+    @Volatile private var externalHardwareAttached = false
 
     fun reset(initialTimestampNs: Long = 0L) {
         lastAcceptedNs = initialTimestampNs.coerceAtLeast(0L)
@@ -208,6 +209,16 @@ internal class ImuStreamArbiter(
         hasExternalAnchor = false
         anchorSampleNs = 0L
         anchorRecvNs = 0L
+        externalHardwareAttached = false
+    }
+
+    /**
+     * Marks whether a dedicated external glasses USB HID IMU is currently attached and active.
+     * While `true`, transient USB stalls (>500 ms, e.g. audio standby) must never fall back to
+     * the pocket box's internal SensorManager gyro/accelerometer.
+     */
+    fun setExternalHardwareAttached(attached: Boolean) {
+        externalHardwareAttached = attached
     }
 
     /** Updates the monotonic floor when the native runtime is recreated without losing external stream state. */
@@ -215,8 +226,11 @@ internal class ImuStreamArbiter(
         lastAcceptedNs = initialTimestampNs.coerceAtLeast(0L)
     }
 
-    fun isExternalActive(nowNs: Long): Boolean =
+    private fun isExternalStreamFresh(nowNs: Long): Boolean =
         hasExternalSample && nowNs >= lastExternalRecvNs && (nowNs - lastExternalRecvNs) <= externalTimeoutNs
+
+    fun isExternalActive(nowNs: Long): Boolean =
+        externalHardwareAttached || isExternalStreamFresh(nowNs)
 
     /**
      * Validates and clamps an internal SensorManager IMU sample.
@@ -251,7 +265,7 @@ internal class ImuStreamArbiter(
         if (!isValidImuVector(gx, gy, gz, ax, ay, az)) return null
         if (recvNs <= 0L || nowNs <= 0L) return null
         val effectiveRecvNs = recvNs.coerceAtMost(nowNs)
-        val externalLive = isExternalActive(nowNs)
+        val externalLive = isExternalStreamFresh(nowNs)
         if (sampleNs > 0L && hasLastExternalSampleNs && sampleNs == lastExternalSampleNs) {
             // Reject stuck/duplicate sensor timestamps without extending external priority.
             return null
@@ -388,7 +402,10 @@ internal class ExternalHeadAlignment {
     // Clamped horizontal yaw & vertical pitch emitted to the native 3DoF tracker.
     private var clampedYawRad = 0f
     private var emittedPitchRad = 0f
-    // Hysteresis matching native HeadTracker::StationaryDriftEstimator (0.025 enter / 0.035 exit).
+    // Hysteresis matching native HeadTracker::StationaryDriftEstimator (0.025 enter / 0.035 exit),
+    // with a shorter hold (0.20 s < 0.25 s) and low-pass spike rejection so wearing-glasses noise
+    // never breaks out on 1-sample spikes or lets native HeadTracker learn phantom yaw bias.
+    private var yawRateLp = 0f
     private var yawCalmForS = 0f
     private var yawStationary = false
 
@@ -504,6 +521,7 @@ internal class ExternalHeadAlignment {
         refUpZ = 0f
         clampedYawRad = 0f
         emittedPitchRad = 0f
+        yawRateLp = 0f
         yawCalmForS = 0f
         yawStationary = false
         restForS = 0f
@@ -531,12 +549,14 @@ internal class ExternalHeadAlignment {
         calmMaxGyroRadS = 0f
         graceLeftS = 0f
         clampedYawRad = 0f
+        yawRateLp = 0f
     }
 
     /** Resets tracker-coupled emitted pose state when a fresh native LumeBox runtime is created. */
     fun onRuntimeReset() {
         armAutoRecenter()
         emittedPitchRad = 0f
+        yawRateLp = 0f
         yawCalmForS = 0f
         yawStationary = false
     }
@@ -545,6 +565,7 @@ internal class ExternalHeadAlignment {
     fun requestRecenter() {
         manualRecenterPending = true
         clampedYawRad = 0f
+        yawRateLp = 0f
     }
 
     /**
@@ -553,6 +574,7 @@ internal class ExternalHeadAlignment {
      */
     fun syncYawCenter() {
         clampedYawRad = 0f
+        yawRateLp = 0f
     }
 
     internal inline fun align(
@@ -818,30 +840,52 @@ internal class ExternalHeadAlignment {
         }
 
         // 4. Horizontal edge-clamped yaw output (never drifts into empty black void past arc edges).
-        //    Stationary hysteresis mirrors HeadTracker::StationaryDriftEstimator (0.025 enter / 0.035 exit)
-        //    so clampedYawRad never advances while native HeadTracker suppresses slow drift.
+        //    Low-pass spike rejection + fast deliberate-turn bypass prevents single-sample MEMS/pulse
+        //    spikes from shaking 25 ms scanout prediction while keeping 0 ms lag on real head turns.
+        //    Entering yawStationary at 0.20 s (< native HeadTracker's 0.25 s stationary_hold_ns)
+        //    prevents native StationaryDriftEstimator from learning a phantom bias and snapping back.
         val outGy: Float
         if (dtS > 0f && upStarted && !shouldRecenter) {
+            val alphaYawLp = min(1f, dtS / YAW_LP_TAU_S)
+            yawRateLp += alphaYawLp * (rawYawRateRadS - yawRateLp)
             val absYawRate = abs(rawYawRateRadS)
+            val absYawLp = abs(yawRateLp)
             if (yawStationary) {
-                if (absYawRate >= YAW_STATIONARY_EXIT_RAD_S) {
+                if (absYawRate >= YAW_FAST_EXIT_RAD_S) {
+                    yawStationary = false
+                    yawCalmForS = 0f
+                    yawRateLp = rawYawRateRadS
+                } else if (absYawLp >= YAW_STATIONARY_EXIT_RAD_S) {
                     yawStationary = false
                     yawCalmForS = 0f
                 }
-            } else if (absYawRate < YAW_STATIONARY_ENTER_RAD_S && daMag < STILL_ACCEL_DELTA_MPS2) {
+            } else if (absYawLp < YAW_STATIONARY_ENTER_RAD_S && absYawRate < YAW_STATIONARY_EXIT_RAD_S) {
                 yawCalmForS += dtS
-                if (yawCalmForS >= STILL_HOLD_S) {
+                if (yawCalmForS >= YAW_STATIONARY_HOLD_S) {
                     yawStationary = true
+                    yawRateLp = 0f
                 }
             } else {
                 yawCalmForS = 0f
             }
-            val deadbandedRate = if (yawStationary) 0f else rawYawRateRadS
+            val deadbandedRate = when {
+                yawStationary -> 0f
+                absYawRate >= YAW_FAST_EXIT_RAD_S -> rawYawRateRadS
+                absYawRate <= YAW_BLEND_LOW_RAD_S -> yawRateLp
+                else -> {
+                    val blend = (absYawRate - YAW_BLEND_LOW_RAD_S) / (YAW_FAST_EXIT_RAD_S - YAW_BLEND_LOW_RAD_S)
+                    yawRateLp * (1f - blend) + rawYawRateRadS * blend
+                }
+            }
             val limit = maxYawLimitRad()
             val nextYaw = (clampedYawRad + deadbandedRate * dtS).coerceIn(-limit, limit)
             outGy = (nextYaw - clampedYawRad) / dtS
             clampedYawRad = nextYaw
         } else {
+            if (shouldRecenter) {
+                yawRateLp = 0f
+                yawCalmForS = 0f
+            }
             outGy = 0f
         }
 
@@ -1049,6 +1093,10 @@ internal class ExternalHeadAlignment {
         private const val BIAS_MAX_RAD_S = 3.0f * DEG_TO_RAD_F
         private const val YAW_STATIONARY_ENTER_RAD_S = 0.025f
         private const val YAW_STATIONARY_EXIT_RAD_S = 0.035f
+        private const val YAW_STATIONARY_HOLD_S = 0.20f
+        private const val YAW_LP_TAU_S = 0.025f
+        private const val YAW_BLEND_LOW_RAD_S = 0.06f
+        private const val YAW_FAST_EXIT_RAD_S = 0.12f
 
         // Posture-agnostic WearDetector thresholds (tight desk-noise floor + multi-screen scan immunity).
         private const val REST_GYRO_RAD_S = 0.35f * DEG_TO_RAD_F

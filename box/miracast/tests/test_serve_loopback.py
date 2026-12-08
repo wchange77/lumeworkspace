@@ -534,6 +534,19 @@ def check_pin_backoff(binary, library):
             check_pin_exchange(peer, mice, pin, accepted=True)
             assert_no_pin(proc, wait=0.05)
 
+        # Normal disconnects / user cancellations after DTLS (without submitting a wrong PIN)
+        # must NOT accumulate global PIN failure backoff or block another source IP.
+        for _ in range(3):
+            with start_source(port, session_request()) as mice:
+                _ = proc.pin()
+                peer = begin_dtls(stack, library, mice)
+                peer.close()
+        with start_source(port, session_request(), source_ip="127.0.0.5") as mice:
+            pin = proc.pin()
+            peer = begin_dtls(stack, library, mice)
+            check_pin_exchange(peer, mice, pin, accepted=True, source_ip="127.0.0.5")
+            assert_no_pin(proc, wait=0.05)
+
         # Because valid PIN cleared backoff, one subsequent failure does not immediately block.
         with start_source(port, session_request()) as mice:
             pin = proc.pin()

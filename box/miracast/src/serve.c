@@ -29,6 +29,7 @@
 #define PIN_BACKOFF_GLOBAL_THRESHOLD 3u
 #define PIN_BACKOFF_BASE_MS 2000u
 #define PIN_BACKOFF_MAX_MS 3600000u
+#define PIN_TIMEOUT_BACKOFF_MAX_MS 30000u
 #define PIN_BACKOFF_IP_SLOTS 16u
 #define DTLS_RECORD_OVERHEAD_MAX 256u
 #define CONSENT_DEADLINE_MS 10000u
@@ -55,6 +56,7 @@ typedef struct {
     struct sockaddr_in local;
     SSL *dtls;
     char pin[9];
+    bool pin_mismatch;
     uint64_t security_limit_ms;
     ReceiverPhase phase;
     uint64_t deadline_ms;
@@ -74,6 +76,7 @@ typedef struct {
 typedef struct {
     uint32_t addr;
     uint32_t failures;
+    uint32_t timeouts;
     uint64_t blocked_until_ms;
     uint64_t last_seen_ms;
 } PinIpBackoff;
@@ -183,45 +186,35 @@ static int write_peer(int fd, const void *data, size_t len) {
     return len == 0u ? 0 : lume_mc_send_all(fd, data, len, NETWORK_WRITE_MS);
 }
 
-static uint64_t backoff_duration_ms(uint32_t failures, uint32_t threshold) {
+static uint64_t backoff_duration_ms(uint32_t failures, uint32_t threshold, uint64_t cap_ms) {
     if (failures < threshold) return 0u;
     uint32_t shift = failures - threshold;
-    if (shift >= 12u) return PIN_BACKOFF_MAX_MS;
+    if (shift >= 12u) return cap_ms;
     uint64_t delay = (uint64_t)PIN_BACKOFF_BASE_MS << shift;
-    return delay > PIN_BACKOFF_MAX_MS ? PIN_BACKOFF_MAX_MS : delay;
+    return delay > cap_ms ? cap_ms : delay;
 }
 
 static bool pin_backoff_active(const Receiver *r, uint32_t peer_addr, uint64_t now) {
     if (now < r->pin_blocked_until_ms) return true;
     for (size_t i = 0u; i < PIN_BACKOFF_IP_SLOTS; ++i) {
         const PinIpBackoff *e = &r->pin_ip_backoff[i];
-        if (e->failures > 0u && e->addr == peer_addr && now < e->blocked_until_ms) {
+        if ((e->failures > 0u || e->timeouts > 0u) && e->addr == peer_addr &&
+            now < e->blocked_until_ms) {
             return true;
         }
     }
     return false;
 }
 
-static void pin_backoff_record_failure(Receiver *r, uint32_t peer_addr,
-                                       bool timed_out, uint64_t now) {
-    if (r->pin_failures_global < UINT32_MAX) r->pin_failures_global++;
-    uint64_t global_delay = backoff_duration_ms(r->pin_failures_global,
-                                                PIN_BACKOFF_GLOBAL_THRESHOLD);
-    if (global_delay > 0u && now + global_delay > r->pin_blocked_until_ms) {
-        r->pin_blocked_until_ms = now + global_delay;
-    }
-
-    PinIpBackoff *slot = NULL;
+static PinIpBackoff *pin_backoff_slot(Receiver *r, uint32_t peer_addr, uint64_t now) {
     PinIpBackoff *free_slot = NULL;
     PinIpBackoff *evict_expired = NULL;
     PinIpBackoff *evict_oldest = &r->pin_ip_backoff[0];
     for (size_t i = 0u; i < PIN_BACKOFF_IP_SLOTS; ++i) {
         PinIpBackoff *e = &r->pin_ip_backoff[i];
-        if (e->failures > 0u && e->addr == peer_addr) {
-            slot = e;
-            break;
-        }
-        if (e->failures == 0u) {
+        bool occupied = e->failures > 0u || e->timeouts > 0u;
+        if (occupied && e->addr == peer_addr) return e;
+        if (!occupied) {
             if (!free_slot) free_slot = e;
         } else {
             if (now >= e->blocked_until_ms &&
@@ -233,15 +226,39 @@ static void pin_backoff_record_failure(Receiver *r, uint32_t peer_addr,
             }
         }
     }
-    if (!slot) {
-        slot = free_slot ? free_slot : (evict_expired ? evict_expired : evict_oldest);
-        *slot = (PinIpBackoff){0};
+    PinIpBackoff *slot = free_slot ? free_slot : (evict_expired ? evict_expired : evict_oldest);
+    *slot = (PinIpBackoff){.addr = peer_addr};
+    return slot;
+}
+
+/* Only verified PIN mismatches feed global exponential backoff so transient network drops
+ * or user cancellations never lock out other legitimate devices. */
+static void pin_backoff_record_mismatch(Receiver *r, uint32_t peer_addr, uint64_t now) {
+    if (r->pin_failures_global < UINT32_MAX) r->pin_failures_global++;
+    uint64_t global_delay = backoff_duration_ms(r->pin_failures_global,
+                                                PIN_BACKOFF_GLOBAL_THRESHOLD,
+                                                PIN_BACKOFF_MAX_MS);
+    if (global_delay > 0u && now + global_delay > r->pin_blocked_until_ms) {
+        r->pin_blocked_until_ms = now + global_delay;
     }
-    if (slot->failures == 0u) slot->addr = peer_addr;
+
+    PinIpBackoff *slot = pin_backoff_slot(r, peer_addr, now);
     if (slot->failures < UINT32_MAX) slot->failures++;
     slot->last_seen_ms = now;
-    uint32_t ip_threshold = timed_out ? 1u : PIN_BACKOFF_IP_THRESHOLD;
-    uint64_t ip_delay = backoff_duration_ms(slot->failures, ip_threshold);
+    uint64_t ip_delay = backoff_duration_ms(slot->failures, PIN_BACKOFF_IP_THRESHOLD,
+                                            PIN_BACKOFF_MAX_MS);
+    if (ip_delay > 0u && now + ip_delay > slot->blocked_until_ms) {
+        slot->blocked_until_ms = now + ip_delay;
+    }
+}
+
+/* Handshake / pre-PIN timeouts incur a short, bounded per-source cooldown to deter slot
+ * hogging without affecting other source IPs. */
+static void pin_backoff_record_timeout(Receiver *r, uint32_t peer_addr, uint64_t now) {
+    PinIpBackoff *slot = pin_backoff_slot(r, peer_addr, now);
+    if (slot->timeouts < UINT32_MAX) slot->timeouts++;
+    slot->last_seen_ms = now;
+    uint64_t ip_delay = backoff_duration_ms(slot->timeouts, 1u, PIN_TIMEOUT_BACKOFF_MAX_MS);
     if (ip_delay > 0u && now + ip_delay > slot->blocked_until_ms) {
         slot->blocked_until_ms = now + ip_delay;
     }
@@ -251,17 +268,22 @@ static void pin_backoff_clear(Receiver *r, uint32_t peer_addr) {
     r->pin_failures_global = 0u;
     r->pin_blocked_until_ms = 0u;
     for (size_t i = 0u; i < PIN_BACKOFF_IP_SLOTS; ++i) {
-        if (r->pin_ip_backoff[i].failures > 0u && r->pin_ip_backoff[i].addr == peer_addr) {
-            r->pin_ip_backoff[i] = (PinIpBackoff){0};
+        PinIpBackoff *e = &r->pin_ip_backoff[i];
+        if ((e->failures > 0u || e->timeouts > 0u) && e->addr == peer_addr) {
+            *e = (PinIpBackoff){0};
         }
     }
 }
 
 static void finish_session(Receiver *r, bool timed_out) {
     ReceiverSession *s = &r->session;
-    if (s->mice_fd >= 0 && r->cfg->pin_required && !s->source.pin_verified &&
-        (s->dtls != NULL || timed_out)) {
-        pin_backoff_record_failure(r, s->peer.sin_addr.s_addr, timed_out, lume_mc_mono_ms());
+    if (s->mice_fd >= 0 && r->cfg->pin_required && !s->source.pin_verified) {
+        uint64_t now = lume_mc_mono_ms();
+        if (s->pin_mismatch) {
+            pin_backoff_record_mismatch(r, s->peer.sin_addr.s_addr, now);
+        } else if (timed_out) {
+            pin_backoff_record_timeout(r, s->peer.sin_addr.s_addr, now);
+        }
     }
     lume_miracast_egress_set_consent(s->egress, false);
     lume_wfd_mpegts_destroy(s->demux);
@@ -389,6 +411,9 @@ static int check_pin(Receiver *r, const LumeMiceMessage *msg) {
     int rc = lume_mice_dtls_pin_hash(s->pin, s->peer.sin_addr, expected);
     bool valid = rc == 0 && CRYPTO_memcmp(expected, msg->pin_challenge, sizeof(expected)) == 0;
     lume_mc_secure_zero(expected, sizeof(expected));
+    if (!valid) {
+        s->pin_mismatch = true;
+    }
 
     LumeMiceMessage reply = {
         .version = LUME_MICE_VERSION_1,

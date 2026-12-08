@@ -1,3 +1,5 @@
+import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -5,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config, render_branding_header
-from build_desktop import build
+from build_desktop import build, locked_xmake_environment, prepare_xmake_repository
 from desktop_extensions import (
     HUB_PAIR_BRIDGE_HEADER, SRC, WIN, Seams, _sponsor_ui, hub_pair_bridge, upstream_sponsors,
     virtual_displays,
@@ -17,27 +19,91 @@ from smoke_desktop import scan_payload
 class DesktopLayersTest(unittest.TestCase):
     def setUp(self):
         self.config = load_config(DEFAULT_CONFIG_PATH)
+        self.lock = json.loads(DEFAULT_CONFIG_PATH.with_name("upstream.json").read_text(encoding="utf-8"))
 
     def test_windows_build_enables_mit_vdd_by_default_and_rejects_disable(self):
+        env = {"XMAKE_MAIN_REPO": "locked"}
         with patch("build_desktop.sys.platform", "win32"), \
                 patch("build_desktop.shutil.which", return_value="xmake"), \
-                patch("build_desktop.run") as run:
-            build(Path("source"), "0.1.0", "x64", 4, False)
-            build(Path("source"), "0.1.0", "x64", 4, False, mit_vdd=True)
+                patch("build_desktop.locked_xmake_environment", return_value=env), \
+                patch("build_desktop.run", return_value=b"xmake v3.1.1+HEAD.test") as run:
+            build(Path("source"), "0.1.0", "x64", 4, False, lock=self.lock)
+            configs = [call for call in run.call_args_list if call.args[1] == "f"]
+            self.assertEqual(len(configs), 1)
+            self.assertIn("--LUME_ENABLE_MIT_VDD=true", configs[0].args)
+            self.assertTrue(all(call.kwargs["env"] == env for call in run.call_args_list))
             with self.assertRaisesRegex(ValueError, "sole supported"):
-                build(Path("source"), "0.1.0", "x64", 4, False, mit_vdd=False)
-        self.assertIn("--LUME_ENABLE_MIT_VDD=true", run.call_args_list[0].args)
-        self.assertIn("--LUME_ENABLE_MIT_VDD=true", run.call_args_list[2].args)
+                build(Path("source"), "0.1.0", "x64", 4, False, lock=self.lock, mit_vdd=False)
+
+    def test_wrong_xmake_version_fails_before_configure(self):
+        with patch("build_desktop.sys.platform", "win32"), \
+                patch("build_desktop.shutil.which", return_value="xmake"), \
+                patch("build_desktop.locked_xmake_environment", return_value={}), \
+                patch("build_desktop.run", return_value=b"xmake v3.1.2") as run:
+            with self.assertRaisesRegex(ValueError, "Xmake 3.1.1"):
+                build(Path("source"), "0.1.0", "x64", 4, False, lock=self.lock)
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["--version"])
 
     def test_xmake_configure_retries_transient_failure(self):
         err = subprocess.CalledProcessError(255, ["xmake", "f"])
         with patch("build_desktop.sys.platform", "darwin"), \
                 patch("build_desktop.shutil.which", return_value="xmake"), \
+                patch("build_desktop.locked_xmake_environment", return_value={}), \
                 patch("build_desktop.time.sleep") as sleep, \
-                patch("build_desktop.run", side_effect=[err, None, None]) as run:
-            build(Path("source"), "0.1.0", "x86_64", 4, False)
-        self.assertEqual(run.call_count, 3)
+                patch("build_desktop.run", side_effect=[b"xmake v3.1.1", err, None, None]) as run:
+            build(Path("source"), "0.1.0", "x86_64", 4, False, lock=self.lock)
+        self.assertEqual([c.args[1] for c in run.call_args_list], ["--version", "f", "f", "b"])
         sleep.assert_called_once_with(5)
+
+    def test_xmake_uses_both_locked_indexes_on_windows(self):
+        work = Path("isolated")
+        revision = self.lock["xmake_repo_revision"]
+        artifacts = self.lock["xmake_windows_artifacts_revision"]
+        with patch("build_desktop.prepare_xmake_repository") as fetch:
+            env = locked_xmake_environment(work, self.lock, "windows")
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(env["XMAKE_MAIN_REPO"], str(work / "xmake-repos" / revision))
+        self.assertEqual(env["XMAKE_BINARY_REPO"], str(work / "xmake-repos" / artifacts))
+        self.assertEqual(Path(env["XMAKE_GLOBALDIR"]).parent, work)
+
+    def test_windows_xmake_ignores_executable_entries_in_path(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            wrong_tool = root / "other.exe"
+            wrong_tool.touch()
+            path = os.pathsep.join([str(wrong_tool), str(root)])
+            with patch.dict(os.environ, PATH=path), patch("build_desktop.prepare_xmake_repository"):
+                env = locked_xmake_environment(root, self.lock, "windows")
+                self.assertEqual(os.environ["PATH"], path)
+            self.assertEqual(env["PATH"], str(root))
+
+    def test_xmake_prepares_frozen_checkout_and_rejects_dirty_or_newer_recipe(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream = root / "upstream"
+            upstream.mkdir()
+            recipe = upstream / "recipe.lua"
+
+            def git(*args):
+                return subprocess.run(
+                    ("git", "-c", "user.name=Test", "-c", "user.email=test@example.test", *args),
+                    cwd=upstream, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init")
+            recipe.write_text("pinned", encoding="ascii")
+            git("add", ".")
+            git("commit", "-m", "pinned")
+            pinned = git("rev-parse", "HEAD")
+            recipe.write_text("later", encoding="ascii")
+            git("commit", "-am", "later")
+            dest = root / "frozen"
+            prepare_xmake_repository(dest, upstream.as_uri(), pinned)
+            self.assertEqual((dest / recipe.name).read_text(encoding="ascii"), "pinned")
+            with self.assertRaisesRegex(ValueError, "not the clean locked revision"):
+                prepare_xmake_repository(dest, upstream.as_uri(), git("rev-parse", "HEAD"))
+            (dest / recipe.name).write_text("dirty", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "not the clean locked revision"):
+                prepare_xmake_repository(dest, upstream.as_uri(), pinned)
 
     def test_brand_icon_formats(self):
         files = generated_files(self.config)
@@ -240,7 +306,12 @@ class DesktopLayersTest(unittest.TestCase):
                 '  json["last_action"] = job->last_action;\n'
                 '  json["last_error"] = job->last_error;\n'
                 '}\n'
-                'bool check() {\n'
+                'void run() {\n'
+                '  std::string last_stage;\n'
+                '    DWORD wait_result =\n'
+                '        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);\n'
+                '}\n'
+                'std::string HandleVirtualDisplayCommand() {\n'
                 '      std::filesystem::weakly_canonical(client.parent_path(), ignored);\n'
                 '      std::filesystem::path(own).parent_path(), ignored);\n'
                 '  const bool mutating =\n'
@@ -278,6 +349,31 @@ class DesktopLayersTest(unittest.TestCase):
                           snapshots[0]["apps/desktop/xmake/targets.lua"])
             self.assertIn('add_syslinks("Cfgmgr32", "Uuid", "Shell32", "Ole32")',
                           snapshots[0]["apps/desktop/xmake/targets.lua"])
+            helper = snapshots[0][SRC + WIN + "service/session_helper_main.cpp"]
+            self.assertIn('StartVirtualDisplayJob(&virtual_display_job, "recover"', helper)
+            self.assertIn("lume::VirtualDisplayRecoveryPending()", helper)
+
+            # An existing work directory may have the old generated VDD code.
+            legacy_destructor = (
+                "    std::string error;\n"
+                "    if (manual_monitors && !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
+                '      LOG_WARN("Could not release manual virtual displays: {}", error);\n'
+            )
+            shutdown = "    if (worker.joinable()) worker.join();\n"
+            legacy_handler = (
+                "\n  if (set_count) {\n"
+                "    return StartVirtualDisplayJob(job, \"set-count\", [job, target](std::string* error) {\n"
+                "      return lume::SetOwnedDisplayCount(target, owned, error, /*clear_orphans=*/target == 0);\n"
+                "    });\n"
+                "  }\n"
+            )
+            helper_file = root / (SRC + WIN + "service/session_helper_main.cpp")
+            previous = helper.replace(shutdown, shutdown + legacy_destructor, 1) + legacy_handler
+            helper_file.write_text(previous, encoding="utf-8")
+            seams = Seams(root)
+            virtual_displays(seams)
+            seams.write()
+            self.assertEqual(helper_file.read_text(encoding="utf-8"), helper)
             self.assertNotIn("LUME_MIT_VDD_HELPER", snapshots[0][SRC + "app/main.cpp"])
             vdisplay_hdr = (root / SRC / "lume_ext" / "vdisplay_win.h").read_text(encoding="utf-8")
             self.assertIn("#ifdef LUME_MIT_VDD_HELPER", vdisplay_hdr)
@@ -288,3 +384,85 @@ class DesktopLayersTest(unittest.TestCase):
             self.assertNotIn("UsesLegacyVirtualDisplays", helper_out)
             self.assertIn("mit_vdd_sole_provider_required", snapshots[0][legacy_driver_rel])
             self.assertFalse((root / SRC / "lume_ext" / ("usb" + "mmidd_package_win.h")).exists())
+
+    def test_virtual_displays_recovery_uses_bounded_exponential_backoff(self):
+        legacy_driver_rel = SRC + WIN + "virtual_display/" + "usb" + "mmidd" + "_virtual_display.cpp"
+        legacy_hdr = "usb" + "mmidd" + "_virtual_display.h"
+        files = {
+            "apps/desktop/xmake/options.lua": "function setup_options_and_dependencies(enable_dependencies)\nend\n",
+            "apps/desktop/xmake/targets.lua": (
+                '        target("crossdesk_session_helper")\n'
+                '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n'
+            ),
+            SRC + "app/main.cpp": (
+                '#ifdef _WIN32\n#include "lume_ext/window_capture_win.h"\n#endif\n'
+                'int main(int argc, char* argv[]) {\n'
+                '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n'
+                '    return 0;\n  }\n}\n'
+            ),
+            SRC + WIN + "service/session_helper_main.cpp": (
+                f'#include "{legacy_hdr}"\n'
+                'struct VirtualDisplayJobState {\n'
+                '  int plugged_by_helper = 0;\n'
+                '  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n  }\n};\n'
+                'void status() {\n'
+                '  const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();\n'
+                '  Json json;\n'
+                '  json["ok"] = true;\n'
+                '  json["package_available"] = status.package_available;\n'
+                '  json["package_directory"] = status.package_directory;\n'
+                '  json["driver_installed"] = status.driver_installed;\n'
+                '  json["plugged_monitors"] = status.plugged_monitors;\n'
+                '  std::lock_guard<std::mutex> lock(job->mutex);\n'
+                '  json["busy"] = job->busy;\n'
+                '  json["last_action"] = job->last_action;\n'
+                '  json["last_error"] = job->last_error;\n'
+                '}\n'
+                'void run() {\n'
+                '  std::string last_stage;\n'
+                '    DWORD wait_result =\n'
+                '        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);\n'
+                '}\n'
+                'std::string HandleVirtualDisplayCommand() {\n'
+                '      std::filesystem::weakly_canonical(client.parent_path(), ignored);\n'
+                '      std::filesystem::path(own).parent_path(), ignored);\n'
+                '  const bool mutating =\n'
+                '    return BuildErrorJson("virtual_display_client_not_allowed",\n'
+                '                          ERROR_ACCESS_DENIED);\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {\n  }\n'
+                '  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n  }\n'
+                '  if (crossdesk::ParseVirtualDisplayPlugCommand(command, &mode)) {\n  }\n'
+                '}\n'
+            ),
+            legacy_driver_rel: (
+                f'#include "{legacy_hdr}"\n'
+                'bool run() {\n'
+                '  std::wstring command_line =\n'
+                '      L"";\n  return true;\n}\n'
+            ),
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            seams = Seams(root)
+            virtual_displays(seams)
+            seams.write()
+
+            helper = (root / SRC / WIN / "service/session_helper_main.cpp").read_text(encoding="utf-8")
+            self.assertIn("lume::mit_vdd::RecoveryRetryState recovery_retry;", helper)
+            self.assertIn("ShouldRecoverVirtualDisplays(&virtual_display_job, now)", helper)
+            self.assertIn("job->recovery_retry.CanAttempt(now)", helper)
+            self.assertIn("job->recovery_retry.RecordFailure(GetTickCount64())", helper)
+            self.assertIn("job->recovery_retry.Exhausted()", helper)
+            self.assertIn("job->recovery_retry.Reset()", helper)
+            self.assertNotIn("next_vdd_probe = now + 30000;", helper)
+
+            recovery_hdr = (root / SRC / "lume_ext" / "vdd_mit_recovery.h").read_text(encoding="utf-8")
+            self.assertIn("struct RecoveryRetryState", recovery_hdr)
+            self.assertIn("kDefaultMaxAttempts = 5", recovery_hdr)
+            self.assertIn("kDefaultInitialBackoffMs = 30000", recovery_hdr)
+            self.assertIn("kDefaultMaxBackoffMs = 480000", recovery_hdr)

@@ -16,10 +16,21 @@ INSTALLER_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:exe|dmg|deb)"
 
 def normalize_version(value: str) -> str:
     version = value.removeprefix("v")
-    if (not re.fullmatch(r"(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}", version)
-            or any(int(part) > 65535 for part in version.split("."))):
-        raise argparse.ArgumentTypeError("Use major.minor.patch with an optional v prefix (components 0..65535)")
+    if (not re.fullmatch(r"(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]?)){2}", version)
+            or int(version.split(".", 1)[0]) > 65535):
+        raise argparse.ArgumentTypeError(
+            "Use major.minor.patch with an optional v prefix (major 0..65535, minor/patch 0..99)"
+        )
     return version
+
+
+def validate_xmake_lock(lock: dict) -> None:
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", lock["xmake_version"]):
+        raise ValueError("upstream.json must pin an Xmake version")
+    for field in ("xmake_repo_revision", "xmake_windows_artifacts_revision"):
+        revision = lock[field]
+        if not re.fullmatch(r"[0-9a-f]{40}", revision) or revision == "0" * 40:
+            raise ValueError(f"upstream.json must pin {field} to a Git commit SHA")
 
 
 def sha256(path: Path) -> str:

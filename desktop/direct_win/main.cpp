@@ -81,6 +81,8 @@ void SelfTest() {
   lume::display_topology::MockTopologyBackend mock;
   lume::display_topology::DisplayTarget phys{};
   phys.stable_key = "selftest:phys:0";
+  phys.device_path = "selftest-panel";
+  phys.adapter_name = "PCI\\selftest";
   phys.target_id = 1;
   phys.target_available = true;
   phys.active = false;
@@ -269,10 +271,11 @@ void CaptureWindow(HWND window, unsigned fps, unsigned duration) {
 }
 
 int RestoreDisplays(const std::filesystem::path& journal_path) {
-  lume::display_topology::Win32TopologyBackend topology_backend;
+  const auto owner = lume::mit_vdd::RecoveryJournalBinding(journal_path.filename().wstring());
+  lume::display_topology::Win32TopologyBackend topology_backend(owner);
   lume::display_topology::VerificationReport verify{};
   const auto res = lume::display_topology::RestoreFromJournalFile(
-      topology_backend, journal_path, &verify, /*remove_journal_on_success=*/true);
+      topology_backend, journal_path, &verify, /*remove_journal_on_success=*/owner.empty());
   if (res.action == "no_journal") {
     std::cout << "restore_displays=noop action=no_journal journal=\""
               << lume::display_topology::detail::WideToUtf8(journal_path.wstring()) << "\"\n";
@@ -283,7 +286,7 @@ int RestoreDisplays(const std::filesystem::path& journal_path) {
               << " error=" << res.error << '\n';
     return 1;
   }
-  lume::window_rescue::Win32WindowBackend window_backend;
+  lume::window_rescue::Win32WindowBackend window_backend(owner);
   const auto rescue = lume::window_rescue::RescueStrandedWindows(window_backend);
   std::cout << "restore_displays=ok action=" << res.action
             << " restored_active=" << verify.restored_active

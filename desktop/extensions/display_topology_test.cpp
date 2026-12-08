@@ -387,6 +387,159 @@ void TestFullRestoreVerifyAndUndockedFallback() {
   }
 }
 
+void TestRestorePreservesForeignDisplays() {
+  ScopedTempDir tmp("lume-foreign-display");
+  const auto journal = tmp.path / "display-topology.journal";
+  const auto physical = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA001,
+                                     "\\\\?\\DISPLAY#MON1#001");
+  auto foreign = MakeVdd(4, 0, true, -1920, {301, 0});
+  foreign.friendly_name = "Virtual Display";
+  foreign.output_technology = 5;  // An indirect driver may advertise HDMI.
+  foreign.is_virtual_vdd = false;
+  const auto vdd = MakeVdd(1, 0, true, 2560);
+  MockTopologyBackend mock;
+  mock.state.targets = {physical};
+  Expect(SnapshotBeforeSession(mock, journal).ok, "could not prepare foreign-display recovery");
+
+  mock.state.targets = {physical, foreign, vdd};
+  Expect(RestoreFromJournalFile(mock, journal).ok, "could not restore while foreign display is active");
+  Expect(mock.state.targets[1].active && mock.state.targets[1].pos_x == foreign.pos_x &&
+             !mock.state.targets[2].active,
+         "recovery shut off or repositioned a foreign virtual display");
+
+  mock.state.targets = {physical};
+  Expect(SnapshotBeforeSession(mock, journal).ok, "could not prepare headless recovery");
+  mock.state.targets = {foreign, vdd};
+  const auto apply_calls = mock.apply_calls;
+  Expect(!RestoreFromJournalFile(mock, journal).ok && mock.apply_calls == apply_calls &&
+             std::filesystem::exists(journal),
+         "a foreign virtual display was used to justify retiring the last owned path");
+
+  mock.state.targets = {physical};
+  mock.state.targets[0].width = 1920;
+  mock.ignore_apply_mutations = true;
+  Expect(!RestoreFromJournalFile(mock, journal).ok && std::filesystem::exists(journal),
+         "unrestored resolution was reported as recovered");
+}
+
+void TestPostRestoreVerificationTolerance() {
+  ScopedTempDir tmp("lume-topo-tolerance");
+  const auto journal = tmp.path / "display-topology.journal";
+
+  // 1. Small refresh-rate rounding (60.00Hz -> 59.94Hz and 144.00Hz -> 143.856Hz) passes.
+  {
+    MockTopologyBackend mock;
+    auto p1 = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA101, "\\\\?\\DISPLAY#MAIN#101");
+    p1.refresh_num = 60000;
+    p1.refresh_den = 1000;
+    mock.state.targets = {p1};
+    Expect(SnapshotBeforeSession(mock, journal).ok, "60Hz snapshot failed");
+
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].primary = false;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+    mock.override_physical_refresh_num = 59940;
+    mock.override_physical_refresh_den = 1000;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal, &verify);
+    Expect(res.ok && verify.ok && !std::filesystem::exists(journal),
+           "59.94Hz rounding against 60Hz saved refresh should pass verification");
+  }
+
+  // 2. Real refresh-rate downgrade (144Hz -> 60Hz) fails verification.
+  {
+    MockTopologyBackend mock;
+    auto p1 = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA102, "\\\\?\\DISPLAY#MAIN#102");
+    p1.refresh_num = 144000;
+    p1.refresh_den = 1000;
+    mock.state.targets = {p1};
+    Expect(SnapshotBeforeSession(mock, journal).ok, "144Hz snapshot failed");
+
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].primary = false;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+    mock.override_physical_refresh_num = 60000;
+    mock.override_physical_refresh_den = 1000;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal, &verify);
+    Expect(!res.ok && res.action == "verification_failed" && std::filesystem::exists(journal),
+           "144Hz -> 60Hz downgrade must fail strict refresh-tolerance verification");
+    std::string rm_err;
+    Expect(RemoveJournal(journal, &rm_err), "cleanup failed");
+  }
+
+  // 3. Secondary monitor position normalization (closing gap + minor vertical snap) passes when non-overlapping.
+  {
+    MockTopologyBackend mock;
+    auto p1 = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA103, "\\\\?\\DISPLAY#MAIN#103");
+    auto p2 = MakePhysical(17, 1, false, 4480, 1920, 1080, 0x1E6D, 0xA104, "\\\\?\\DISPLAY#SIDE#104");
+    mock.state.targets = {p1, p2};
+    Expect(SnapshotBeforeSession(mock, journal).ok, "2-monitor snapshot failed");
+
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].primary = false;
+    mock.state.targets[1].active = false;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+    // Simulate Windows CCD snapping secondary from x=4480 to x=2560, y=16 (contiguous with primary).
+    mock.shift_secondary_x_on_apply = -1920;
+    mock.shift_secondary_y_on_apply = 16;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal, &verify);
+    Expect(res.ok && verify.ok && !std::filesystem::exists(journal),
+           "non-overlapping secondary position normalization should pass verification");
+  }
+
+  // 4. Secondary monitor accidentally overlapping primary fails verification.
+  {
+    MockTopologyBackend mock;
+    auto p1 = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA105, "\\\\?\\DISPLAY#MAIN#105");
+    auto p2 = MakePhysical(17, 1, false, 2560, 1920, 1080, 0x1E6D, 0xA106, "\\\\?\\DISPLAY#SIDE#106");
+    mock.state.targets = {p1, p2};
+    Expect(SnapshotBeforeSession(mock, journal).ok, "overlap snapshot failed");
+
+    mock.state.targets[0].active = false;
+    mock.state.targets[0].primary = false;
+    mock.state.targets[1].active = false;
+    mock.state.targets.push_back(MakeVdd(1, 0, true, 0));
+    // Shift secondary into [100..2020], overlapping primary [0..2560].
+    mock.shift_secondary_x_on_apply = -2460;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal, &verify);
+    Expect(!res.ok && res.action == "verification_failed" && std::filesystem::exists(journal),
+           "overlapping secondary collapse must fail verification");
+    std::string rm_err;
+    Expect(RemoveJournal(journal, &rm_err), "cleanup failed");
+  }
+
+  // 5. Independent display not in snapshot stays strictly checked (refresh drop fails).
+  {
+    MockTopologyBackend mock;
+    auto saved_primary =
+        MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA107, "\\\\?\\DISPLAY#MAIN#107");
+    mock.state.targets = {saved_primary};
+    Expect(SnapshotBeforeSession(mock, journal).ok, "independent display snapshot failed");
+
+    auto indep_side =
+        MakePhysical(18, 1, false, 2560, 1920, 1080, 0x1E6D, 0xA108, "\\\\?\\DISPLAY#INDEP#108");
+    indep_side.refresh_num = 144000;
+    indep_side.refresh_den = 1000;
+    mock.state.targets = {saved_primary, indep_side, MakeVdd(1, 2, true, 4480)};
+    mock.override_physical_refresh_num = 59940;
+    mock.override_physical_refresh_den = 1000;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal, &verify);
+    Expect(!res.ok && res.action == "verification_failed" && std::filesystem::exists(journal),
+           "degraded independent physical display must fail strict verification");
+    std::string rm_err;
+    Expect(RemoveJournal(journal, &rm_err), "cleanup failed");
+  }
+}
+
 void TestRelayoutLimiter() {
   using Clock = RelayoutLimiter::Clock;
   using Ms = RelayoutLimiter::Duration;
@@ -586,6 +739,8 @@ inline void RunAll() {
   TestJournalAtomicPersistenceAndSecurity();
   TestBlackScreenAndVddCloneRecovery();
   TestFullRestoreVerifyAndUndockedFallback();
+  TestRestorePreservesForeignDisplays();
+  TestPostRestoreVerificationTolerance();
   TestRelayoutLimiter();
   TestWindowRescuePlannerAndExecutor();
   TestHostDoctorEvaluationAndJson();

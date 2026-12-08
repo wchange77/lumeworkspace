@@ -5,9 +5,177 @@
 #include "miracast_internal.h"
 
 #include <errno.h>
+#include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/opensslv.h>
 #include <openssl/rsa.h>
 #include <string.h>
+
+#if OPENSSL_VERSION_NUMBER < 0x30200000L
+#include <pthread.h>
+#include <stdlib.h>
+
+#define DGRAM_QUEUE_CAP 32u
+#define DGRAM_MAX_PACKET_BYTES 18432u
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+} DgramPacket;
+
+typedef struct {
+    DgramPacket items[DGRAM_QUEUE_CAP];
+    size_t head;
+    size_t count;
+    long mtu;
+} DgramMemState;
+
+static void dgram_mem_clear(DgramMemState *st) {
+    while (st->count > 0u) {
+        DgramPacket *pkt = &st->items[st->head];
+        if (pkt->data) {
+            lume_mc_secure_zero(pkt->data, pkt->len);
+            free(pkt->data);
+            pkt->data = NULL;
+        }
+        pkt->len = 0u;
+        st->head = (st->head + 1u) % DGRAM_QUEUE_CAP;
+        st->count--;
+    }
+    st->head = 0u;
+}
+
+static int dgram_mem_create(BIO *bio) {
+    DgramMemState *st = calloc(1u, sizeof(*st));
+    if (!st) return 0;
+    st->mtu = 1200;
+    BIO_set_data(bio, st);
+    BIO_set_init(bio, 1);
+    BIO_set_shutdown(bio, 1);
+    return 1;
+}
+
+static int dgram_mem_destroy(BIO *bio) {
+    if (!bio) return 0;
+    DgramMemState *st = BIO_get_data(bio);
+    if (st) {
+        dgram_mem_clear(st);
+        free(st);
+        BIO_set_data(bio, NULL);
+    }
+    BIO_set_init(bio, 0);
+    return 1;
+}
+
+static int dgram_mem_write(BIO *bio, const char *buf, int len) {
+    DgramMemState *st = BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    if (!st || !buf || len <= 0 || (size_t)len > DGRAM_MAX_PACKET_BYTES ||
+        st->count >= DGRAM_QUEUE_CAP) {
+        return -1;
+    }
+    uint8_t *copy = malloc((size_t)len);
+    if (!copy) return -1;
+    memcpy(copy, buf, (size_t)len);
+    size_t tail = (st->head + st->count) % DGRAM_QUEUE_CAP;
+    st->items[tail].data = copy;
+    st->items[tail].len = (size_t)len;
+    st->count++;
+    return len;
+}
+
+static int dgram_mem_read(BIO *bio, char *buf, int len) {
+    DgramMemState *st = BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    if (!st || !buf || len <= 0) return -1;
+    if (st->count == 0u) {
+        BIO_set_retry_read(bio);
+        return -1;
+    }
+    DgramPacket *pkt = &st->items[st->head];
+    if ((size_t)len < pkt->len) return -1;
+    size_t n = pkt->len;
+    memcpy(buf, pkt->data, n);
+    lume_mc_secure_zero(pkt->data, n);
+    free(pkt->data);
+    pkt->data = NULL;
+    pkt->len = 0u;
+    st->head = (st->head + 1u) % DGRAM_QUEUE_CAP;
+    st->count--;
+    return (int)n;
+}
+
+static long dgram_mem_ctrl(BIO *bio, int cmd, long num, void *ptr) {
+    (void)ptr;
+    DgramMemState *st = BIO_get_data(bio);
+    if (!st) return 0;
+    switch (cmd) {
+    case BIO_CTRL_RESET:
+        dgram_mem_clear(st);
+        return 1;
+    case BIO_CTRL_EOF:
+        return 0;
+    case BIO_CTRL_PENDING:
+        return st->count > 0u ? (long)st->items[st->head].len : 0;
+    case BIO_CTRL_WPENDING:
+        return 0;
+    case BIO_CTRL_FLUSH:
+    case BIO_CTRL_DUP:
+        return 1;
+    case BIO_CTRL_GET_CLOSE:
+        return BIO_get_shutdown(bio);
+    case BIO_CTRL_SET_CLOSE:
+        BIO_set_shutdown(bio, (int)num);
+        return 1;
+    case BIO_CTRL_DGRAM_QUERY_MTU:
+    case BIO_CTRL_DGRAM_GET_MTU:
+        return st->mtu;
+    case BIO_CTRL_DGRAM_SET_MTU:
+        st->mtu = num;
+        return num;
+    case BIO_CTRL_DGRAM_GET_FALLBACK_MTU:
+        return 1200;
+    case BIO_CTRL_DGRAM_GET_MTU_OVERHEAD:
+        return 28;
+    case BIO_CTRL_DGRAM_MTU_EXCEEDED:
+    case BIO_CTRL_DGRAM_GET_RECV_TIMER_EXP:
+    case BIO_CTRL_DGRAM_GET_SEND_TIMER_EXP:
+        return 0;
+    case BIO_CTRL_DGRAM_SET_NEXT_TIMEOUT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static pthread_once_t g_dgram_bio_once = PTHREAD_ONCE_INIT;
+static BIO_METHOD *g_dgram_bio_method = NULL;
+
+static void init_dgram_bio_method(void) {
+    int idx = BIO_get_new_index();
+    if (idx < 0) return;
+    BIO_METHOD *method = BIO_meth_new(BIO_TYPE_SOURCE_SINK | idx, "lume_dgram_mem");
+    if (!method) return;
+    if (!BIO_meth_set_write(method, dgram_mem_write) ||
+        !BIO_meth_set_read(method, dgram_mem_read) ||
+        !BIO_meth_set_ctrl(method, dgram_mem_ctrl) ||
+        !BIO_meth_set_create(method, dgram_mem_create) ||
+        !BIO_meth_set_destroy(method, dgram_mem_destroy)) {
+        BIO_meth_free(method);
+        return;
+    }
+    g_dgram_bio_method = method;
+}
+
+static BIO *new_dgram_mem_bio(void) {
+    (void)pthread_once(&g_dgram_bio_once, init_dgram_bio_method);
+    return g_dgram_bio_method ? BIO_new(g_dgram_bio_method) : NULL;
+}
+#else
+static BIO *new_dgram_mem_bio(void) {
+    return BIO_new(BIO_s_dgram_mem());
+}
+#endif
 
 #define DTLS_WRITE_MS 200
 
@@ -43,8 +211,8 @@ SSL_CTX *lume_mice_dtls_server(void) {
 
 SSL *lume_mice_dtls_accept(SSL_CTX *ctx) {
     SSL *ssl = SSL_new(ctx);
-    BIO *rx = BIO_new(BIO_s_dgram_mem());
-    BIO *tx = BIO_new(BIO_s_dgram_mem());
+    BIO *rx = new_dgram_mem_bio();
+    BIO *tx = new_dgram_mem_bio();
     if (!ssl || !rx || !tx) {
         SSL_free(ssl);
         BIO_free(rx);

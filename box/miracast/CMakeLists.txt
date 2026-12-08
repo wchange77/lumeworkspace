@@ -23,7 +23,7 @@ message(STATUS
     "Miracast / [MS-MICE] adapter plugin (separate_process, on_demand)")
 
 find_package(Threads REQUIRED)
-find_package(OpenSSL 3.2 REQUIRED COMPONENTS SSL Crypto)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
 
 set(LUME_MIRACAST_WARNINGS -Wall -Wextra -Werror -Wpedantic)
 if(LUME_MIRACAST_ENABLE_SANITIZERS)

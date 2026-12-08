@@ -5,7 +5,7 @@ This Tier 2 adapter runs on demand in a separate process. Its Contract 6 setting
 
 ## Build and test
 
-An opt-in build needs a C11 compiler, CMake and OpenSSL 3.2 or newer. The Linux loopback test also needs Python 3 and shared OpenSSL libraries. The adapter uses system OpenSSL for DTLS. Its Apache-2.0 license is compatible with the adapter's GPL-3.0-only license. [OpenSSL license](https://openssl-library.org/source/license/index.html)
+An opt-in build needs a C11 compiler, CMake and OpenSSL 3.0 or newer. The Linux loopback test also needs Python 3 and shared OpenSSL libraries. The adapter uses system OpenSSL for DTLS. Its Apache-2.0 license is compatible with the adapter's GPL-3.0-only license. [OpenSSL license](https://openssl-library.org/source/license/index.html)
 
 ```bash
 cmake -S box/miracast -B "$BUILD_DIR" \

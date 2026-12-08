@@ -809,12 +809,16 @@ pub fn enumerate_hidraw_nodes(probe: &dyn SystemFsProbe) -> Vec<HidrawDeviceNode
         let iface_subclass = read_sysfs_hex_u8(probe, &iface_dir, "bInterfaceSubClass").unwrap_or(0);
         let iface_protocol = read_sysfs_hex_u8(probe, &iface_dir, "bInterfaceProtocol").unwrap_or(0);
 
+        let usb_parent = format!("{iface_dir}/..");
         let usb_device_group = probe
-            .read_to_string(&format!("{iface_dir}/../devpath"))
+            .read_to_string(&format!("{usb_parent}/devpath"))
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| {
+                let bus = probe.read_to_string(&format!("{usb_parent}/busnum")).unwrap_or_default();
+                format!("{}:{}", bus.trim(), path.trim())
+            })
             .or_else(|| probe.read_to_string(&format!("{hid_dev_dir}/usb_device_group")))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "usb-default".to_string());
+            .unwrap_or_else(|| iface_dir.clone());
 
         let mut endpoints = Vec::new();
         for ep_name in probe.list_dir(&iface_dir) {
@@ -861,7 +865,73 @@ pub struct LinuxHidrawTransport {
     binding: Option<HidImuBinding>,
     imu_dev_path: Option<String>,
     cmd_dev_path: Option<String>,
+    #[cfg(target_os = "linux")]
+    imu: Option<std::sync::Arc<HidrawReader>>,
     read_timeout_ms: u32,
+}
+
+#[cfg(target_os = "linux")]
+type HidrawReport = ([u8; HID_IMU_MAX_PACKET_SIZE], usize, u64);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HidrawReader {
+    reports: std::sync::Mutex<std::sync::mpsc::Receiver<HidrawReport>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HidrawReader {
+    fn start(mut device: std::fs::File) -> std::io::Result<Self> {
+        use std::io::{ErrorKind, Read};
+        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
+
+        let (tx, reports) = mpsc::sync_channel(32);
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = Arc::clone(&stop);
+        let worker = std::thread::Builder::new().name("lume-imu".into()).spawn(move || {
+            while !quit.load(Ordering::Relaxed) {
+                let mut bytes = [0; HID_IMU_MAX_PACKET_SIZE];
+                match device.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(len) => {
+                        if matches!(tx.try_send((bytes, len, crate::session::clock_ns())), Err(mpsc::TrySendError::Disconnected(_))) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        })?;
+        Ok(Self { reports: Mutex::new(reports), stop, worker: Some(worker) })
+    }
+
+    fn read(&self, buf: &mut [u8; HID_IMU_MAX_PACKET_SIZE]) -> Result<Option<(usize, u64)>, HidImuError> {
+        use std::sync::mpsc::TryRecvError;
+
+        let reports = self.reports.lock().map_err(|_| HidImuError::Disconnected)?;
+        match reports.try_recv() {
+            Ok((bytes, len, recv_ns)) => {
+                buf[..len].copy_from_slice(&bytes[..len]);
+                Ok(Some((len, recv_ns)))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(HidImuError::Disconnected),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HidrawReader {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl LinuxHidrawTransport {
@@ -871,6 +941,8 @@ impl LinuxHidrawTransport {
             binding: None,
             imu_dev_path: None,
             cmd_dev_path: None,
+            #[cfg(target_os = "linux")]
+            imu: None,
             read_timeout_ms: 50,
         }
     }
@@ -933,6 +1005,7 @@ impl HidImuTransport for LinuxHidrawTransport {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             use std::os::unix::fs::OpenOptionsExt;
 
+            let imu_path = self.imu_dev_path.as_ref().ok_or(HidImuError::Disconnected)?;
             let mut opts = OpenOptions::new();
             opts.read(true).write(true);
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -943,6 +1016,7 @@ impl HidImuTransport for LinuxHidrawTransport {
             let mut file = opts
                 .open(cmd_path)
                 .map_err(|e| HidImuError::Io(e.to_string()))?;
+            let imu = opts.write(false).open(imu_path).map_err(|e| HidImuError::Io(e.to_string()))?;
             file.write_all(cmd)
                 .map_err(|e| HidImuError::Io(e.to_string()))?;
             let deadline = std::time::Instant::now()
@@ -950,7 +1024,12 @@ impl HidImuTransport for LinuxHidrawTransport {
             let mut reply = [0u8; HID_CMD_PACKET_SIZE];
             loop {
                 match file.read(&mut reply) {
-                    Ok(n) if n >= 7 && is_enable_agm_ack(&reply[..n]) => return Ok(reply),
+                    Ok(n) if n >= 7 && is_enable_agm_ack(&reply[..n]) => {
+                        self.imu = Some(std::sync::Arc::new(
+                            HidrawReader::start(imu).map_err(|e| HidImuError::Io(e.to_string()))?,
+                        ));
+                        return Ok(reply);
+                    }
                     Ok(_) => return Err(HidImuError::CommandAckFailed),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         if std::time::Instant::now() >= deadline {
@@ -975,14 +1054,22 @@ impl HidImuTransport for LinuxHidrawTransport {
         &mut self,
         buf: &mut [u8; HID_IMU_MAX_PACKET_SIZE],
     ) -> Result<Option<(usize, u64)>, HidImuError> {
-        let _ = buf;
-        if self.binding.is_none() {
-            return Err(HidImuError::Disconnected);
+        #[cfg(target_os = "linux")]
+        {
+            self.imu.as_deref().ok_or(HidImuError::Disconnected)?.read(buf)
         }
-        Ok(None)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = buf;
+            Err(HidImuError::Disconnected)
+        }
     }
 
     fn close(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.imu = None;
+        }
         self.binding = None;
         self.imu_dev_path = None;
         self.cmd_dev_path = None;
@@ -1129,7 +1216,7 @@ impl MockHidImuTransport {
             self.step_index = self.step_index.saturating_add(1);
             let recv_ns = self.start_recv_ns.saturating_add(idx.saturating_mul(step_ns));
             let raw_ts = ((idx as f64 * (step_ns as f64) * 1e-9) * self.tick_rate_hz).round() as u32;
-            let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            let sign = if idx.is_multiple_of(2) { 1.0 } else { -1.0 };
             let gyro = [
                 self.gyro_enu_dps[0] + sign * self.noise_amp_dps,
                 self.gyro_enu_dps[1] - sign * self.noise_amp_dps,
@@ -1294,7 +1381,7 @@ impl<T: HidImuTransport> HidImuPoseProvider<T> {
     pub fn start(&mut self) -> Result<HidImuBinding, HidImuError> {
         let binding = self.transport.open()?;
         let cmd = build_enable_agm_command(1);
-        let ack = self.transport.send_command(&cmd)?;
+        let ack = self.transport.send_command(&cmd).inspect_err(|_| self.transport.close())?;
         if !is_enable_agm_ack(&ack) {
             self.transport.close();
             return Err(HidImuError::CommandAckFailed);
@@ -1422,10 +1509,40 @@ mod tests {
     use crate::drm_kms::MockSystemProbe;
     use lume_pose::MAX_RECENTER_DURATION_NS;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidraw_reader_delivers_reports_and_detects_disconnect() {
+        use std::{fs::File, io::Write, os::fd::OwnedFd, os::unix::net::UnixStream};
+        use std::time::{Duration, Instant};
+
+        let (device, mut writer) = UnixStream::pair().unwrap();
+        device.set_nonblocking(true).unwrap();
+        let reader = HidrawReader::start(File::from(OwnedFd::from(device))).unwrap();
+        writer.write_all(&[2; 50]).unwrap();
+        drop(writer);
+        let mut buf = [0; HID_IMU_MAX_PACKET_SIZE];
+        let start = Instant::now();
+        loop {
+            if let Some((len, timestamp)) = reader.read(&mut buf).unwrap() {
+                assert_eq!(&buf[..len], &[2; 50]);
+                assert!(timestamp > 0);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+        while !matches!(reader.read(&mut buf), Err(HidImuError::Disconnected)) {
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn generic_hid_matcher_binds_64b_imu_and_24b_cmd_without_vendor_ids() {
         let probe = MockSystemProbe::new("x86_64")
             .with_dir("/sys/class/hidraw", vec!["hidraw0".into(), "hidraw1".into()])
+            .with_file("/sys/class/hidraw/hidraw0/device/../devpath", "1.2")
+            .with_file("/sys/class/hidraw/hidraw1/device/../devpath", "1.2")
             .with_file("/sys/class/hidraw/hidraw0/device/bInterfaceNumber", "01")
             .with_file("/sys/class/hidraw/hidraw0/device/bInterfaceClass", "03")
             .with_file("/sys/class/hidraw/hidraw0/device/bInterfaceSubClass", "00")
@@ -1470,6 +1587,7 @@ mod tests {
             .with_file("/sys/class/hidraw/hidraw0/device/../bInterfaceSubClass", "00")
             .with_file("/sys/class/hidraw/hidraw0/device/../bInterfaceProtocol", "00")
             .with_file("/sys/class/hidraw/hidraw0/device/../../devpath", "1.2")
+            .with_file("/sys/class/hidraw/hidraw0/device/../../busnum", "1")
             .with_dir("/sys/class/hidraw/hidraw0/device/..", vec!["ep_81".into()])
             .with_file("/sys/class/hidraw/hidraw0/device/../ep_81/bEndpointAddress", "81")
             .with_file("/sys/class/hidraw/hidraw0/device/../ep_81/bmAttributes", "03")
@@ -1479,7 +1597,8 @@ mod tests {
             .with_file("/sys/class/hidraw/hidraw1/device/../bInterfaceClass", "03")
             .with_file("/sys/class/hidraw/hidraw1/device/../bInterfaceSubClass", "00")
             .with_file("/sys/class/hidraw/hidraw1/device/../bInterfaceProtocol", "00")
-            .with_file("/sys/class/hidraw/hidraw1/device/../../devpath", "1.3")
+            .with_file("/sys/class/hidraw/hidraw1/device/../../devpath", "1.2")
+            .with_file("/sys/class/hidraw/hidraw1/device/../../busnum", "2")
             .with_dir(
                 "/sys/class/hidraw/hidraw1/device/..",
                 vec!["ep_82".into(), "ep_02".into()],

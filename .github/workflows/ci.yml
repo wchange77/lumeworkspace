@@ -127,6 +127,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Install native Linux KMS/FFmpeg build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libavcodec-dev libavutil-dev \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev
+
       - name: Run cargo test (all features)
         working-directory: box
         run: |

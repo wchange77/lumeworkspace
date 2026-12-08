@@ -357,7 +357,16 @@ impl WebRemoteServer {
         let token_thread = token.clone();
 
         let handle = thread::spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(MAX_CONCURRENT_CONNECTIONS);
             while !shutdown_thread.load(Ordering::SeqCst) {
+                let mut i = 0;
+                while i < workers.len() {
+                    if workers[i].is_finished() {
+                        let _ = workers.swap_remove(i).join();
+                    } else {
+                        i += 1;
+                    }
+                }
                 match listener.accept() {
                     Ok((mut stream, _peer)) => {
                         let _ = stream.set_nonblocking(false);
@@ -381,9 +390,8 @@ impl WebRemoteServer {
                                 let _guard = guard;
                                 let _ = handle_connection(stream, &tok, &br, request_timeout);
                             });
-                        if spawn_res.is_err() {
-                            // Thread spawn failed; guard drops automatically inside Err closure if moved,
-                            // or here because spawn took ownership.
+                        if let Ok(worker) = spawn_res {
+                            workers.push(worker);
                         }
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -396,6 +404,9 @@ impl WebRemoteServer {
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
 
@@ -539,7 +550,7 @@ fn read_http_request(
         }
         raw.extend_from_slice(&tmp[..n]);
         if raw.len() > MAX_HTTP_HEADER_BYTES
-            && raw.windows(4).position(|w| w == b"\r\n\r\n").is_none()
+            && !raw.windows(4).any(|w| w == b"\r\n\r\n")
         {
             return Err(ParseReject::HeadersTooLarge);
         }

@@ -23,6 +23,17 @@ OPTIONS:
     -h, --help                 Print this help message and exit
     --target <nuc|rk3588|auto> Override hardware target detection (default: auto)
     --self-test                Run deterministic offline self-test suite and exit
+    --run                      Start the Linux box session
+    --hub-socket <path>        Local Hub bus socket
+    --scene-seed <path>        Private 32-byte enrolled scene identity
+    --profile <path>           Glasses JSON profile (required for display output)
+    --headless                 Use CPU_SHM frames and synthetic pose for offline bring-up
+    --lau1 <tile:codec:port>   Add a loopback UDP receiver (h264 or h265)
+    --evdev <path>             Read a Linux input event device
+    --web-remote <addr:port>   Bind the Web remote
+    --remote-token-file <path> Read the Web remote access token from a private file
+    --drm-device <path>        DRM card (default: /dev/dri/card0)
+    --render-node <path>       VA-API render node (default: libavutil discovery)
 ";
 
 fn main() -> ExitCode {
@@ -42,6 +53,14 @@ fn main() -> ExitCode {
 }
 
 fn run_cli(args: &[String]) -> Result<String, String> {
+    if args.iter().any(|arg| arg == "--run")
+        && !args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
+        #[cfg(target_os = "linux")]
+        return run_session(args);
+        #[cfg(not(target_os = "linux"))]
+        return Err("--run requires Linux".into());
+    }
     let mut target_override: Option<LinuxBoxTarget> = None;
     let mut self_test = false;
 
@@ -70,7 +89,9 @@ fn run_cli(args: &[String]) -> Result<String, String> {
                 idx += 1;
             }
             unknown => {
-                return Err(format!("unknown argument {unknown:?}; pass --help for usage"));
+                return Err(format!(
+                    "unknown argument {unknown:?}; pass --help for usage"
+                ));
             }
         }
     }
@@ -100,6 +121,72 @@ fn run_cli(args: &[String]) -> Result<String, String> {
     });
     serde_json::to_string_pretty(&summary)
         .map_err(|e| format!("failed to serialize runtime probe summary: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn run_session(args: &[String]) -> Result<String, String> {
+    use lume_box_linux::session::{run, RunOptions};
+
+    let mut options = RunOptions::default();
+    let mut target = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--run" => continue,
+            "--headless" => {
+                options.headless = true;
+                continue;
+            }
+            "--target"
+            | "--hub-socket"
+            | "--scene-seed"
+            | "--profile"
+            | "--lau1"
+            | "--evdev"
+            | "--web-remote"
+            | "--remote-token-file"
+            | "--drm-device"
+            | "--render-node" => {}
+            other if other.starts_with("--target=") => {
+                target = parse_target(&other["--target=".len()..])?;
+                continue;
+            }
+            other => return Err(format!("invalid --run argument {other:?}; see --help")),
+        }
+        let value = args
+            .next()
+            .filter(|s| !s.starts_with("--"))
+            .ok_or_else(|| format!("{arg} requires a value"))?;
+        match arg.as_str() {
+            "--target" => target = parse_target(value)?,
+            "--hub-socket" => options.hub_socket = value.into(),
+            "--scene-seed" => options.scene_seed = value.into(),
+            "--profile" => options.profile = Some(value.into()),
+            "--lau1" => options.lau1.push(value.parse()?),
+            "--evdev" => options.evdev = Some(value.into()),
+            "--web-remote" => {
+                options.web_remote = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "invalid --web-remote socket address")?,
+                )
+            }
+            "--remote-token-file" => options.remote_token_file = Some(value.into()),
+            "--drm-device" => options.drm_device = Some(value.into()),
+            "--render-node" => options.render_node = Some(value.into()),
+            _ => unreachable!(),
+        }
+    }
+    run(
+        options,
+        target.unwrap_or_else(|| detect_target(&RealSystemProbe).target),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn parse_target(raw: &str) -> Result<Option<LinuxBoxTarget>, String> {
+    LinuxBoxTarget::parse_cli_flag(raw)
+        .ok_or_else(|| format!("invalid --target {raw:?}; expected nuc, rk3588, or auto"))
 }
 
 #[cfg(test)]

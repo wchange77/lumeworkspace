@@ -17,7 +17,7 @@ use lume_hud::{
 };
 use lume_pose::{PoseProvider, Vec3};
 use lume_render::vulkan::{
-    RenderError, StereoProjection, SubmittedFrame, VulkanCompositor,
+    RenderError, StereoProjection, SubmittedFrame, VulkanBackend, VulkanCompositor,
 };
 use lume_render::{FramePacer, SubmitError};
 use lume_scene::tile_bus::{write_eviction_sequence, write_source_decision};
@@ -65,10 +65,10 @@ pub fn build_lume_box_runtime<T: HidImuTransport>(
     BoxRuntime::new(profile, provider, backend)
 }
 
-fn build_compositor_from_backend(
-    backend: VulkanDrmKmsBackend,
-) -> Result<(VulkanCompositor<VulkanDrmKmsBackend>, ArcLayoutConfig), String> {
-    let profile = backend.glasses_profile();
+pub(crate) fn build_compositor<B: VulkanBackend>(
+    backend: B,
+    profile: lume_glasses::GlassesProfile,
+) -> Result<(VulkanCompositor<B>, ArcLayoutConfig), String> {
     let projection = StereoProjection::new(
         &profile.display,
         profile.eye_offsets_m.map(Vec3::from_array),
@@ -84,8 +84,8 @@ fn build_compositor_from_backend(
         vertical_fov_rad: profile.display.vertical_fov_deg.to_radians(),
         ..ArcLayoutConfig::default()
     };
-    let scene =
-        SpatialScene::new(layout, QosPolicy::default()).map_err(|e| format!("scene init failed: {e}"))?;
+    let scene = SpatialScene::new(layout, QosPolicy::default())
+        .map_err(|e| format!("scene init failed: {e}"))?;
     let mut compositor = VulkanCompositor::new(scene, pacer, projection, backend);
     if !compositor.configure_warp(profile.distortion) {
         return Err("lens distortion warp configuration rejected".to_string());
@@ -117,7 +117,8 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
         backend: VulkanDrmKmsBackend,
         pose: HidImuPoseProvider<T>,
     ) -> Result<Self, String> {
-        let (compositor, layout) = build_compositor_from_backend(backend)?;
+        let profile = backend.glasses_profile();
+        let (compositor, layout) = build_compositor(backend, profile)?;
         let fifo_scene = SpatialScene::new(layout, QosPolicy::default())
             .map_err(|e| format!("fifo scene init failed: {e}"))?;
 
@@ -713,14 +714,14 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                     };
                     self.emit_consent_decision(&decision);
                 }
-                HudIntent::SwapSlots { slot_a, slot_b, .. } => {
-                    if self.fifo_scene.swap_slots(*slot_a, *slot_b) {
-                        let _ = self.sync_compositor_from_fifo();
-                        self.pending_hub_intents.push(HubIntent::SwapSlots {
-                            slot_a: *slot_a,
-                            slot_b: *slot_b,
-                        });
-                    }
+                HudIntent::SwapSlots { slot_a, slot_b, .. }
+                    if self.fifo_scene.swap_slots(*slot_a, *slot_b) =>
+                {
+                    let _ = self.sync_compositor_from_fifo();
+                    self.pending_hub_intents.push(HubIntent::SwapSlots {
+                        slot_a: *slot_a,
+                        slot_b: *slot_b,
+                    });
                 }
                 HudIntent::EvictTile {
                     tile_id, reason, ..
@@ -783,8 +784,9 @@ impl<T: HidImuTransport> LinuxBoxRuntime<T> {
                         backend.clone_quiesced_with_sbs_3d(*enabled)
                     };
                     if let Ok(reconfigured) = next_backend {
+                        let profile = reconfigured.glasses_profile();
                         if let Ok((new_compositor, _layout)) =
-                            build_compositor_from_backend(reconfigured)
+                            build_compositor(reconfigured, profile)
                         {
                             self.compositor = new_compositor;
                             let _ = self.compositor.configure_workspace(WorkspaceSettings {

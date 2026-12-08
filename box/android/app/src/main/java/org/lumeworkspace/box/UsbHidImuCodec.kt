@@ -57,6 +57,9 @@ private const val CLOCK_CAL_EARLY_EMA_ALPHA = 0.35
 private const val CLOCK_CAL_EARLY_UPDATES = 3
 private const val CLOCK_CAL_EMA_ALPHA = 0.15
 private const val CLOCK_CAL_MAX_REL_STEP = 0.25
+private const val CLOCK_CAL_STABLE_WARMUP_PACKETS = 4
+private const val CLOCK_CAL_STABLE_MAX_DT_NS = 15_000_000L
+private const val CLOCK_CAL_RECAL_AGREE_REL = 0.10
 private const val MAX_COUNTER_FALLBACK_STEP = 250
 private const val DEFAULT_NOMINAL_SAMPLE_NS = 2_000_000.0
 
@@ -281,6 +284,9 @@ internal class UsbHidAgmDecoder {
     private var calPrevRecvNs = 0L
     private var calAccumTicks = 0L
     private var calPackets = 0
+    private var calStableStreak = 0
+    private var calRejectedStreak = 0
+    private var calLastRejectedNsPerTick = 0.0
     private var accumulatedNs = 0L
     private var accumulatedFracNs = 0.0
 
@@ -333,6 +339,9 @@ internal class UsbHidAgmDecoder {
         calPrevRecvNs = 0L
         calAccumTicks = 0L
         calPackets = 0
+        calStableStreak = 0
+        calRejectedStreak = 0
+        calLastRejectedNsPerTick = 0.0
         accumulatedNs = 0L
         accumulatedFracNs = 0.0
         lastRawAxMps2 = 0f
@@ -699,19 +708,40 @@ internal class UsbHidAgmDecoder {
     }
 
     private fun resetClockCal(recvNs: Long) {
-        calStartRecvNs = if (recvNs > 0L) recvNs else 0L
-        calPrevRecvNs = calStartRecvNs
+        calStartRecvNs = 0L
+        calPrevRecvNs = if (recvNs > 0L) recvNs else 0L
         calAccumTicks = 0L
         calPackets = 0
+        calStableStreak = 0
     }
 
     private fun accumulateClockCal(deltaTicks: Long, recvNs: Long) {
         if (recvNs <= 0L) return
-        if (calStartRecvNs <= 0L || recvNs < calPrevRecvNs || (recvNs - calPrevRecvNs) > CLOCK_CAL_MAX_JITTER_NS) {
+        if (calPrevRecvNs <= 0L || recvNs <= calPrevRecvNs) {
+            resetClockCal(recvNs)
+            return
+        }
+        val dtRecvNs = recvNs - calPrevRecvNs
+        if (dtRecvNs > CLOCK_CAL_MAX_JITTER_NS) {
             resetClockCal(recvNs)
             return
         }
         calPrevRecvNs = recvNs
+        if (calStartRecvNs <= 0L) {
+            // Require a short streak of steady-cadence packets before anchoring the
+            // calibration window so a late post-stall packet cannot bias cold-start.
+            if (dtRecvNs <= CLOCK_CAL_STABLE_MAX_DT_NS) {
+                calStableStreak++
+                if (calStableStreak >= CLOCK_CAL_STABLE_WARMUP_PACKETS) {
+                    calStartRecvNs = recvNs
+                    calAccumTicks = 0L
+                    calPackets = 0
+                }
+            } else {
+                calStableStreak = 0
+            }
+            return
+        }
         calAccumTicks += deltaTicks
         calPackets++
         val elapsedRecvNs = recvNs - calStartRecvNs
@@ -728,6 +758,8 @@ internal class UsbHidAgmDecoder {
                     }
                     clockCalibrated = true
                     calUpdateCount = 0
+                    calRejectedStreak = 0
+                    calLastRejectedNsPerTick = 0.0
                 } else {
                     val relDiff = abs(measured - nsPerTick) / nsPerTick
                     if (relDiff <= CLOCK_CAL_MAX_REL_STEP) {
@@ -737,6 +769,24 @@ internal class UsbHidAgmDecoder {
                             nominalSampleNs = nominalSampleNs * (1.0 - alpha) + measuredSampleNs * alpha
                         }
                         calUpdateCount++
+                        calRejectedStreak = 0
+                        calLastRejectedNsPerTick = 0.0
+                    } else if (calRejectedStreak > 0 &&
+                        calLastRejectedNsPerTick > 0.0 &&
+                        abs(measured - calLastRejectedNsPerTick) / calLastRejectedNsPerTick <= CLOCK_CAL_RECAL_AGREE_REL
+                    ) {
+                        // Two consecutive full windows agree on a new tick rate (>25% from the
+                        // locked value): snap back instead of staying permanently miscalibrated.
+                        nsPerTick = measured
+                        if (measuredSampleNs in 200_000.0..50_000_000.0) {
+                            nominalSampleNs = measuredSampleNs
+                        }
+                        calUpdateCount = 0
+                        calRejectedStreak = 0
+                        calLastRejectedNsPerTick = 0.0
+                    } else {
+                        calLastRejectedNsPerTick = measured
+                        calRejectedStreak = 1
                     }
                 }
             }

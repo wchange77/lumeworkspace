@@ -845,6 +845,65 @@ class UsbHidImuTest {
         assertTrue("expected no 500 ms skew jump (<= 50 ms), got $maxStepNs ns", maxStepNs <= 50_000_000L)
     }
 
+    @Test fun decoderIgnoresPostStallBurstDuringColdStartAndRecoversFromLargeRateShift() {
+        val decoder = UsbHidAgmDecoder()
+        val baseRecvNs = 300_000_000_000L
+        var rawTs = 10_000_000L
+        var counter = 0
+
+        // First 5 packets arrive late/compressed right after a USB stall: warmup must skip them
+        // so cold-start locks accurately to 900 kHz rather than locking a biased rate.
+        val burstDelaysNs = longArrayOf(0L, 45_000_000L, 45_100_000L, 45_200_000L, 80_000_000L)
+        for (delay in burstDelaysNs) {
+            rawTs += 1_800L
+            counter++
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = counter,
+            )
+            decoder.decode(pkt, recvNs = baseRecvNs + delay)
+        }
+
+        var recvNs = baseRecvNs + 100_000_000L
+        for (i in 0 until 200) {
+            rawTs += 1_800L
+            recvNs += 2_000_000L
+            counter++
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = counter,
+            )
+            decoder.decode(pkt, recvNs = recvNs)
+        }
+        assertEquals(900_000.0, decoder.estimatedTickRateHz, 15_000.0)
+
+        // Even if the tick rate later shifts >25% away from the locked estimate (e.g. 900 kHz ->
+        // 500 kHz, >40% delta), two consecutive agreeing windows must self-heal instead of staying stuck.
+        for (i in 0 until 1500) {
+            rawTs += 1_000L // 500 kHz @ 2 ms cadence
+            recvNs += 2_000_000L
+            counter++
+            val pkt = buildAgmPacket(
+                order = ByteOrder.LITTLE_ENDIAN,
+                ax = 0f, ay = 0f, az = 9.81f,
+                gxDps = 0f, gyDps = 0f, gzDps = 0f,
+                mx = 0f, my = 0f, mz = 0f,
+                timestamp = rawTs,
+                counter = counter,
+            )
+            decoder.decode(pkt, recvNs = recvNs)
+        }
+        assertEquals(500_000.0, decoder.estimatedTickRateHz, 10_000.0)
+    }
+
     private fun buildAgmPacket(
         order: ByteOrder,
         ax: Float, ay: Float, az: Float,

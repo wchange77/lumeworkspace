@@ -470,6 +470,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 event.keyCode == KeyEvent.KEYCODE_ENTER
             if (isPinDismissKey) {
                 if (event.action == KeyEvent.ACTION_DOWN &&
+                    event.repeatCount == 0 &&
                     ::airplayPinOverlay.isInitialized &&
                     airplayPinOverlay.visibility == View.VISIBLE
                 ) {
@@ -477,12 +478,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     dismissAirPlayPinOverlay()
                     return true
                 }
-                if (event.action == KeyEvent.ACTION_UP && dismissedAirPlayPinOnBackDown) {
+                if ((event.action == KeyEvent.ACTION_UP || event.isCanceled) && dismissedAirPlayPinOnBackDown) {
                     dismissedAirPlayPinOnBackDown = false
                     return true
                 }
+                if (::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE) {
+                    return event.action != KeyEvent.ACTION_UP
+                }
             } else if (::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE) {
-                return true
+                // Only swallow presses while the PIN overlay is shown; let key-up pass through so
+                // any key held just before the overlay appeared cannot get stuck on a remote tile.
+                if (event.action != KeyEvent.ACTION_UP) {
+                    return true
+                }
             }
         }
         val layerBefore = inputStateMachine.layer
@@ -2243,6 +2251,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (overlayColumn.hasFocus()) overlayColumn.clearFocus()
         }
         if (!wasVisible) {
+            releaseTransientInputFocus()
             airplayPinDismissButton.requestFocus()
         }
         startAirPlayPinTicker()

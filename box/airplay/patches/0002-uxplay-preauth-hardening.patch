@@ -391,7 +391,7 @@ index 4425fd1..05f812a 100644
                         int len_A, unsigned char *proof, int proof_len);
  int srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing, unsigned char *epk,
 diff --git a/lib/raop.c b/lib/raop.c
-index d7055f7..0f2eb19 100644
+index d7055f7..2e84dea 100644
 --- a/lib/raop.c
 +++ b/lib/raop.c
 @@ -18,6 +18,7 @@
@@ -413,9 +413,9 @@ index d7055f7..0f2eb19 100644
 +    unsigned char pin_remote[16];
 +    int pin_remotelen;
 +    unsigned int pin_zone_id;
-+    /* per-address back-off after wrong PIN proofs (2, 4, ... 3600 s) plus a small global ceiling
-+     * (PIN_GLOBAL_BACKOFF_MAX s) to cap multi-address brute force without letting one host lock every
-+     * new device out for an hour */
++    /* per-peer back-off after wrong PIN proofs (IPv4 exact, native IPv6 /64; 2, 4, ... 3600 s)
++     * plus receiver-wide exponential back-off (1, 2, 4, 8, 16, ... 3600 s) so rotating addresses
++     * cannot brute-force a 4-digit PIN */
 +    struct {
 +        bool in_use;
 +        unsigned char remote[16];
@@ -448,7 +448,7 @@ index d7055f7..0f2eb19 100644
    
       /* public key as string */
      char pk_str[2*ED25519_KEY_SIZE + 1];
-@@ -121,10 +161,287 @@ struct raop_conn_s {
+@@ -121,10 +161,327 @@ struct raop_conn_s {
      char *client_session_id;
      bool authenticated;
      bool have_active_remote;
@@ -463,8 +463,8 @@ index d7055f7..0f2eb19 100644
  typedef struct raop_conn_s raop_conn_t;
  
 +#define PIN_LIFETIME 120         /* seconds a PIN shown by /pair-pin-start can be used */
-+#define PIN_BACKOFF_SLOTS 16     /* fixed per-address PIN failure table size */
-+#define PIN_GLOBAL_BACKOFF_MAX 8 /* seconds: small global ceiling caps multi-IP PIN guessing */
++#define PIN_BACKOFF_SLOTS 16     /* fixed per-peer PIN failure table size */
++#define PIN_BACKOFF_MAX 3600     /* seconds: one-hour ceiling for per-peer and global PIN back-off */
 +#define PAIRING_HOLD 60          /* seconds the address a PIN was shown to keeps the RAOP connection slot */
 +#define VERIFY_STEP1_HOLD 5      /* seconds: non-renewable hold from registered /pair-verify step 1 to step 2 */
 +#define VERIFIED_SETUP_GRACE 30  /* seconds: bounded handoff window from verified step 2 until SETUP */
@@ -480,6 +480,32 @@ index d7055f7..0f2eb19 100644
 +static bool
 +conn_has_address(const raop_conn_t *conn, const unsigned char *address, int addresslen, unsigned int zone_id) {
 +    return conn->remotelen == addresslen && conn->zone_id == zone_id && !memcmp(conn->remote, address, addresslen);
++}
++
++static bool
++is_ipv4_mapped_v6(const unsigned char *address, int addresslen) {
++    static const unsigned char v4mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
++    return addresslen == 16 && !memcmp(address, v4mapped_prefix, sizeof(v4mapped_prefix));
++}
++
++/* Bucket native IPv6 peers by /64 prefix in the PIN back-off table so SLAAC/privacy address rotation
++ * cannot evade lockout or evict other peers. Keep IPv4 and IPv4-mapped IPv6 addresses exact. */
++static int
++pin_backoff_prefix_len(const unsigned char *address, int addresslen) {
++    if (addresslen == 16 && !is_ipv4_mapped_v6(address, addresslen)) {
++        return 8;
++    }
++    return addresslen;
++}
++
++static bool
++conn_matches_pin_backoff(const raop_conn_t *conn, const unsigned char *address, int addresslen,
++                         unsigned int zone_id) {
++    if (conn->remotelen != addresslen || conn->zone_id != zone_id) {
++        return false;
++    }
++    int cmp_len = pin_backoff_prefix_len(conn->remote, conn->remotelen);
++    return cmp_len > 0 && !memcmp(conn->remote, address, (size_t) cmp_len);
 +}
 +
 +/* a PIN was shown for the address of this connection and can still be used */
@@ -535,26 +561,38 @@ index d7055f7..0f2eb19 100644
 +    if (!failures) {
 +        return 0;
 +    }
-+    time_t wait = failures < 12 ? (time_t) 1 << failures : 3600;
++    time_t wait = failures < 12 ? (time_t) 1 << failures : PIN_BACKOFF_MAX;
 +    return wait > cap ? cap : wait;
 +}
 +
-+/* per-address back-off (2, 4, ... 3600 s) plus a small global ceiling (PIN_GLOBAL_BACKOFF_MAX s).
-+ * Kept in memory only: restarting the receiver resets it. */
++static time_t
++raop_pin_global_wait_for(unsigned char failures) {
++    if (!failures) {
++        return 0;
++    }
++    /* 1, 2, 4, 8, 16, 32, ..., 3600 s: doubles without an 8 s ceiling so rotating source
++     * addresses cannot brute-force a 4-digit PIN, while staying one step under a single bad
++     * peer's lockout so another host can pair after the global wait without clearing that peer. */
++    time_t wait = failures < 13 ? (time_t) 1 << (failures - 1) : PIN_BACKOFF_MAX;
++    return wait > PIN_BACKOFF_MAX ? PIN_BACKOFF_MAX : wait;
++}
++
++/* per-peer back-off (IPv4 exact, IPv6 /64; 2, 4, ... 3600 s) plus receiver-wide exponential
++ * back-off (1, 2, 4, 8, 16, ... 3600 s). Kept in memory only: restarting resets it. */
 +static bool
 +raop_pin_locked_out(raop_t *raop, const raop_conn_t *conn) {
 +    time_t now = raop_monotonic_seconds();
 +    if (raop->pin_global_failures) {
-+        time_t gwait = raop_pin_wait_for(raop->pin_global_failures, PIN_GLOBAL_BACKOFF_MAX);
++        time_t gwait = raop_pin_global_wait_for(raop->pin_global_failures);
 +        if (now - raop->pin_global_last_failure < gwait) {
 +            return true;
 +        }
 +    }
 +    for (int i = 0; i < PIN_BACKOFF_SLOTS; i++) {
 +        if (raop->pin_backoff[i].in_use &&
-+            conn_has_address(conn, raop->pin_backoff[i].remote,
-+                             raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
-+            time_t wait = raop_pin_wait_for(raop->pin_backoff[i].failures, 3600);
++            conn_matches_pin_backoff(conn, raop->pin_backoff[i].remote,
++                                     raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
++            time_t wait = raop_pin_wait_for(raop->pin_backoff[i].failures, PIN_BACKOFF_MAX);
 +            return raop->pin_backoff[i].failures && (now - raop->pin_backoff[i].last_failure < wait);
 +        }
 +    }
@@ -578,12 +616,12 @@ index d7055f7..0f2eb19 100644
 +    int oldest_slot = 0;
 +    for (int i = 0; i < PIN_BACKOFF_SLOTS; i++) {
 +        if (raop->pin_backoff[i].in_use) {
-+            if (conn_has_address(conn, raop->pin_backoff[i].remote,
-+                                 raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
++            if (conn_matches_pin_backoff(conn, raop->pin_backoff[i].remote,
++                                         raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
 +                slot = i;
 +                break;
 +            }
-+            time_t wait = raop_pin_wait_for(raop->pin_backoff[i].failures, 3600);
++            time_t wait = raop_pin_wait_for(raop->pin_backoff[i].failures, PIN_BACKOFF_MAX);
 +            if (now - raop->pin_backoff[i].last_failure >= wait) {
 +                if (expired_slot < 0 ||
 +                    raop->pin_backoff[i].last_failure < raop->pin_backoff[expired_slot].last_failure) {
@@ -602,7 +640,9 @@ index d7055f7..0f2eb19 100644
 +        raop->pin_backoff[slot].in_use = true;
 +        raop->pin_backoff[slot].remotelen = conn->remotelen;
 +        raop->pin_backoff[slot].zone_id = conn->zone_id;
-+        memcpy(raop->pin_backoff[slot].remote, conn->remote, conn->remotelen);
++        memset(raop->pin_backoff[slot].remote, 0, sizeof(raop->pin_backoff[slot].remote));
++        int prefix_len = pin_backoff_prefix_len(conn->remote, conn->remotelen);
++        memcpy(raop->pin_backoff[slot].remote, conn->remote, (size_t) prefix_len);
 +        raop->pin_backoff[slot].failures = 0;
 +    }
 +    if (raop->pin_backoff[slot].failures < 255) {
@@ -617,8 +657,8 @@ index d7055f7..0f2eb19 100644
 +    raop->pin_global_last_failure = 0;
 +    for (int i = 0; i < PIN_BACKOFF_SLOTS; i++) {
 +        if (raop->pin_backoff[i].in_use &&
-+            conn_has_address(conn, raop->pin_backoff[i].remote,
-+                             raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
++            conn_matches_pin_backoff(conn, raop->pin_backoff[i].remote,
++                                     raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
 +            raop->pin_backoff[i].in_use = false;
 +            raop->pin_backoff[i].failures = 0;
 +            raop->pin_backoff[i].last_failure = 0;
@@ -736,7 +776,7 @@ index d7055f7..0f2eb19 100644
  #include "raop_handlers.h"
  #include "http_handlers.h"
  
-@@ -182,10 +499,11 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+@@ -182,10 +539,11 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
      conn->authenticated = false;
  
      conn->have_active_remote = false;
@@ -752,7 +792,7 @@ index d7055f7..0f2eb19 100644
  
      return conn;
  }
-@@ -220,7 +538,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -220,7 +578,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
      const char *url = http_request_get_url(request);
      const char *protocol = http_request_get_protocol(request);
  
@@ -763,7 +803,7 @@ index d7055f7..0f2eb19 100644
          return;
      }
  
-@@ -236,7 +556,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -236,7 +596,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                     "max field_name length %d, max field value length %d",
                     num_fields, (int) max_field_len, (int) max_value_len);
          *response = http_response_create();
@@ -775,7 +815,7 @@ index d7055f7..0f2eb19 100644
          return;
      }
  
-@@ -261,6 +584,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -261,6 +624,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          ble = true;
      }
  
@@ -793,7 +833,7 @@ index d7055f7..0f2eb19 100644
   /* this rejects messages from _airplay._tcp for video streaming protocol unless bool raop->hls_support is true*/   
      if (!cseq && !raop->hls_support && !ble) {
          logger_log(raop->logger, LOGGER_INFO, "ignoring AirPlay video streaming request (use option -hls to activate HLS support)");
-@@ -269,14 +603,25 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -269,14 +643,25 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
  
      const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
      const char *host = http_request_get_header(request, "Host");
@@ -821,7 +861,7 @@ index d7055f7..0f2eb19 100644
                      logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
                      httpd_remove_known_connections(raop->httpd);
                      if (raop->callbacks.video_reset) {
-@@ -330,6 +675,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -330,6 +715,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          } else {
              logger_log(raop->logger, LOGGER_WARNING, "connection from unknown connection type");
          }	  
@@ -836,7 +876,7 @@ index d7055f7..0f2eb19 100644
      }
  
      /* this response code and message  will be modified by the handler if necessary */
-@@ -399,8 +752,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+@@ -399,8 +792,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
          free(header_str);
      }
      
@@ -850,7 +890,7 @@ index d7055f7..0f2eb19 100644
      }
  
      logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
-@@ -555,7 +911,10 @@ conn_destroy(void *ptr) {
+@@ -555,7 +951,10 @@ conn_destroy(void *ptr) {
      raop_t *raop = conn->raop;
      logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
  
@@ -862,7 +902,7 @@ index d7055f7..0f2eb19 100644
          raop->callbacks.conn_destroy(raop->callbacks.cls);
      }
  
-@@ -633,6 +992,21 @@ raop_init(raop_callbacks_t *callbacks) {
+@@ -633,6 +1032,21 @@ raop_init(raop_callbacks_t *callbacks) {
      /* initialise stored pin */
      raop->pin = 0;
      raop->use_pin = false;
@@ -884,7 +924,7 @@ index d7055f7..0f2eb19 100644
  
      /* initialize switch for display of client's streaming data records */    
      raop->clientFPSdata = 0;
-@@ -850,8 +1224,9 @@ raop_stop_httpd(raop_t *raop) {
+@@ -850,8 +1264,9 @@ raop_stop_httpd(raop_t *raop) {
      httpd_stop(raop->httpd);
  }
  
@@ -896,7 +936,7 @@ index d7055f7..0f2eb19 100644
  
  void raop_remove_hls_connections(raop_t * raop) {
 diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
-index da729d7..5bd1aa3 100644
+index da729d7..34b0441 100644
 --- a/lib/raop_handlers.h
 +++ b/lib/raop_handlers.h
 @@ -39,7 +39,12 @@ raop_handler_info(raop_conn_t *conn,
@@ -1008,7 +1048,7 @@ index da729d7..5bd1aa3 100644
              http_response_set_disconnect(response, 1);
              return;
          }
-+        if (register_check) {
++        if (raop->use_pin) {
 +            raop_verify_hold_start(raop, conn);
 +        }
          if (pairing_session_get_public_key(conn->session, public_key)) {

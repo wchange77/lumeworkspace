@@ -1180,43 +1180,99 @@ static void case_pin_backoff_isolated_by_address(void) {
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
 }
 
-/* Rotating source addresses still hits the small global PIN back-off ceiling instead of getting free guesses. */
-static void case_pin_backoff_global_ceiling(void) {
+/* Rotating source addresses must still hit receiver-wide exponential back-off that keeps doubling
+ * past the old 8 s ceiling (1, 2, 4, 8, 16, ... 3600 s) instead of getting capped guesses. */
+static void case_pin_backoff_global_doubles_past_8s(void) {
     CHECK(rx_start("1"), "receiver did not start");
-    ed25519_key_t *ed = client_key("global-cap-legit");
+    ed25519_key_t *ed = client_key("global-exp-legit");
     char pin[8], wrong[8];
     unsigned char K[40];
+    static const char *const attackers[5] = {
+        "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.6",
+    };
 
-    int bad1 = dial_from("127.0.0.2");
-    CHECK(pin_issue(bad1, pin), "pair-pin-start from 127.0.0.2");
-    snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
-    CHECK(pin_prove(bad1, wrong, K) == 470, "wrong PIN from 127.0.0.2");
-    close(bad1);
+    for (int i = 0; i < 5; i++) {
+        if (i > 0) {
+            /* global wait after failure i is 2^(i-1) s (1, 2, 4, 8 s); wait +1 s for integer second edge */
+            sleep((1u << (i - 1)) + 1);
+        }
+        int bad = dial_from(attackers[i]);
+        CHECK(pin_issue(bad, pin), "pair-pin-start from %s (attempt %d)", attackers[i], i + 1);
+        snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
+        CHECK(pin_prove(bad, wrong, K) == 470, "wrong PIN from %s", attackers[i]);
+        close(bad);
 
-    int bad2 = dial_from("127.0.0.3");
-    int status = rtsp(bad2, "POST", "/pair-pin-start", "", NULL, 0, NULL);
-    close(bad2);
-    CHECK(status == 470, "different host must hit 2 s global back-off (got %d, want 470)", status);
+        if (i == 0) {
+            int probe = dial_from("127.0.0.7");
+            int status = rtsp(probe, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+            close(probe);
+            CHECK(status == 470, "different host must hit 1 s global back-off (got %d, want 470)", status);
+        }
+    }
 
-    sleep(3);
-    bad2 = dial_from("127.0.0.3");
-    CHECK(pin_issue(bad2, pin), "pair-pin-start from 127.0.0.3 after 2 s global wait");
-    snprintf(wrong, sizeof(wrong), "%04d", (atoi(pin) + 1) % 10000);
-    CHECK(pin_prove(bad2, wrong, K) == 470, "wrong PIN from 127.0.0.3");
-    close(bad2);
+    /* After 5 failures across 5 distinct addresses, global back-off is 16 s (> old 8 s ceiling). */
+    sleep(10);
+    int probe6 = dial_from("127.0.0.7");
+    int status = rtsp(probe6, "POST", "/pair-pin-start", "", NULL, 0, NULL);
+    close(probe6);
+    CHECK(status == 470, "6th distinct host must still be locked out at 10 s (16 s global back-off; got %d)", status);
 
+    sleep(7);
     int legit = dial();
-    status = rtsp(legit, "POST", "/pair-pin-start", "", NULL, 0, NULL);
-    close(legit);
-    CHECK(status == 470, "third host must hit 4 s global back-off (got %d, want 470)", status);
-
-    sleep(5);
-    legit = dial();
-    CHECK(pin_issue(legit, pin), "pair-pin-start from 127.0.0.1 after global back-off");
+    CHECK(pin_issue(legit, pin), "pair-pin-start from 127.0.0.1 after 16 s global back-off");
     CHECK(pin_prove(legit, pin, K) == 200, "127.0.0.1 valid PIN proof");
     CHECK(pin_step3(legit, ed, K) == 200, "127.0.0.1 step 3");
     close(legit);
 
+    ed25519_key_destroy(ed);
+    CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
+}
+
+/* Newly PIN-paired connection whose initial pairing hold is not held (e.g. expired or owned by another
+ * host) must still receive the 5 s /pair-verify step-1 hold so bystander OPTIONS cannot evict it
+ * between step 1 and step 2 (where register_check is false). */
+static void case_newly_paired_verify_hold_survives_bystander(void) {
+    CHECK(rx_start("1"), "receiver did not start");
+    ed25519_key_t *ed = client_key("newly-paired-no-hold");
+    char pin[8];
+    unsigned char K[40];
+
+    /* 127.0.0.2 consumes the single receiver-wide 60 s pairing hold. */
+    int other_holder = dial_from("127.0.0.2");
+    CHECK(pin_issue(other_holder, pin), "127.0.0.2 takes the single pairing hold");
+    close(other_holder);
+    usleep(200000);
+
+    /* 127.0.0.1 pairs via PIN without owning the pairing hold, then enters /pair-verify step 1. */
+    int phone = dial();
+    CHECK(pin_issue(phone, pin), "127.0.0.1 pair-pin-start");
+    CHECK(pin_prove(phone, pin, K) == 200, "127.0.0.1 pair-setup-pin proof");
+    CHECK(pin_step3(phone, ed, K) == 200, "127.0.0.1 pair-setup-pin step 3");
+
+    unsigned char cpk[32];
+    x25519_key_t *ours = NULL;
+    reply_t rep = {0};
+    CHECK(pair_verify_step1(phone, ed, cpk, &ours, &rep) == 200 && ours != NULL,
+          "newly paired client /pair-verify step 1");
+
+    /* Bystander OPTIONS between step 1 and step 2 must get 409, not evict the connection. */
+    int bystander = dial_from("127.0.0.3");
+    int opt1 = rtsp(bystander, "OPTIONS", "*", "", NULL, 0, NULL);
+    close(bystander);
+    CHECK(opt1 == 409, "bystander between newly-paired step 1 and step 2 got %d, want 409", opt1);
+
+    int s2 = pair_verify_step2(phone, ed, cpk, ours, &rep, false);
+    x25519_key_destroy(ours);
+    CHECK(s2 == 200, "newly paired client /pair-verify step 2 failed after bystander (got %d)", s2);
+
+    bystander = dial_from("127.0.0.3");
+    int opt2 = rtsp(bystander, "OPTIONS", "*", "", NULL, 0, NULL);
+    close(bystander);
+    CHECK(opt2 == 409, "bystander between newly-paired step 2 and SETUP got %d, want 409", opt2);
+
+    CHECK(setup_request(phone) == 200, "newly paired client SETUP");
+    CHECK(rx_wait("\"event\":\"client_verified\"", NULL, 0, 3000), "no client_verified event");
+    close(phone);
     ed25519_key_destroy(ed);
     CHECK(rx_stop(), "receiver did not exit cleanly (status %d)", g_rx.status);
 }
@@ -1577,7 +1633,8 @@ static const struct {
     {"client_that_never_reads", case_client_that_never_reads},
     {"one_pairing_hold_at_a_time", case_one_pairing_hold_at_a_time},
     {"pin_backoff_isolated_by_address", case_pin_backoff_isolated_by_address},
-    {"pin_backoff_global_ceiling", case_pin_backoff_global_ceiling},
+    {"pin_backoff_global_doubles_past_8s", case_pin_backoff_global_doubles_past_8s},
+    {"newly_paired_verify_hold_survives_bystander", case_newly_paired_verify_hold_survives_bystander},
     {"hold_paired_scoped_to_holder_address", case_hold_paired_scoped_to_holder_address},
     {"remembered_phone_survives_bystander_options", case_remembered_phone_survives_bystander_options},
     {"spoofed_registered_pk_cannot_hold_slot", case_spoofed_registered_pk_cannot_hold_slot},

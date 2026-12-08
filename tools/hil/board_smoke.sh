@@ -445,7 +445,7 @@ case "$AUDIO_MODE" in
 esac
 if [[ "$SHIPPING_CHECK" == "1" ]]; then
   [[ "$EMULATOR_MODE" != "1" ]] || die "--shipping-check cannot be combined with --emulator"
-  [[ "$SERIAL" != *:* ]] || die "--shipping-check requires a USB ADB serial (network TCP serial refused: $SERIAL)"
+  [[ "$SERIAL" != *:* && "$SERIAL" != *._adb-tls-* && "$SERIAL" != *._adb._tcp* ]] || die "--shipping-check requires a USB ADB serial (network/wireless ADB serial refused: $SERIAL)"
 fi
 if [[ -z "$SETTLE_SEC" ]]; then
   if [[ "$EMULATOR_MODE" == "1" ]]; then
@@ -548,8 +548,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
     "$SERIAL" "$PACKAGE" "$ACTIVITY" "$DEV_PLAN" "$PLAN_INPUT" "$AUDIO_MODE" "$EMULATOR_MODE" "$SHIPPING_CHECK" "$MIN_FREE_MB"
   printf '[dry-run] adb -s %s wait-for-device\n' "$SERIAL"
   if [[ "$SHIPPING_CHECK" == "1" ]]; then
-    printf '[dry-run] adb -s %s shell "getprop persist.internet_adb_enable / persist.adb.tcp.port / service.adb.tcp.port / ro.adb.secure"  # fail-closed shipping network ADB off + ro.adb.secure=1\n' "$SERIAL"
-    printf '[dry-run] adb -s %s shell "ss -ltn || netstat -ltn || /proc/net/tcp*"  # assert no TCP :5555 listener\n' "$SERIAL"
+    printf '[dry-run] adb devices -l  # fail-closed: require %s to be an online usb: transport\n' "$SERIAL"
+    printf '[dry-run] adb -s %s shell "getprop persist.internet_adb_enable / persist.adb.tcp.port / service.adb.tcp.port / persist.adb.tls_server.enable / service.adb.tls.port / ro.adb.secure && settings get global adb_wifi_enabled"  # fail-closed shipping network+TLS ADB off + ro.adb.secure=1\n' "$SERIAL"
+    printf '[dry-run] adb -s %s shell "ss -ltn || netstat -ltn || /proc/net/tcp*"  # parse local-address column, assert no TCP :5555 listener\n' "$SERIAL"
     printf '[dry-run] adb -s %s shell "test ! -e /vendor/etc/init/lume_adb_persist.rc && test ! -e /data/local/tmp/lume_adb_persist.rc"\n' "$SERIAL"
   fi
   printf '[dry-run] adb -s %s shell "df -h /data && (df -P -k /data 2>/dev/null || df -k /data)"  # assert >= %s MiB\n' "$SERIAL" "$MIN_FREE_MB"
@@ -603,15 +604,46 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
-# Fail-closed shipping gate: ensure network ADB (:5555) is disabled and no lab persistence rc remains.
+# Fail-closed shipping gate: verify USB transport, ensure network/TLS ADB is disabled, and verify no lab persistence rc remains.
 run_shipping_adb_check() {
-  local prop_internet prop_persist_port prop_service_port prop_secure
+  local devices_out
+  devices_out="$(adb devices -l 2>/dev/null | tr -d '\r')" \
+    || die "shipping_check: failed to query 'adb devices -l' to verify USB transport"
+  python3 -c '
+import sys
+serial = sys.argv[1]
+matched = False
+for line in sys.stdin.read().splitlines():
+    parts = line.split()
+    if len(parts) < 2 or parts[0] != serial:
+        continue
+    if parts[1] != "device":
+        print(f"[board_smoke] shipping_check: serial {serial} is not in online device state (got {parts[1]})", file=sys.stderr)
+        sys.exit(1)
+    has_usb = any(tok.startswith("usb:") and len(tok) > 4 for tok in parts[2:])
+    if not has_usb:
+        print(f"[board_smoke] shipping_check: serial {serial} lacks a usb: transport token in adb devices -l: {line}", file=sys.stderr)
+        sys.exit(1)
+    matched = True
+    break
+if not matched:
+    print(f"[board_smoke] shipping_check: serial {serial} not found in adb devices -l", file=sys.stderr)
+    sys.exit(1)
+' "$SERIAL" <<<"$devices_out" || die "shipping_check: unable to confirm USB ADB transport for serial '${SERIAL}'"
+
+  local prop_internet prop_persist_port prop_service_port prop_tls_enable prop_tls_port prop_wifi_adb prop_secure
   prop_internet="$(adb -s "$SERIAL" shell "getprop persist.internet_adb_enable" | tr -d '\r[:space:]')" \
     || die "shipping_check: failed to read persist.internet_adb_enable"
   prop_persist_port="$(adb -s "$SERIAL" shell "getprop persist.adb.tcp.port" | tr -d '\r[:space:]')" \
     || die "shipping_check: failed to read persist.adb.tcp.port"
   prop_service_port="$(adb -s "$SERIAL" shell "getprop service.adb.tcp.port" | tr -d '\r[:space:]')" \
     || die "shipping_check: failed to read service.adb.tcp.port"
+  prop_tls_enable="$(adb -s "$SERIAL" shell "getprop persist.adb.tls_server.enable" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read persist.adb.tls_server.enable"
+  prop_tls_port="$(adb -s "$SERIAL" shell "getprop service.adb.tls.port" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read service.adb.tls.port"
+  prop_wifi_adb="$(adb -s "$SERIAL" shell "settings get global adb_wifi_enabled" | tr -d '\r[:space:]')" \
+    || die "shipping_check: failed to read settings global adb_wifi_enabled"
   prop_secure="$(adb -s "$SERIAL" shell "getprop ro.adb.secure" | tr -d '\r[:space:]')" \
     || die "shipping_check: failed to read ro.adb.secure"
 
@@ -627,6 +659,18 @@ run_shipping_adb_check() {
     ""|0|-1) ;;
     *) die "shipping_check: service.adb.tcp.port must be unset/0/-1 (got '${prop_service_port}')" ;;
   esac
+  case "$prop_tls_enable" in
+    ""|0|false) ;;
+    *) die "shipping_check: persist.adb.tls_server.enable must be 0/false/unset (got '${prop_tls_enable}')" ;;
+  esac
+  case "$prop_tls_port" in
+    ""|0|-1) ;;
+    *) die "shipping_check: service.adb.tls.port must be unset/0/-1 (got '${prop_tls_port}')" ;;
+  esac
+  case "$prop_wifi_adb" in
+    ""|0|null) ;;
+    *) die "shipping_check: settings global adb_wifi_enabled must be 0/null/unset (got '${prop_wifi_adb}')" ;;
+  esac
   [[ "$prop_secure" == "1" ]] || die "shipping_check: ro.adb.secure must be 1 (got '${prop_secure}')"
 
   local listen_src="" listen_out=""
@@ -641,12 +685,32 @@ run_shipping_adb_check() {
   fi
 
   python3 -c '
-import re, sys
+import sys
 src = sys.argv[1]
 text = sys.stdin.read()
-if src in ("ss", "netstat"):
+if src == "ss":
     for line in text.splitlines():
-        if re.search(r"(?:^|[\s:])(?:\*|0\.0\.0\.0|\[::\]|::|127\.0\.0\.1|[0-9a-fA-F.:]+):5555(?:\s|$)", line):
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if parts[0].upper() == "LISTEN":
+            local_addr = parts[3]
+        elif len(parts) >= 5 and parts[1].upper() == "LISTEN":
+            local_addr = parts[4]
+        else:
+            continue
+        if ":" in local_addr and local_addr.rsplit(":", 1)[1] == "5555":
+            print(f"[board_smoke] shipping_check detected :5555 listener ({src}): {line}", file=sys.stderr)
+            sys.exit(1)
+elif src == "netstat":
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or not parts[0].lower().startswith("tcp"):
+            continue
+        if len(parts) >= 6 and parts[5].upper() != "LISTEN":
+            continue
+        local_addr = parts[3]
+        if ":" in local_addr and local_addr.rsplit(":", 1)[1] == "5555":
             print(f"[board_smoke] shipping_check detected :5555 listener ({src}): {line}", file=sys.stderr)
             sys.exit(1)
 elif src == "proc":

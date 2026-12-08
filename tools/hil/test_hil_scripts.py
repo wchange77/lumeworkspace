@@ -1127,6 +1127,10 @@ class HilScriptsTest(unittest.TestCase):
         self.assertNotEqual(bad_tcp.returncode, 0)
         self.assertIn("USB ADB serial", bad_tcp.stderr)
 
+        bad_mdns = _run([str(BOARD_SMOKE), "--dry-run", "--shipping-check", "--serial", "adb-RK3566-xyz._adb-tls-connect._tcp"])
+        self.assertNotEqual(bad_mdns.returncode, 0)
+        self.assertIn("USB ADB serial", bad_mdns.stderr)
+
     def test_board_smoke_shipping_check_pass_default_and_negative_controls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1146,6 +1150,11 @@ class HilScriptsTest(unittest.TestCase):
                 "    args = args[2:]\n"
                 "cmd = args[0] if args else ''\n"
                 "rest = ' '.join(args[1:])\n"
+                "if cmd == 'devices':\n"
+                "    if cfg.get('devices_l') is None:\n"
+                "        sys.exit(1)\n"
+                "    sys.stdout.write(cfg['devices_l'])\n"
+                "    sys.exit(0)\n"
                 "if cmd == 'wait-for-device':\n"
                 "    sys.exit(0)\n"
                 "if cmd == 'exec-out':\n"
@@ -1172,6 +1181,11 @@ class HilScriptsTest(unittest.TestCase):
                 "    elif rest.startswith('getprop '):\n"
                 "        key = rest.split()[1]\n"
                 "        print(cfg['props'].get(key, ''))\n"
+                "    elif rest == 'settings get global adb_wifi_enabled':\n"
+                "        val = cfg.get('adb_wifi_enabled', 'null')\n"
+                "        if val is None:\n"
+                "            sys.exit(1)\n"
+                "        print(val)\n"
                 "    elif rest == 'ss -ltn':\n"
                 "        if cfg.get('ss') is None:\n"
                 "            sys.exit(127)\n"
@@ -1204,12 +1218,16 @@ class HilScriptsTest(unittest.TestCase):
                 )
 
             base_clean = {
+                "devices_l": "List of devices attached\nRK3566-USB-01          device usb:1-2 product:rk3566_r model:rk3566_r device:rk3566_r transport_id:1\n",
                 "props": {
                     "persist.internet_adb_enable": "0",
                     "persist.adb.tcp.port": "-1",
                     "service.adb.tcp.port": "",
+                    "persist.adb.tls_server.enable": "0",
+                    "service.adb.tls.port": "-1",
                     "ro.adb.secure": "1",
                 },
+                "adb_wifi_enabled": "0",
                 "ss": "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nLISTEN 0 4 127.0.0.1:15555 0.0.0.0:*\nLISTEN 0 4 *:8443 *:*\n",
                 "netstat": None,
                 "proc": None,
@@ -1239,12 +1257,25 @@ class HilScriptsTest(unittest.TestCase):
                 mutate(s)
                 return s
 
+            negatives.append(("missing_usb_transport_token", variant(lambda s: s.__setitem__("devices_l", "List of devices attached\nRK3566-USB-01          device product:rk3566_r model:rk3566_r transport_id:2\n")), "usb: transport"))
+            negatives.append(("devices_l_command_failed", variant(lambda s: s.__setitem__("devices_l", None)), "adb devices -l"))
             negatives.append(("internet_adb_1", variant(lambda s: s["props"].__setitem__("persist.internet_adb_enable", "1")), "persist.internet_adb_enable"))
             negatives.append(("persist_port_5555", variant(lambda s: s["props"].__setitem__("persist.adb.tcp.port", "5555")), "persist.adb.tcp.port"))
             negatives.append(("service_port_5555", variant(lambda s: s["props"].__setitem__("service.adb.tcp.port", "5555")), "service.adb.tcp.port"))
+            negatives.append(("tls_server_enable_1", variant(lambda s: s["props"].__setitem__("persist.adb.tls_server.enable", "1")), "persist.adb.tls_server.enable"))
+            negatives.append(("tls_port_37123", variant(lambda s: s["props"].__setitem__("service.adb.tls.port", "37123")), "service.adb.tls.port"))
+            negatives.append(("adb_wifi_enabled_1", variant(lambda s: s.__setitem__("adb_wifi_enabled", "1")), "adb_wifi_enabled"))
+            negatives.append(("adb_wifi_read_failed", variant(lambda s: s.__setitem__("adb_wifi_enabled", None)), "adb_wifi_enabled"))
             negatives.append(("ro_adb_secure_0", variant(lambda s: s["props"].__setitem__("ro.adb.secure", "0")), "ro.adb.secure"))
             negatives.append(("ss_wildcard_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 *:5555 *:*\n")), "5555"))
-            negatives.append(("ss_ipv6_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [::]:5555 [::]:*\n")), "5555"))
+            negatives.append(("ss_ipv6_wildcard_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [::]:5555 [::]:*\n")), "5555"))
+            negatives.append(("ss_ipv6_specific_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [fe80::1%wlan0]:5555 [::]:*\n")), "5555"))
+            negatives.append(("ss_ipv6_global_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [2001:db8::1]:5555 [::]:*\n")), "5555"))
+            negatives.append((
+                "netstat_ipv6_specific_5555",
+                variant(lambda s: (s.__setitem__("ss", None), s.__setitem__("netstat", "Proto Recv-Q Send-Q Local Address Foreign Address State\ntcp6 0 0 2001:db8::1:5555 :::* LISTEN\n"))),
+                "5555",
+            ))
             negatives.append((
                 "proc_tcp_15B3",
                 variant(lambda s: (s.__setitem__("ss", None), s.__setitem__("proc", "  sl local_address rem_address st\n   0: 00000000:15B3 00000000:0000 0A\n"))),

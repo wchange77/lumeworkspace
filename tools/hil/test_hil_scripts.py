@@ -776,6 +776,7 @@ class HilScriptsTest(unittest.TestCase):
                 '      "pidof org.lumeworkspace.box"*) printf "4242\\n" ;;\n'
                 '      "pgrep -f "*) printf "4243\\n" ;;\n'
                 '      "dumpsys media.audio_flinger") cat "$state/audio_flinger.txt" ;;\n'
+                '      "dumpsys media.aaudio") [ -f "$state/media_aaudio.txt" ] && cat "$state/media_aaudio.txt" || true ;;\n'
                 '      *"/proc/bus/input/devices"*) printf "N: Name=\\"adc-keys\\"\\nH: Handlers=kbd event2\\n" ;;\n'
                 '      *"getevent -p"*) cat "$state/caps.txt" ;;\n'
                 '      "test -w /dev/input/event"*) printf "yes\\n" ;;\n'
@@ -1023,11 +1024,12 @@ class HilScriptsTest(unittest.TestCase):
             self.assertNotEqual(stalled_target_strict.returncode, 0)
             self.assertIn("strict_aaudio", stalled_target_strict.stderr)
 
-            # Active=yes Android 11 track of target PID with non-zero Server counter -> strict PASS.
+            # Active=yes Android 11 FAST static track (F1 S prefix, 960r buffer marker, 0* underrun marker)
+            # of target PID with non-zero Server counter -> strict PASS.
             af_file.write_text(
                 "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
                 "  HAL latency: 18.0 ms\n"
-                "             52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200    960     960 A         0        0\n",
+                "  F1 S      52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200   960r    960r A        0*       0\n",
                 encoding="utf-8",
             )
             active_track_report = td_path / "strict_track_pass.json"
@@ -1047,6 +1049,200 @@ class HilScriptsTest(unittest.TestCase):
             )
             self.assertEqual(active_track_strict.returncode, 0, f"stdout={active_track_strict.stdout}\nstderr={active_track_strict.stderr}")
             self.assertEqual(json.loads(active_track_report.read_text(encoding="utf-8"))["audio"]["audio_mode"], "strict_aaudio")
+
+            # Active=yes Android 11 FAST static track with partial underrun '<' marker (Tracks.cpp#708)
+            # and non-zero Server counter -> strict PASS.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  HAL latency: 18.0 ms\n"
+                "  F1 S      52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 0004A200   960r    960r A        0<       0\n",
+                encoding="utf-8",
+            )
+            partial_underrun_report = td_path / "strict_partial_underrun.json"
+            partial_underrun_ok = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                    "--report", str(partial_underrun_report),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(partial_underrun_ok.returncode, 0, f"stdout={partial_underrun_ok.stdout}\nstderr={partial_underrun_ok.stderr}")
+            self.assertEqual(json.loads(partial_underrun_report.read_text(encoding="utf-8"))["audio"]["audio_mode"], "strict_aaudio")
+
+            # Real Android 11 MmapPlaybackThread (Threads.cpp#8818 & #9428, Tracks.cpp#2790):
+            # endpoint port handle (41) printed in thread internals differs from active app client
+            # track Port Id (52).
+            aaudio_file = td_path / "media_aaudio.txt"
+            mmap_af_real = (
+                "Output thread 0x2, name AudioMmapOut_1D, tid 102, type 5 (MMAP)\n"
+                "  Standby: no\n"
+                "  Sample rate: 48000 Hz\n"
+                "  HAL frame count: 192\n"
+                "  HAL latency: 8.0 ms\n"
+                "  Attributes: content type 2 usage 1 source 0\n"
+                "  Session: 105 port Id: 41\n"
+                "  1 Tracks\n"
+                "    Client Session Port Id  Format Chn mask  SRate Flags Usg CT\n"
+                "      4242     105      52 00000001 00000003  48000 0x000   1  2\n"
+            )
+            af_file.write_text(mmap_af_real, encoding="utf-8")
+            # Negative: matching MmapTrack but NO media.aaudio progress (must NOT borrow HAL latency).
+            aaudio_file.write_text("", encoding="utf-8")
+            mmap_no_aaudio = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_no_aaudio.returncode, 0)
+            # Negative: another thread's MMAP endpoint (port 99) has progress, target thread endpoint 41 has 0.
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 0, HW nanos = 0, port handle = 41, audio data FD = 15\n"
+                "  MMAP: framesTransferred = 96000, HW nanos = 1000, port handle = 99, audio data FD = 16\n",
+                encoding="utf-8",
+            )
+            mmap_wrong_port = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_wrong_port.returncode, 0)
+            # Negative: shared MMAP stream for app port 52 is stalled (Write#=0 Read#=0) while underlying
+            # endpoint 41 has framesTransferred > 0 from another app -> must FAIL (no cross-client borrowing).
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52 yes     4      1    96    2      384         0         0       0       0\n",
+                encoding="utf-8",
+            )
+            mmap_stalled_shared = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_stalled_shared.returncode, 0)
+            # Negative: shared MMAP stream for app port 52 closed between audio_flinger and
+            # media.aaudio dumps while another client (port 53) still plays on endpoint 41 ->
+            # missing stream record for port 52 must FAIL (never assume exclusive on absence).
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    Registered Streams:\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000002 10199     53 yes     4      1    96    2      384     48000     47904      96       0\n",
+                encoding="utf-8",
+            )
+            mmap_vanished_shared = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_vanished_shared.returncode, 0)
+            # Negative: exclusive stream for app port 52 registered under endpoint 41 with Run=no -> must FAIL.
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    Registered Streams:\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52  no     5      1    96    2      384\n",
+                encoding="utf-8",
+            )
+            mmap_stopped_excl = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_stopped_excl.returncode, 0)
+            # Positive 1: Exclusive MMAP endpoint progress on thread endpoint port 41 with DISTINCT
+            # active app client track Port Id 52 (real Android 11 AudioFlinger + AAudio dump).
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    Registered Streams:\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52 yes     4      1    96    2      384\n",
+                encoding="utf-8",
+            )
+            mmap_excl_report = td_path / "strict_mmap_excl.json"
+            mmap_excl_ok = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict", "--report", str(mmap_excl_report)],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertEqual(mmap_excl_ok.returncode, 0, f"stdout={mmap_excl_ok.stdout}\nstderr={mmap_excl_ok.stderr}")
+            mmap_excl_json = json.loads(mmap_excl_report.read_text(encoding="utf-8"))["audio"]
+            self.assertEqual(mmap_excl_json["audio_mode"], "strict_aaudio")
+            self.assertTrue(mmap_excl_json["aaudio_or_mmap_detected"])
+            # Positive 2: Shared MMAP stream progress on matching client Port 52 (AAudioServiceStreamShared::dump).
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52 yes     4      1    96    2      384     48000     47904      96       0\n",
+                encoding="utf-8",
+            )
+            mmap_shared_report = td_path / "strict_mmap_shared.json"
+            mmap_shared_ok = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict", "--report", str(mmap_shared_report)],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertEqual(mmap_shared_ok.returncode, 0, f"stdout={mmap_shared_ok.stdout}\nstderr={mmap_shared_ok.stderr}")
+            self.assertTrue(json.loads(mmap_shared_report.read_text(encoding="utf-8"))["audio"]["aaudio_or_mmap_detected"])
+            # Negative: MmapPlaybackThread in Standby: yes must fail even if stale port counter exists.
+            af_file.write_text(mmap_af_real.replace("Standby: no", "Standby: yes"), encoding="utf-8")
+            mmap_standby = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_standby.returncode, 0)
+            aaudio_file.write_text("", encoding="utf-8")
+
+            # Active=yes F1 S track with Server=00000000 and FrmRdy=0r (zero progress) must still fail strict.
+            af_file.write_text(
+                "Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\n"
+                "  HAL latency: 18.0 ms\n"
+                "  F1 S      52    yes   4242     105      41 A  0x000 00000001 00000003  48000  3   1  2    0     0     0      0 00000000   960r      0r I        0*       0\n",
+                encoding="utf-8",
+            )
+            stalled_fast_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(stalled_fast_strict.returncode, 0)
+            self.assertIn("strict_aaudio", stalled_fast_strict.stderr)
+
+            # MMAP/AAudio thread with target PID but NO own stream progress must NOT borrow section HAL latency.
+            af_file.write_text(
+                "Output thread 0x2, name AudioOut_M, tid 102, type 5 (MMAP)\n"
+                "  HAL latency: 12.5 ms\n"
+                "  pid=4242 org.lumeworkspace.box\n",
+                encoding="utf-8",
+            )
+            mmap_no_progress_strict = subprocess.run(
+                [
+                    str(BOARD_SMOKE),
+                    "--serial", "RK3566-TEST",
+                    "--input-mode", "keyevent",
+                    "--settle-sec", "0",
+                    "--audio-mode", "strict",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(mmap_no_progress_strict.returncode, 0)
+            self.assertIn("strict_aaudio", mmap_no_progress_strict.stderr)
 
             # Target client on thread 0x2 with NO timebase must not borrow HAL latency from thread 0x1.
             af_file.write_text(

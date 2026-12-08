@@ -55,6 +55,10 @@ shasum -a 256 -c SHA256SUMS.txt      # macOS
 4. **Network Resilience**: Unplugging Ethernet or switching Wi-Fi recovers active sessions in **<= 3 seconds** without losing unrelated tiles.
 5. **Physical HID Control (`hw/esp-hid`)**: Moving gaze/pointer onto a bound iOS tile drives cursor & keyboard cleanly; shifting focus away or unplugging immediately emits `RELEASE_ALL` (`0x11`). Before connecting physical ESP32-S3 hardware, run `lume-ehid-sim --pty` (`hw/esp-hid/tools/lume_ehid_sim.c`) to verify live `lumehub` serial framing end-to-end.
 6. **GPL-3.0 §6 Hardware Freedom**: Confirm users of any shipped AR box retain full documented instructions and technical means to rebuild and replace GPL-3.0 userland binaries without cryptographic lockdown.
+7. **Shipping Network-ADB Lockdown Gate**: Shipping firmware images MUST keep network ADB (`:5555`) disabled by default (`persist.internet_adb_enable=0`, `persist.adb.tcp.port` unset/`-1`, `ro.adb.secure=1`, and no lab `/vendor/etc/init/lume_adb_persist.rc` or `/data/local/tmp/lume_adb_persist.rc`). Note that `tools/hil/rk3566_persist_adb.sh` is strictly for lab/dev unattended HIL units. Before converting a dev box to shipping state, clear the properties, delete any lab `lume_adb_persist.rc`, reboot, and verify over **USB ADB** with:
+   ```bash
+   bash tools/hil/board_smoke.sh --serial <usb-serial> --shipping-check --report shipping-report.json
+   ```
 
 ---
 

@@ -1308,6 +1308,188 @@ class HilScriptsTest(unittest.TestCase):
             self.assertIn("audio_mode=strict", dry_strict.stdout)
             self.assertIn("no platform fallback", dry_strict.stdout)
 
+    def test_board_smoke_shipping_check_cli_guards(self) -> None:
+        dry_ok = _run([str(BOARD_SMOKE), "--dry-run", "--shipping-check", "--serial", "RK3566-USB-01"])
+        self.assertEqual(dry_ok.returncode, 0, dry_ok.stderr)
+        self.assertIn("shipping_check=1", dry_ok.stdout)
+        self.assertIn("persist.internet_adb_enable", dry_ok.stdout)
+        self.assertIn('"shipping_check":true', dry_ok.stdout)
+
+        bad_emu = _run([str(BOARD_SMOKE), "--dry-run", "--shipping-check", "--emulator", "--serial", "emulator-5554"])
+        self.assertNotEqual(bad_emu.returncode, 0)
+        self.assertIn("--emulator", bad_emu.stderr)
+
+        bad_tcp = _run([str(BOARD_SMOKE), "--dry-run", "--shipping-check", "--serial", "198.51.100.10:5555"])
+        self.assertNotEqual(bad_tcp.returncode, 0)
+        self.assertIn("USB ADB serial", bad_tcp.stderr)
+
+        bad_mdns = _run([str(BOARD_SMOKE), "--dry-run", "--shipping-check", "--serial", "adb-RK3566-xyz._adb-tls-connect._tcp"])
+        self.assertNotEqual(bad_mdns.returncode, 0)
+        self.assertIn("USB ADB serial", bad_mdns.stderr)
+
+    def test_board_smoke_shipping_check_pass_default_and_negative_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "valid.png").write_bytes(_make_png(128, 72))
+            (td_path / "logcat.txt").write_text(_CLEAN_LOGCAT, encoding="utf-8")
+            state_json = td_path / "shipping_state.json"
+
+            fake_adb = td_path / "adb"
+            fake_adb.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"td = Path({str(td_path)!r})\n"
+                "cfg = json.loads((td / 'shipping_state.json').read_text(encoding='utf-8'))\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 2 and args[0] == '-s':\n"
+                "    args = args[2:]\n"
+                "cmd = args[0] if args else ''\n"
+                "rest = ' '.join(args[1:])\n"
+                "if cmd == 'devices':\n"
+                "    if cfg.get('devices_l') is None:\n"
+                "        sys.exit(1)\n"
+                "    sys.stdout.write(cfg['devices_l'])\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'wait-for-device':\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'exec-out':\n"
+                "    sys.stdout.buffer.write((td / 'valid.png').read_bytes())\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'logcat':\n"
+                "    sys.stdout.write((td / 'logcat.txt').read_text(encoding='utf-8'))\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'shell':\n"
+                "    if rest.startswith('date '):\n"
+                "        print('12-06 10:00:00.000')\n"
+                "    elif rest == 'df -h /data':\n"
+                "        print('Filesystem Size Used Avail Use% Mounted on\\n/dev/dm-3 24G 5G 19G 22% /data')\n"
+                "    elif 'df -P -k /data' in rest:\n"
+                "        print('Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/dm-3 24576000 5242880 19333120 22% /data')\n"
+                "    elif rest.startswith('am start'):\n"
+                "        print('Status: ok\\nActivity: org.lumeworkspace.box/.MainActivity')\n"
+                "    elif rest.startswith('pidof org.lumeworkspace.box'):\n"
+                "        print('4242')\n"
+                "    elif rest.startswith('pgrep -f'):\n"
+                "        print('4243')\n"
+                "    elif rest == 'dumpsys media.audio_flinger':\n"
+                "        print('Output thread 0x1, name AudioOut_D, tid 101, type 0 (MIXER)\\n  Sample rate: 48000 Hz\\n  HAL frame count: 1024')\n"
+                "    elif rest.startswith('getprop '):\n"
+                "        key = rest.split()[1]\n"
+                "        print(cfg['props'].get(key, ''))\n"
+                "    elif rest == 'settings get global adb_wifi_enabled':\n"
+                "        val = cfg.get('adb_wifi_enabled', 'null')\n"
+                "        if val is None:\n"
+                "            sys.exit(1)\n"
+                "        print(val)\n"
+                "    elif rest == 'ss -ltn':\n"
+                "        if cfg.get('ss') is None:\n"
+                "            sys.exit(127)\n"
+                "        sys.stdout.write(cfg['ss'])\n"
+                "    elif rest == 'netstat -ltn':\n"
+                "        if cfg.get('netstat') is None:\n"
+                "            sys.exit(127)\n"
+                "        sys.stdout.write(cfg['netstat'])\n"
+                "    elif 'cat /proc/net/tcp' in rest:\n"
+                "        if cfg.get('proc') is None:\n"
+                "            sys.exit(1)\n"
+                "        sys.stdout.write(cfg['proc'])\n"
+                "    elif 'lume_adb_persist.rc' in rest:\n"
+                "        print('FOUND' if cfg.get('has_rc') else 'CLEAN')\n"
+                "    sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_adb.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{td_path}:{env.get('PATH', '')}"
+
+            def run_smoke(extra: list[str], state: dict) -> subprocess.CompletedProcess[str]:
+                state_json.write_text(json.dumps(state), encoding="utf-8")
+                return subprocess.run(
+                    [str(BOARD_SMOKE), "--serial", "RK3566-USB-01", "--input-mode", "keyevent", "--settle-sec", "0", *extra],
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                )
+
+            base_clean = {
+                "devices_l": "List of devices attached\nRK3566-USB-01          device usb:1-2 product:rk3566_r model:rk3566_r device:rk3566_r transport_id:1\n",
+                "props": {
+                    "persist.internet_adb_enable": "0",
+                    "persist.adb.tcp.port": "-1",
+                    "service.adb.tcp.port": "",
+                    "persist.adb.tls_server.enable": "0",
+                    "service.adb.tls.port": "-1",
+                    "ro.adb.secure": "1",
+                },
+                "adb_wifi_enabled": "0",
+                "ss": "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nLISTEN 0 4 127.0.0.1:15555 0.0.0.0:*\nLISTEN 0 4 *:8443 *:*\n",
+                "netstat": None,
+                "proc": None,
+                "has_rc": False,
+            }
+
+            # Default mode (without --shipping-check) allows lab :5555 and reports shipping_check=skipped.
+            lab_state = json.loads(json.dumps(base_clean))
+            lab_state["props"]["persist.internet_adb_enable"] = "1"
+            lab_state["ss"] += "LISTEN 0 4 *:5555 *:*\n"
+            default_report = td_path / "default.json"
+            res_default = run_smoke(["--report", str(default_report)], lab_state)
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            self.assertEqual(json.loads(default_report.read_text(encoding="utf-8"))["shipping_check"], "skipped")
+
+            # Clean shipping board passes with :15555 present (must not false-positive on 5555 substring).
+            ship_report = td_path / "ship_pass.json"
+            res_pass = run_smoke(["--shipping-check", "--report", str(ship_report)], base_clean)
+            self.assertEqual(res_pass.returncode, 0, f"stdout={res_pass.stdout}\nstderr={res_pass.stderr}")
+            self.assertEqual(json.loads(ship_report.read_text(encoding="utf-8"))["shipping_check"], "passed")
+
+            # Negative controls: each violation must fail closed.
+            negatives: list[tuple[str, dict, str]] = []
+
+            def variant(mutate):
+                s = json.loads(json.dumps(base_clean))
+                mutate(s)
+                return s
+
+            negatives.append(("missing_usb_transport_token", variant(lambda s: s.__setitem__("devices_l", "List of devices attached\nRK3566-USB-01          device product:rk3566_r model:rk3566_r transport_id:2\n")), "usb: transport"))
+            negatives.append(("devices_l_command_failed", variant(lambda s: s.__setitem__("devices_l", None)), "adb devices -l"))
+            negatives.append(("internet_adb_1", variant(lambda s: s["props"].__setitem__("persist.internet_adb_enable", "1")), "persist.internet_adb_enable"))
+            negatives.append(("persist_port_5555", variant(lambda s: s["props"].__setitem__("persist.adb.tcp.port", "5555")), "persist.adb.tcp.port"))
+            negatives.append(("service_port_5555", variant(lambda s: s["props"].__setitem__("service.adb.tcp.port", "5555")), "service.adb.tcp.port"))
+            negatives.append(("tls_server_enable_1", variant(lambda s: s["props"].__setitem__("persist.adb.tls_server.enable", "1")), "persist.adb.tls_server.enable"))
+            negatives.append(("tls_port_37123", variant(lambda s: s["props"].__setitem__("service.adb.tls.port", "37123")), "service.adb.tls.port"))
+            negatives.append(("adb_wifi_enabled_1", variant(lambda s: s.__setitem__("adb_wifi_enabled", "1")), "adb_wifi_enabled"))
+            negatives.append(("adb_wifi_read_failed", variant(lambda s: s.__setitem__("adb_wifi_enabled", None)), "adb_wifi_enabled"))
+            negatives.append(("ro_adb_secure_0", variant(lambda s: s["props"].__setitem__("ro.adb.secure", "0")), "ro.adb.secure"))
+            negatives.append(("ss_wildcard_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 *:5555 *:*\n")), "5555"))
+            negatives.append(("ss_ipv6_wildcard_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [::]:5555 [::]:*\n")), "5555"))
+            negatives.append(("ss_ipv6_specific_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [fe80::1%wlan0]:5555 [::]:*\n")), "5555"))
+            negatives.append(("ss_ipv6_global_5555", variant(lambda s: s.__setitem__("ss", s["ss"] + "LISTEN 0 4 [2001:db8::1]:5555 [::]:*\n")), "5555"))
+            negatives.append((
+                "netstat_ipv6_specific_5555",
+                variant(lambda s: (s.__setitem__("ss", None), s.__setitem__("netstat", "Proto Recv-Q Send-Q Local Address Foreign Address State\ntcp6 0 0 2001:db8::1:5555 :::* LISTEN\n"))),
+                "5555",
+            ))
+            negatives.append((
+                "proc_tcp_15B3",
+                variant(lambda s: (s.__setitem__("ss", None), s.__setitem__("proc", "  sl local_address rem_address st\n   0: 00000000:15B3 00000000:0000 0A\n"))),
+                "5555",
+            ))
+            negatives.append((
+                "no_listener_source",
+                variant(lambda s: (s.__setitem__("ss", None), s.__setitem__("netstat", None), s.__setitem__("proc", None))),
+                "unable to inspect listening TCP sockets",
+            ))
+            negatives.append(("has_persist_rc", variant(lambda s: s.__setitem__("has_rc", True)), "persistence rc"))
+
+            for name, st, expected_err in negatives:
+                with self.subTest(case=name):
+                    res = run_smoke(["--shipping-check"], st)
+                    self.assertNotEqual(res.returncode, 0, f"{name} unexpectedly passed: {res.stdout}")
+                    self.assertIn(expected_err, res.stderr, f"{name} stderr={res.stderr}")
+
     def test_hil_scripts_have_zero_private_ips_or_personal_paths(self) -> None:
         # Build regexes dynamically so this test file itself never embeds forbidden literals.
         p_rfc1918 = re.compile(

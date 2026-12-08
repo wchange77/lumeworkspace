@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Persistently harden ADB over USB + TCP on an RK3566 Android box for unattended HIL.
+# LAB/DEV ONLY: Persistently harden ADB over USB + TCP on an RK3566 Android box for unattended HIL.
+# NEVER run this on a shipping unit. Before shipping a device, clear persist.internet_adb_enable /
+# persist.adb.tcp.port, remove lume_adb_persist.rc, reboot, and verify via:
+#   bash tools/hil/board_smoke.sh --serial <usb-serial> --shipping-check
 
 set -euo pipefail
 
@@ -13,6 +16,9 @@ DRY_RUN="0"
 usage() {
   cat <<'EOF'
 Usage: rk3566_persist_adb.sh --serial <adb-serial> --pubkey <adbkey.pub> [options]
+
+WARNING: LAB/DEV ONLY. Do not run on shipping units. For production/shipping boxes,
+network ADB (:5555) must remain disabled and verified with board_smoke.sh --shipping-check.
 
 Options:
   --serial <id>         Target ADB device serial (required)

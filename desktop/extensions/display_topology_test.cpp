@@ -836,6 +836,191 @@ void TestMultiDeviceRecoveryMatrix() {
   }
 }
 
+void TestSetDisplayConfigFallbackParametersAndIndependentProtection() {
+  // 1. Direct verification of SetDisplayConfig parameters during refresh fallback:
+  //    - restored path sets BOTH refreshRate == 0/0 AND scanLineOrdering == UNSPECIFIED
+  //    - preserved independent physical path retains exact refreshRate AND scanLineOrdering.
+  {
+    enum TestScanLineOrdering : uint32_t {
+      kUnspecified = 0,
+      kProgressive = 1,
+      kInterlaced = 2,
+    };
+    struct TestRational {
+      uint32_t Numerator = 0;
+      uint32_t Denominator = 0;
+    };
+    struct TestTargetInfo {
+      uint32_t id = 0;
+      TestRational refreshRate{};
+      TestScanLineOrdering scanLineOrdering = kUnspecified;
+    };
+    struct TestPathInfo {
+      TestTargetInfo targetInfo{};
+    };
+    struct RecordedCall {
+      uint32_t flags = 0;
+      std::vector<TestPathInfo> paths;
+    };
+
+    constexpr uint32_t kValidate = 0x1;
+    constexpr uint32_t kApply = 0x2;
+
+    std::vector<TestPathInfo> paths(2);
+    paths[0].targetInfo = {50, {165000, 1000}, kProgressive};  // restored target (vanished 165Hz)
+    paths[1].targetInfo = {51, {144000, 1000}, kProgressive};  // unaffected independent physical display
+    const std::vector<bool> preserve_paths = {false, true};
+
+    std::vector<RecordedCall> calls;
+    auto fake_set_config = [&](uint32_t flags) -> long {
+      calls.push_back({flags, paths});
+      // Enforce real Win32 SetDisplayConfig rule: 0/0 refreshRate MUST pair with UNSPECIFIED scanline ordering.
+      for (const auto& p : paths) {
+        if (p.targetInfo.refreshRate.Numerator == 0 && p.targetInfo.refreshRate.Denominator == 0 &&
+            p.targetInfo.scanLineOrdering != kUnspecified) {
+          return 87;  // ERROR_INVALID_PARAMETER
+        }
+      }
+      // Reject vanished 165Hz on restored path 0.
+      if (paths[0].targetInfo.refreshRate.Numerator == 165000 &&
+          paths[0].targetInfo.refreshRate.Denominator == 1000) {
+        return 31;  // ERROR_GEN_FAILURE
+      }
+      return 0;  // ERROR_SUCCESS
+    };
+
+    bool used_fallback = false;
+    bool failed_in_validate = false;
+    const long rc = display_topology::detail::ValidateAndApplyDisplayConfig(
+        paths, preserve_paths, kUnspecified, kValidate, kApply, /*validate_only=*/false,
+        fake_set_config, &used_fallback, &failed_in_validate);
+    Expect(rc == 0 && used_fallback && !failed_in_validate && calls.size() == 3,
+           "ValidateAndApplyDisplayConfig did not perform validate -> fallback validate -> apply");
+
+    // Call 0: initial validate with original 165Hz / 144Hz progressive.
+    Expect(calls[0].flags == kValidate &&
+               calls[0].paths[0].targetInfo.refreshRate.Numerator == 165000 &&
+               calls[0].paths[0].targetInfo.scanLineOrdering == kProgressive &&
+               calls[0].paths[1].targetInfo.refreshRate.Numerator == 144000 &&
+               calls[0].paths[1].targetInfo.scanLineOrdering == kProgressive,
+           "initial validate call arguments mismatch");
+
+    // Call 1 (fallback validate) and Call 2 (apply):
+    // Restored path 0 MUST have 0/0 refresh AND UNSPECIFIED scanLineOrdering;
+    // Preserved independent path 1 MUST retain exact 144000/1000 AND kProgressive!
+    for (size_t c : {size_t{1}, size_t{2}}) {
+      Expect(calls[c].flags == (c == 1 ? kValidate : kApply), "unexpected SetDisplayConfig flags");
+      Expect(calls[c].paths[0].targetInfo.refreshRate.Numerator == 0 &&
+                 calls[c].paths[0].targetInfo.refreshRate.Denominator == 0 &&
+                 calls[c].paths[0].targetInfo.scanLineOrdering == kUnspecified,
+             "fallback path must clear BOTH refreshRate (0/0) AND scanLineOrdering (UNSPECIFIED)");
+      Expect(calls[c].paths[1].targetInfo.refreshRate.Numerator == 144000 &&
+                 calls[c].paths[1].targetInfo.refreshRate.Denominator == 1000 &&
+                 calls[c].paths[1].targetInfo.scanLineOrdering == kProgressive,
+             "preserved independent display lost its refreshRate or scanLineOrdering during fallback");
+    }
+
+    // Also verify all-preserved paths are never mutated by ClearRefreshForFallback.
+    std::vector<TestPathInfo> all_preserved(1);
+    all_preserved[0].targetInfo = {52, {144000, 1000}, kInterlaced};
+    Expect(!display_topology::detail::ClearRefreshForFallback(
+               all_preserved, std::vector<bool>{true}, kUnspecified) &&
+               all_preserved[0].targetInfo.refreshRate.Numerator == 144000 &&
+               all_preserved[0].targetInfo.scanLineOrdering == kInterlaced,
+           "ClearRefreshForFallback mutated a preserved display path");
+
+    // Apply-time rejection after initial validate passes also triggers fallback with re-validate.
+    std::vector<TestPathInfo> apply_retry_paths(2);
+    apply_retry_paths[0].targetInfo = {60, {165000, 1000}, kProgressive};
+    apply_retry_paths[1].targetInfo = {61, {144000, 1000}, kProgressive};
+    std::vector<RecordedCall> apply_retry_calls;
+    auto fail_apply_165 = [&](uint32_t flags) -> long {
+      apply_retry_calls.push_back({flags, apply_retry_paths});
+      for (const auto& p : apply_retry_paths) {
+        if (p.targetInfo.refreshRate.Numerator == 0 && p.targetInfo.refreshRate.Denominator == 0 &&
+            p.targetInfo.scanLineOrdering != kUnspecified) {
+          return 87;
+        }
+      }
+      if (flags == kApply && apply_retry_paths[0].targetInfo.refreshRate.Numerator == 165000) {
+        return 31;
+      }
+      return 0;
+    };
+    used_fallback = false;
+    failed_in_validate = false;
+    const long rc2 = display_topology::detail::ValidateAndApplyDisplayConfig(
+        apply_retry_paths, preserve_paths, kUnspecified, kValidate, kApply, /*validate_only=*/false,
+        fail_apply_165, &used_fallback, &failed_in_validate);
+    Expect(rc2 == 0 && used_fallback && !failed_in_validate && apply_retry_calls.size() == 4 &&
+               apply_retry_calls.back().paths[0].targetInfo.refreshRate.Numerator == 0 &&
+               apply_retry_calls.back().paths[0].targetInfo.refreshRate.Denominator == 0 &&
+               apply_retry_calls.back().paths[0].targetInfo.scanLineOrdering == kUnspecified &&
+               apply_retry_calls.back().paths[1].targetInfo.refreshRate.Numerator == 144000 &&
+               apply_retry_calls.back().paths[1].targetInfo.scanLineOrdering == kProgressive,
+           "apply-time fallback did not re-validate with 0/0 + UNSPECIFIED while preserving independent path");
+  }
+
+  // 2. End-to-end RestoreFromJournalFile: restored monitor uses refresh fallback (165Hz -> 120Hz)
+  //    while an unaffected independent physical display (not in snapshot) retains 144Hz untouched.
+  {
+    ScopedTempDir tmp("lume-topo-indep-fallback");
+    const auto journal_path = tmp.path / "indep-fallback.journal";
+    MockTopologyBackend mock;
+    auto main_panel =
+        MakePhysical(70, 0, true, 0, 2560, 1440, 0x10AC, 0x7001, "\\\\?\\DISPLAY#MAIN#70");
+    main_panel.refresh_num = 165000;
+    main_panel.refresh_den = 1000;
+    mock.state.targets = {main_panel};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "independent fallback snapshot failed");
+
+    auto indep_panel =
+        MakePhysical(71, 1, false, 2560, 1920, 1080, 0x1E6D, 0x7002, "\\\\?\\DISPLAY#INDEP#71");
+    indep_panel.refresh_num = 144000;
+    indep_panel.refresh_den = 1000;
+
+    auto live_main = main_panel;
+    live_main.active = false;
+    live_main.primary = false;
+    live_main.refresh_num = 120000;  // 165Hz mode vanished on restored monitor.
+    live_main.refresh_den = 1000;
+    mock.state.targets = {live_main, indep_panel, MakeVdd(1, 2, true, 4480)};
+    mock.reject_refresh_match = true;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(res.ok && verify.ok && !std::filesystem::exists(journal_path),
+           "restored monitor fallback should succeed when independent physical display stays intact");
+    Expect(mock.last_request.restored_targets.size() == 3 &&
+               mock.last_request.restored_targets[0] && !mock.last_request.restored_targets[1] &&
+               !mock.last_request.restored_targets[2],
+           "ApplyRequest::restored_targets mask did not isolate restored vs independent targets");
+    Expect(mock.state.targets[0].refresh_num == 120000 &&
+               mock.state.targets[1].refresh_num == 144000 &&
+               mock.state.targets[1].refresh_den == 1000,
+           "unaffected independent physical display refresh rate was altered during fallback");
+
+    // 3. Negative control: if the unaffected independent physical display IS downgraded (144Hz -> 60Hz)
+    //    during fallback, post-restore verification MUST FAIL and retain the journal.
+    mock.state.targets = {main_panel};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "negative independent snapshot failed");
+    mock.state.targets = {live_main, indep_panel, MakeVdd(1, 2, true, 4480)};
+    mock.reject_refresh_match = true;
+    mock.degrade_independent_refresh_on_apply = true;
+
+    VerificationReport bad_verify{};
+    const auto bad_res = RestoreFromJournalFile(mock, journal_path, &bad_verify);
+    Expect(!bad_res.ok && bad_res.action == "verification_failed" && !bad_verify.ok &&
+               std::filesystem::exists(journal_path),
+           "degraded unaffected independent physical display must fail verification even during fallback");
+    const bool flagged_indep = std::any_of(
+        bad_verify.issues.begin(), bad_verify.issues.end(), [&](const std::string& issue) {
+          return issue == ("display_layout_not_restored:" + indep_panel.stable_key);
+        });
+    Expect(flagged_indep, "verification issues must identify the degraded independent display");
+  }
+}
+
 void TestWindowRescuePlannerAndExecutor() {
   MonitorInfo primary{1, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, true, false, true};
   MonitorInfo vdd{2, {1920, 0, 5760, 2160}, {1920, 0, 5760, 2120}, 192, false, true, true};
@@ -920,9 +1105,9 @@ void TestWindowRescuePlannerAndExecutor() {
         {306, {2100, 100, 2400, 139}, 2, 144, true, false, false, false, false, true, true, false, false},
         {307, {2100, 100, 2120, 120}, 2, 144, true, false, false, false, false, true, true, false, false},
     };
-    // Simulate async app resize during SleepMs that stays inside work area but differs from to_rect!
+    // Simulate async app DPI blowup during SleepMs that overflows primary work area [0,0,1920,1040]!
     mixed.async_resize_handle = 301;
-    mixed.async_resize_rect = {100, 60, 1600, 960};
+    mixed.async_resize_rect = {100, 60, 2100, 1150};
 
     RescueOptions opts{};
     opts.settle_delay_ms = 250;
@@ -938,7 +1123,85 @@ void TestWindowRescuePlannerAndExecutor() {
            "mixed-DPI reverse Z-order or settle execution mismatch");
     Rect final_301{};
     Expect(mixed.GetWindowBounds(301, &final_301) && final_301 == Rect({100, 60, 900, 660}),
-           "async in-bounds resize was not pulled back to exact scaled to_rect");
+           "async out-of-bounds DPI resize was not pulled back to scaled to_rect");
+  }
+
+  // User drag to safe visible work area during 250ms settle must NOT be undone (primary or secondary physical).
+  {
+    MonitorInfo phys_main{1, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, true, false, true};
+    MonitorInfo phys_side{2, {1920, 0, 3840, 1080}, {1920, 0, 3840, 1040}, 96, false, false, true};
+    MonitorInfo virt_vdd{3, {3840, 0, 5760, 1080}, {3840, 0, 5760, 1040}, 96, false, true, true};
+
+    // Case A: User drags rescued window to a safe visible position on primary monitor.
+    MockWindowBackend drag_primary;
+    drag_primary.monitors = {phys_main, phys_side, virt_vdd};
+    drag_primary.windows = {
+        {401, {3940, 100, 4740, 700}, 3, 96, true, false, false, false, false, true, true, false, false,
+         {1111, 2222, "Notepad"}},
+    };
+    const Rect user_primary_drag{320, 140, 1120, 740};
+    drag_primary.async_resize_handle = 401;
+    drag_primary.async_resize_rect = user_primary_drag;
+    const auto rep_a = RescueStrandedWindows(drag_primary);
+    Rect obs_a{};
+    Expect(rep_a.ok && rep_a.moved == 1 && rep_a.settled_reapplied == 0 &&
+               drag_primary.executed_moves.size() == 1 &&
+               drag_primary.GetWindowBounds(401, &obs_a) && obs_a == user_primary_drag,
+           "settle pass undid a user drag inside primary safe work area");
+
+    // Case B: User drags rescued window to a safe visible position on an active secondary physical monitor.
+    MockWindowBackend drag_side;
+    drag_side.monitors = {phys_main, phys_side, virt_vdd};
+    drag_side.windows = {
+        {402, {3940, 100, 4740, 700}, 3, 96, true, false, false, false, false, true, true, false, false,
+         {1111, 2223, "Notepad"}},
+    };
+    const Rect user_side_drag{2000, 100, 2800, 700};
+    drag_side.async_resize_handle = 402;
+    drag_side.async_resize_rect = user_side_drag;
+    const auto rep_b = RescueStrandedWindows(drag_side);
+    Rect obs_b{};
+    Expect(rep_b.ok && rep_b.moved == 1 && rep_b.settled_reapplied == 0 &&
+               drag_side.executed_moves.size() == 1 &&
+               drag_side.GetWindowBounds(402, &obs_b) && obs_b == user_side_drag,
+           "settle pass undid a user drag onto secondary physical monitor safe work area");
+  }
+
+  // Recycled HWND (PID/TID/class changed) or closed HWND during 250ms sleep must skip second move.
+  {
+    MonitorInfo phys_main{1, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, true, false, true};
+    MonitorInfo virt_vdd{2, {1920, 0, 3840, 1080}, {1920, 0, 3840, 1040}, 96, false, true, true};
+
+    // Case A: HWND destroyed and recycled to another process/thread/class (even with off-screen rect!).
+    MockWindowBackend recycled;
+    recycled.monitors = {phys_main, virt_vdd};
+    recycled.windows = {
+        {501, {2000, 100, 2800, 700}, 2, 96, true, false, false, false, false, true, true, false, false,
+         {4242, 7001, "OldAppClass"}},
+    };
+    const Rect new_owner_rect{-2400, -400, -1600, 200};
+    recycled.recycle_during_sleep_handle = 501;
+    recycled.recycled_identity = {9999, 8002, "NewAppClass"};
+    recycled.recycled_rect = new_owner_rect;
+    const auto rep_rec = RescueStrandedWindows(recycled);
+    Rect obs_rec{};
+    Expect(rep_rec.ok && rep_rec.moved == 1 && rep_rec.settled_reapplied == 0 &&
+               recycled.executed_moves.size() == 1 &&
+               recycled.GetWindowBounds(501, &obs_rec) && obs_rec == new_owner_rect,
+           "settle pass moved a recycled HWND belonging to a different window identity");
+
+    // Case B: HWND closed/invalidated during settle sleep.
+    MockWindowBackend closed;
+    closed.monitors = {phys_main, virt_vdd};
+    closed.windows = {
+        {502, {2000, 100, 2800, 700}, 2, 96, true, false, false, false, false, true, true, false, false,
+         {4242, 7002, "ClosingAppClass"}},
+    };
+    closed.close_during_sleep_handle = 502;
+    const auto rep_closed = RescueStrandedWindows(closed);
+    Expect(rep_closed.ok && rep_closed.moved == 1 && rep_closed.settled_reapplied == 0 &&
+               closed.executed_moves.size() == 1,
+           "settle pass attempted second move on a closed/invalid HWND");
   }
 }
 
@@ -1143,6 +1406,7 @@ inline void RunAll() {
   TestPostRestoreVerificationTolerance();
   TestRelayoutLimiter();
   TestMultiDeviceRecoveryMatrix();
+  TestSetDisplayConfigFallbackParametersAndIndependentProtection();
   TestWindowRescuePlannerAndExecutor();
   TestHostDoctorEvaluationAndJson();
   std::cout << "Display topology recovery, window rescue, and host doctor tests passed\n";

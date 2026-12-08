@@ -99,19 +99,80 @@ def branded_string(value: str, config: dict, *, preserve_wire: bool = False) -> 
     return value
 
 
+NSIS_CLI_CAP_MARKER = "lume-display-recovery.cap"
+
+
 def _nsis_display_recovery_block(cli_exe: str, phase: str, indent: str, action: str) -> str:
     if action == "pre":
-        return (
-            f"{indent}; Best-effort: release virtual displays before stopping service during {phase}.\n"
-            f'{indent}${{If}} ${{FileExists}} "$INSTDIR\\{cli_exe}"\n'
-            f'{indent}    ExecWait \'"$INSTDIR\\{cli_exe}" --virtual-displays 0\' $0\n'
-            f"{indent}${{EndIf}}\n"
-        )
+        comment = f"release virtual displays before stopping service during {phase}"
+        cli_arg = "--virtual-displays 0"
+    else:
+        comment = f"restore physical display topology after stopping service during {phase}"
+        cli_arg = "--restore-displays"
     return (
-        f"{indent}; Best-effort: restore physical display topology after stopping service during {phase}.\n"
+        f"{indent}; Best-effort: {comment}.\n"
+        f"{indent}; Only invoke an existing binary whose capability marker matches its file timestamp,\n"
+        f"{indent}; so legacy builds without CLI hooks never launch the GUI and hang ExecWait.\n"
+        f"{indent}Push $R0\n"
+        f"{indent}Push $R1\n"
+        f"{indent}Push $R2\n"
+        f"{indent}Push $R3\n"
+        f'{indent}${{If}} ${{FileExists}} "$INSTDIR\\{cli_exe}"\n'
+        f'{indent}    ${{If}} ${{FileExists}} "$INSTDIR\\{NSIS_CLI_CAP_MARKER}"\n'
+        f"{indent}        ClearErrors\n"
+        f'{indent}        GetFileTime "$INSTDIR\\{cli_exe}" $R0 $R1\n'
+        f"{indent}        ${{IfNot}} ${{Errors}}\n"
+        f'{indent}            StrCpy $R3 ""\n'
+        f'{indent}            FileOpen $R2 "$INSTDIR\\{NSIS_CLI_CAP_MARKER}" r\n'
+        f'{indent}            ${{If}} $R2 != ""\n'
+        f"{indent}                FileRead $R2 $R3\n"
+        f"{indent}                FileClose $R2\n"
+        f"{indent}            ${{EndIf}}\n"
+        f'{indent}            ${{If}} $R3 == "v1:$R0:$R1"\n'
+        f'{indent}                ExecWait \'"$INSTDIR\\{cli_exe}" {cli_arg}\' $0\n'
+        f"{indent}            ${{EndIf}}\n"
+        f"{indent}        ${{EndIf}}\n"
+        f"{indent}    ${{EndIf}}\n"
+        f"{indent}${{EndIf}}\n"
+        f"{indent}ClearErrors\n"
+        f"{indent}Pop $R3\n"
+        f"{indent}Pop $R2\n"
+        f"{indent}Pop $R1\n"
+        f"{indent}Pop $R0\n"
+    )
+
+
+def _nsis_write_capability_marker(cli_exe: str, indent: str) -> str:
+    return (
+        f"{indent}; Record CLI display-recovery capability bound to this installed binary's timestamp.\n"
+        f"{indent}Push $R0\n"
+        f"{indent}Push $R1\n"
+        f"{indent}Push $R2\n"
+        f'{indent}${{If}} ${{FileExists}} "$INSTDIR\\{cli_exe}"\n'
+        f"{indent}    ClearErrors\n"
+        f'{indent}    GetFileTime "$INSTDIR\\{cli_exe}" $R0 $R1\n'
+        f"{indent}    ${{IfNot}} ${{Errors}}\n"
+        f'{indent}        FileOpen $R2 "$INSTDIR\\{NSIS_CLI_CAP_MARKER}" w\n'
+        f'{indent}        ${{If}} $R2 != ""\n'
+        f'{indent}            FileWrite $R2 "v1:$R0:$R1"\n'
+        f"{indent}            FileClose $R2\n"
+        f"{indent}        ${{EndIf}}\n"
+        f"{indent}    ${{EndIf}}\n"
+        f"{indent}${{EndIf}}\n"
+        f"{indent}ClearErrors\n"
+        f"{indent}Pop $R2\n"
+        f"{indent}Pop $R1\n"
+        f"{indent}Pop $R0\n"
+    )
+
+
+def _nsis_new_binary_restore_block(cli_exe: str, indent: str) -> str:
+    return (
+        f"{indent}; Best-effort: restore physical display topology with the newly installed binary.\n"
         f'{indent}${{If}} ${{FileExists}} "$INSTDIR\\{cli_exe}"\n'
         f'{indent}    ExecWait \'"$INSTDIR\\{cli_exe}" --restore-displays\' $0\n'
         f"{indent}${{EndIf}}\n"
+        f"{indent}ClearErrors\n"
     )
 
 
@@ -152,6 +213,7 @@ def _patch_nsis_uninstall_hooks(text: str, cli_exe: str, relative: str) -> str:
         _nsis_display_recovery_block(cli_exe, "uninstall", indent, "pre")
         + stop_match.group(0)
         + _nsis_display_recovery_block(cli_exe, "uninstall", indent, "post")
+        + f'{indent}Delete "$INSTDIR\\{NSIS_CLI_CAP_MARKER}"\n'
     )
     new_body = body[:stop_match.start()] + wrapped + body[stop_match.end():]
     return text[:match.start(2)] + new_body + text[match.end(2):]
@@ -206,7 +268,6 @@ def transform_script(relative: str, text: str, config: dict) -> str:
             f'    StrCpy $INSTDIR "$PROGRAMFILES64\\{config["product_name"]}"\n'
             + _nsis_display_recovery_block(cli_exe, "upgrade", "    ", "pre")
             + "    Call StopInstalledService\n"
-            + _nsis_display_recovery_block(cli_exe, "upgrade", "    ", "post")
         )
         if upgraded_install_seam not in text:
             if prev_install_seam in text:
@@ -224,12 +285,14 @@ def transform_script(relative: str, text: str, config: dict) -> str:
         before = "    ; Preserve an existing unattended opt-in and resume it after upgrades.\n"
         after = f'    DetailPrint "{config["product_name"]} service registered"\n'
         startup = (
-            "    ; Start the ordinary service immediately. The host checks the unattended opt-in.\n"
-            f'    ExecWait \'"$INSTDIR\\{config["cli_prefix"]}.exe" --service-start\' $0\n'
-            '    ${If} $0 != 0\n'
-            f'        MessageBox MB_ICONSTOP|MB_OK "Could not start the {config["product_name"]} service." /SD IDOK\n'
-            '        Abort\n'
-            '    ${EndIf}\n'
+            _nsis_write_capability_marker(cli_exe, "    ")
+            + _nsis_new_binary_restore_block(cli_exe, "    ")
+            + "    ; Start the ordinary service immediately. The host checks the unattended opt-in.\n"
+            + f'    ExecWait \'"$INSTDIR\\{config["cli_prefix"]}.exe" --service-start\' $0\n'
+            + '    ${If} $0 != 0\n'
+            + f'        MessageBox MB_ICONSTOP|MB_OK "Could not start the {config["product_name"]} service." /SD IDOK\n'
+            + '        Abort\n'
+            + '    ${EndIf}\n'
         )
         if startup not in text:
             if text.count(before) != 1 or text.count(after) != 1:

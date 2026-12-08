@@ -69,6 +69,19 @@ struct MonitorInfo {
   bool active = true;
 };
 
+struct WindowIdentity {
+  uint32_t process_id = 0;
+  uint32_t thread_id = 0;
+  std::string class_name;
+
+  bool valid() const noexcept { return process_id != 0 && thread_id != 0; }
+  bool operator==(const WindowIdentity& other) const noexcept {
+    return process_id == other.process_id && thread_id == other.thread_id &&
+           class_name == other.class_name;
+  }
+  bool operator!=(const WindowIdentity& other) const noexcept { return !(*this == other); }
+};
+
 struct WindowInfo {
   uint64_t handle = 0;
   Rect rect{};
@@ -83,6 +96,7 @@ struct WindowInfo {
   bool has_title = true;
   bool has_owner = false;
   bool own_process = false;
+  WindowIdentity identity{};
 };
 
 struct RescueOptions {
@@ -100,6 +114,7 @@ struct RescueMove {
   Rect to_rect{};
   bool restore_from_maximized = false;
   std::string reason;
+  WindowIdentity expected_identity{};
 };
 
 struct RescuePlan {
@@ -130,6 +145,11 @@ class IWindowBackend {
   virtual bool EnumerateWindows(std::vector<WindowInfo>* out) = 0;
   virtual bool MoveWindowTo(const RescueMove& move) = 0;
   virtual bool GetWindowBounds(uint64_t handle, Rect* out) = 0;
+  virtual bool GetWindowIdentity(uint64_t handle, WindowIdentity* out) {
+    (void)handle;
+    if (out) *out = {};
+    return true;
+  }
   virtual void SleepMs(uint32_t) {}
 };
 
@@ -187,6 +207,21 @@ inline bool HasReachableIntersection(const Rect& window_rect,
     // Also require top title-bar edge to lie within the work area vertically.
     if (inter.width() >= req_w && inter.height() >= req_h &&
         window_rect.top >= m.work_area.top - 8 && window_rect.top < m.work_area.bottom - req_h) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool IsWithinSafeWorkArea(const Rect& window_rect,
+                                 const std::vector<MonitorInfo>& monitors,
+                                 const RescueOptions& opts) noexcept {
+  if (window_rect.empty()) return false;
+  for (const auto& m : monitors) {
+    if (!m.active || (opts.evacuate_virtual_displays && m.is_virtual_vdd) || m.work_area.empty()) {
+      continue;
+    }
+    if (ContainsRect(m.work_area, window_rect)) {
       return true;
     }
   }
@@ -272,7 +307,7 @@ inline RescuePlan PlanWindowRescue(const std::vector<MonitorInfo>& monitors,
     const Rect dest = ClampWindowToWorkArea(w.rect, src_dpi, plan.target_work_area, plan.target_dpi,
                                             src_work, cascade_index, opts.cascade_step_px);
     ++cascade_index;
-    plan.moves.push_back({w.handle, w.rect, dest, w.maximized, std::move(reason)});
+    plan.moves.push_back({w.handle, w.rect, dest, w.maximized, std::move(reason), w.identity});
   }
   return plan;
 }
@@ -315,14 +350,25 @@ inline RescueReport RescueStrandedWindows(IWindowBackend& backend, const RescueO
       backend.SleepMs(opts.settle_delay_ms);
     }
     for (const RescueMove* move : moved_list) {
+      WindowIdentity observed_id{};
+      if (!backend.GetWindowIdentity(move->handle, &observed_id)) {
+        continue;  // Window closed or handle no longer valid.
+      }
+      if (move->expected_identity.valid() && observed_id != move->expected_identity) {
+        continue;  // Handle recycled to a different process, thread, or window class.
+      }
       Rect observed{};
-      if (backend.GetWindowBounds(move->handle, &observed) && observed != move->to_rect) {
-        RescueMove settle = *move;
-        settle.from_rect = observed;
-        settle.restore_from_maximized = false;
-        if (backend.MoveWindowTo(settle)) {
-          ++report.settled_reapplied;
-        }
+      if (!backend.GetWindowBounds(move->handle, &observed)) {
+        continue;
+      }
+      if (observed == move->to_rect || detail::IsWithinSafeWorkArea(observed, monitors, opts)) {
+        continue;  // Already settled or moved by the user into a safe visible work area.
+      }
+      RescueMove settle = *move;
+      settle.from_rect = observed;
+      settle.restore_from_maximized = false;
+      if (backend.MoveWindowTo(settle)) {
+        ++report.settled_reapplied;
       }
     }
   }
@@ -345,6 +391,11 @@ class MockWindowBackend final : public IWindowBackend {
   // Simulate delayed async bounds rewrite during the batched settle sleep.
   uint64_t async_resize_handle = 0;
   Rect async_resize_rect{};
+  // Simulate window destruction or HWND recycling during the batched settle sleep.
+  uint64_t close_during_sleep_handle = 0;
+  uint64_t recycle_during_sleep_handle = 0;
+  WindowIdentity recycled_identity{};
+  Rect recycled_rect{};
   size_t sleep_calls = 0;
   uint32_t total_sleep_ms = 0;
 
@@ -365,6 +416,9 @@ class MockWindowBackend final : public IWindowBackend {
     if (move.handle == fail_move_handle) return false;
     for (auto& w : windows) {
       if (w.handle == move.handle) {
+        if (move.expected_identity.valid() && w.identity != move.expected_identity) {
+          return false;
+        }
         w.rect = move.to_rect;
         if (move.restore_from_maximized) w.maximized = false;
         if (drift_once_handle != 0 && w.handle == drift_once_handle) {
@@ -391,9 +445,38 @@ class MockWindowBackend final : public IWindowBackend {
     return false;
   }
 
+  bool GetWindowIdentity(uint64_t handle, WindowIdentity* out) override {
+    if (!out) return false;
+    for (const auto& w : windows) {
+      if (w.handle == handle) {
+        *out = w.identity;
+        return true;
+      }
+    }
+    return false;
+  }
+
   void SleepMs(uint32_t ms) override {
     ++sleep_calls;
     total_sleep_ms += ms;
+    if (close_during_sleep_handle != 0) {
+      windows.erase(std::remove_if(windows.begin(), windows.end(),
+                                   [this](const WindowInfo& w) {
+                                     return w.handle == close_during_sleep_handle;
+                                   }),
+                    windows.end());
+      close_during_sleep_handle = 0;
+    }
+    if (recycle_during_sleep_handle != 0) {
+      for (auto& w : windows) {
+        if (w.handle == recycle_during_sleep_handle) {
+          w.identity = recycled_identity;
+          w.rect = recycled_rect;
+          break;
+        }
+      }
+      recycle_during_sleep_handle = 0;
+    }
     if (async_resize_handle != 0) {
       for (auto& w : windows) {
         if (w.handle == async_resize_handle) {
@@ -482,8 +565,21 @@ class Win32WindowBackend final : public IWindowBackend {
       info.tool_window = ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0);
       info.has_owner = (GetWindow(hwnd, GW_OWNER) != nullptr);
       DWORD pid = 0;
-      GetWindowThreadProcessId(hwnd, &pid);
+      const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
       info.own_process = (pid != 0 && pid == GetCurrentProcessId());
+      info.identity.process_id = static_cast<uint32_t>(pid);
+      info.identity.thread_id = static_cast<uint32_t>(tid);
+      wchar_t class_buf[256]{};
+      const int class_len = GetClassNameW(hwnd, class_buf, 256);
+      if (class_len > 0) {
+        const int utf8_len =
+            WideCharToMultiByte(CP_UTF8, 0, class_buf, class_len, nullptr, 0, nullptr, nullptr);
+        if (utf8_len > 0) {
+          info.identity.class_name.resize(static_cast<size_t>(utf8_len));
+          WideCharToMultiByte(CP_UTF8, 0, class_buf, class_len, info.identity.class_name.data(),
+                              utf8_len, nullptr, nullptr);
+        }
+      }
       DWORD cloaked = 0;
       if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
         info.cloaked = true;
@@ -510,6 +606,12 @@ class Win32WindowBackend final : public IWindowBackend {
   bool MoveWindowTo(const RescueMove& move) override {
     HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(move.handle));
     if (!hwnd || !IsWindow(hwnd) || IsHungAppWindow(hwnd)) return false;
+    if (move.expected_identity.valid()) {
+      WindowIdentity live_id{};
+      if (!GetWindowIdentity(move.handle, &live_id) || live_id != move.expected_identity) {
+        return false;
+      }
+    }
     if (move.restore_from_maximized && IsZoomed(hwnd)) {
       ShowWindow(hwnd, SW_RESTORE);
     }
@@ -530,6 +632,29 @@ class Win32WindowBackend final : public IWindowBackend {
     RECT r{};
     if (!GetWindowRect(hwnd, &r)) return false;
     *out = {r.left, r.top, r.right, r.bottom};
+    return true;
+  }
+
+  bool GetWindowIdentity(uint64_t handle, WindowIdentity* out) override {
+    if (!out) return false;
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(handle));
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || tid == 0) return false;
+    wchar_t class_buf[256]{};
+    const int class_len = GetClassNameW(hwnd, class_buf, 256);
+    if (class_len <= 0) return false;
+    std::string class_name;
+    const int utf8_len =
+        WideCharToMultiByte(CP_UTF8, 0, class_buf, class_len, nullptr, 0, nullptr, nullptr);
+    if (utf8_len <= 0) return false;
+    class_name.resize(static_cast<size_t>(utf8_len));
+    if (WideCharToMultiByte(CP_UTF8, 0, class_buf, class_len, class_name.data(), utf8_len, nullptr,
+                            nullptr) <= 0) {
+      return false;
+    }
+    *out = {static_cast<uint32_t>(pid), static_cast<uint32_t>(tid), std::move(class_name)};
     return true;
   }
 

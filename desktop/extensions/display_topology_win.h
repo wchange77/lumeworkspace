@@ -124,6 +124,10 @@ struct TopologySnapshot {
 
 struct ApplyRequest {
   std::vector<DisplayTarget> desired_targets;
+  // Optional mask aligned with desired_targets: true for targets being restored from
+  // snapshot (or fallback-activated), false for unaffected independent displays that
+  // must retain their exact live path, target mode, refresh rate, and scanline order.
+  std::vector<bool> restored_targets;
   bool allow_changes = true;
   bool save_to_database = true;
   bool validate_only = false;
@@ -323,6 +327,70 @@ inline bool TargetsOverlap(const DisplayTarget& a, const DisplayTarget& b) noexc
   const int64_t b_right = b_left + static_cast<int64_t>(b.width);
   const int64_t b_bottom = b_top + static_cast<int64_t>(b.height);
   return a_left < b_right && b_left < a_right && a_top < b_bottom && b_top < a_bottom;
+}
+
+// Win32 SetDisplayConfig requires scanLineOrdering == DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED
+// whenever refreshRate is 0/0. Only clear non-preserved (restored) paths so unaffected
+// independent displays retain their exact live refresh rate and scanline ordering.
+template <typename PathT, typename ScanLineOrderingT>
+inline bool ClearRefreshForFallback(std::vector<PathT>& apply_paths,
+                                    const std::vector<bool>& preserve_paths,
+                                    ScanLineOrderingT unspecified_scanline) noexcept {
+  bool cleared = false;
+  const size_t count = (std::min)(apply_paths.size(), preserve_paths.size());
+  for (size_t i = 0; i < count; ++i) {
+    if (preserve_paths[i]) continue;
+    auto& target_info = apply_paths[i].targetInfo;
+    if (target_info.refreshRate.Numerator != 0 || target_info.refreshRate.Denominator != 0 ||
+        target_info.scanLineOrdering != unspecified_scanline) {
+      target_info.refreshRate.Numerator = 0;
+      target_info.refreshRate.Denominator = 0;
+      target_info.scanLineOrdering = unspecified_scanline;
+      cleared = true;
+    }
+  }
+  return cleared;
+}
+
+template <typename PathT, typename ScanLineOrderingT, typename SetConfigFn>
+inline long ValidateAndApplyDisplayConfig(std::vector<PathT>& apply_paths,
+                                          const std::vector<bool>& preserve_paths,
+                                          ScanLineOrderingT unspecified_scanline,
+                                          uint32_t validate_flags, uint32_t apply_flags,
+                                          bool validate_only, SetConfigFn&& set_config,
+                                          bool* used_refresh_fallback = nullptr,
+                                          bool* failed_in_validate = nullptr) {
+  if (used_refresh_fallback) *used_refresh_fallback = false;
+  if (failed_in_validate) *failed_in_validate = false;
+
+  bool fallback_applied = false;
+  long valid = set_config(validate_flags);
+  if (valid != 0 && ClearRefreshForFallback(apply_paths, preserve_paths, unspecified_scanline)) {
+    fallback_applied = true;
+    valid = set_config(validate_flags);
+  }
+  if (valid != 0) {
+    if (failed_in_validate) *failed_in_validate = true;
+    return valid;
+  }
+  if (validate_only) {
+    if (used_refresh_fallback) *used_refresh_fallback = fallback_applied;
+    return 0;
+  }
+
+  long status = set_config(apply_flags);
+  if (status != 0 && !fallback_applied &&
+      ClearRefreshForFallback(apply_paths, preserve_paths, unspecified_scanline)) {
+    fallback_applied = true;
+    const long revalid = set_config(validate_flags);
+    if (revalid != 0) {
+      if (failed_in_validate) *failed_in_validate = true;
+      return revalid;
+    }
+    status = set_config(apply_flags);
+  }
+  if (status == 0 && used_refresh_fallback) *used_refresh_fallback = fallback_applied;
+  return status;
 }
 
 inline uint32_t PickUnusedSourceId(const std::vector<DisplayTarget>& targets, AdapterLuid adapter) {
@@ -1435,6 +1503,8 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     if (!IsPhysicalDisplay(t)) req.allow_changes = false;
   }
 
+  req.restored_targets = restored_mask;
+
   bool changed = false;
   for (size_t i = 0; i < desired.size(); ++i) {
     if (!SameLayout(live.targets[i], desired[i],
@@ -1614,6 +1684,7 @@ class MockTopologyBackend final : public ITopologyBackend {
   bool keep_vdd_active_on_apply = false;
   bool ignore_apply_mutations = false;
   bool reject_refresh_match = false;
+  bool degrade_independent_refresh_on_apply = false;
   uint32_t override_physical_refresh_num = 0;
   uint32_t override_physical_refresh_den = 0;
   int32_t shift_secondary_x_on_apply = 0;
@@ -1655,8 +1726,18 @@ class MockTopologyBackend final : public ITopologyBackend {
     state.targets = request.desired_targets;
     if (reject_refresh_match) {
       bool downgraded = false;
-      for (auto& t : state.targets) {
+      const bool has_restored_mask = request.restored_targets.size() == state.targets.size();
+      for (size_t idx = 0; idx < state.targets.size(); ++idx) {
+        auto& t = state.targets[idx];
         if (!t.active || t.is_virtual_vdd || !IsPhysicalDisplay(t)) continue;
+        const bool is_restored = has_restored_mask ? request.restored_targets[idx] : true;
+        if (!is_restored) {
+          if (degrade_independent_refresh_on_apply) {
+            t.refresh_num = 60000;
+            t.refresh_den = 1000;
+          }
+          continue;
+        }
         const auto prev = std::find_if(previous.begin(), previous.end(), [&](const DisplayTarget& p) {
           return p.adapter_luid == t.adapter_luid && p.target_id == t.target_id;
         });
@@ -1729,6 +1810,10 @@ class MockTopologyBackend final : public ITopologyBackend {
 class Win32TopologyBackend final : public ITopologyBackend {
  public:
   explicit Win32TopologyBackend(std::wstring_view bound_instance = {}) : bound_instance_(bound_instance) {}
+
+  bool LastApplyUsedRefreshFallback() const noexcept override {
+    return last_apply_used_refresh_fallback_;
+  }
 
   bool QueryTopology(TopologySnapshot* out, std::string* error) override {
     auto fail = [&](std::string msg) {
@@ -1840,6 +1925,7 @@ class Win32TopologyBackend final : public ITopologyBackend {
   }
 
   bool ApplyTopology(const ApplyRequest& request, std::string* error) override {
+    last_apply_used_refresh_fallback_ = false;
     auto fail = [&](std::string msg) {
       if (error) *error = std::move(msg);
       return false;
@@ -1866,7 +1952,9 @@ class Win32TopologyBackend final : public ITopologyBackend {
     std::vector<DISPLAYCONFIG_MODE_INFO> apply_modes;
     std::vector<bool> preserve_paths;
 
-    for (const auto& desired : request.desired_targets) {
+    const bool has_restored_mask = request.restored_targets.size() == request.desired_targets.size();
+    for (size_t idx = 0; idx < request.desired_targets.size(); ++idx) {
+      const auto& desired = request.desired_targets[idx];
       if (!desired.active) continue;
       DISPLAYCONFIG_MODE_INFO src_mode{};
       src_mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
@@ -1878,7 +1966,9 @@ class Win32TopologyBackend final : public ITopologyBackend {
 
       const DISPLAYCONFIG_PATH_INFO* matched = nullptr;
       size_t source_index = apply_modes.size();
-      const bool preserve = !desired.is_virtual_vdd && !IsPhysicalDisplay(desired);
+      const bool is_restored =
+          has_restored_mask ? request.restored_targets[idx] : IsPhysicalDisplay(desired);
+      const bool preserve = !desired.is_virtual_vdd && (!IsPhysicalDisplay(desired) || !is_restored);
       for (const auto& path : paths) {
         if (!matches_target(path, desired) || !path.targetInfo.targetAvailable) continue;
         const auto& source = path.sourceInfo;
@@ -1910,12 +2000,17 @@ class Win32TopologyBackend final : public ITopologyBackend {
         apply_modes.push_back(src_mode);
       }
       path.sourceInfo.modeInfoIdx = static_cast<UINT32>(source_index);
-      if (preserve && target_index < modes.size() &&
-          modes[target_index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
-        path.targetInfo.modeInfoIdx = static_cast<UINT32>(apply_modes.size());
-        apply_modes.push_back(modes[target_index]);
+      if (preserve) {
+        if (target_index < modes.size() &&
+            modes[target_index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+          path.targetInfo.modeInfoIdx = static_cast<UINT32>(apply_modes.size());
+          apply_modes.push_back(modes[target_index]);
+        }
       } else if (desired.refresh_num && desired.refresh_den) {
         path.targetInfo.refreshRate = {desired.refresh_num, desired.refresh_den};
+      } else {
+        path.targetInfo.refreshRate = {0, 0};
+        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
       }
       apply_paths.push_back(path);
       preserve_paths.push_back(preserve);
@@ -1932,37 +2027,20 @@ class Win32TopologyBackend final : public ITopologyBackend {
       return SetDisplayConfig(static_cast<UINT32>(apply_paths.size()), apply_paths.data(),
                               static_cast<UINT32>(apply_modes.size()), apply_modes.data(), options);
     };
-    const auto clear_non_preserved_refresh = [&]() {
-      bool cleared = false;
-      for (size_t i = 0; i < apply_paths.size(); ++i) {
-        if (preserve_paths[i]) continue;
-        if (apply_paths[i].targetInfo.refreshRate.Numerator != 0 ||
-            apply_paths[i].targetInfo.refreshRate.Denominator != 0) {
-          apply_paths[i].targetInfo.refreshRate = {0, 0};
-          cleared = true;
-        }
-      }
-      return cleared;
-    };
-
     const UINT32 validate_flags = (flags & ~(SDC_APPLY | SDC_SAVE_TO_DATABASE)) | SDC_VALIDATE;
-    LONG valid = set_config(validate_flags);
-    if (valid != ERROR_SUCCESS && clear_non_preserved_refresh()) {
-      valid = set_config(validate_flags);
+    bool used_fallback = false;
+    bool failed_in_validate = false;
+    const LONG rc = detail::ValidateAndApplyDisplayConfig(
+        apply_paths, preserve_paths, DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED,
+        validate_flags, flags, request.validate_only, set_config,
+        &used_fallback, &failed_in_validate);
+    if (rc != ERROR_SUCCESS) {
+      return fail(((request.validate_only || !failed_in_validate)
+                       ? "set_display_config_failed_"
+                       : "validate_display_config_failed_") +
+                  std::to_string(rc));
     }
-    if (valid != ERROR_SUCCESS) {
-      return fail((request.validate_only ? "set_display_config_failed_"
-                                         : "validate_display_config_failed_") +
-                  std::to_string(valid));
-    }
-    if (request.validate_only) {
-      if (error) error->clear();
-      return true;
-    }
-    const LONG status = set_config(flags);
-    if (status != ERROR_SUCCESS) {
-      return fail("set_display_config_failed_" + std::to_string(status));
-    }
+    last_apply_used_refresh_fallback_ = used_fallback;
     if (error) error->clear();
     return true;
   }
@@ -2013,6 +2091,7 @@ class Win32TopologyBackend final : public ITopologyBackend {
   }
 
   std::wstring bound_instance_;
+  bool last_apply_used_refresh_fallback_ = false;
 };
 #endif  // _WIN32 && !LUME_DISABLE_WIN32_LIVE_BACKENDS
 

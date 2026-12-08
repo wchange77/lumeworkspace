@@ -97,7 +97,7 @@ func TestFramesMatchCReference(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "frame-reference")
 	build := exec.Command(cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
 		"-I"+filepath.Join(hw, "include"), "testdata/frame_reference.c",
-		filepath.Join(hw, "src", "lume_ehid_frame.c"), filepath.Join(hw, "src", "lume_ehid_bridge.c"), "-lm", "-o", binary)
+		filepath.Join(hw, "src", "lume_ehid_frame.c"), filepath.Join(hw, "src", "lume_ehid_hid.c"), filepath.Join(hw, "src", "lume_ehid_bridge.c"), "-lm", "-o", binary)
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build C reference: %v\n%s", err, out)
 	}
@@ -107,7 +107,7 @@ func TestFramesMatchCReference(t *testing.T) {
 		bus.InputKindWheel: 4, bus.InputKindKey: 5,
 	}
 	sequence := []bus.InputEvent{
-		input(bus.InputKindPointerRel, 0, false, -999, 126.5),
+		input(bus.InputKindPointerRel, 0, false, -127, 126.5),
 		input(bus.InputKindPointerAbs, 0, false, 0.5, 1),
 		input(bus.InputKindMouseBtn, 0, true, 0, 0),
 		input(bus.InputKindWheel, 0, false, 0, -2.5),

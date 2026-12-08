@@ -15,7 +15,7 @@ Complete ESP-IDF v5.5 project for LumeWorkspace physical ESP32-S3 HID dongles. I
 - **USB VID/PID**: Configured via Kconfig (`CONFIG_LUME_USB_VID`, `CONFIG_LUME_USB_PID`), defaulting to Espressif open-source development IDs (`0x303A` / `0x4004`). No proprietary IDs are shipped.
 
 ## Safety & Re-flashing Features
-- **Disconnect / Watchdog `RELEASE_ALL`**: Polls `lume_ehid_session_poll()` every 20 ms (4 ms while USB is mounted and draining queued neutral reports). If the host closes CDC-ACM (DTR drops), USB detaches, or no input/heartbeat arrives for `1000 ms`, the firmware flushes stale RX bytes and releases all held keys, mouse buttons, and consumer usages.
+- **Disconnect and watchdog** poll every 20 ms, or every 4 ms while USB is mounted and neutral reports are pending. CDC requires DTR. DTR close, USB detach, and input endpoint failure drop the old serial session. A 1 s timeout covers serial links without DTR. Resume with an empty `RELEASE_ALL` before sending new input.
 - **Driverless 1200-bps Bootloader Touch**: Enabled by default (`CONFIG_LUME_BOOTLOADER_1200BPS_TOUCH=y`). A DTR falling edge while CDC-ACM line coding is set to `1200` baud releases all HID inputs, deinitializes CDC-ACM and TinyUSB, returns the internal USB PHY to USB Serial/JTAG (`303a:1001`), sets `RTC_CNTL_FORCE_DOWNLOAD_BOOT`, and resets into the ESP32-S3 ROM download bootloader for buttonless updates.
 
 ## Build & Flash (ESP-IDF v5.5+)
@@ -33,7 +33,13 @@ idf.py -C hw/esp-hid/firmware -B build/esp32s3 build
 idf.py -C hw/esp-hid/firmware -B build/esp32s3 -p /dev/ttyACM0 flash
 ```
 
-### Configuration Options (`idf.py menuconfig` -> `LumeWorkspace ESP-HID Firmware`)
+### Connecting the control and target sides
+
+With CDC enabled, the USB peer both sends serial frames and receives HID reports. For a separate iPhone or iPad, set `CONFIG_LUME_USE_USB_CDC=n` and select UART pins for the board. Connect a host-side 3.3 V USB–UART adapter using TX → RX, RX → TX, and common ground. Connect the board’s native USB OTG port to the target in USB host mode. `/dev/ttyACM0` in the flash example is the ROM port and may change after reboot. Open the control port at 115200 in raw mode with echo disabled.
+
+For a board with pairing data, use `idf.py app-flash` with the same project, build directory, and ROM port only after matching the installed partition layout to the build’s `flasher_args.json`. The prototype’s `0x20000` app offset applies when that layout is present.
+
+### Configuration Options (`idf.py menuconfig` → `LumeWorkspace ESP-HID Firmware`)
 - `CONFIG_LUME_USB_VID` (default `0x303A`) / `CONFIG_LUME_USB_PID` (default `0x4004`)
 - `CONFIG_LUME_USE_USB_CDC` (default `y`): disable to carry binary `0x57 0xAB` frames over a hardware UART instead of USB CDC-ACM0.
 - `CONFIG_LUME_BOOTLOADER_1200BPS_TOUCH` (default `y`): enable/disable 1200-bps DTR falling-edge ROM bootloader reboot.

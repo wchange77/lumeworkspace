@@ -677,10 +677,12 @@ int main(int argc, char** argv) {
         if (lume_capture_lifecycle_heartbeat_due(&lc, now_ms)) {
             emit_heartbeat(&lc, now_ms);
         }
-        if (hid_keepalive && hid_binder.open &&
-            now_ms >= last_hid_hb_ms && (now_ms - last_hid_hb_ms) >= 250u) {
-            (void)lume_capture_esp_hid_send_heartbeat(&hid_binder);
-            last_hid_hb_ms = now_ms;
+        if (hid_keepalive && hid_binder.open) {
+            (void)lume_capture_esp_hid_poll_replies(&hid_binder);
+            if (now_ms >= last_hid_hb_ms && (now_ms - last_hid_hb_ms) >= 250u) {
+                (void)lume_capture_esp_hid_send_heartbeat(&hid_binder);
+                last_hid_hb_ms = now_ms;
+            }
         }
 
         if (backend == LUME_CAPTURE_BACKEND_VIRTUAL &&

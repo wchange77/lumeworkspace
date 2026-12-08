@@ -14,11 +14,13 @@ import (
 var (
 	ErrRollover = errors.New("esp-hid: six non-modifier keys already held")
 	errUsage    = errors.New("esp-hid: unsupported input kind or usage")
+	errRange    = errors.New("esp-hid: relative input delta out of range")
 )
 
 const (
 	reportRelative = 2
 	reportAbsolute = 3
+	relMaxDelta    = 127.0
 )
 
 // State mirrors the keyboard and pointer state in lume_ehid_bridge.h.
@@ -41,9 +43,29 @@ func (s *State) Translate(ev bus.InputEvent) (Frame, error) {
 		s.absolute = true
 		return s.absReport(), nil
 	case bus.InputKindPointerRel:
-		return s.relReport(delta(ev.NX), delta(ev.NY), 0), nil
+		dx, err := checkedDelta(ev.NX)
+		if err != nil {
+			return Frame{}, err
+		}
+		dy, err := checkedDelta(ev.NY)
+		if err != nil {
+			return Frame{}, err
+		}
+		s.absolute = false
+		return s.relReport(s.buttons, dx, dy, 0), nil
 	case bus.InputKindWheel:
-		return s.relReport(0, 0, delta(ev.NY)), nil
+		wheel, err := checkedDelta(ev.NY)
+		if err != nil {
+			return Frame{}, err
+		}
+		if s.absolute && wheel == 0 {
+			return s.absReport(), nil
+		}
+		buttons := s.buttons
+		if s.absolute {
+			buttons = 0
+		}
+		return s.relReport(buttons, 0, 0, wheel), nil
 	case bus.InputKindMouseBtn:
 		if ev.Code > 2 {
 			return Frame{}, errUsage
@@ -52,7 +74,7 @@ func (s *State) Translate(ev bus.InputEvent) (Frame, error) {
 		if s.absolute {
 			return s.absReport(), nil
 		}
-		return s.relReport(0, 0, 0), nil
+		return s.relReport(s.buttons, 0, 0, 0), nil
 	default:
 		return Frame{}, errUsage
 	}
@@ -63,11 +85,15 @@ func (s *State) ReleaseAll() Frame {
 	return Frame{Command: CmdReleaseAll}
 }
 
+func keyUsageValid(usage uint32) bool {
+	return (usage >= 0x04 && usage <= 0xa4) || (usage >= 0xb0 && usage <= 0xdd)
+}
+
 func (s *State) key(code uint32, down bool) (Frame, error) {
 	switch {
 	case code >= 0xe0 && code <= 0xe7:
 		setBit(&s.modifiers, byte(1<<(code-0xe0)), down)
-	case code >= 0x04 && code <= 0xdf:
+	case keyUsageValid(code):
 		slot := slices.Index(s.keys[:], byte(code))
 		if down && slot < 0 {
 			free := slices.Index(s.keys[:], byte(0))
@@ -94,11 +120,16 @@ func (s *State) absReport() Frame {
 	return Frame{CmdHIDReport, payload}
 }
 
-func (s *State) relReport(dx, dy, wheel byte) Frame {
-	return Frame{CmdHIDReport, []byte{reportRelative, s.buttons, dx, dy, wheel}}
+func (s *State) relReport(buttons, dx, dy, wheel byte) Frame {
+	return Frame{CmdHIDReport, []byte{reportRelative, buttons, dx, dy, wheel}}
 }
 
-func delta(v float64) byte { return byte(int8(math.Round(max(-127, min(v, 127))))) }
+func checkedDelta(v float64) (byte, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > relMaxDelta {
+		return 0, errRange
+	}
+	return byte(int8(math.Round(v))), nil
+}
 
 func setBit(bits *byte, mask byte, down bool) {
 	if down {

@@ -7,13 +7,14 @@ android=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 repo=$(cd -- "$android/../.." && pwd)
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-box_so= rtc_so= hub_bin= airplay_bin= apk= release=
+box_so= rtc_so= hub_bin= airplay_bin= apk= release= emulator=
 
 usage() {
-    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--airplay-bin FILE] [--apk [--release]]'
+    echo 'Usage: stage_native.sh [--ndk DIR] [--box-so FILE] [--rtc-so FILE] [--lumehub-bin FILE] [--airplay-bin FILE] [--emulator-x86_64] [--apk [--release]]'
     echo '  --apk      build the debug variant, signed with the local debug key (development, emulator)'
     echo '  --release  with --apk: build the non-debuggable release variant and sign it through sign_apk.sh'
     echo '             (release key from LUME_RELEASE_KEYSTORE & co., else a throwaway key; see that script)'
+    echo '  --emulator-x86_64  build an isolated x86_64 APK without the ARM64-only AirPlay receiver'
     echo '  LUME_VERSION_NAME=major.minor.patch sets the version the APK and the Hub built here report'
     echo '             (version code is derived); without it both take the default in app/build.gradle.kts.'
 }
@@ -33,23 +34,42 @@ while (( $# )); do
             shift 2 ;;
         --apk) apk=1; shift ;;
         --release) release=1; shift ;;
+        --emulator-x86_64) emulator=1; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; die "unknown option $1" ;;
     esac
 done
 [[ -z $release || -n $apk ]] || die "--release needs --apk"
 
+abi=arm64-v8a rust_target=aarch64-linux-android go_arch=arm64 machine=AArch64 apk_arch=arm64
+work="$android/build/native"
+app_build="$android/app/build"
+gradle_args=()
+if [[ -n $emulator ]]; then
+    [[ -z $airplay_bin && ${LUME_BUILD_AIRPLAY:-0} != 1 ]] || die "AirPlay is ARM64-only"
+    abi=x86_64 rust_target=x86_64-linux-android go_arch=amd64 machine=X86-64 apk_arch=x86_64
+    work="$work/emulator-x86_64"
+    app_build="$work/app"
+    gradle_args+=(--init-script "$android/scripts/emulator-x86_64.init.gradle")
+fi
+apk_base="$android/build/lumebox-android-$apk_arch"
+hub_ver=${LUME_VERSION_NAME:-}
+if [[ -z $hub_ver ]]; then
+    hub_ver=$(awk -F'"' '/^[[:space:]]*versionName[[:space:]]*=/ && NF >= 3 { print $2; exit }' "$android/app/build.gradle.kts")
+fi
+[[ $hub_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    die "cannot tell which version the Hub should report (got '$hub_ver'): set LUME_VERSION_NAME=major.minor.patch"
+
 ndk=${ndk:-${sdk:?set ANDROID_HOME or pass --ndk}/ndk/26.3.11579264}
 ndk=$(realpath -- "$ndk")
 host=linux-x86_64
 llvm="$ndk/toolchains/llvm/prebuilt/$host/bin"
-cc="$llvm/aarch64-linux-android28-clang"
+cc="$llvm/${rust_target}28-clang"
 glslc="$ndk/shader-tools/$host/glslc"
 [[ -x $cc && -x $glslc ]] || die "Linux x86-64 NDK with API 28 clang and glslc required"
 export ANDROID_NDK_HOME="$ndk"
 
-work="$android/build/native"
-out="$android/app/build/generated/lumeNative/jniLibs/arm64-v8a"
+out="$app_build/generated/lumeNative/jniLibs/$abi"
 mkdir -p -- "$work/tmp" "$out"
 export TMPDIR="$work/tmp"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$work/cargo-target"}
@@ -71,32 +91,27 @@ fi
 
 if [[ -z $box_so ]]; then
     cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+    cargo_target=${rust_target^^}
+    cargo_target=${cargo_target//-/_}
+    cargo_flags="CARGO_TARGET_${cargo_target}_RUSTFLAGS"
     env -u RUSTFLAGS \
-        CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc" \
-        CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${RUSTFLAGS:-} ${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} --remap-path-prefix=$repo=. --remap-path-prefix=$cargo_home=/cargo -C link-arg=-Wl,-z,max-page-size=16384" \
+        "CARGO_TARGET_${cargo_target}_LINKER=$cc" \
+        "$cargo_flags=${RUSTFLAGS:-} ${!cargo_flags:-} --remap-path-prefix=$repo=. --remap-path-prefix=$cargo_home=/cargo -C link-arg=-Wl,-z,max-page-size=16384" \
         cargo build --locked --manifest-path "$repo/box/Cargo.toml" -p lume-box --release \
-            --target aarch64-linux-android --features native-vulkan
-    box_so="$CARGO_TARGET_DIR/aarch64-linux-android/release/liblume_box.so"
+            --target "$rust_target" --features native-vulkan
+    box_so="$CARGO_TARGET_DIR/$rust_target/release/liblume_box.so"
 fi
 if [[ -z $rtc_so ]]; then
     cmake -S "$repo/rtc" -B "$work/rtc" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
-        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DLUME_RTC_BUILD_TESTS=OFF
+        -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-28 -DLUME_RTC_BUILD_TESTS=OFF
     cmake --build "$work/rtc" --target lume_rtc_android
     rtc_so="$work/rtc/liblume_rtc.so"
 fi
 if [[ -z $hub_bin ]]; then
-    # A Hub built here reports the version LUME_VERSION_NAME gives the APK, else the
-    # default in build.gradle.kts. Anything but major.minor.patch stops the build: the
-    # Hub must not carry the default compiled into it, nor a word picked up by mistake.
-    hub_ver=${LUME_VERSION_NAME:-}
-    if [[ -z $hub_ver ]]; then
-        hub_ver=$(awk -F'"' '/^[[:space:]]*versionName[[:space:]]*=/ && NF >= 3 { print $2; exit }' "$android/app/build.gradle.kts")
-    fi
-    [[ $hub_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-        die "cannot tell which version the Hub should report (got '$hub_ver'): set LUME_VERSION_NAME=major.minor.patch"
-    hub_ldflags="-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384 -X main.version=$hub_ver"
-    (cd -- "$repo/hub" && GOCACHE="$work/go-cache" GOTMPDIR="$TMPDIR" GOOS=android GOARCH=arm64 \
+    # Keep the version symbol so the packaged executable can be verified without running it.
+    hub_ldflags="-w -buildid= -extldflags=-Wl,-z,max-page-size=16384 -X main.version=$hub_ver"
+    (cd -- "$repo/hub" && GOCACHE="$work/go-cache" GOTMPDIR="$TMPDIR" GOOS=android GOARCH="$go_arch" \
         CGO_ENABLED=1 CC="$cc" go build -mod=readonly -trimpath -buildmode=pie \
         -ldflags="$hub_ldflags" -o "$work/lumehub" ./cmd/lumehub)
     hub_bin="$work/lumehub"
@@ -111,8 +126,9 @@ fi
 for input in "$box_so" "$rtc_so" "$hub_bin" ${airplay_bin:+"$airplay_bin"}; do
     [[ -f $input ]] || die "missing native input"
     header=$("$llvm/llvm-readelf" -h "$input")
-    [[ $header == *ELF64* && $header == *AArch64* && $header == *DYN* ]] || die "expected an Android ARM64 ELF"
+    [[ $header == *ELF64* && $header == *"$machine"* && $header == *DYN* ]] || die "expected an Android $abi ELF"
 done
+python3 "$repo/tools/verify_hub_version.py" --elf "$hub_bin" --abi "$abi" --version "$hub_ver"
 for pie_bin in "$hub_bin" ${airplay_bin:+"$airplay_bin"}; do
     segments=$("$llvm/llvm-readelf" -l "$pie_bin")
     [[ $segments == *'[Requesting program interpreter: /system/bin/linker64]'* ]] ||
@@ -195,32 +211,32 @@ else
     rm -f -- "$out/liblumeairplay.so"
 fi
 python3 "$android/scripts/verify_16kb_alignment.py" --dir "$out"
-echo 'Staged Android arm64-v8a native files.'
+echo "Staged Android $abi native files."
 
 if [[ -n $apk ]]; then
-    gradle_args=()
     [[ -z ${LUME_VERSION_NAME:-} ]] || gradle_args+=("-PlumeVersionName=$LUME_VERSION_NAME")
     if [[ -n $release ]]; then
         gradle_task=:app:assembleRelease
-        raw_apk="$android/app/build/outputs/apk/release/app-release-unsigned.apk"
+        raw_apk="$app_build/outputs/apk/release/app-release-unsigned.apk"
     else
         gradle_task=:app:assembleDebug
-        raw_apk="$android/app/build/outputs/apk/debug/app-debug.apk"
+        raw_apk="$app_build/outputs/apk/debug/app-debug.apk"
     fi
     "$gradle" --no-daemon --project-cache-dir "$android/build/gradle-cache" \
         -Djava.io.tmpdir="$TMPDIR" -Pkotlin.compiler.execution.strategy=in-process \
         ${gradle_args[@]+"${gradle_args[@]}"} -p "$android" "$gradle_task"
-    final_apk="$android/build/lumebox-android-arm64.apk"
+    final_apk="$apk_base.apk"
     aligned_apk="$work/lumebox-aligned-unsigned.apk"
     # Keep android:extractNativeLibs=true (for PIE liblumehub.so/liblumeairplay.so exec)
-    # while storing every arm64 .so uncompressed on a 16 KB ZIP boundary for Android 15/16.
+    # while storing every .so uncompressed on a 16 KB ZIP boundary for Android 15/16.
     python3 "$android/scripts/verify_16kb_alignment.py" --realign-apk "$raw_apk" "$aligned_apk"
+    python3 "$repo/tools/verify_hub_version.py" --apk "$aligned_apk" --abi "$abi" --version "$hub_ver"
     sdk_root=${sdk:-$(dirname -- "$(dirname -- "$ndk")")}
     if [[ -n $release ]]; then
         # The aligned, unsigned package stays next to the signed one, so a release can be
         # signed in a separate job that alone holds the release key (the release workflow
         # does this; here the key is used if the environment has it, else a throwaway one).
-        install -m 0644 -- "$aligned_apk" "$android/build/lumebox-android-arm64-unsigned.apk"
+        install -m 0644 -- "$aligned_apk" "$apk_base-unsigned.apk"
         bash "$android/scripts/sign_apk.sh" --in "$aligned_apk" --out "$final_apk" --min-sdk 28 --sdk "$sdk_root"
     else
         apksigner=$(find "$sdk_root/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
@@ -245,5 +261,5 @@ if [[ -n $apk ]]; then
         "$apksigner" verify --min-sdk-version 28 "$final_apk"
     fi
     ANDROID_HOME="${ANDROID_HOME:-$sdk_root}" python3 "$android/scripts/verify_16kb_alignment.py" --apk "$final_apk"
-    echo 'Built box/android/build/lumebox-android-arm64.apk'
+    echo "Built $final_apk"
 fi

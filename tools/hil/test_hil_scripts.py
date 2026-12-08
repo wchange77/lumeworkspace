@@ -627,7 +627,7 @@ class HilScriptsTest(unittest.TestCase):
                 "-no-boot-anim -no-snapshot -no-metrics",
                 "sys.boot_completed == 1",
                 "wm dismiss-keyguard",
-                # emu_smoke.sh has no checks of its own: Hub liveness and the crash scan come from board_smoke.sh
+                # The default path still defers to board_smoke.sh (including translated APKs).
                 r"pgrep -f /[l]iblumehub\.so (Hub child)",
                 "hub_check=not_checked_translated_abi",
                 "logcat -d -t <launch time>",
@@ -636,6 +636,10 @@ class HilScriptsTest(unittest.TestCase):
                 '"gpu":"swiftshader_indirect"',
             ):
                 self.assertIn(expected, ok.stdout)
+
+            native = _run([str(EMU_SMOKE), "--dry-run", "--apk", str(fake_apk), "--require-native-hub"])
+            self.assertEqual(native.returncode, 0, native.stderr)
+            self.assertIn("verify native x86_64 Hub child on emulator-5560", native.stdout)
 
             bad_cases = [
                 [str(EMU_SMOKE), "--dry-run", "--port", "5561"],  # odd console port
@@ -650,6 +654,7 @@ class HilScriptsTest(unittest.TestCase):
                 [str(EMU_SMOKE), "--dry-run", "--max-emulators", "9"],
                 [str(EMU_SMOKE), "--dry-run", "--input-mode", "invalid"],
                 [str(EMU_SMOKE), "--dry-run", "--apk", str(Path(td) / "missing.apk")],
+                [str(EMU_SMOKE), "--dry-run", "--require-native-hub"],
                 [str(EMU_SMOKE), "--unknown-flag"],
             ]
             for argv in bad_cases:

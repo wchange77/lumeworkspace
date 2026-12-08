@@ -27,6 +27,7 @@ INPUT_MODE="auto"
 MAX_EMULATORS="2"
 CREATE_AVD="0"
 KEEP_RUNNING="0"
+REQUIRE_NATIVE_HUB="0"
 DRY_RUN="0"
 
 usage() {
@@ -51,6 +52,7 @@ Options:
   --max-emulators <n>    Refuse to start if >= N emulators already running (default: 2)
   --create-avd           Create AVD (1280x720 landscape, swiftshader_indirect) if missing
   --keep-running         Skip emulator shutdown on exit (debugging only)
+  --require-native-hub   Verify the app launches a stable native x86_64 Hub child after smoke
   --dry-run              Validate arguments and print planned steps without launching QEMU
   --help                 Show this help text and exit
 EOF
@@ -145,6 +147,10 @@ while [[ $# -gt 0 ]]; do
       KEEP_RUNNING="1"
       shift
       ;;
+    --require-native-hub)
+      REQUIRE_NATIVE_HUB="1"
+      shift
+      ;;
     --dry-run)
       DRY_RUN="1"
       shift
@@ -187,6 +193,7 @@ is_uint "$MAX_EMULATORS" || die "--max-emulators must be in 1..4 (got: $MAX_EMUL
 if [[ -n "$APK_PATH" ]]; then
   [[ -f "$APK_PATH" && -r "$APK_PATH" ]] || die "APK file not readable: $APK_PATH"
 fi
+[[ "$REQUIRE_NATIVE_HUB" == "0" || -n "$APK_PATH" ]] || die "--require-native-hub needs --apk"
 
 SERIAL="emulator-${EMU_PORT}"
 
@@ -208,6 +215,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
     SMOKE_ARGS+=(--apk "$APK_PATH")
   fi
   "$BOARD_SMOKE" "${SMOKE_ARGS[@]}"
+  if [[ "$REQUIRE_NATIVE_HUB" == "1" ]]; then
+    printf '[dry-run] verify native x86_64 Hub child on %s after board smoke\n' "$SERIAL"
+  fi
   if [[ "$KEEP_RUNNING" == "0" ]]; then
     printf '[dry-run] adb -s %s emu kill && reap emulator pid\n' "$SERIAL"
   fi
@@ -381,5 +391,8 @@ if [[ -n "$APK_PATH" ]]; then
 fi
 
 "$BOARD_SMOKE" "${SMOKE_ARGS[@]}"
+if [[ "$REQUIRE_NATIVE_HUB" == "1" ]]; then
+  python3 "$SCRIPT_DIR/verify_emu_hub.py" --adb "$ADB_BIN" --serial "$SERIAL" --package "$PACKAGE"
+fi
 printf '[emu_smoke] PASS: {"avd":"%s","boot_sec":%s,"gpu":"swiftshader_indirect","serial":"%s","status":"PASS"}\n' \
   "$AVD_NAME" "$BOOT_ELAPSED" "$SERIAL"

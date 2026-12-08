@@ -407,14 +407,23 @@ class WfdRtspSourceServer:
 # 4. Live FFmpeg-Backed Miracast RTP/MPEG-TS + WFD 0x83 LPCM Streamer
 # ---------------------------------------------------------------------------
 
+def _mpeg_crc32(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (((crc << 1) ^ 0x04C11DB7) if (crc & 0x80000000) else (crc << 1)) & 0xFFFFFFFF
+    return crc
+
+
 def build_ts_pat(pmt_pid: int = 0x1000) -> bytes:
     pkt = bytearray([0xFF] * 188)
     pkt[0:5] = bytes([0x47, 0x40, 0x00, 0x10, 0x00])
-    sec = bytearray([
+    body = bytes([
         0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00,
         0x00, 0x01, 0xE0 | ((pmt_pid >> 8) & 0x1F), pmt_pid & 0xFF,
-        0, 0, 0, 0,
     ])
+    sec = body + struct.pack("!I", _mpeg_crc32(body))
     pkt[5 : 5 + len(sec)] = sec
     return bytes(pkt)
 
@@ -422,14 +431,14 @@ def build_ts_pat(pmt_pid: int = 0x1000) -> bytes:
 def build_ts_pmt(pmt_pid: int = 0x1000, video_pid: int = 0x0100, audio_pid: int = 0x0101) -> bytes:
     pkt = bytearray([0xFF] * 188)
     pkt[0:5] = bytes([0x47, 0x40 | ((pmt_pid >> 8) & 0x1F), pmt_pid & 0xFF, 0x10, 0x00])
-    sec = bytearray([
+    body = bytes([
         0x02, 0xB0, 23, 0x00, 0x01, 0xC1, 0x00, 0x00,
         0xE0 | ((video_pid >> 8) & 0x1F), video_pid & 0xFF,
         0xF0, 0x00,
         0x1B, 0xE0 | ((video_pid >> 8) & 0x1F), video_pid & 0xFF, 0xF0, 0x00,
         0x83, 0xE0 | ((audio_pid >> 8) & 0x1F), audio_pid & 0xFF, 0xF0, 0x00,
-        0, 0, 0, 0,
     ])
+    sec = body + struct.pack("!I", _mpeg_crc32(body))
     pkt[5 : 5 + len(sec)] = sec
     return bytes(pkt)
 
@@ -451,8 +460,8 @@ def packetize_wfd_lpcm_ts(
     audio_pid: int = 0x0101,
     cc_start: int = 0,
 ) -> Tuple[List[bytes], int]:
-    """Wraps 48 kHz stereo PCM_S16BE into WFD 0x83 LPCM PES + 188-byte TS packets."""
-    lpcm_hdr = bytes([0xA0, 0x01, 0x08, 0x80])  # 16-bit, 48 kHz, stereo
+    """Wraps 48 kHz stereo PCM_S16BE into WFD 0x83 LPCM PES + 188-byte TS packets (WFD Table 106)."""
+    lpcm_hdr = bytes([0xA0, 0x06, 0x00, 0x11])  # 6 AUs x 80 samples, 16-bit, 48 kHz, stereo
     es = lpcm_hdr + pcm_s16be
     pes_len = 3 + 5 + len(es)
     pes = (

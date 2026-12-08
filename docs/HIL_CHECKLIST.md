@@ -364,10 +364,11 @@
 | R3 | 真实 `OMX.rk` H.264/H.265 恢复 + 30 分钟 4 路烤机 | RK3566 | 12-07 PASS：`OMX.rk.video_decoder.avc/.hevc`，`resumes=29`，`resume_max` 122.3/41.3 ms，30m 59.98/15.00 fps，RSS +0.40%，`cool=0` | [x] PASS |
 | R4–R5 | 断网 ≤3 s 恢复 + 离线热点 + 真机 `scrcpy` + GPL §6 | RK3566 + Android 手机 | 12-07 R5 PASS（卸载旧签包并自编译 v0.6.0 release 包冷启动 973 ms / `ae6902d` 1015 ms）；R4 进行中 | [ ] |
 | L1–L4 | 硬件探测 + `box-bench.sh` + 物理采集/卡键/HDMI 拔插/沙箱 + 4 路径断网离线 | NUC / RK3588 | `rk3588-bench/`、四次松键时间 | [ ] |
-| I1–I2 | iPhone AirPlay 镜像（音频 v0.6.0 未启用）/五条对抗场景 + iOS `LumeCast` 侧载/ReplayKit | iPhone ×2 + Box/Hub | 12-07 **I1 基础镜像实机 PASS**（零安装发现、点允许即出桌面、2.5 min 连续投屏 + 10 次 `498×1080↔1920×884` 旋转不断流）；I1 PIN/对抗进行中，I2 未测 | [ ] |
+| I1–I2 | iPhone AirPlay 镜像（音频 v0.6.0 未启用）/五条对抗场景 + iOS `LumeCast` 侧载/ReplayKit | iPhone ×2 + Box/Hub | 12-07 **I1 基础镜像实机 PASS**（零安装发现、点允许即出桌面、2.5 min 连续投屏 + 10 次 `498×1080↔1920×884` 旋转不断流）；12-08 **RK3566 电脑侧对抗 PASS**（`POST /play` 403、`X-Apple-Session-ID` 400、畸形 `Session-ID` 与 2 s 空连接干净断开、无 `/pair-pin-start` 试探 403，`liblumeairplay.so` PID 不变零崩）；双机并发对抗/真 iPhone PIN 闭环与 I2 待测 | [ ] |
 | W1 | Windows `Win+K` `[MS-MICE]` | — | — | 未启用 |
 | W2 | MIT `MttVDD` + `WGC` + `test_msvc.cmd` 真机跑 | Windows PC | | [ ] |
-| G1–G2 | 真实眼镜 IMU 15 分钟静态舒适度 + 时间轴三条 + M2P ≤15 ms / G2G 实测 | AR 眼镜 + 高速相机 | `M2P ms / G2G ms` | [ ] |
-| X1–X5 | 原地升级、回滚、断电 20 次、写满、16 KB 页设备 | RK3566 / Linux Hub / Android 15+ | | [ ] |
+| G1–G2 | 真实眼镜 IMU 15 分钟静态舒适度 + 时间轴三条 + M2P ≤15 ms / G2G 实测 | AR 眼镜 + 高速相机 | 12-08 **macOS Direct-Plug 主机自测 PASS**（`direct/macos/build_and_test.sh` `--self-test` 与 `--list-windows` 绿，`kit-vt-guard` 0 隐患）；真实眼镜 15m/72m 佩戴、高速相机 M2P/G2G 待测 | [ ] |
+| X2 | **回滚演练**（v0.6.0 ↔ v0.5.0 Hub 二进制互切） | macOS / Linux Hub | 12-08 **PASS**：真实 `v0.5.0` tag（`5ddbc67`）与当前 `v0.6.0` 二进制实跑配对 A/B → 撤销 B → 删 `trust.json.bak` → 切 `v0.5.0` 读同一份 `trust.json` 撤销 A 配对 C（Hub SPKI 指纹不变）→ 切回 `v0.6.0` 实时 TLS 1.3 `lume-mobile-sim` 实测 A/B 拒连、C 成功注册 Tile 4 | [x] PASS |
+| X1/X3–X5 | 原地升级、断电 20 次、写满、16 KB 页设备 | RK3566 / Android 15+ | | [ ] |
 | X6 | Moonlight | — | — | 未启用 |
-| X7–X11 | 全栈 30 分钟、发布产物本体、监听端口、数据目录、Windows 显示与 Defender | 各平台 | 12-07 X9 已记（`persist.internet_adb_enable=1`，`*:5555` adbd、`*:8443` Hub、`35789` AirPlay，无本仓 DLNA/MediaMTX）；X10 记为 Android 11 真目录（本机验不到软链）；X7/X8/X11 未测 | [ ] |
+| X7–X11 | 全栈 30 分钟、发布产物本体、监听端口、数据目录、Windows 显示与 Defender | 各平台 | 12-07 & 12-08 X9 两次复核（PR `#150` 包连跑 >3 h 稳定，`persist.internet_adb_enable=1`，`*:5555` adbd、`*:8443` Hub、`*:44521` AirPlay `--pin-mode 1 --consent --no-mdns --no-video-url`，无本仓 DLNA/MediaMTX）；X10 记为 Android 11 真目录（本机验不到软链）；X7/X8/X11 未测 | [ ] |

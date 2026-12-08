@@ -50,6 +50,9 @@ struct AAudioStreamStruct {
 static FakeAAudioStats g_stats;
 static AAudioStream *g_active_stream = NULL;
 static aaudio_result_t g_next_open_err = AAUDIO_OK;
+static bool g_fail_next_start_wait = false;
+static aaudio_result_t g_next_start_wait_rc = AAUDIO_OK;
+static aaudio_stream_state_t g_next_start_wait_state = AAUDIO_STREAM_STATE_STARTED;
 static aaudio_format_t g_forced_format = AAUDIO_FORMAT_UNSPECIFIED;
 static int32_t g_xrun_count = 0;
 static bool g_ts_valid = false;
@@ -61,6 +64,9 @@ void fake_aaudio_reset(void) {
     memset(&g_stats, 0, sizeof(g_stats));
     g_active_stream = NULL;
     g_next_open_err = AAUDIO_OK;
+    g_fail_next_start_wait = false;
+    g_next_start_wait_rc = AAUDIO_OK;
+    g_next_start_wait_state = AAUDIO_STREAM_STATE_STARTED;
     g_forced_format = AAUDIO_FORMAT_UNSPECIFIED;
     g_xrun_count = 0;
     g_ts_valid = false;
@@ -77,6 +83,12 @@ void fake_aaudio_get_stats(FakeAAudioStats *out) {
 
 void fake_aaudio_fail_next_open(aaudio_result_t err) {
     g_next_open_err = err;
+}
+
+void fake_aaudio_fail_next_start_wait(aaudio_result_t wait_rc, aaudio_stream_state_t state_after_start) {
+    g_fail_next_start_wait = true;
+    g_next_start_wait_rc = wait_rc;
+    g_next_start_wait_state = state_after_start;
 }
 
 void fake_aaudio_set_forced_format(aaudio_format_t fmt) {
@@ -293,7 +305,7 @@ aaudio_result_t AAudioStream_requestStart(AAudioStream *stream) {
         g_stats.bad_calls++;
         return AAUDIO_ERROR_INVALID_STATE;
     }
-    stream->state = AAUDIO_STREAM_STATE_STARTED;
+    stream->state = g_fail_next_start_wait ? g_next_start_wait_state : AAUDIO_STREAM_STATE_STARTED;
     g_stats.starts_total++;
     return AAUDIO_OK;
 }
@@ -320,7 +332,6 @@ aaudio_result_t AAudioStream_waitForStateChange(AAudioStream *stream,
                                                 aaudio_stream_state_t inputState,
                                                 aaudio_stream_state_t *nextState,
                                                 int64_t timeoutNanoseconds) {
-    (void)inputState;
     (void)timeoutNanoseconds;
     if (g_in_callback || stream == NULL || !stream->alive) {
         g_stats.bad_calls++;
@@ -328,6 +339,13 @@ aaudio_result_t AAudioStream_waitForStateChange(AAudioStream *stream,
     }
     if (nextState != NULL) {
         *nextState = stream->state;
+    }
+    if (inputState == AAUDIO_STREAM_STATE_STARTING && g_fail_next_start_wait) {
+        aaudio_result_t rc = g_next_start_wait_rc;
+        g_fail_next_start_wait = false;
+        g_next_start_wait_rc = AAUDIO_OK;
+        g_next_start_wait_state = AAUDIO_STREAM_STATE_STARTED;
+        return rc;
     }
     return AAUDIO_OK;
 }

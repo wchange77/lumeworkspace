@@ -353,6 +353,113 @@ static void test_unattached_tile_drops_without_closing(LumeAudioBus *bus) {
     lume_audio_laf1_ingress_destroy(in);
 }
 
+static void test_dual_start_refused_and_inode_scoped_cleanup(LumeAudioBus *bus) {
+    char path[160];
+    make_path(path, sizeof(path), "dual.sock");
+    LumeAudioLaf1Ingress *first = NULL;
+    LumeAudioLaf1Ingress *second = NULL;
+    CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &first) == LUME_AUDIO_OK && first != NULL,
+          "create first ingress");
+    if (first == NULL) return;
+
+    /* Overlapping second start on same path must refuse to replace the live listener. */
+    CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &second) == LUME_AUDIO_ERR_EXISTS &&
+              second == NULL,
+          "second ingress on active listener refused with EEXIST");
+
+    /* Original ingress remains reachable and delivers packets after refused second start. */
+    int fd = connect_to(path);
+    CHECK(fd >= 0, "sender still connects to first ingress");
+    static uint8_t pkt[LUME_AUDIO_LAF1_HEADER_SIZE + 240u * 4u];
+    size_t len = s16_packet(pkt, TILE, 240u, 8000);
+    if (fd >= 0) {
+        send_all(fd, pkt, len);
+        LumeAudioLaf1IngressStats st = wait_stats(first, 1u, 0u, 1u);
+        CHECK(st.packets_pushed == 1u, "first ingress still receives audio after dual-start attempt");
+        close(fd);
+    }
+
+    /* If the path is replaced externally by a different inode, destroying `first` must NOT unlink it. */
+    char backup[160];
+    make_path(backup, sizeof(backup), "dual-old.sock");
+    CHECK(rename(path, backup) == 0, "move first socket path aside to simulate external replacement");
+    LumeAudioLaf1Ingress *replacement = NULL;
+    CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &replacement) == LUME_AUDIO_OK &&
+              replacement != NULL,
+          "create replacement ingress at original path");
+    struct stat rep_before;
+    CHECK(lstat(path, &rep_before) == 0 && S_ISSOCK(rep_before.st_mode), "replacement socket exists");
+
+    lume_audio_laf1_ingress_destroy(first);
+    (void)unlink(backup);
+
+    struct stat rep_after;
+    CHECK(lstat(path, &rep_after) == 0 && rep_after.st_dev == rep_before.st_dev &&
+              rep_after.st_ino == rep_before.st_ino,
+          "destroying old ingress did not unlink replacement socket inode");
+    int fd2 = connect_to(path);
+    CHECK(fd2 >= 0, "sender still connects to replacement ingress after old destroy");
+    if (fd2 >= 0) close(fd2);
+
+    lume_audio_laf1_ingress_destroy(replacement);
+    struct stat gone;
+    CHECK(lstat(path, &gone) != 0 && errno == ENOENT, "destroying replacement removes its own socket");
+}
+
+static void test_disconnect_and_switch_flush_queued_pcm(LumeAudioBus *bus) {
+    char path[160];
+    make_path(path, sizeof(path), "flush.sock");
+    CHECK(lume_audio_bus_set_route(bus, LUME_AUDIO_ROUTE_MIX_ALL, 0u) == LUME_AUDIO_OK, "set mix_all");
+    LumeAudioLaf1Ingress *in = NULL;
+    CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &in) == LUME_AUDIO_OK && in != NULL,
+          "create flush ingress");
+    if (in == NULL) return;
+
+    /* 1. Producer pushes loud audio then disconnects (revoked session): queued PCM must be discarded. */
+    int fd1 = connect_to(path);
+    CHECK(fd1 >= 0, "connect session 1");
+    static uint8_t loud[LUME_AUDIO_LAF1_HEADER_SIZE + 480u * 4u];
+    size_t len = s16_packet(loud, TILE, 480u, 20000);
+    for (int i = 0; i < 4; i++) send_all(fd1, loud, len);
+    LumeAudioLaf1IngressStats st = wait_stats(in, 4u, 0u, 1u);
+    CHECK(st.packets_pushed == 4u, "session 1 queued 4 packets");
+    LumeAudioTileStats ts;
+    CHECK(lume_audio_bus_get_tile_stats(bus, TILE, &ts) == LUME_AUDIO_OK && ts.buffered_frames >= 1920u,
+          "session 1 frames buffered before disconnect");
+    close(fd1);
+    for (int i = 0; i < 400; i++) {
+        if (lume_audio_bus_get_tile_stats(bus, TILE, &ts) == LUME_AUDIO_OK && ts.buffered_frames == 0u) {
+            break;
+        }
+        sleep_ms(5);
+    }
+    CHECK(ts.buffered_frames == 0u, "disconnect flushed queued PCM from tile ring");
+    /* Drain brief de-click tail (64 frames) then confirm zero revoked PCM remains in mix_all. */
+    (void)render_energy(bus, 128u);
+    CHECK(render_energy(bus, 1920u) == 0.0, "mix_all outputs silence after session disconnect");
+
+    /* 2. Session switch (new connection replaces old): old queued PCM discarded before new session plays. */
+    int fd2 = connect_to(path);
+    CHECK(fd2 >= 0, "connect session 2");
+    for (int i = 0; i < 4; i++) send_all(fd2, loud, len);
+    st = wait_stats(in, 8u, 0u, 2u);
+    CHECK(st.packets_pushed == 8u, "session 2 queued 4 packets");
+    int fd3 = connect_to(path);
+    CHECK(fd3 >= 0, "connect session 3 replacing session 2");
+    st = wait_stats(in, 8u, 0u, 3u);
+    CHECK(st.connections_accepted == 3u, "session 3 accepted");
+    CHECK(peer_closed(fd2), "session 2 closed on switch");
+    CHECK(lume_audio_bus_get_tile_stats(bus, TILE, &ts) == LUME_AUDIO_OK && ts.buffered_frames == 0u,
+          "session switch flushed old queued PCM");
+    (void)render_energy(bus, 128u);
+    CHECK(render_energy(bus, 1920u) == 0.0, "no old-session PCM leaks after session switch");
+    close(fd2);
+    close(fd3);
+
+    CHECK(lume_audio_bus_set_route(bus, LUME_AUDIO_ROUTE_FOCUS, 0u) == LUME_AUDIO_OK, "restore focus");
+    lume_audio_laf1_ingress_destroy(in);
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     /* sun_path is 104 bytes on macOS: fall back to /tmp when TMPDIR is long. */
@@ -376,6 +483,8 @@ int main(void) {
     test_delivery_partial_reads_and_rejection(bus);
     test_newest_connection_wins(bus);
     test_unattached_tile_drops_without_closing(bus);
+    test_dual_start_refused_and_inode_scoped_cleanup(bus);
+    test_disconnect_and_switch_flush_queued_pcm(bus);
 
     lume_audio_bus_destroy(bus);
     if (rmdir(g_dir) != 0) {

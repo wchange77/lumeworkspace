@@ -1179,11 +1179,18 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
 
     pthread_mutex_lock(&app->state_mu);
     bool evicted = app->session_evicted;
+    uint64_t expected_epoch = app->conn_epoch;
     pthread_mutex_unlock(&app->state_mu);
     if (evicted) return;
 
-    bool admitted = atomic_load(&app->media_admitted);
     pthread_mutex_lock(&app->audio_mu);
+    /* Re-verify consent and session epoch inside audio_mu (the send lock) so a concurrent
+     * revoke/evict/session-switch flush cannot be raced by a pre-lock admission snapshot. */
+    if (atomic_load(&app->stop) || atomic_load(&app->active_epoch) != expected_epoch) {
+        pthread_mutex_unlock(&app->audio_mu);
+        return;
+    }
+    bool admitted = atomic_load(&app->media_admitted);
     (void)lume_airplay_audio_process(
         &app->audio, data->ct, data->data, (size_t)data->data_len,
         data->ntp_time_local, admitted);
@@ -1352,10 +1359,11 @@ static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
         pthread_mutex_unlock(&app->media_mu);
     }
     pthread_mutex_unlock(&app->state_mu);
+    /* Always flush audio on session reset/switch so old-session PCM is dropped even in open mode. */
+    pthread_mutex_lock(&app->audio_mu);
+    lume_airplay_audio_on_flush(&app->audio);
+    pthread_mutex_unlock(&app->audio_mu);
     if (app->cfg.consent_required) {
-        pthread_mutex_lock(&app->audio_mu);
-        lume_airplay_audio_on_flush(&app->audio);
-        pthread_mutex_unlock(&app->audio_mu);
         pthread_mutex_lock(&app->video_url_mu);
         lume_airplay_video_url_reset(&app->video_url);
         pthread_mutex_unlock(&app->video_url_mu);

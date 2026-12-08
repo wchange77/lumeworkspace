@@ -134,7 +134,13 @@ static void test_bad_arguments(const char* path) {
     CHECK(lstat(path, &st) != 0 && errno == ENOENT, "no socket after failed start");
     FakeAAudioStats fs;
     fake_aaudio_get_stats(&fs);
-    CHECK(fs.streams_live == 0 && fs.builders_live == 0, "nothing left open after failed start");
+    /* AAudio waitForStateChange timeout / non-STARTED state must fail start and leave no socket. */
+    fake_aaudio_reset();
+    fake_aaudio_fail_next_start_wait(AAUDIO_ERROR_TIMEOUT, AAUDIO_STREAM_STATE_STARTING);
+    CHECK(start_audio(path, TILE) == -ETIMEDOUT, "start fails when AAudio never reaches STARTED");
+    CHECK(lstat(path, &st) != 0 && errno == ENOENT, "no socket created when AAudio start times out");
+    fake_aaudio_get_stats(&fs);
+    CHECK(fs.streams_live == 0 && fs.builders_live == 0, "no AAudio leak after start timeout");
 }
 
 /* Handles stay positive (never a tagged heap pointer) and die with stop(). */
@@ -239,10 +245,19 @@ static void test_airplay_audio_plays(const char* path) {
     send_tone(handle, fd, 10);
     CHECK(pump_tail_peak(4800) > 0.2f, "audible after the retry");
 
+    /* First reopen's start wait times out: must NOT count as a restart until retry reaches STARTED. */
+    fake_aaudio_fail_next_start_wait(AAUDIO_ERROR_TIMEOUT, AAUDIO_STREAM_STATE_STARTING);
+    on_disconnect(audio_of(handle), LUME_AUDIO_ERR_DISCONNECTED);
+    CHECK(wait_restarts(handle, 3) == 3, "watchdog retried after start timeout and recorded 1 restart");
+    fake_aaudio_get_stats(&fs);
+    CHECK(fs.streams_live == 1 && fs.starts_total == 5, "timed-out start plus clean retry both attempted");
+    send_tone(handle, fd, 10);
+    CHECK(pump_tail_peak(4800) > 0.2f, "audible after start-timeout retry");
+
     jlong st_out[STAT_FIELDS] = {0};
     CHECK(stats(handle, st_out) == LUME_AUDIO_OK, "stats");
-    CHECK(st_out[STAT_CONNECTIONS] == 1 && st_out[STAT_PACKETS] == 65 && st_out[STAT_PACKETS_REJECTED] == 0 &&
-              st_out[STAT_FRAMES_PUSHED] == 65 * PACKET_FRAMES && st_out[STAT_FRAMES_DROPPED] == 0 &&
+    CHECK(st_out[STAT_CONNECTIONS] == 1 && st_out[STAT_PACKETS] == 75 && st_out[STAT_PACKETS_REJECTED] == 0 &&
+              st_out[STAT_FRAMES_PUSHED] == 75 * PACKET_FRAMES && st_out[STAT_FRAMES_DROPPED] == 0 &&
               st_out[STAT_BACKEND_STATE] == LUME_AUDIO_BACKEND_RUNNING && st_out[STAT_FRAMES_RENDERED] > 0,
           "stats report the AirPlay path");
     jlong short_out[2];
@@ -255,6 +270,43 @@ static void test_airplay_audio_plays(const char* path) {
     CHECK(lstat(path, &st) != 0 && errno == ENOENT, "stop removes the socket");
     fake_aaudio_get_stats(&fs);
     CHECK(fs.streams_live == 0 && fs.builders_live == 0 && fs.bad_calls == 0, "AAudio closed cleanly");
+}
+
+static void test_dual_start_same_path_and_disconnect_flush(const char* path) {
+    fake_aaudio_reset();
+    jlong handle = start_audio(path, TILE);
+    CHECK(handle > 0, "start first instance on path");
+    if (handle <= 0) return;
+
+    /* Overlapping start on the same socket path must fail closed and leave the live listener intact. */
+    CHECK(start_audio(path, TILE) == LUME_AUDIO_ERR_EXISTS, "dual start on same socket path refused");
+
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISSOCK(st.st_mode), "original socket preserved after refused dual start");
+    int fd = connect_to(path);
+    CHECK(fd >= 0, "producer connects to original listener after refused dual start");
+    if (fd >= 0) {
+        CHECK(JNI_AUDIO(nativeAudioRoute)(env, NULL, handle, LUME_AUDIO_ROUTE_MIX_ALL, 0) == LUME_AUDIO_OK,
+              "set mix_all");
+        send_tone(handle, fd, 4);
+        /* Closing producer (simulating revoked session) must flush queued PCM from the bus. */
+        close(fd);
+        LumeAudioTileStats ts = {0};
+        for (int i = 0; i < 400; i++) {
+            if (lume_audio_bus_get_tile_stats(audio_of(handle)->bus, TILE, &ts) == LUME_AUDIO_OK &&
+                ts.buffered_frames == 0u) {
+                break;
+            }
+            sleep_ms(5);
+        }
+        CHECK(ts.buffered_frames == 0u, "disconnect flushed queued PCM from JNI audio bus");
+    }
+
+    CHECK(JNI_AUDIO(nativeAudioStop)(env, NULL, handle) == LUME_AUDIO_OK, "stop first instance");
+    CHECK(lstat(path, &st) != 0 && errno == ENOENT, "stop unlinks socket");
+    FakeAAudioStats fs;
+    fake_aaudio_get_stats(&fs);
+    CHECK(fs.streams_live == 0 && fs.builders_live == 0 && fs.bad_calls == 0, "clean dual-start teardown");
 }
 
 int main(void) {
@@ -272,6 +324,7 @@ int main(void) {
     test_bad_arguments(path);
     test_handles(dir);
     test_airplay_audio_plays(path);
+    test_dual_start_same_path_and_disconnect_flush(path);
 
     if (rmdir(dir) != 0) {
         perror("rmdir test dir (left behind)");

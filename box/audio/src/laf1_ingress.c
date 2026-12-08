@@ -43,6 +43,9 @@ struct LumeAudioLaf1Ingress {
     LumeAudioLaf1Header hdr;   /* valid once have >= LUME_AUDIO_LAF1_HEADER_SIZE */
     pthread_t thread;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    bool bound_id_valid;
+    dev_t bound_dev;
+    ino_t bound_ino;
 
     atomic_uint_fast64_t connections_accepted;
     atomic_uint_fast64_t connections_refused;
@@ -138,6 +141,9 @@ static void close_client(LumeAudioLaf1Ingress *in) {
     if (in->client_fd >= 0) {
         close(in->client_fd);
         in->client_fd = -1;
+        /* Discard queued PCM from the closed/revoked/replaced producer immediately
+         * so MIX_ALL or FOCUS never keeps playing audio after session revocation or switch. */
+        (void)lume_audio_bus_flush_tile(in->bus, in->tile_id);
     }
     in->have = 0u;
 }
@@ -271,10 +277,42 @@ static void free_ingress(LumeAudioLaf1Ingress *in, bool bound) {
     close_fd(&in->listen_fd);
     close_fd(&in->wake_rd);
     close_fd(&in->wake_wr);
-    if (bound) {
-        (void)unlink(in->path);
+    if (bound && in->bound_id_valid) {
+        struct stat cur;
+        if (lstat(in->path, &cur) == 0 && S_ISSOCK(cur.st_mode) &&
+            cur.st_dev == in->bound_dev && cur.st_ino == in->bound_ino) {
+            (void)unlink(in->path);
+        }
     }
     free(in);
+}
+
+/* Probe whether an existing AF_UNIX socket path has a live listener.
+ * Returns: 1 = active/in-use (must NOT unlink), 0 = stale (ECONNREFUSED) or gone (ENOENT), -1 = error. */
+static int probe_existing_socket_live(const struct sockaddr_un *addr) {
+    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe < 0) {
+        return -1;
+    }
+    set_cloexec(probe);
+    if (!set_nonblock(probe)) {
+        close(probe);
+        return -1;
+    }
+    int rc = connect(probe, (const struct sockaddr *)addr, (socklen_t)sizeof(*addr));
+    int saved = errno;
+    close(probe);
+    if (rc == 0) {
+        return 1;
+    }
+    if (saved == ECONNREFUSED || saved == ENOENT) {
+        return 0;
+    }
+    if (saved == EAGAIN || saved == EWOULDBLOCK || saved == EINPROGRESS ||
+        saved == EACCES || saved == EPERM) {
+        return 1;
+    }
+    return -1;
 }
 
 int lume_audio_laf1_ingress_create(LumeAudioBus *bus, const char *socket_path,
@@ -306,14 +344,27 @@ int lume_audio_laf1_ingress_create(LumeAudioBus *bus, const char *socket_path,
     atomic_init(&in->frames_pushed, 0u);
     atomic_init(&in->frames_dropped, 0u);
 
-    /* Replace only a stale socket; never delete another kind of file. */
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, in->path, len + 1u);
+
+    /* Replace only a provably stale socket (ECONNREFUSED); refuse active listeners and non-sockets. */
     struct stat st;
     if (lstat(in->path, &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             free_ingress(in, false);
             return LUME_AUDIO_ERR_EXISTS;
         }
-        if (unlink(in->path) != 0) {
+        int live = probe_existing_socket_live(&addr);
+        if (live > 0) {
+            free_ingress(in, false);
+            return LUME_AUDIO_ERR_EXISTS;
+        }
+        if (live < 0) {
+            free_ingress(in, false);
+            return LUME_AUDIO_ERR_IO;
+        }
+        if (unlink(in->path) != 0 && errno != ENOENT) {
             free_ingress(in, false);
             return LUME_AUDIO_ERR_IO;
         }
@@ -338,13 +389,19 @@ int lume_audio_laf1_ingress_create(LumeAudioBus *bus, const char *socket_path,
         return LUME_AUDIO_ERR_IO;
     }
     set_cloexec(in->listen_fd);
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, in->path, len + 1u);
     if (bind(in->listen_fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int bind_err = errno;
+        free_ingress(in, false);
+        return (bind_err == EADDRINUSE) ? LUME_AUDIO_ERR_EXISTS : LUME_AUDIO_ERR_IO;
+    }
+    struct stat bound_st;
+    if (lstat(in->path, &bound_st) != 0 || !S_ISSOCK(bound_st.st_mode)) {
         free_ingress(in, false);
         return LUME_AUDIO_ERR_IO;
     }
+    in->bound_dev = bound_st.st_dev;
+    in->bound_ino = bound_st.st_ino;
+    in->bound_id_valid = true;
     if (chmod(in->path, S_IRUSR | S_IWUSR) != 0 || listen(in->listen_fd, 4) != 0 ||
         !set_nonblock(in->listen_fd)) {
         free_ingress(in, true);

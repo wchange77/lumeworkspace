@@ -180,6 +180,13 @@ int lume_audio_bus_attach_tile_fifo(LumeAudioBus *bus, uint32_t tile_id,
 /* Detach an attached tile slot. Returns -ENOENT if tile_id is not attached. */
 int lume_audio_bus_detach_tile(LumeAudioBus *bus, uint32_t tile_id);
 
+/*
+ * Discard all queued PCM frames & PTS anchors for an attached tile while keeping
+ * the tile slot attached (e.g., on session revoke/disconnect/switch). Safe to call
+ * concurrently with the lock-free RT render callback. Returns -ENOENT if detached.
+ */
+int lume_audio_bus_flush_tile(LumeAudioBus *bus, uint32_t tile_id);
+
 bool lume_audio_bus_has_tile(const LumeAudioBus *bus, uint32_t tile_id);
 
 /* ---- Contract 3 audio.route, Focus & Master Gain (Controller Thread) ---- */

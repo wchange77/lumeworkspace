@@ -86,11 +86,14 @@ static void* watchdog_main(void* arg) {
         /* restart() reopens; start() makes sure the new stream plays (no-op if it does). */
         int status = lume_audio_backend_restart(audio->backend);
         if (status == LUME_AUDIO_OK) status = lume_audio_backend_start(audio->backend);
+        if (status == LUME_AUDIO_OK && lume_audio_backend_needs_restart(audio->backend)) {
+            status = LUME_AUDIO_ERR_DISCONNECTED;
+        }
         pthread_mutex_lock(&audio->lock);
-        if (status == LUME_AUDIO_OK) {
+        if (status == LUME_AUDIO_OK && !audio->disconnected) {
             atomic_fetch_add(&audio->restarts, 1u);
         } else if (!audio->stop) {
-            /* No output device yet: try again shortly rather than spin. */
+            /* Output device missing or stream failed to reach STARTED: retry shortly rather than spin. */
             audio->disconnected = true;
             wait_ms_locked(audio, AUDIO_RETRY_MS);
         }
@@ -208,6 +211,9 @@ JNIEXPORT jlong JNICALL JNI_AUDIO(nativeAudioStart)(JNIEnv* env, jclass cls, jby
         status = lume_audio_backend_create(audio->bus, &out_cfg, &audio->backend);
     }
     if (status == LUME_AUDIO_OK) status = lume_audio_backend_start(audio->backend);
+    if (status == LUME_AUDIO_OK && lume_audio_backend_needs_restart(audio->backend)) {
+        status = LUME_AUDIO_ERR_DISCONNECTED;
+    }
     if (status == LUME_AUDIO_OK) {
         status = lume_audio_laf1_ingress_create(audio->bus, socket_path, audio->tile, &audio->ingress);
     }

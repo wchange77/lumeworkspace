@@ -362,27 +362,41 @@ static void test_dual_start_refused_and_inode_scoped_cleanup(LumeAudioBus *bus) 
           "create first ingress");
     if (first == NULL) return;
 
-    /* Overlapping second start on same path must refuse to replace the live listener. */
-    CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &second) == LUME_AUDIO_ERR_EXISTS &&
-              second == NULL,
-          "second ingress on active listener refused with EEXIST");
-
-    /* Original ingress remains reachable and delivers packets after refused second start. */
+    /* Connect an ACTIVE streaming sender BEFORE the overlapping second start. */
     int fd = connect_to(path);
-    CHECK(fd >= 0, "sender still connects to first ingress");
+    CHECK(fd >= 0, "active sender connects to first ingress");
     static uint8_t pkt[LUME_AUDIO_LAF1_HEADER_SIZE + 240u * 4u];
     size_t len = s16_packet(pkt, TILE, 240u, 8000);
     if (fd >= 0) {
         send_all(fd, pkt, len);
         LumeAudioLaf1IngressStats st = wait_stats(first, 1u, 0u, 1u);
-        CHECK(st.packets_pushed == 1u, "first ingress still receives audio after dual-start attempt");
+        CHECK(st.packets_pushed == 1u && st.connections_accepted == 1u,
+              "active sender delivers packet 1 before dual-start attempt");
+    }
+
+    /* Overlapping second start on same path must refuse via ownership lock WITHOUT probing/kicking
+     * the live sender. */
+    CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &second) == LUME_AUDIO_ERR_EXISTS &&
+              second == NULL,
+          "second ingress on active listener refused with EEXIST");
+
+    /* Original active sender MUST remain connected (connections_accepted still 1, not kicked!). */
+    if (fd >= 0) {
+        send_all(fd, pkt, len);
+        LumeAudioLaf1IngressStats st = wait_stats(first, 2u, 0u, 1u);
+        CHECK(st.packets_pushed == 2u && st.connections_accepted == 1u,
+              "active sender keeps streaming uninterrupted after refused second start");
         close(fd);
     }
 
-    /* If the path is replaced externally by a different inode, destroying `first` must NOT unlink it. */
-    char backup[160];
+    /* If both socket and lockfile are moved aside externally, destroying `first` must NOT unlink
+     * the replacement's new socket or lockfile inodes. */
+    char backup[160], lock_path[176], lock_backup[176];
     make_path(backup, sizeof(backup), "dual-old.sock");
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    snprintf(lock_backup, sizeof(lock_backup), "%s.lock", backup);
     CHECK(rename(path, backup) == 0, "move first socket path aside to simulate external replacement");
+    CHECK(rename(lock_path, lock_backup) == 0, "move first lock path aside to simulate external replacement");
     LumeAudioLaf1Ingress *replacement = NULL;
     CHECK(lume_audio_laf1_ingress_create(bus, path, TILE, &replacement) == LUME_AUDIO_OK &&
               replacement != NULL,
@@ -392,6 +406,7 @@ static void test_dual_start_refused_and_inode_scoped_cleanup(LumeAudioBus *bus) 
 
     lume_audio_laf1_ingress_destroy(first);
     (void)unlink(backup);
+    (void)unlink(lock_backup);
 
     struct stat rep_after;
     CHECK(lstat(path, &rep_after) == 0 && rep_after.st_dev == rep_before.st_dev &&
@@ -404,6 +419,7 @@ static void test_dual_start_refused_and_inode_scoped_cleanup(LumeAudioBus *bus) 
     lume_audio_laf1_ingress_destroy(replacement);
     struct stat gone;
     CHECK(lstat(path, &gone) != 0 && errno == ENOENT, "destroying replacement removes its own socket");
+    CHECK(lstat(lock_path, &gone) != 0 && errno == ENOENT, "destroying replacement removes its own lockfile");
 }
 
 static void test_disconnect_and_switch_flush_queued_pcm(LumeAudioBus *bus) {

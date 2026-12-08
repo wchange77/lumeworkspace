@@ -16,8 +16,10 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -36,6 +38,7 @@ struct LumeAudioLaf1Ingress {
     LumeAudioBus *bus;
     uint32_t tile_id;
     int listen_fd;
+    int lock_fd;
     int wake_rd;
     int wake_wr;
     int client_fd;
@@ -43,9 +46,13 @@ struct LumeAudioLaf1Ingress {
     LumeAudioLaf1Header hdr;   /* valid once have >= LUME_AUDIO_LAF1_HEADER_SIZE */
     pthread_t thread;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char lock_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8u];
     bool bound_id_valid;
     dev_t bound_dev;
     ino_t bound_ino;
+    bool lock_id_valid;
+    dev_t lock_dev;
+    ino_t lock_ino;
 
     atomic_uint_fast64_t connections_accepted;
     atomic_uint_fast64_t connections_refused;
@@ -284,35 +291,63 @@ static void free_ingress(LumeAudioLaf1Ingress *in, bool bound) {
             (void)unlink(in->path);
         }
     }
+    /* Unlink our sibling ownership lockfile only while still holding LOCK_EX and matching inode. */
+    if (in->lock_id_valid) {
+        struct stat cur_lock;
+        if (lstat(in->lock_path, &cur_lock) == 0 && S_ISREG(cur_lock.st_mode) &&
+            cur_lock.st_dev == in->lock_dev && cur_lock.st_ino == in->lock_ino) {
+            (void)unlink(in->lock_path);
+        }
+    }
+    close_fd(&in->lock_fd);
     free(in);
 }
 
-/* Probe whether an existing AF_UNIX socket path has a live listener.
- * Returns: 1 = active/in-use (must NOT unlink), 0 = stale (ECONNREFUSED) or gone (ENOENT), -1 = error. */
-static int probe_existing_socket_live(const struct sockaddr_un *addr) {
-    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (probe < 0) {
-        return -1;
+/* Acquire a non-blocking per-path exclusive ownership lock (<socket_path>.lock) so overlapping
+ * starts are serialized without ever issuing a data connect() against a live listener. */
+static int acquire_path_lock(LumeAudioLaf1Ingress *in) {
+    int n = snprintf(in->lock_path, sizeof(in->lock_path), "%s.lock", in->path);
+    if (n <= 0 || (size_t)n >= sizeof(in->lock_path)) {
+        return LUME_AUDIO_ERR_INVALID;
     }
-    set_cloexec(probe);
-    if (!set_nonblock(probe)) {
-        close(probe);
-        return -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int fd = open(in->lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return (errno == ELOOP) ? LUME_AUDIO_ERR_EXISTS : LUME_AUDIO_ERR_IO;
+        }
+        set_cloexec(fd);
+        struct stat fst;
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+            close(fd);
+            return LUME_AUDIO_ERR_EXISTS;
+        }
+        int flrc;
+        do {
+            flrc = flock(fd, LOCK_EX | LOCK_NB);
+        } while (flrc != 0 && errno == EINTR);
+        if (flrc != 0) {
+            int saved = errno;
+            close(fd);
+            return (saved == EWOULDBLOCK || saved == EAGAIN) ? LUME_AUDIO_ERR_EXISTS
+                                                             : LUME_AUDIO_ERR_IO;
+        }
+        struct stat lst;
+        if (lstat(in->lock_path, &lst) != 0 || lst.st_dev != fst.st_dev ||
+            lst.st_ino != fst.st_ino) {
+            /* Previous owner unlinked the lockfile just as it released the lock; retry cleanly. */
+            close(fd);
+            continue;
+        }
+        in->lock_fd = fd;
+        in->lock_dev = fst.st_dev;
+        in->lock_ino = fst.st_ino;
+        in->lock_id_valid = true;
+        return LUME_AUDIO_OK;
     }
-    int rc = connect(probe, (const struct sockaddr *)addr, (socklen_t)sizeof(*addr));
-    int saved = errno;
-    close(probe);
-    if (rc == 0) {
-        return 1;
-    }
-    if (saved == ECONNREFUSED || saved == ENOENT) {
-        return 0;
-    }
-    if (saved == EAGAIN || saved == EWOULDBLOCK || saved == EINPROGRESS ||
-        saved == EACCES || saved == EPERM) {
-        return 1;
-    }
-    return -1;
+    return LUME_AUDIO_ERR_EXISTS;
 }
 
 int lume_audio_laf1_ingress_create(LumeAudioBus *bus, const char *socket_path,
@@ -335,7 +370,7 @@ int lume_audio_laf1_ingress_create(LumeAudioBus *bus, const char *socket_path,
     }
     in->bus = bus;
     in->tile_id = tile_id;
-    in->listen_fd = in->wake_rd = in->wake_wr = in->client_fd = -1;
+    in->listen_fd = in->lock_fd = in->wake_rd = in->wake_wr = in->client_fd = -1;
     memcpy(in->path, socket_path, len + 1u);
     atomic_init(&in->connections_accepted, 0u);
     atomic_init(&in->connections_refused, 0u);
@@ -348,21 +383,20 @@ int lume_audio_laf1_ingress_create(LumeAudioBus *bus, const char *socket_path,
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, in->path, len + 1u);
 
-    /* Replace only a provably stale socket (ECONNREFUSED); refuse active listeners and non-sockets. */
+    /* Serialize create/unlink with an exclusive per-path lockfile; never probe via connect(). */
+    int lock_rc = acquire_path_lock(in);
+    if (lock_rc != LUME_AUDIO_OK) {
+        free_ingress(in, false);
+        return lock_rc;
+    }
+
+    /* Holding the exclusive path lock guarantees no live LAF1 ingress owns this path;
+     * replace only a stale socket and still refuse any non-socket entry. */
     struct stat st;
     if (lstat(in->path, &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             free_ingress(in, false);
             return LUME_AUDIO_ERR_EXISTS;
-        }
-        int live = probe_existing_socket_live(&addr);
-        if (live > 0) {
-            free_ingress(in, false);
-            return LUME_AUDIO_ERR_EXISTS;
-        }
-        if (live < 0) {
-            free_ingress(in, false);
-            return LUME_AUDIO_ERR_IO;
         }
         if (unlink(in->path) != 0 && errno != ENOENT) {
             free_ingress(in, false);

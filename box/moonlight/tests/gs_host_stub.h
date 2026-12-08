@@ -48,6 +48,9 @@ typedef struct GsStubConfig {
     uint32_t pin_delay_ms;     /* getservercert answers this long after it arrived (the user typing) */
     const char *hostname;      /* NULL = "StubHost" */
     const char *app_version;   /* NULL = "7.1.431.-1" */
+    const char *http_unique_id;  /* NULL = GS_STUB_UNIQUE_ID (plain HTTP /serverinfo only) */
+    const char *http_hostname;   /* NULL = hostname (plain HTTP /serverinfo only) */
+    const char *https_unique_id; /* NULL = GS_STUB_UNIQUE_ID (HTTPS /serverinfo only) */
     uint32_t current_game;     /* <currentgame>; nonzero also makes <state> SUNSHINE_SERVER_BUSY */
     bool tls12_only;           /* HTTPS speaks at most TLS 1.2 (default: 1.2 and 1.3) */
 } GsStubConfig;
@@ -90,6 +93,8 @@ uint16_t gs_stub_https_port(const GsStub *stub);
 /* One fault at a time, applied to requests whose path starts with path_prefix (NULL or "" = every
  * path), on both listeners. GS_STUB_FAULT_NONE clears it. */
 void gs_stub_set_fault(GsStub *stub, GsStubFault fault, int arg, const char *path_prefix);
+/* Overrides the <uniqueid> reported by HTTPS /serverinfo (NULL restores GS_STUB_UNIQUE_ID). */
+void gs_stub_set_https_unique_id(GsStub *stub, const char *unique_id);
 
 /* Marks a client certificate (SHA-256 of its DER, 64 hex chars, either case) as already paired. */
 void gs_stub_add_paired_client_fp(GsStub *stub, const char *cert_sha256_hex);

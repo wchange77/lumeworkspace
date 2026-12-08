@@ -289,6 +289,9 @@ struct GsStub {
     char typed_pin[8];
     uint32_t pin_delay_ms;
     char hostname[64];
+    char http_hostname[64];
+    char http_unique_id[80];
+    char https_unique_id[80];
     char app_version[32];
     uint32_t current_game;
     bool tls12_only;
@@ -726,15 +729,17 @@ static void pair_clientpairingsecret(GsStub *s, const Req *rq, Sb *b) {
 static void serverinfo(GsStub *s, const Req *rq, Sb *b) {
     pthread_mutex_lock(&s->mu);
     const char *ver = rq->fault == GS_STUB_FAULT_OLD_APPVERSION ? "6.0.0.0" : s->app_version;
+    const char *host = rq->https ? s->hostname : s->http_hostname;
+    const char *uid = rq->https ? s->https_unique_id : s->http_unique_id;
     xml_open(b, 200);
     sb_puts(b, "<hostname>");
-    sb_put_escaped(b, s->hostname);
+    sb_put_escaped(b, host);
     sb_printf(b, "</hostname><appversion>%s</appversion><GfeVersion>3.23.0.74</GfeVersion>"
                  "<uniqueid>%s</uniqueid><HttpsPort>%u</HttpsPort><ExternalPort>%u</ExternalPort>"
                  "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC><mac>00:00:00:00:00:00</mac>"
                  "<LocalIP>127.0.0.1</LocalIP><ServerCodecModeSupport>259</ServerCodecModeSupport>"
                  "<PairStatus>%d</PairStatus><currentgame>%u</currentgame><state>%s</state>",
-              ver, GS_STUB_UNIQUE_ID, (unsigned)s->https_port, (unsigned)s->http_port,
+              ver, uid, (unsigned)s->https_port, (unsigned)s->http_port,
               rq->https && rq->peer_paired ? 1 : 0, (unsigned)s->current_game,
               s->current_game ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
     xml_close(b);
@@ -1139,6 +1144,12 @@ GsStub *gs_stub_start(const GsStubConfig *cfg) {
     pthread_mutex_init(&s->conn_mu, NULL);
     snprintf(s->typed_pin, sizeof(s->typed_pin), "%s", cfg && cfg->typed_pin ? cfg->typed_pin : "1234");
     snprintf(s->hostname, sizeof(s->hostname), "%s", cfg && cfg->hostname ? cfg->hostname : "StubHost");
+    snprintf(s->http_hostname, sizeof(s->http_hostname), "%s",
+             cfg && cfg->http_hostname ? cfg->http_hostname : s->hostname);
+    snprintf(s->http_unique_id, sizeof(s->http_unique_id), "%s",
+             cfg && cfg->http_unique_id ? cfg->http_unique_id : GS_STUB_UNIQUE_ID);
+    snprintf(s->https_unique_id, sizeof(s->https_unique_id), "%s",
+             cfg && cfg->https_unique_id ? cfg->https_unique_id : GS_STUB_UNIQUE_ID);
     snprintf(s->app_version, sizeof(s->app_version), "%s", cfg && cfg->app_version ? cfg->app_version : "7.1.431.-1");
     s->pin_delay_ms = cfg ? cfg->pin_delay_ms : 0;
     s->current_game = cfg ? cfg->current_game : 0;
@@ -1230,6 +1241,13 @@ void gs_stub_set_fault(GsStub *s, GsStubFault fault, int arg, const char *prefix
     s->fault = fault;
     s->fault_arg = arg;
     snprintf(s->fault_prefix, sizeof(s->fault_prefix), "%s", prefix ? prefix : "");
+    pthread_mutex_unlock(&s->mu);
+}
+
+void gs_stub_set_https_unique_id(GsStub *s, const char *unique_id) {
+    pthread_mutex_lock(&s->mu);
+    snprintf(s->https_unique_id, sizeof(s->https_unique_id), "%s",
+             unique_id ? unique_id : GS_STUB_UNIQUE_ID);
     pthread_mutex_unlock(&s->mu);
 }
 

@@ -239,6 +239,16 @@ int main(int argc, char **argv) {
     CHECK(gs_stub_https_requests_parsed(fx.stub) == https_before);
     printf("PASS changed host certificate refused, no source.request\n");
 
+    /* 3b. Valid pinned certificate, but HTTPS /serverinfo reports a different uniqueid: refused
+     * before submitting consent to the hub. */
+    gs_stub_set_https_unique_id(fx.stub, "SPOOFED-RUNTIME-HOST-ID");
+    CHECK(run_start(&fx, &c, GS_STUB_UNIQUE_ID) == 0);
+    CHECK(child_finish(&c, 30000) == 3);
+    gs_stub_set_https_unique_id(fx.stub, NULL);
+    CHECK(strstr(c.out, "\"reason\":\"refused\",\"detail\":\"host_id_mismatch\"") != NULL);
+    CHECK(fake_hub_count(fx.hub, "\"type\":\"source.request\"") == 0u);
+    printf("PASS mismatched HTTPS host_id refused, no source.request\n");
+
     /* 4. Consent, then /launch with the stream's key; the stand-in has no RTSP, so the session must end
      * as connect_failed: never attached, never "active". */
     uint64_t t0 = mono_ms();
@@ -316,6 +326,42 @@ int main(int argc, char **argv) {
     CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
     CHECK(fake_hub_count(fx.hub, "\"state\":\"active\"") == 0u);
     printf("PASS QUIT interrupts the real connect\n");
+
+    /* 6. Stalled HTTPS /launch: QUIT must abort the in-flight HTTPS request promptly instead of
+     * waiting out the 10 s request timeout, and never enter streaming. */
+    t0 = mono_ms();
+    uint32_t launches_before = gs_stub_request_count(fx.stub, "/launch", true);
+    gs_stub_set_fault(fx.stub, GS_STUB_FAULT_STALL, 0, "/launch");
+    CHECK(run_start(&fx, &c, GS_STUB_UNIQUE_ID) == 0);
+    CHECK(child_read_until(&c, "\"event\":\"consent.pending\"", 30000));
+    rq = strstr(c.out, "\"req_id\":\"");
+    CHECK(rq != NULL);
+    rq += strlen("\"req_id\":\"");
+    rq_end = strchr(rq, '"');
+    CHECK(rq_end != NULL && rq_end - rq < 64);
+    n = snprintf(decision, sizeof(decision),
+                 "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"%.*s\",\"action\":\"allow\",\"base_rev\":0}\n",
+                 (int)(rq_end - rq), rq);
+    CHECK(write(c.in_wr, decision, (size_t)n) == n);
+    launch_deadline = mono_ms() + 10000u;
+    while (gs_stub_request_count(fx.stub, "/launch", true) <= launches_before && mono_ms() < launch_deadline) {
+        struct timespec ts = {0, 20 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    CHECK(gs_stub_request_count(fx.stub, "/launch", true) > launches_before);
+    quit_at = mono_ms();
+    CHECK(write(c.in_wr, "QUIT\n", 5) == 5);
+    code = child_finish(&c, 30000);
+    quit_ms = mono_ms() - quit_at;
+    printf("  [%llu ms] exited %llu ms after QUIT during stalled /launch\n",
+           (unsigned long long)(mono_ms() - t0), (unsigned long long)quit_ms);
+    gs_stub_set_fault(fx.stub, GS_STUB_FAULT_NONE, 0, NULL);
+    CHECK(code == 0);
+    CHECK(strstr(c.out, "\"reason\":\"quit\"") != NULL);
+    CHECK(quit_ms < 3000u);
+    CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
+    CHECK(fake_hub_count(fx.hub, "\"state\":\"active\"") == 0u);
+    printf("PASS QUIT aborts stalled HTTPS /launch promptly\n");
 
     fx_teardown(&fx);
     printf("ALL PASS (live build)\n");

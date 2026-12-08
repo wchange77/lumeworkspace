@@ -77,6 +77,10 @@ typedef struct HostFake {
     char pinned_fp_seen[LUME_ML_SHA256_HEX_LEN + 1u];
     uint32_t current_game, codec_support;
     bool paired;
+    char unique_id[LUME_ML_HOST_ID_MAX + 1u];
+    bool launch_wait_cancel;
+    bool launch_return_ok_on_cancel;
+    atomic_int launch_entered;
     LumeMlGsLaunchRequest launch;
     char launch_query[96];
     char title_seen[64];
@@ -97,6 +101,10 @@ static void host_reset(void) {
     g_host.current_game = 0u;
     g_host.codec_support = LUME_ML_SCM_H264 | LUME_ML_SCM_HEVC;
     g_host.paired = true;
+    snprintf(g_host.unique_id, sizeof(g_host.unique_id), "%s", HOST_ID);
+    g_host.launch_wait_cancel = false;
+    g_host.launch_return_ok_on_cancel = false;
+    atomic_store(&g_host.launch_entered, 0);
     memset(&g_host.launch, 0, sizeof(g_host.launch));
     g_host.launch_query[0] = '\0';
     g_host.title_seen[0] = '\0';
@@ -121,7 +129,7 @@ static int fake_serverinfo(const LumeMlGsHost *host, const LumeMlGsIdentity *id,
     int rc = g_host.serverinfo_rc;
     if (rc == 0) {
         memset(out, 0, sizeof(*out));
-        snprintf(out->unique_id, sizeof(out->unique_id), "%s", HOST_ID);
+        snprintf(out->unique_id, sizeof(out->unique_id), "%s", g_host.unique_id);
         snprintf(out->hostname, sizeof(out->hostname), "%s", "Sunshine Test PC");
         snprintf(out->app_version, sizeof(out->app_version), "%s", "7.1.431.-1");
         snprintf(out->gfe_version, sizeof(out->gfe_version), "%s", "3.23.0.74");
@@ -156,8 +164,27 @@ static int fake_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, con
     snprintf(g_host.launch_query, sizeof(g_host.launch_query), "%s", req->extra_query ? req->extra_query : "(null)");
     g_host.launch.extra_query = g_host.launch_query;
     int rc = g_host.launch_rc;
-    if (rc == 0) snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", "rtsp://127.0.0.1:48010");
+    bool wait_cancel = g_host.launch_wait_cancel;
+    bool ok_on_cancel = g_host.launch_return_ok_on_cancel;
     pthread_mutex_unlock(&g_host.mu);
+
+    atomic_store(&g_host.launch_entered, 1);
+    if (wait_cancel) {
+        bool canceled = false;
+        for (int w = 0; w < 2000; w++) {
+            if (req->cancel_flag && __atomic_load_n(req->cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+                canceled = true;
+                break;
+            }
+            sleep_ms(10);
+        }
+        if (!canceled) return -ETIMEDOUT;
+        if (!ok_on_cancel) return -ECANCELED;
+        snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", "rtsp://127.0.0.1:48010");
+        return 0;
+    }
+
+    if (rc == 0) snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", "rtsp://127.0.0.1:48010");
     return rc;
 }
 
@@ -881,6 +908,35 @@ static int test_cert_mismatch(void) {
     return 0;
 }
 
+static int test_host_id_mismatch(void) {
+    /* Valid pinned TLS cert and paired status, but HTTPS /serverinfo reports a different (or
+     * empty) unique_id than the pinned trust entry: refused before find_app or Hub consent. */
+    static const char *const bad_ids[] = { "SPOOFED-OTHER-HOST", "" };
+    for (size_t i = 0; i < sizeof(bad_ids) / sizeof(bad_ids[0]); i++) {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        pthread_mutex_lock(&g_host.mu);
+        snprintf(g_host.unique_id, sizeof(g_host.unique_id), "%s", bad_ids[i]);
+        pthread_mutex_unlock(&g_host.mu);
+        fx_start(&fx);
+        CHECK(fx_wait_done(&fx, 8000));
+        CHECK(fx.rc == 3 && fx.res.reason == LUME_ML_RT_REASON_HOST_ID_MISMATCH);
+        CHECK(ev_has(&fx.ev, "\"reason\":\"refused\",\"detail\":\"host_id_mismatch\""));
+        CHECK(host_serverinfo_calls() == 1);
+        pthread_mutex_lock(&g_host.mu);
+        int find_calls = g_host.find_app_calls;
+        pthread_mutex_unlock(&g_host.mu);
+        CHECK(find_calls == 0);
+        CHECK(fake_hub_count(fx.hub, "\"type\":\"source.request\"") == 0u);
+        CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
+        CHECK(host_launch_calls() == 0);
+        CHECK(mock_find(&fx, LUME_ML_MOCK_EV_START, -1, -1) < 0);
+        fx_teardown(&fx);
+    }
+    return 0;
+}
+
 static int test_unpaired_and_identity_changed(void) {
     for (int variant = 0; variant < 3; variant++) {
         Fx fx;
@@ -1100,6 +1156,73 @@ static int test_abort_during_connect(void) {
     return 0;
 }
 
+static int test_abort_during_launch(void) {
+    /* 1. QUIT during a blocking HTTPS /launch wakes promptly and never connects the backend. */
+    {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        g_host.launch_wait_cancel = true;
+        fx_start(&fx);
+        CHECK(ev_wait(&fx.ev, "\"event\":\"consent.pending\"", 5000));
+        send_decision(&fx, "allow");
+        for (int w = 0; w < 400 && !atomic_load(&g_host.launch_entered); w++) sleep_ms(5);
+        CHECK(atomic_load(&g_host.launch_entered) == 1);
+        uint64_t t0 = lume_ml_mono_ms();
+        ctl_send(&fx, "QUIT");
+        CHECK(fx_wait_done(&fx, 5000));
+        CHECK(lume_ml_mono_ms() - t0 < 2000u);
+        CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
+        CHECK(mock_find(&fx, LUME_ML_MOCK_EV_START, -1, -1) < 0);
+        CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
+        fx_teardown(&fx);
+    }
+    /* 2. Hub disconnect during a blocking HTTPS /resume cancels promptly and never connects. */
+    {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        g_host.current_game = APP_ID; /* triggers /resume instead of /launch */
+        g_host.launch_wait_cancel = true;
+        fx_start(&fx);
+        CHECK(ev_wait(&fx.ev, "\"event\":\"consent.pending\"", 5000));
+        send_decision(&fx, "allow");
+        for (int w = 0; w < 400 && !atomic_load(&g_host.launch_entered); w++) sleep_ms(5);
+        CHECK(atomic_load(&g_host.launch_entered) == 1);
+        uint64_t t0 = lume_ml_mono_ms();
+        fake_hub_stop(fx.hub);
+        fx.hub = NULL;
+        CHECK(fx_wait_done(&fx, 5000));
+        CHECK(lume_ml_mono_ms() - t0 < 2000u);
+        CHECK(fx.rc == 1 && fx.res.reason == LUME_ML_RT_REASON_HUB_LOST);
+        CHECK(g_host.launch.resume);
+        CHECK(mock_find(&fx, LUME_ML_MOCK_EV_START, -1, -1) < 0);
+        fx_teardown(&fx);
+    }
+    /* 3. Race: even if /launch returns 0 right as QUIT arrives, never enter streaming connect. */
+    {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        g_host.launch_wait_cancel = true;
+        g_host.launch_return_ok_on_cancel = true;
+        fx_start(&fx);
+        CHECK(ev_wait(&fx.ev, "\"event\":\"consent.pending\"", 5000));
+        send_decision(&fx, "allow");
+        for (int w = 0; w < 400 && !atomic_load(&g_host.launch_entered); w++) sleep_ms(5);
+        CHECK(atomic_load(&g_host.launch_entered) == 1);
+        uint64_t t0 = lume_ml_mono_ms();
+        ctl_send(&fx, "QUIT");
+        CHECK(fx_wait_done(&fx, 5000));
+        CHECK(lume_ml_mono_ms() - t0 < 2000u);
+        CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
+        CHECK(mock_find(&fx, LUME_ML_MOCK_EV_START, -1, -1) < 0);
+        CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
+        fx_teardown(&fx);
+    }
+    return 0;
+}
+
 static int test_hub_loss_and_control_close(void) {
     {   /* The hub goes away while streaming: held input is released, exit 1. */
         Fx fx;
@@ -1277,6 +1400,7 @@ int main(void) {
     if (test_cli_refusals() != 0) return 1;
     if (test_happy_path() != 0) return 1;
     if (test_cert_mismatch() != 0) return 1;
+    if (test_host_id_mismatch() != 0) return 1;
     if (test_unpaired_and_identity_changed() != 0) return 1;
     if (test_consent_deny_and_timeout() != 0) return 1;
     if (test_launch_failure() != 0) return 1;
@@ -1285,6 +1409,7 @@ int main(void) {
     if (test_bad_hub_key_and_missing_hub() != 0) return 1;
     if (test_host_busy_resume_codec() != 0) return 1;
     if (test_abort_during_connect() != 0) return 1;
+    if (test_abort_during_launch() != 0) return 1;
     if (test_hub_loss_and_control_close() != 0) return 1;
     if (test_input_gating_and_reset() != 0) return 1;
 #if defined(__linux__)

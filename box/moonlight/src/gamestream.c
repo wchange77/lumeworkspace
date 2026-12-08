@@ -109,6 +109,10 @@ static int cert_signature(X509 *cert, const uint8_t **sig, size_t *len) {
 
 /* ---- requests ---- */
 
+static bool is_canceled(const volatile int *flag) {
+    return flag && __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+}
+
 static int new_uuid_hex(char out[33]) {
     uint8_t rnd[16];
     if (lume_ml_random_bytes(rnd, sizeof(rnd)) != 0) return -EIO;
@@ -359,6 +363,7 @@ int lume_ml_gs_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, cons
         return -EINVAL;
     }
     memset(out, 0, sizeof(*out));
+    if (is_canceled(req->cancel_flag)) return -ECANCELED;
 
     char key_hex[2u * sizeof(req->ri_key) + 1u];
     lume_ml_hex_encode(req->ri_key, sizeof(req->ri_key), key_hex);
@@ -381,7 +386,7 @@ int lume_ml_gs_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, cons
 
     GsHttpResponse resp;
     memset(&resp, 0, sizeof(resp));
-    int rc = xml_call(host, true, id, fp, req->resume ? "resume" : "launch", extra, 0u, NULL, &resp);
+    int rc = xml_call(host, true, id, fp, req->resume ? "resume" : "launch", extra, 0u, req->cancel_flag, &resp);
     lume_ml_secure_zero(extra, sizeof(extra));
     if (rc != 0) return rc;
 
@@ -487,7 +492,9 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
         goto done;
     }
 
-    /* 0. The host's identity card: unauthenticated, only used to decide whether to go on. */
+    /* 0. The host's identity card: unauthenticated, only used to decide whether to go on and to
+     * learn the advertised HTTPS port when the caller left it at 0. Its unique_id and hostname
+     * are discarded and re-read over cert-pinned HTTPS in step 6b. */
     rc = xml_call(host, false, NULL, NULL, "serverinfo", "", 0u, cancel, &resp);
     if (rc != 0) goto done;
     rc = parse_serverinfo(&resp, &st->info);
@@ -497,6 +504,8 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
         rc = -EPROTO; /* GFE 6 and older pair with SHA-1; Sunshine and Apollo never do */
         goto done;
     }
+    uint16_t advertised_https_port = st->info.https_port;
+    memset(&st->info, 0, sizeof(st->info));
     if (gs_url_encode(device_name, st->name_enc, sizeof(st->name_enc)) < 0) {
         rc = -EINVAL;
         goto done;
@@ -655,7 +664,7 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     /* 6. First HTTPS request with our certificate; the host's certificate must be the one it handed
      * us in step 1. This is also the pin every later request uses. */
     LumeMlGsHost tls_host = *host;
-    if (tls_host.https_port == 0u && st->info.https_port != 0u) tls_host.https_port = st->info.https_port; /* as moonlight-qt */
+    if (tls_host.https_port == 0u && advertised_https_port != 0u) tls_host.https_port = advertised_https_port; /* as moonlight-qt */
     rc = xml_call(&tls_host, true, id, st->server_fp, "pair", "&updateState=1&phrase=pairchallenge", 0u, cancel, &resp);
     if (rc != 0) {
         if (rc == -EPROTO) rc = -EACCES; /* handshake refused after a pin match: not paired */
@@ -665,6 +674,22 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
     gs_http_response_free(&resp);
     if (paired != 1) {
         rc = paired < 0 ? -EBADMSG : -EACCES;
+        goto done;
+    }
+
+    /* 6b. Fetch /serverinfo over the cert-pinned HTTPS connection so the host_id (<uniqueid>)
+     * and hostname written to the trust store are authenticated by the pinned TLS certificate. */
+    rc = xml_call(&tls_host, true, id, st->server_fp, "serverinfo", "", 0u, cancel, &resp);
+    if (rc != 0) goto done;
+    rc = parse_serverinfo(&resp, &st->info);
+    gs_http_response_free(&resp);
+    if (rc != 0) goto done;
+    if (!st->info.paired) {
+        rc = -EACCES;
+        goto done;
+    }
+    if (app_version_major(st->info.app_version) < 7u) {
+        rc = -EPROTO;
         goto done;
     }
 
@@ -711,7 +736,7 @@ int lume_ml_gs_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const 
     for (size_t i = 0u; i < nl; i++) {
         if ((unsigned char)device_name[i] < 0x20u || device_name[i] == 0x7F) return -EINVAL;
     }
-    if (cancel_flag && *cancel_flag != 0) return -ECANCELED;
+    if (is_canceled(cancel_flag)) return -ECANCELED;
 
     bool started = false;
     int rc = do_pair(host, id, pin, device_name, pin_wait_ms, cancel_flag, store, out, &started);

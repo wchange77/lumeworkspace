@@ -40,8 +40,9 @@ typedef enum LumeMlRtReason {
     LUME_ML_RT_REASON_NOT_ENABLED,        /* not_enabled              2 */
     LUME_ML_RT_REASON_USAGE,              /* usage                    2 */
     LUME_ML_RT_REASON_UNPAIRED,           /* refused / unpaired       3 (also: identity changed) */
-    LUME_ML_RT_REASON_CERT_MISMATCH,      /* refused / cert_mismatch  3 */
-    LUME_ML_RT_REASON_TRUST_STORE,        /* refused / trust_store    3 */
+    LUME_ML_RT_REASON_CERT_MISMATCH,      /* refused / cert_mismatch     3 */
+    LUME_ML_RT_REASON_HOST_ID_MISMATCH,   /* refused / host_id_mismatch  3 */
+    LUME_ML_RT_REASON_TRUST_STORE,        /* refused / trust_store       3 */
     LUME_ML_RT_REASON_HOST_BUSY,          /* host_busy                3 */
     LUME_ML_RT_REASON_CONSENT_DENIED,     /* consent_denied           3 */
     LUME_ML_RT_REASON_CONSENT_TIMEOUT,    /* consent_timeout          3 */

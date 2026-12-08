@@ -322,6 +322,108 @@ static int test_identity_refusals(void) {
     return 0;
 }
 
+typedef struct IdChildRes {
+    int rc;
+    char fp[LUME_ML_SHA256_HEX_LEN + 1u];
+} IdChildRes;
+
+static int read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0u;
+    while (off < n) {
+        ssize_t r = read(fd, p + off, n - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+static int test_identity_concurrent_first_start(void) {
+    char dir[256];
+    CHECK(make_tmp_dir(dir, sizeof(dir)) == 0);
+    for (int iter = 0; iter < 5; iter++) {
+        char state[300];
+        snprintf(state, sizeof(state), "%s/race_%d", dir, iter);
+
+        int go[2], rp[2][2];
+        CHECK(pipe(go) == 0);
+        CHECK(pipe(rp[0]) == 0 && pipe(rp[1]) == 0);
+        fflush(stdout);
+        fflush(stderr);
+
+        pid_t pids[2];
+        for (int i = 0; i < 2; i++) {
+            pids[i] = fork();
+            CHECK(pids[i] >= 0);
+            if (pids[i] == 0) {
+                close(go[1]);
+                close(rp[i][0]);
+                close(rp[1 - i][0]);
+                close(rp[1 - i][1]);
+                char b = 0;
+                (void)read(go[0], &b, 1u); /* barrier: wait until parent closes go[1] */
+                close(go[0]);
+
+                IdChildRes out;
+                memset(&out, 0, sizeof(out));
+                LumeMlGsIdentity *id = NULL;
+                out.rc = lume_ml_gs_identity_load_or_create(state, &id);
+                if (out.rc == 0 && id) {
+                    (void)lume_ml_gs_identity_cert_fp(id, out.fp);
+                    lume_ml_gs_identity_free(id);
+                }
+                (void)!write(rp[i][1], &out, sizeof(out));
+                close(rp[i][1]);
+                _exit(0);
+            }
+        }
+        close(rp[0][1]);
+        close(rp[1][1]);
+        close(go[0]);
+        close(go[1]); /* release both children simultaneously */
+
+        IdChildRes r[2];
+        memset(r, 0, sizeof(r));
+        CHECK(read_exact(rp[0][0], &r[0], sizeof(r[0])) == 0);
+        CHECK(read_exact(rp[1][0], &r[1], sizeof(r[1])) == 0);
+        close(rp[0][0]);
+        close(rp[1][0]);
+
+        for (int i = 0; i < 2; i++) {
+            int st = 0;
+            CHECK(waitpid(pids[i], &st, 0) == pids[i]);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        CHECK(r[0].rc == 0 && r[1].rc == 0);
+        CHECK(strlen(r[0].fp) == LUME_ML_SHA256_HEX_LEN);
+        CHECK(strcmp(r[0].fp, r[1].fp) == 0);
+
+        /* Reload in parent: proves on-disk key+cert match each other and both processes' fp. */
+        LumeMlGsIdentity *verify = NULL;
+        char verify_fp[LUME_ML_SHA256_HEX_LEN + 1u];
+        CHECK_RC(lume_ml_gs_identity_load_or_create(state, &verify), 0);
+        CHECK(lume_ml_gs_identity_cert_fp(verify, verify_fp) == 0);
+        CHECK(strcmp(verify_fp, r[0].fp) == 0);
+        lume_ml_gs_identity_free(verify);
+
+        /* No leftover temp or lock files in the state directory. */
+        DIR *d = opendir(state);
+        CHECK(d != NULL);
+        int files = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+            CHECK(strcmp(e->d_name, "client.key") == 0 || strcmp(e->d_name, "client.crt") == 0);
+            files++;
+        }
+        closedir(d);
+        CHECK(files == 2);
+    }
+    remove_tmp_dir(dir);
+    return 0;
+}
+
 /* ---- known answers and pure helpers ---- */
 
 static int test_aes_key_and_ecb_kat(void) {
@@ -514,6 +616,7 @@ static int test_pair_success(void) {
     CHECK(gs_stub_request_count(fx.stub, "/serverinfo", false) == 1u);
     CHECK(gs_stub_request_count(fx.stub, "/pair", false) == 4u); /* getservercert, challenge, response, secret */
     CHECK(gs_stub_request_count(fx.stub, "/pair", true) == 1u);  /* pairchallenge over TLS */
+    CHECK(gs_stub_request_count(fx.stub, "/serverinfo", true) == 1u); /* authenticated identity read over TLS */
     CHECK(gs_stub_unpair_count(fx.stub) == 0u);
     CHECK(gs_stub_bad_requests(fx.stub) == 0u); /* the client's requests are moonlight-shaped */
     char dev[130];
@@ -534,13 +637,59 @@ static int test_pair_success(void) {
     /* The adapter's own check against the trust store accepts exactly that certificate. */
     CHECK(lume_ml_trust_verify_server_cert(&fx.store, GS_STUB_UNIQUE_ID, si.server_cert_der, si.server_cert_der_len, NULL) == 0);
 
-    /* Plain HTTP says "not paired" even for a paired client (no certificate there). */
-    CHECK(gs_stub_https_requests_parsed(fx.stub) == 2u);
+    /* pairchallenge + pairing HTTPS /serverinfo + post-pair /serverinfo. */
+    CHECK(gs_stub_https_requests_parsed(fx.stub) == 3u);
 
     /* Pairing again replaces the entry instead of adding a second one. */
     CHECK_RC(lume_ml_gs_pair(&h, g_id, "1234", "LumeBox", 5000u, &fx.cancel, &fx.store, &res), 0);
     CHECK(fx.store.count == 1u);
     fx_close(&fx);
+    return 0;
+}
+
+static int test_pair_uses_https_identity_not_http(void) {
+    /* Plain HTTP /serverinfo is unauthenticated: a spoofed HTTP uniqueid/hostname must never
+     * overwrite the identity read over the cert-pinned HTTPS connection. */
+    {
+        GsStubConfig cfg = {
+            .typed_pin = "1234",
+            .hostname = "Real HTTPS PC",
+            .http_hostname = "Spoofed HTTP PC",
+            .http_unique_id = "SPOOFED-HTTP-HOST-ID",
+            .https_unique_id = "REAL-HTTPS-HOST-ID",
+        };
+        Fx fx;
+        CHECK(fx_open(&fx, &cfg, 5000u) == 0);
+        LumeMlGsPairResult res;
+        CHECK_RC(fx_pair(&fx, "1234", &res), 0);
+        CHECK(strcmp(res.host_id, "REAL-HTTPS-HOST-ID") == 0);
+        CHECK(strcmp(res.hostname, "Real HTTPS PC") == 0);
+        CHECK(fx.store.count == 1u);
+        CHECK(lume_ml_trust_store_find(&fx.store, "SPOOFED-HTTP-HOST-ID") == NULL);
+        const LumeMlTrustedHost *th = lume_ml_trust_store_find(&fx.store, "REAL-HTTPS-HOST-ID");
+        CHECK(th != NULL && strcmp(th->label, "Real HTTPS PC") == 0);
+
+        LumeMlTrustStore reload;
+        CHECK(lume_ml_trust_store_init(&reload, fx.trust_dir) == 0 && lume_ml_trust_store_load(&reload) == 0);
+        CHECK(reload.count == 1u);
+        CHECK(lume_ml_trust_store_find(&reload, "SPOOFED-HTTP-HOST-ID") == NULL);
+        CHECK(lume_ml_trust_store_find(&reload, "REAL-HTTPS-HOST-ID") != NULL);
+        fx_close(&fx);
+    }
+    /* Invalid uniqueid over HTTPS fails closed and unpairs even if plain HTTP looked valid. */
+    {
+        GsStubConfig cfg = {
+            .typed_pin = "1234",
+            .http_unique_id = GS_STUB_UNIQUE_ID,
+            .https_unique_id = "../bad-id",
+        };
+        Fx fx;
+        CHECK(fx_open(&fx, &cfg, 5000u) == 0);
+        CHECK_RC(fx_pair(&fx, "1234", NULL), -EBADMSG);
+        CHECK(gs_stub_unpair_count(fx.stub) == 1u);
+        CHECK(expect_nothing_paired(&fx) == 0);
+        fx_close(&fx);
+    }
     return 0;
 }
 
@@ -1000,6 +1149,45 @@ static int test_launch_reply_validation(void) {
     return 0;
 }
 
+static int test_launch_and_resume_cancel(void) {
+    Fx fx;
+    CHECK(fx_open(&fx, NULL, 20000u) == 0);
+    gs_stub_add_paired_client_fp(fx.stub, fx.client_fp);
+
+    for (int is_resume = 0; is_resume < 2; is_resume++) {
+        volatile int cancel = 0;
+        gs_stub_set_fault(fx.stub, GS_STUB_FAULT_STALL, 0, is_resume ? "/resume" : "/launch");
+        Canceller c = {.flag = &cancel, .delay_ms = 300u};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, canceller_main, &c) == 0);
+
+        LumeMlGsLaunchRequest req = {
+            .app_id = GS_STUB_APP_DESKTOP_ID,
+            .width = 1920u,
+            .height = 1080u,
+            .fps = 60u,
+            .ri_key_id = 1u,
+            .resume = is_resume != 0,
+            .cancel_flag = &cancel,
+        };
+        LumeMlGsLaunchResult lr;
+        uint64_t t0 = mono_ms();
+        int rc = lume_ml_gs_launch(&fx.host, g_id, fx.server_fp, &req, &lr);
+        uint64_t dt = mono_ms() - t0;
+        pthread_join(th, NULL);
+        CHECK(rc == -ECANCELED);
+        CHECK(dt >= 250u && dt < 2500u); /* woke promptly, never waited out 20 s timeout */
+
+        /* Already-canceled flag returns immediately without contacting the host. */
+        uint32_t before = gs_stub_request_count(fx.stub, is_resume ? "/resume" : "/launch", true);
+        CHECK_RC(lume_ml_gs_launch(&fx.host, g_id, fx.server_fp, &req, &lr), -ECANCELED);
+        CHECK(gs_stub_request_count(fx.stub, is_resume ? "/resume" : "/launch", true) == before);
+    }
+
+    fx_close(&fx);
+    return 0;
+}
+
 static int test_malformed_answers(void) {
     struct {
         GsStubFault fault;
@@ -1284,6 +1472,120 @@ static int test_cli_pair_and_forget(void) {
     return 0;
 }
 
+static int test_cli_pair_preserves_concurrent_forget(void) {
+    if (!g_cli_binary) {
+        printf("  (skipped: no lume-moonlight path given)\n");
+        return 0;
+    }
+    GsStubConfig cfg = {
+        .typed_pin = "1234",
+        .pin_delay_ms = 1200u,
+        .hostname = "New Paired Host",
+        .https_unique_id = "NEW-PAIRED-HOST",
+    };
+    Fx fx;
+    CHECK(fx_open(&fx, &cfg, 5000u) == 0);
+    char state[340], http[16], https[16];
+    snprintf(state, sizeof(state), "%s/concurrent-state", fx.dir);
+    snprintf(http, sizeof(http), "%u", (unsigned)fx.host.http_port);
+    snprintf(https, sizeof(https), "%u", (unsigned)fx.host.https_port);
+
+    /* Seed the trust store with two existing hosts before --pair starts. */
+    LumeMlTrustStore seed;
+    CHECK(lume_ml_trust_store_init(&seed, state) == 0);
+    LumeMlTrustedHost old_revoked, keep_me;
+    memset(&old_revoked, 0, sizeof(old_revoked));
+    snprintf(old_revoked.host_id, sizeof(old_revoked.host_id), "OLD-REVOKED-HOST");
+    snprintf(old_revoked.label, sizeof(old_revoked.label), "Revoked PC");
+    memcpy(old_revoked.client_cert_fp, fx.client_fp, sizeof(old_revoked.client_cert_fp));
+    memcpy(old_revoked.server_cert_fp, fx.server_fp, sizeof(old_revoked.server_cert_fp));
+    old_revoked.paired_epoch_sec = 1733356800ULL;
+    keep_me = old_revoked;
+    snprintf(keep_me.host_id, sizeof(keep_me.host_id), "KEEP-ME-HOST");
+    snprintf(keep_me.label, sizeof(keep_me.label), "Keep PC");
+    CHECK(lume_ml_trust_store_upsert(&seed, &old_revoked) == 0);
+    CHECK(lume_ml_trust_store_upsert(&seed, &keep_me) == 0);
+
+    /* Launch --pair in the background and wait until it prints pair.pin (past its initial load). */
+    int pipefd[2];
+    CHECK(pipe(pipefd) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pair_pid = fork();
+    CHECK(pair_pid >= 0);
+    if (pair_pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        char *pair_argv[] = {(char *)g_cli_binary, "--pair", "--host", "127.0.0.1",
+                             "--http-port", http, "--https-port", https,
+                             "--state-dir", state, "--pin", "1234",
+                             "--pin-wait-ms", "10000", "--timeout-ms", "5000", NULL};
+        execv(pair_argv[0], pair_argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+
+    char pair_out[2048];
+    size_t pair_len = 0u;
+    pair_out[0] = '\0';
+    uint64_t deadline = mono_ms() + 15000u;
+    bool saw_pin = false;
+    while (!saw_pin && mono_ms() < deadline) {
+        struct pollfd p = {.fd = pipefd[0], .events = POLLIN};
+        int r = poll(&p, 1, 100);
+        if (r > 0) {
+            ssize_t n = read(pipefd[0], pair_out + pair_len, sizeof(pair_out) - 1u - pair_len);
+            if (n <= 0) break;
+            pair_len += (size_t)n;
+            pair_out[pair_len] = '\0';
+            if (strstr(pair_out, "{\"event\":\"pair.pin\",\"pin\":\"1234\"}\n") != NULL) saw_pin = true;
+        }
+    }
+    CHECK(saw_pin);
+
+    /* While --pair is waiting on PIN, another process runs --forget on OLD-REVOKED-HOST. */
+    char forget_out[1024];
+    int forget_code = -1;
+    char *forget_argv[] = {(char *)g_cli_binary, "--forget", "OLD-REVOKED-HOST", "--state-dir", state, NULL};
+    CHECK(run_cli(forget_argv, forget_out, sizeof(forget_out), &forget_code) == 0);
+    CHECK(forget_code == 0);
+    CHECK(strstr(forget_out, "{\"event\":\"forget.done\",\"host_id\":\"OLD-REVOKED-HOST\"}\n") != NULL);
+
+    /* Now wait for --pair to finish committing NEW-PAIRED-HOST. */
+    deadline = mono_ms() + 15000u;
+    while (mono_ms() < deadline) {
+        struct pollfd p = {.fd = pipefd[0], .events = POLLIN};
+        int r = poll(&p, 1, 200);
+        if (r > 0) {
+            ssize_t n = read(pipefd[0], pair_out + pair_len, sizeof(pair_out) - 1u - pair_len);
+            if (n <= 0) break;
+            pair_len += (size_t)n;
+            pair_out[pair_len] = '\0';
+            if (pair_len + 1u >= sizeof(pair_out)) break;
+        }
+    }
+    close(pipefd[0]);
+    int status = 0;
+    CHECK(waitpid(pair_pid, &status, 0) == pair_pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(strstr(pair_out, "\"event\":\"pair.done\"") != NULL);
+    CHECK(strstr(pair_out, "\"host_id\":\"NEW-PAIRED-HOST\"") != NULL);
+
+    /* Verify OLD-REVOKED-HOST stayed forgotten, KEEP-ME-HOST remained, and NEW-PAIRED-HOST was added. */
+    LumeMlTrustStore after;
+    CHECK(lume_ml_trust_store_init(&after, state) == 0 && lume_ml_trust_store_load(&after) == 0);
+    CHECK(after.count == 2u);
+    CHECK(lume_ml_trust_store_find(&after, "OLD-REVOKED-HOST") == NULL);
+    CHECK(lume_ml_trust_store_find(&after, "KEEP-ME-HOST") != NULL);
+    CHECK(lume_ml_trust_store_find(&after, "NEW-PAIRED-HOST") != NULL);
+
+    fx_close(&fx);
+    return 0;
+}
+
 /* ---- driver ---- */
 
 typedef int (*TestFn)(void);
@@ -1309,11 +1611,13 @@ int main(int argc, char **argv) {
     static const TestCase tests[] = {
         T(test_identity_create_reload),
         T(test_identity_refusals),
+        T(test_identity_concurrent_first_start),
         T(test_aes_key_and_ecb_kat),
         T(test_xml_and_url_helpers),
         T(test_strerror),
         T(test_xml_mutation_robustness),
         T(test_pair_success),
+        T(test_pair_uses_https_identity_not_http),
         T(test_pair_waits_for_the_pin),
         T(test_pair_wrong_pin),
         T(test_pair_forged_signature),
@@ -1336,8 +1640,10 @@ int main(int argc, char **argv) {
         T(test_find_app),
         T(test_launch_and_resume_parameters),
         T(test_launch_reply_validation),
+        T(test_launch_and_resume_cancel),
         T(test_malformed_answers),
         T(test_cli_pair_and_forget),
+        T(test_cli_pair_preserves_concurrent_forget),
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

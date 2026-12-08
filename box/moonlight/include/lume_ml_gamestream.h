@@ -94,8 +94,9 @@ typedef struct LumeMlGsPairResult {
 /* Pairs this client with the host. pin: 4 decimal digits that the user types into the host's
  * web UI (Sunshine / Apollo "PIN" page). device_name: shown in the host's client list.
  * The first request waits up to pin_wait_ms (0 = 120000) for the user to enter the PIN;
- * cancel_flag (may be NULL) is polled at least every 250 ms. On success the trust store gets
- * (host_id = <uniqueid>, label = hostname, client_cert_fp, server_cert_fp) and is saved. */
+ * cancel_flag (may be NULL) is polled at least every 250 ms. On success the host's identity
+ * (<uniqueid> and <hostname>) is read over the cert-pinned HTTPS connection, and the trust store
+ * gets (host_id = <uniqueid>, label = hostname, client_cert_fp, server_cert_fp) and is saved. */
 int lume_ml_gs_pair(const LumeMlGsHost *host,
                     const LumeMlGsIdentity *id,
                     const char *pin,
@@ -130,6 +131,7 @@ typedef struct LumeMlGsLaunchRequest {
     uint32_t surround_audio_info; /* 0 = LUME_ML_GS_SURROUND_INFO_STEREO */
     const char *extra_query; /* LiGetLaunchUrlQueryParameters() of the linked moonlight-common-c,
                               * appended verbatim (must start with '&' or be empty / NULL) */
+    const volatile int *cancel_flag; /* may be NULL; polled at least every 250 ms */
 } LumeMlGsLaunchRequest;
 
 typedef struct LumeMlGsLaunchResult {

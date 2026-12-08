@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -116,6 +117,14 @@ int lume_ml_cert_fingerprint_hex(const uint8_t *cert_bytes,
 
 enum { DIR_FORCE_0700 = 0, DIR_REQUIRE_0700 = 1, DIR_REFUSE_OTHER_WRITABLE = 2 };
 
+static int flock_retry(int fd, int op) {
+    while (flock(fd, op) != 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+    return 0;
+}
+
 static int open_trusted_dir_nofollow(const char *dir_path, bool create_if_missing, int policy) {
     int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     int dir_fd = open(dir_path, flags);
@@ -186,20 +195,14 @@ int lume_ml_trust_store_init(LumeMlTrustStore *store, const char *dir_path) {
     return 0;
 }
 
-int lume_ml_trust_store_load(LumeMlTrustStore *store) {
-    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
+static int trust_store_load_locked(int dir_fd, LumeMlTrustStore *store) {
     store->count = 0u;
 
-    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_REQUIRE_0700);
-    if (dir_fd < 0) return dir_fd;
-
     int fd = openat(dir_fd, "trusted_hosts.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    int open_err = errno;
-    close(dir_fd);
     if (fd < 0) {
-        if (open_err == ENOENT) return 0;
-        if (open_err == ELOOP) return -EPERM;
-        return -open_err;
+        if (errno == ENOENT) return 0;
+        if (errno == ELOOP) return -EPERM;
+        return -errno;
     }
 
     struct stat st;
@@ -279,6 +282,21 @@ int lume_ml_trust_store_load(LumeMlTrustStore *store) {
     return 0;
 }
 
+int lume_ml_trust_store_load(LumeMlTrustStore *store) {
+    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
+    store->count = 0u;
+
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_REQUIRE_0700);
+    if (dir_fd < 0) return dir_fd;
+
+    int rc = flock_retry(dir_fd, LOCK_SH);
+    if (rc == 0) {
+        rc = trust_store_load_locked(dir_fd, store);
+    }
+    close(dir_fd);
+    return rc;
+}
+
 static int write_all_exact(int fd, const char *buf, size_t len) {
     size_t off = 0u;
     while (off < len) {
@@ -293,16 +311,10 @@ static int write_all_exact(int fd, const char *buf, size_t len) {
     return 0;
 }
 
-int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
-    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
-
-    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_FORCE_0700);
-    if (dir_fd < 0) return dir_fd;
-
+static int trust_store_save_locked(int dir_fd, const LumeMlTrustStore *store) {
     struct stat target_st;
     if (fstatat(dir_fd, "trusted_hosts.tsv", &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
         S_ISLNK(target_st.st_mode)) {
-        close(dir_fd);
         return -EPERM;
     }
 
@@ -312,7 +324,6 @@ int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
         uint8_t rnd[8];
         char hex[17];
         if (lume_ml_random_bytes(rnd, sizeof(rnd)) != 0) {
-            close(dir_fd);
             return -EIO;
         }
         lume_ml_hex_encode(rnd, sizeof(rnd), hex);
@@ -320,13 +331,10 @@ int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
         fd = openat(dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) break;
         if (errno != EEXIST) {
-            int err = errno;
-            close(dir_fd);
-            return -err;
+            return -errno;
         }
     }
     if (fd < 0) {
-        close(dir_fd);
         return -EEXIST;
     }
 
@@ -334,7 +342,6 @@ int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
         int err = errno;
         close(fd);
         (void)unlinkat(dir_fd, tmp_name, 0);
-        close(dir_fd);
         return -err;
     }
 
@@ -365,18 +372,29 @@ int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
     }
     if (rc != 0) {
         (void)unlinkat(dir_fd, tmp_name, 0);
-        close(dir_fd);
         return rc;
     }
     if (renameat(dir_fd, tmp_name, dir_fd, "trusted_hosts.tsv") != 0) {
         int err = errno;
         (void)unlinkat(dir_fd, tmp_name, 0);
-        close(dir_fd);
         return -err;
     }
     (void)fsync(dir_fd);
-    close(dir_fd);
     return 0;
+}
+
+int lume_ml_trust_store_save(const LumeMlTrustStore *store) {
+    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0') return -EINVAL;
+
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_FORCE_0700);
+    if (dir_fd < 0) return dir_fd;
+
+    int rc = flock_retry(dir_fd, LOCK_EX);
+    if (rc == 0) {
+        rc = trust_store_save_locked(dir_fd, store);
+    }
+    close(dir_fd);
+    return rc;
 }
 
 const LumeMlTrustedHost *lume_ml_trust_store_find(const LumeMlTrustStore *store,
@@ -391,78 +409,115 @@ const LumeMlTrustedHost *lume_ml_trust_store_find(const LumeMlTrustStore *store,
 }
 
 int lume_ml_trust_store_upsert(LumeMlTrustStore *store, const LumeMlTrustedHost *entry) {
-    if (!store || !entry) return -EINVAL;
+    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0' || !entry) return -EINVAL;
     if (!lume_ml_valid_host_id(entry->host_id) ||
         !valid_hex64(entry->client_cert_fp) ||
         !valid_hex64(entry->server_cert_fp)) {
         return -EINVAL;
     }
 
-    LumeMlTrustedHost clean = *entry;
-    sanitize_tsv_label(clean.label, sizeof(clean.label), entry->label);
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_REQUIRE_0700);
+    if (dir_fd < 0) return dir_fd;
 
-    size_t idx = store->count;
-    for (size_t i = 0u; i < store->count; i++) {
-        if (strcmp(store->entries[i].host_id, clean.host_id) == 0) {
-            idx = i;
-            break;
-        }
-    }
-
-    size_t prev_count = store->count;
-    bool evicted = false;
-    bool replaced = (idx < prev_count);
-    LumeMlTrustedHost saved_prev;
-    memset(&saved_prev, 0, sizeof(saved_prev));
-
-    if (idx == store->count) {
-        if (store->count >= LUME_ML_MAX_TRUSTED_HOSTS) {
-            saved_prev = store->entries[0];
-            evicted = true;
-            memmove(&store->entries[0], &store->entries[1],
-                    (LUME_ML_MAX_TRUSTED_HOSTS - 1u) * sizeof(store->entries[0]));
-            idx = LUME_ML_MAX_TRUSTED_HOSTS - 1u;
-        } else {
-            store->count++;
-        }
-    } else {
-        saved_prev = store->entries[idx];
-    }
-
-    store->entries[idx] = clean;
-
-    int rc = lume_ml_trust_store_save(store);
+    int rc = flock_retry(dir_fd, LOCK_EX);
     if (rc != 0) {
-        if (evicted) {
-            memmove(&store->entries[1], &store->entries[0],
-                    (LUME_ML_MAX_TRUSTED_HOSTS - 1u) * sizeof(store->entries[0]));
-            store->entries[0] = saved_prev;
-            store->count = prev_count;
-        } else if (replaced) {
-            store->entries[idx] = saved_prev;
-        } else {
-            memset(&store->entries[idx], 0, sizeof(store->entries[0]));
-            store->count = prev_count;
-        }
+        close(dir_fd);
         return rc;
     }
-    return 0;
+
+    LumeMlTrustStore *latest = (LumeMlTrustStore *)calloc(1u, sizeof(*latest));
+    if (!latest) {
+        close(dir_fd);
+        return -ENOMEM;
+    }
+    memcpy(latest->store_dir, store->store_dir, sizeof(latest->store_dir));
+    memcpy(latest->store_file, store->store_file, sizeof(latest->store_file));
+
+    rc = trust_store_load_locked(dir_fd, latest);
+    if (rc == 0) {
+        LumeMlTrustedHost clean = *entry;
+        sanitize_tsv_label(clean.label, sizeof(clean.label), entry->label);
+
+        size_t idx = latest->count;
+        for (size_t i = 0u; i < latest->count; i++) {
+            if (strcmp(latest->entries[i].host_id, clean.host_id) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == latest->count) {
+            if (latest->count >= LUME_ML_MAX_TRUSTED_HOSTS) {
+                memmove(&latest->entries[0], &latest->entries[1],
+                        (LUME_ML_MAX_TRUSTED_HOSTS - 1u) * sizeof(latest->entries[0]));
+                idx = LUME_ML_MAX_TRUSTED_HOSTS - 1u;
+            } else {
+                latest->count++;
+            }
+        }
+        latest->entries[idx] = clean;
+
+        rc = trust_store_save_locked(dir_fd, latest);
+        if (rc == 0) {
+            *store = *latest;
+        }
+    }
+
+    free(latest);
+    close(dir_fd);
+    return rc;
 }
 
 int lume_ml_trust_store_revoke(LumeMlTrustStore *store, const char *host_id) {
-    if (!store || !lume_ml_valid_host_id(host_id)) return -EINVAL;
-    for (size_t i = 0u; i < store->count; i++) {
-        if (strcmp(store->entries[i].host_id, host_id) == 0) {
-            if (i + 1u < store->count) {
-                memmove(&store->entries[i], &store->entries[i + 1u],
-                        (store->count - i - 1u) * sizeof(store->entries[0]));
+    if (!store || store->store_dir[0] == '\0' || store->store_file[0] == '\0' ||
+        !lume_ml_valid_host_id(host_id)) {
+        return -EINVAL;
+    }
+
+    int dir_fd = open_trusted_dir_nofollow(store->store_dir, false, DIR_REQUIRE_0700);
+    if (dir_fd < 0) return dir_fd;
+
+    int rc = flock_retry(dir_fd, LOCK_EX);
+    if (rc != 0) {
+        close(dir_fd);
+        return rc;
+    }
+
+    LumeMlTrustStore *latest = (LumeMlTrustStore *)calloc(1u, sizeof(*latest));
+    if (!latest) {
+        close(dir_fd);
+        return -ENOMEM;
+    }
+    memcpy(latest->store_dir, store->store_dir, sizeof(latest->store_dir));
+    memcpy(latest->store_file, store->store_file, sizeof(latest->store_file));
+
+    rc = trust_store_load_locked(dir_fd, latest);
+    if (rc == 0) {
+        size_t found = latest->count;
+        for (size_t i = 0u; i < latest->count; i++) {
+            if (strcmp(latest->entries[i].host_id, host_id) == 0) {
+                found = i;
+                break;
             }
-            store->count--;
-            memset(&store->entries[store->count], 0, sizeof(store->entries[0]));
-            return lume_ml_trust_store_save(store);
+        }
+        if (found == latest->count) {
+            rc = -ENOENT;
+        } else {
+            if (found + 1u < latest->count) {
+                memmove(&latest->entries[found], &latest->entries[found + 1u],
+                        (latest->count - found - 1u) * sizeof(latest->entries[0]));
+            }
+            latest->count--;
+            memset(&latest->entries[latest->count], 0, sizeof(latest->entries[0]));
+            rc = trust_store_save_locked(dir_fd, latest);
+            if (rc == 0) {
+                *store = *latest;
+            }
         }
     }
-    return -ENOENT;
+
+    free(latest);
+    close(dir_fd);
+    return rc;
 }
 
 int lume_ml_trust_verify_server_cert(const LumeMlTrustStore *store,

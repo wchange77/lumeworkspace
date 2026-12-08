@@ -51,7 +51,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define POLL_SLICE_MS 250u
+#define POLL_SLICE_MS 50u
 #define TARGET_MAX 32768u
 
 typedef struct GsPin {
@@ -92,14 +92,19 @@ int gs_host_resolve(const LumeMlGsHost *host, uint16_t *http_port, uint16_t *htt
 
 /* ---- waiting and raw I/O ---- */
 
+static bool is_canceled(const volatile int *flag) {
+    return flag && __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+}
+
 static int wait_fd(GsConn *c, short events) {
     for (;;) {
-        if (c->cancel && *c->cancel != 0) return -ECANCELED;
+        if (is_canceled(c->cancel)) return -ECANCELED;
         uint64_t now = lume_ml_mono_ms();
         if (now >= c->deadline_ms) return -ETIMEDOUT;
         uint64_t left = c->deadline_ms - now;
         struct pollfd pfd = {.fd = c->fd, .events = events, .revents = 0};
         int r = poll(&pfd, 1, (int)(left < POLL_SLICE_MS ? left : POLL_SLICE_MS));
+        if (is_canceled(c->cancel)) return -ECANCELED;
         if (r > 0) return 0;
         if (r < 0 && errno != EINTR) return -errno;
     }
@@ -119,6 +124,7 @@ static int map_socket_error(int err) {
 static int raw_send_all(GsConn *c, const uint8_t *buf, size_t len) {
     size_t off = 0u;
     while (off < len) {
+        if (is_canceled(c->cancel)) return -ECANCELED;
         ssize_t n = send(c->fd, buf + off, len - off, MSG_NOSIGNAL);
         if (n > 0) {
             off += (size_t)n;
@@ -138,6 +144,7 @@ static int raw_send_all(GsConn *c, const uint8_t *buf, size_t len) {
 /* >0 bytes, 0 = orderly EOF, <0 error. */
 static ssize_t raw_recv(GsConn *c, uint8_t *buf, size_t cap) {
     for (;;) {
+        if (is_canceled(c->cancel)) return -ECANCELED;
         ssize_t n = recv(c->fd, buf, cap, 0);
         if (n >= 0) return n;
         if (errno == EINTR) continue;
@@ -246,6 +253,7 @@ static int tls_start(GsConn *c, const GsHttpRequest *rq) {
     }
 
     for (;;) {
+        if (is_canceled(c->cancel)) return -ECANCELED;
         ERR_clear_error();
         int r = SSL_do_handshake(c->ssl);
         if (r == 1) {
@@ -335,6 +343,10 @@ static int connect_host(GsConn *c, const char *address, uint16_t port) {
     int last = -ECONNREFUSED;
     size_t left = n_addr;
     for (const struct addrinfo *ai = res; ai; ai = ai->ai_next, left--) {
+        if (is_canceled(c->cancel)) {
+            last = -ECANCELED;
+            break;
+        }
         uint64_t now = lume_ml_mono_ms();
         if (now >= c->deadline_ms) {
             last = -ETIMEDOUT;
@@ -478,7 +490,7 @@ static int read_response(GsConn *c, GsHttpResponse *out) {
     for (;;) {
         /* A host that keeps bytes flowing never makes recv() block, so wait_fd() alone would not
          * notice the deadline or a cancel. */
-        if (c->cancel && *c->cancel != 0) { rc = -ECANCELED; break; }
+        if (is_canceled(c->cancel)) { rc = -ECANCELED; break; }
         if (lume_ml_mono_ms() >= c->deadline_ms) { rc = -ETIMEDOUT; break; }
         if (!have_headers) {
             const char *term = NULL;
@@ -570,7 +582,7 @@ int gs_http_get(const GsHttpRequest *rq, GsHttpResponse *out) {
     uint16_t port = rq->https ? https_port : http_port;
     uint8_t *req = NULL;
     size_t req_len = 0u;
-    if (c.cancel && *c.cancel != 0) return -ECANCELED;
+    if (is_canceled(c.cancel)) return -ECANCELED;
     rc = connect_host(&c, rq->host->address, port);
     if (rc != 0) goto done;
     if (rq->https) {

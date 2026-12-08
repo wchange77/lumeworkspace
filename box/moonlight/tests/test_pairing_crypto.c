@@ -311,6 +311,37 @@ static int test_pairing_trust_store_and_fail_closed(void) {
         CHECK(after.count == 0u); /* the revocation is on disk, not only in memory */
     }
 
+    /* Locked RMW: an upsert on a stale in-memory snapshot must not resurrect a concurrently revoked entry. */
+    {
+        LumeMlTrustStore snap_a, snap_b, verify;
+        LumeMlTrustedHost e1 = entry, e2 = entry, e3 = entry;
+        snprintf(e1.host_id, sizeof(e1.host_id), "host-one");
+        snprintf(e2.host_id, sizeof(e2.host_id), "host-two");
+        snprintf(e3.host_id, sizeof(e3.host_id), "host-three");
+
+        CHECK(lume_ml_trust_store_init(&snap_a, store_dir) == 0);
+        CHECK(lume_ml_trust_store_upsert(&snap_a, &e1) == 0);
+        CHECK(lume_ml_trust_store_upsert(&snap_a, &e2) == 0);
+
+        CHECK(lume_ml_trust_store_init(&snap_b, store_dir) == 0);
+        CHECK(lume_ml_trust_store_load(&snap_b) == 0);
+        /* Revoke host-one through snap_b while snap_a still holds the stale [host-one, host-two] snapshot. */
+        CHECK(lume_ml_trust_store_revoke(&snap_b, "host-one") == 0);
+        /* Upsert host-three through stale snap_a: host-one must remain revoked. */
+        CHECK(lume_ml_trust_store_upsert(&snap_a, &e3) == 0);
+        CHECK(snap_a.count == 2u);
+        CHECK(lume_ml_trust_store_find(&snap_a, "host-one") == NULL);
+        CHECK(lume_ml_trust_store_find(&snap_a, "host-two") != NULL);
+        CHECK(lume_ml_trust_store_find(&snap_a, "host-three") != NULL);
+
+        CHECK(lume_ml_trust_store_init(&verify, store_dir) == 0);
+        CHECK(lume_ml_trust_store_load(&verify) == 0);
+        CHECK(verify.count == 2u);
+        CHECK(lume_ml_trust_store_find(&verify, "host-one") == NULL);
+        CHECK(lume_ml_trust_store_find(&verify, "host-two") != NULL);
+        CHECK(lume_ml_trust_store_find(&verify, "host-three") != NULL);
+    }
+
     lume_ml_adapter_teardown(&ad, LUME_ML_STOP_SIGNAL, 5020ULL);
     lume_ml_adapter_destroy(&ad);
     lume_ml_mock_backend_destroy(&mock);

@@ -77,6 +77,7 @@ static const RtReasonInfo k_reasons[LUME_ML_RT_REASON_COUNT] = {
     [LUME_ML_RT_REASON_USAGE] = { "usage", NULL, 2 },
     [LUME_ML_RT_REASON_UNPAIRED] = { "refused", "unpaired", 3 },
     [LUME_ML_RT_REASON_CERT_MISMATCH] = { "refused", "cert_mismatch", 3 },
+    [LUME_ML_RT_REASON_HOST_ID_MISMATCH] = { "refused", "host_id_mismatch", 3 },
     [LUME_ML_RT_REASON_TRUST_STORE] = { "refused", "trust_store", 3 },
     [LUME_ML_RT_REASON_HOST_BUSY] = { "host_busy", NULL, 3 },
     [LUME_ML_RT_REASON_CONSENT_DENIED] = { "consent_denied", NULL, 3 },
@@ -157,6 +158,7 @@ typedef struct LumeMlRuntime {
     bool worker_started;
     atomic_int worker_done;
     int worker_rc;
+    volatile int launch_cancel;
     char decision_line[LUME_ML_HUB_LINE_MAX + 1u];
     size_t decision_len;
 
@@ -182,8 +184,19 @@ static bool rt_to(LumeMlRuntime *rt, LumeMlRtState to) {
     }
 }
 
+static void rt_cancel_launch(LumeMlRuntime *rt) {
+    __atomic_store_n(&rt->launch_cancel, 1, __ATOMIC_RELEASE);
+}
+
+static bool rt_launch_cancelled(const LumeMlRuntime *rt) {
+    if (__atomic_load_n(&rt->launch_cancel, __ATOMIC_ACQUIRE) != 0) return true;
+    if (rt->cfg && rt->cfg->stop_flag && *rt->cfg->stop_flag != 0) return true;
+    return false;
+}
+
 /* Records why the session ends (the first call wins); the loop leaves as soon as it is set. */
 static void rt_stop(LumeMlRuntime *rt, LumeMlRtReason reason, int code) {
+    rt_cancel_launch(rt);
     if (rt->reason != LUME_ML_RT_REASON_NONE) return;
     rt->reason = reason;
     rt->reason_code = code;
@@ -300,6 +313,7 @@ static LumeMlRtReason host_error_reason(int rc) {
 
 static int rt_launch_hook(void *ctx, const LumeMlLaunchRequest *req, LumeMlLaunchResult *out) {
     LumeMlRuntime *rt = (LumeMlRuntime *)ctx;
+    if (rt_launch_cancelled(rt)) return -ECANCELED;
     const LumeMlRuntimeConfig *cfg = rt->cfg;
     LumeMlGsLaunchRequest greq;
     memset(&greq, 0, sizeof(greq));
@@ -312,16 +326,20 @@ static int rt_launch_hook(void *ctx, const LumeMlLaunchRequest *req, LumeMlLaunc
     greq.resume = rt->resume;
     greq.surround_audio_info = LUME_ML_GS_SURROUND_INFO_STEREO;
     greq.extra_query = req->query_params;
+    greq.cancel_flag = &rt->launch_cancel;
     LumeMlGsLaunchResult gres;
     memset(&gres, 0, sizeof(gres));
     int rc = cfg->host_ops->launch(&rt->host, cfg->identity, rt->trusted.server_cert_fp, &greq, &gres);
     lume_ml_secure_zero(greq.ri_key, sizeof(greq.ri_key));
     if (rc != 0) return rc;
+    /* Never proceed to streaming connect once shutdown or cancellation has begun. */
+    if (rt_launch_cancelled(rt) || !rt_to(rt, LUME_ML_RT_CONNECTING) || rt_launch_cancelled(rt)) {
+        return -ECANCELED;
+    }
     snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", gres.rtsp_session_url);
     snprintf(out->server_app_version, sizeof(out->server_app_version), "%s", rt->info.app_version);
     snprintf(out->server_gfe_version, sizeof(out->server_gfe_version), "%s", rt->info.gfe_version);
     out->server_codec_mode_support = rt->info.codec_mode_support;
-    (void)rt_to(rt, LUME_ML_RT_CONNECTING);
     return 0;
 }
 
@@ -423,6 +441,11 @@ static bool rt_step_host(LumeMlRuntime *rt) {
         rt_stop(rt, LUME_ML_RT_REASON_UNPAIRED, 0);
         return false;
     }
+    if (!lume_ml_valid_host_id(rt->info.unique_id) ||
+        strcmp(rt->info.unique_id, rt->trusted.host_id) != 0) {
+        rt_stop(rt, LUME_ML_RT_REASON_HOST_ID_MISMATCH, 0);
+        return false;
+    }
     if (rt->codec == LUME_ML_CODEC_H265 && (rt->info.codec_mode_support & LUME_ML_SCM_HEVC) == 0u) {
         rt->codec = LUME_ML_CODEC_H264;
     }
@@ -512,8 +535,13 @@ static bool rt_step_request(LumeMlRuntime *rt) {
     lume_ml_hex_encode(rnd, sizeof(rnd), hex);
     snprintf(rt->req_id, sizeof(rt->req_id), "ml-%s", hex);
 
+    if (!lume_ml_valid_host_id(rt->info.unique_id) ||
+        strcmp(rt->info.unique_id, rt->trusted.host_id) != 0) {
+        rt_stop(rt, LUME_ML_RT_REASON_HOST_ID_MISMATCH, 0);
+        return false;
+    }
     char req_json[512];
-    int rc = lume_ml_adapter_open_session(&rt->ad, rt->req_id, cfg->host_id, rt->label, cfg->host_address,
+    int rc = lume_ml_adapter_open_session(&rt->ad, rt->req_id, rt->info.unique_id, rt->label, cfg->host_address,
                                           rt->info.server_cert_der, rt->info.server_cert_der_len,
                                           rt->codec, lume_ml_mono_ms(), req_json, sizeof(req_json));
     if (rc != 0) {
@@ -837,11 +865,12 @@ static void rt_loop(LumeMlRuntime *rt) {
 /* ---- Tear-down (step 9) ---- */
 
 static void rt_teardown(LumeMlRuntime *rt) {
+    rt_cancel_launch(rt);
     (void)rt_to(rt, LUME_ML_RT_DRAINING);
     rt_hb_sync(rt, 300); /* "draining" */
 
-    /* A connect still in flight is aborted, then joined (it may be inside the host launch, which
-     * has its own timeout, or inside the backend, which interrupt_connection unblocks). */
+    /* A connect still in flight is aborted, then joined (launch_cancel unblocks an in-flight
+     * HTTPS launch/resume; interrupt_connection unblocks the streaming backend). */
     if (rt->worker_started) {
         const LumeMlBackendOps *be = rt->cfg->backend;
         while (!atomic_load(&rt->worker_done)) {

@@ -144,6 +144,9 @@ int lume_ml_cli_pair(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    /* Validate the state directory and existing trust store up front before printing the PIN;
+     * lume_ml_gs_pair -> lume_ml_trust_store_upsert re-reads under the cross-process directory
+     * lock before committing so concurrent --forget / --pair updates are never clobbered. */
     LumeMlTrustStore store;
     LumeMlGsIdentity *id = NULL;
     int rc = lume_ml_trust_store_init(&store, state_dir);
@@ -189,12 +192,13 @@ int lume_ml_cli_forget(int argc, char **argv) {
     if (!host_id || !state_dir) return usage_error("--forget needs HOST_ID and --state-dir DIR", NULL);
     if (!lume_ml_valid_host_id(host_id)) return usage_error("not a valid host id", host_id);
 
-    /* Forgetting must not create the state directory. */
+    /* Forgetting must not create the state directory. lume_ml_trust_store_revoke acquires the
+     * cross-process directory lock, re-reads trusted_hosts.tsv, removes only host_id, and commits
+     * atomically. */
     int dir_fd = lume_ml_open_state_dir(state_dir, false);
     if (dir_fd >= 0) close(dir_fd);
     LumeMlTrustStore store;
     int rc = (dir_fd == -ENOENT) ? -ENOENT : (dir_fd < 0 ? dir_fd : lume_ml_trust_store_init(&store, state_dir));
-    if (rc == 0) rc = lume_ml_trust_store_load(&store);
     if (rc == 0) rc = lume_ml_trust_store_revoke(&store, host_id);
     if (rc == 0 || rc == -ENOENT) {
         printf("{\"event\":\"%s\",", rc == 0 ? "forget.done" : "forget.not_found");

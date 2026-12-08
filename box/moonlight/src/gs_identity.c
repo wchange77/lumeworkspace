@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -39,6 +40,14 @@
 #define IDENTITY_FILE_MAX 16384
 #define RSA_BITS 2048
 #define CERT_VALID_DAYS 7305 /* 20 years */
+
+static int flock_retry(int fd, int op) {
+    while (flock(fd, op) != 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+    return 0;
+}
 
 static int pem_no_password(char *buf, int size, int rwflag, void *u) {
     (void)buf; (void)size; (void)rwflag; (void)u;
@@ -187,9 +196,11 @@ static int create_identity(int dir_fd, LumeMlGsIdentity *id) {
     if (rc != 0) goto done;
     crt_tmp_made = true;
 
-    /* shortcut: a crash between the two renames leaves one file, which later loads refuse with
-     * -EIO instead of regenerating; the window is two syscalls wide, upgrade to a staged
-     * directory swap if state_dir ever lives on a flaky filesystem. */
+    /* dir_fd is held under flock(LOCK_EX) by lume_ml_gs_identity_load_or_create so concurrent
+     * first-start processes cannot interleave renames.
+     * shortcut: a sudden power loss between the two renames leaves one file, which later loads
+     * refuse with -EIO instead of regenerating; upgrade to a staged directory swap if state_dir
+     * ever lives on a flaky filesystem. */
     struct stat st;
     if (fstatat(dir_fd, KEY_FILE, &st, AT_SYMLINK_NOFOLLOW) == 0 ||
         fstatat(dir_fd, CERT_FILE, &st, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -203,6 +214,7 @@ static int create_identity(int dir_fd, LumeMlGsIdentity *id) {
     key_tmp_made = false;
     if (renameat(dir_fd, crt_tmp, dir_fd, CERT_FILE) != 0) {
         rc = -errno;
+        (void)unlinkat(dir_fd, KEY_FILE, 0); /* never leave a half-published identity */
         goto done;
     }
     crt_tmp_made = false;
@@ -305,6 +317,12 @@ int lume_ml_gs_identity_load_or_create(const char *state_dir, LumeMlGsIdentity *
     int dir_fd = lume_ml_open_state_dir(state_dir, true);
     if (dir_fd < 0) return dir_fd;
 
+    int rc = flock_retry(dir_fd, LOCK_EX);
+    if (rc != 0) {
+        close(dir_fd);
+        return rc;
+    }
+
     LumeMlGsIdentity *id = calloc(1u, sizeof(*id));
     if (!id) {
         close(dir_fd);
@@ -314,7 +332,6 @@ int lume_ml_gs_identity_load_or_create(const char *state_dir, LumeMlGsIdentity *
     int key_fd = -1, crt_fd = -1;
     int key_rc = open_identity_file(dir_fd, KEY_FILE, &key_fd);
     int crt_rc = open_identity_file(dir_fd, CERT_FILE, &crt_fd);
-    int rc;
     if (key_rc < 0 || crt_rc < 0) {
         rc = key_rc < 0 ? key_rc : crt_rc;
     } else if (key_rc == 1 && crt_rc == 1) {

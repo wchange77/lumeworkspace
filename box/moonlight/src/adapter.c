@@ -355,6 +355,7 @@ static int start_approved_session(LumeMlAdapter *ad, uint64_t now_ms) {
     scfg.bitrate_kbps = ad->bitrate_kbps;
     scfg.packet_size = ad->packet_size;
     scfg.encryption_flags = ad->encryption_flags;
+    /* Resolved locally without DNS to LOCAL or REMOTE by lume_ml_stream_config_prepare(). */
     scfg.streaming_remotely = LUME_ML_STREAM_CFG_AUTO;
     scfg.codec = ad->pending_codec;
     backend = ad->backend;

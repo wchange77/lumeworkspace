@@ -27,8 +27,11 @@
 #include "ml_internal.h"
 #include "runtime.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <openssl/rand.h>
 #include <poll.h>
 #include <pthread.h>
@@ -85,6 +88,7 @@ typedef struct HostFake {
     char launch_query[96];
     char title_seen[64];
     char resolved_ip[LUME_ML_GS_IP_MAX];
+    char rtsp_url[128];
     char find_app_addr[128];
     char find_app_connect_ip[LUME_ML_GS_IP_MAX];
     char launch_addr[128];
@@ -114,6 +118,7 @@ static void host_reset(void) {
     g_host.launch_query[0] = '\0';
     g_host.title_seen[0] = '\0';
     g_host.resolved_ip[0] = '\0';
+    g_host.rtsp_url[0] = '\0';
     g_host.find_app_addr[0] = '\0';
     g_host.find_app_connect_ip[0] = '\0';
     g_host.launch_addr[0] = '\0';
@@ -181,6 +186,9 @@ static int fake_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, con
     int rc = g_host.launch_rc;
     bool wait_cancel = g_host.launch_wait_cancel;
     bool ok_on_cancel = g_host.launch_return_ok_on_cancel;
+    char rtsp_url[128];
+    snprintf(rtsp_url, sizeof(rtsp_url), "%s",
+             g_host.rtsp_url[0] ? g_host.rtsp_url : "rtsp://127.0.0.1:48010");
     pthread_mutex_unlock(&g_host.mu);
 
     atomic_store(&g_host.launch_entered, 1);
@@ -195,11 +203,11 @@ static int fake_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, con
         }
         if (!canceled) return -ETIMEDOUT;
         if (!ok_on_cancel) return -ECANCELED;
-        snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", "rtsp://127.0.0.1:48010");
+        snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", rtsp_url);
         return 0;
     }
 
-    if (rc == 0) snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", "rtsp://127.0.0.1:48010");
+    if (rc == 0) snprintf(out->rtsp_session_url, sizeof(out->rtsp_session_url), "%s", rtsp_url);
     return rc;
 }
 
@@ -1257,11 +1265,181 @@ static int test_runtime_reuses_resolved_ip(void) {
         CHECK(strcmp(g_host.launch_connect_ip, "127.0.0.1") == 0);
         CHECK(g_host.launch.resume == (is_resume != 0));
         pthread_mutex_unlock(&g_host.mu);
+        pthread_mutex_lock(&fx.mock.mu);
+        CHECK(strcmp(fx.mock.last_server_address, "127.0.0.1") == 0);
+        CHECK(fx.mock.last_cfg.streaming_remotely == LUME_ML_STREAM_CFG_LOCAL);
+        pthread_mutex_unlock(&fx.mock.mu);
 
         ctl_send(&fx, "QUIT");
         CHECK(fx_wait_done(&fx, 8000));
         CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
         fx_teardown(&fx);
+    }
+    return 0;
+}
+
+static int ipv6_loopback_unused_port(uint16_t *port_out) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_ADDRCONFIG;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo("::1", NULL, &hints, &res) != 0 || !res) {
+        if (res) freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in6 sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_addr.s6_addr[15] = 1u; /* ::1 */
+    sa.sin6_port = 0;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t slen = sizeof(sa);
+    if (getsockname(fd, (struct sockaddr *)&sa, &slen) != 0) {
+        close(fd);
+        return -1;
+    }
+    uint16_t port = ntohs(sa.sin6_port);
+    close(fd);
+    if (port == 0u || port == 48010u) return -1;
+    *port_out = port;
+    return 0;
+}
+
+static int test_ipv6_non_auto_and_cancel(void) {
+    /* 1. IPv6 resolved_ip values (loopback, ULA, scoped link-local, global) never reach the
+     * backend as STREAM_CFG_AUTO (which would trigger synchronous ipv4only.arpa. DNS). */
+    static const struct {
+        const char *ip;
+        int want_mode;
+    } k_v6[] = {
+        { "::1", LUME_ML_STREAM_CFG_LOCAL },
+        { "fd12:3456:789a::1", LUME_ML_STREAM_CFG_LOCAL },
+        { "fe80::1%lo0", LUME_ML_STREAM_CFG_LOCAL },
+        { "2001:db8::1", LUME_ML_STREAM_CFG_REMOTE },
+    };
+    for (size_t i = 0u; i < sizeof(k_v6) / sizeof(k_v6[0]); i++) {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        fx.cfg.host_address = "unresolvable.lume.invalid";
+        pthread_mutex_lock(&g_host.mu);
+        snprintf(g_host.resolved_ip, sizeof(g_host.resolved_ip), "%s", k_v6[i].ip);
+        snprintf(g_host.rtsp_url, sizeof(g_host.rtsp_url), "rtsp://[::1]:48010");
+        pthread_mutex_unlock(&g_host.mu);
+
+        CHECK(drive_to_streaming(&fx) == 0);
+        pthread_mutex_lock(&fx.mock.mu);
+        CHECK(strcmp(fx.mock.last_server_address, k_v6[i].ip) == 0);
+        CHECK(fx.mock.last_cfg.streaming_remotely != LUME_ML_STREAM_CFG_AUTO);
+        CHECK(fx.mock.last_cfg.streaming_remotely == k_v6[i].want_mode);
+        pthread_mutex_unlock(&fx.mock.mu);
+
+        ctl_send(&fx, "QUIT");
+        CHECK(fx_wait_done(&fx, 8000));
+        CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
+        fx_teardown(&fx);
+    }
+
+    /* 2. Cancellation (QUIT during IPv6 connect, Hub disconnect during IPv6 launch) exits promptly. */
+    {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        fx.cfg.host_address = "unresolvable.lume.invalid";
+        pthread_mutex_lock(&g_host.mu);
+        snprintf(g_host.resolved_ip, sizeof(g_host.resolved_ip), "::1");
+        snprintf(g_host.rtsp_url, sizeof(g_host.rtsp_url), "rtsp://[::1]:48010");
+        pthread_mutex_unlock(&g_host.mu);
+        fx.mock.start_delay_ms = 20000u;
+        fx_start(&fx);
+        CHECK(ev_wait(&fx.ev, "\"event\":\"consent.pending\"", 5000));
+        send_decision(&fx, "allow");
+        for (int w = 0; w < 400 && host_launch_calls() == 0; w++) sleep_ms(5);
+        CHECK(host_launch_calls() == 1);
+        sleep_ms(150);
+        uint64_t t0 = lume_ml_mono_ms();
+        ctl_send(&fx, "QUIT");
+        CHECK(fx_wait_done(&fx, 6000));
+        CHECK(lume_ml_mono_ms() - t0 < 3000u);
+        CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
+        CHECK(mock_find(&fx, LUME_ML_MOCK_EV_INTERRUPT, -1, -1) >= 0);
+        CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
+        fx_teardown(&fx);
+    }
+    {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        fx.cfg.host_address = "unresolvable.lume.invalid";
+        pthread_mutex_lock(&g_host.mu);
+        snprintf(g_host.resolved_ip, sizeof(g_host.resolved_ip), "fd12:3456:789a::1");
+        g_host.launch_wait_cancel = true;
+        pthread_mutex_unlock(&g_host.mu);
+        fx_start(&fx);
+        CHECK(ev_wait(&fx.ev, "\"event\":\"consent.pending\"", 5000));
+        send_decision(&fx, "allow");
+        for (int w = 0; w < 400 && !atomic_load(&g_host.launch_entered); w++) sleep_ms(5);
+        CHECK(atomic_load(&g_host.launch_entered) == 1);
+        uint64_t t0 = lume_ml_mono_ms();
+        fake_hub_stop(fx.hub);
+        fx.hub = NULL;
+        CHECK(fx_wait_done(&fx, 5000));
+        CHECK(lume_ml_mono_ms() - t0 < 2000u);
+        CHECK(fx.rc == 1 && fx.res.reason == LUME_ML_RT_REASON_HUB_LOST);
+        CHECK(mock_find(&fx, LUME_ML_MOCK_EV_START, -1, -1) < 0);
+        fx_teardown(&fx);
+    }
+
+    /* 3. Live moonlight-common-c backend over IPv6 (::1): QUIT and Hub disconnect interrupt
+     * LiStartConnection promptly with STREAM_CFG_LOCAL (no ipv4only.arpa. DNS probe). */
+    uint16_t unused_port = 0u;
+    if (lume_ml_has_limelight_backend() && ipv6_loopback_unused_port(&unused_port) == 0) {
+        LumeMlBackendOps li_ops;
+        CHECK(lume_ml_limelight_backend_init(&li_ops) == 0);
+        for (int by_hub_loss = 0; by_hub_loss < 2; by_hub_loss++) {
+            Fx fx;
+            FxOpts o = fx_default_opts();
+            CHECK(fx_setup(&fx, &o) == 0);
+            fx.cfg.backend = &li_ops;
+            fx.cfg.host_address = "unresolvable.lume.invalid";
+            pthread_mutex_lock(&g_host.mu);
+            snprintf(g_host.resolved_ip, sizeof(g_host.resolved_ip), "::1");
+            snprintf(g_host.rtsp_url, sizeof(g_host.rtsp_url), "rtsp://[::1]:%u", (unsigned)unused_port);
+            pthread_mutex_unlock(&g_host.mu);
+
+            fx_start(&fx);
+            CHECK(ev_wait(&fx.ev, "\"event\":\"consent.pending\"", 5000));
+            send_decision(&fx, "allow");
+            for (int w = 0; w < 400 && host_launch_calls() == 0; w++) sleep_ms(5);
+            CHECK(host_launch_calls() == 1);
+            sleep_ms(250); /* inside real LiStartConnection RTSP retry window on [::1]:unused_port */
+
+            uint64_t t0 = lume_ml_mono_ms();
+            if (by_hub_loss) {
+                fake_hub_stop(fx.hub);
+                fx.hub = NULL;
+            } else {
+                ctl_send(&fx, "QUIT");
+            }
+            CHECK(fx_wait_done(&fx, 6000));
+            CHECK(lume_ml_mono_ms() - t0 < 3000u);
+            if (by_hub_loss) {
+                CHECK(fx.rc == 1 && fx.res.reason == LUME_ML_RT_REASON_HUB_LOST);
+            } else {
+                CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
+                CHECK(fake_hub_count(fx.hub, "\"type\":\"source.attach\"") == 0u);
+            }
+            fx_teardown(&fx);
+        }
     }
     return 0;
 }
@@ -1454,6 +1632,7 @@ int main(void) {
     if (test_abort_during_connect() != 0) return 1;
     if (test_abort_during_launch() != 0) return 1;
     if (test_runtime_reuses_resolved_ip() != 0) return 1;
+    if (test_ipv6_non_auto_and_cancel() != 0) return 1;
     if (test_hub_loss_and_control_close() != 0) return 1;
     if (test_input_gating_and_reset() != 0) return 1;
 #if defined(__linux__)

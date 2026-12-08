@@ -93,13 +93,14 @@ typedef struct LumeMlStreamConfig {
     uint32_t bitrate_kbps;
     uint32_t packet_size;                /* Default 1024 if 0; validated in [512, 1472] */
     uint32_t encryption_flags;           /* Default LUME_ML_ENCFLG_ALL if 0 */
-    int streaming_remotely;              /* LUME_ML_STREAM_CFG_AUTO (default) / LOCAL / REMOTE */
+    int streaming_remotely;              /* LUME_ML_STREAM_CFG_AUTO (default; resolved locally without DNS) / LOCAL / REMOTE */
     LumeMlVideoCodec codec;
     uint8_t aes_key[16];
     uint8_t aes_iv[16];
 } LumeMlStreamConfig;
 
-/* Populates safe defaults and validates required non-empty/non-zero fields (fail-closed). */
+/* Populates safe defaults, resolves LUME_ML_STREAM_CFG_AUTO locally without DNS into LOCAL or
+ * REMOTE (applying the remote MTU packet-size cap), and validates required fields (fail-closed). */
 int lume_ml_stream_config_prepare(const LumeMlStreamConfig *in, LumeMlStreamConfig *out);
 
 /* Translates an arbitrary-length slice array (including >64 slices via heap fallback,
@@ -216,6 +217,7 @@ typedef struct LumeMlMockBackend {
     uint32_t start_delay_ms;   /* test seam: start_connection blocks this long unless interrupted */
     bool interrupted;          /* set by interrupt_connection; start_connection then returns -ECANCELED */
     /* Copies of the strings the last start_connection was given (last_cfg's pointers are cleared). */
+    char last_server_address[128];
     char last_rtsp_url[256];
     char last_gfe_version[32];
     char last_app_version[32];

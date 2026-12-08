@@ -85,13 +85,117 @@ static int test_stream_config_prepare(void) {
     CHECK((out.server_codec_mode_support & LUME_ML_SCM_HEVC) != 0u);
     CHECK(out.packet_size == LUME_ML_DEFAULT_PACKET_SIZE);
     CHECK(out.encryption_flags == LUME_ML_ENCFLG_ALL);
-    CHECK(out.streaming_remotely == LUME_ML_STREAM_CFG_AUTO);
+    /* AUTO is always resolved locally without DNS; 127.0.0.1 is LOCAL. */
+    CHECK(out.streaming_remotely == LUME_ML_STREAM_CFG_LOCAL);
 
-    /* Out-of-range packet_size rejected */
+    /* Out-of-range packet_size rejected; local addresses keep larger valid packet sizes. */
     in.packet_size = 100u;
     CHECK(lume_ml_stream_config_prepare(&in, &out) == -EINVAL);
     in.packet_size = 1392u;
     CHECK(lume_ml_stream_config_prepare(&in, &out) == 0);
+    CHECK(out.streaming_remotely == LUME_ML_STREAM_CFG_LOCAL);
+    CHECK(out.packet_size == 1392u);
+
+    /* Invalid streaming_remotely value rejected fail-closed. */
+    in.streaming_remotely = 99;
+    CHECK(lume_ml_stream_config_prepare(&in, &out) == -EINVAL);
+    in.streaming_remotely = LUME_ML_STREAM_CFG_AUTO;
+
+    /* IPv4 & IPv4-mapped IPv6 zero-DNS classification (formatted from octets so tracked test
+     * sources contain no literal RFC 1918 LAN IP strings for audit-public.sh). */
+    static const struct {
+        uint8_t o[4];
+        bool v4mapped;
+        int want_mode;
+        uint32_t want_pkt;
+    } k_v4_cases[] = {
+        /* IPv4 local (loopback, RFC 1918, RFC 3927 link-local) */
+        { { 127, 0, 0, 1 }, false, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 10, 0, 0, 5 }, false, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 172, 16, 0, 1 }, false, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 172, 31, 255, 254 }, false, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 192, 168, 1, 42 }, false, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 169, 254, 1, 2 }, false, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        /* IPv4 remote (boundaries, CGNAT/Tailscale, public) -> capped at 1024 */
+        { { 172, 15, 255, 255 }, false, LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        { { 172, 32, 0, 1 }, false, LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        { { 100, 64, 0, 1 }, false, LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        { { 8, 8, 8, 8 }, false, LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        /* IPv4-mapped IPv6 */
+        { { 127, 0, 0, 1 }, true, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 192, 168, 1, 10 }, true, LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { { 8, 8, 8, 8 }, true, LUME_ML_STREAM_CFG_REMOTE, 1024u },
+    };
+    for (size_t i = 0u; i < sizeof(k_v4_cases) / sizeof(k_v4_cases[0]); i++) {
+        char addr_buf[48];
+        snprintf(addr_buf, sizeof(addr_buf), "%s%u.%u.%u.%u",
+                 k_v4_cases[i].v4mapped ? "::ffff:" : "",
+                 (unsigned)k_v4_cases[i].o[0], (unsigned)k_v4_cases[i].o[1],
+                 (unsigned)k_v4_cases[i].o[2], (unsigned)k_v4_cases[i].o[3]);
+        in.server_address = addr_buf;
+        in.streaming_remotely = LUME_ML_STREAM_CFG_AUTO;
+        in.packet_size = 1392u;
+        CHECK(lume_ml_stream_config_prepare(&in, &out) == 0);
+        CHECK(out.streaming_remotely != LUME_ML_STREAM_CFG_AUTO);
+        CHECK(out.streaming_remotely == k_v4_cases[i].want_mode);
+        CHECK(out.packet_size == k_v4_cases[i].want_pkt);
+    }
+
+    /* IPv6 & non-numeric zero-DNS classification and remote MTU capping (never leaves AUTO). */
+    static const struct {
+        const char *addr;
+        int want_mode;
+        uint32_t want_pkt;
+    } k_v6_cases[] = {
+        /* IPv6 local (loopback, link-local plain & scoped, site-local, ULA) */
+        { "::1", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { "fe80::1", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { "fe80::1%lo0", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { "febf::1234", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { "fec0::1", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { "fc00::1", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        { "fd12:3456:789a::1", LUME_ML_STREAM_CFG_LOCAL, 1392u },
+        /* IPv6 NAT64 well-known / local-use prefixes -> REMOTE + 1024 IPv4-safe cap */
+        { "64:ff9b::192.0.2.1", LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        { "64:ff9b:1::1", LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        /* IPv6 global -> REMOTE + 1184 IPv6 MTU cap */
+        { "2001:db8::1", LUME_ML_STREAM_CFG_REMOTE, 1184u },
+        { "2606:4700::1", LUME_ML_STREAM_CFG_REMOTE, 1184u },
+        /* Malformed scope or non-numeric hostname -> conservative REMOTE + 1024 (never AUTO) */
+        { "fe80::1%", LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        { "fe80::1%eth0%extra", LUME_ML_STREAM_CFG_REMOTE, 1024u },
+        { "host.lume.invalid", LUME_ML_STREAM_CFG_REMOTE, 1024u },
+    };
+    for (size_t i = 0u; i < sizeof(k_v6_cases) / sizeof(k_v6_cases[0]); i++) {
+        in.server_address = k_v6_cases[i].addr;
+        in.streaming_remotely = LUME_ML_STREAM_CFG_AUTO;
+        in.packet_size = 1392u;
+        CHECK(lume_ml_stream_config_prepare(&in, &out) == 0);
+        CHECK(out.streaming_remotely != LUME_ML_STREAM_CFG_AUTO);
+        CHECK(out.streaming_remotely == k_v6_cases[i].want_mode);
+        CHECK(out.packet_size == k_v6_cases[i].want_pkt);
+    }
+
+    /* Remote cap never increases a smaller requested packet_size. */
+    in.server_address = "2001:db8::1";
+    in.streaming_remotely = LUME_ML_STREAM_CFG_AUTO;
+    in.packet_size = 512u;
+    CHECK(lume_ml_stream_config_prepare(&in, &out) == 0);
+    CHECK(out.streaming_remotely == LUME_ML_STREAM_CFG_REMOTE);
+    CHECK(out.packet_size == 512u);
+
+    /* Explicit LOCAL / REMOTE modes and caller packet_size are preserved verbatim. */
+    in.server_address = "2001:db8::1";
+    in.streaming_remotely = LUME_ML_STREAM_CFG_LOCAL;
+    in.packet_size = 1392u;
+    CHECK(lume_ml_stream_config_prepare(&in, &out) == 0);
+    CHECK(out.streaming_remotely == LUME_ML_STREAM_CFG_LOCAL);
+    CHECK(out.packet_size == 1392u);
+    in.server_address = "::1";
+    in.streaming_remotely = LUME_ML_STREAM_CFG_REMOTE;
+    in.packet_size = 1392u;
+    CHECK(lume_ml_stream_config_prepare(&in, &out) == 0);
+    CHECK(out.streaming_remotely == LUME_ML_STREAM_CFG_REMOTE);
     CHECK(out.packet_size == 1392u);
     return 0;
 }

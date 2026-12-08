@@ -330,10 +330,16 @@ def check_media(udp, client_port, video, audio, peer):
     assert_quiet(video)
 
 
-def start_source(port, offer):
+def start_source(port, offer, *, allow_reset=False):
     sock = socket.create_connection((SINK, port), timeout=3, source_address=(SOURCE, 0))
-    sock.sendall(offer[:3])
-    sock.sendall(offer[3:])
+    try:
+        if offer[:3]:
+            sock.sendall(offer[:3])
+        if offer[3:]:
+            sock.sendall(offer[3:])
+    except (BrokenPipeError, ConnectionResetError):
+        if not allow_reset:
+            raise
     return sock
 
 
@@ -374,7 +380,10 @@ def check_receiver(binary, directory, profile, ssl_library=None):
                 assert request["protocol"] == "miracast" and request["label"] == "Win+K fixture"
                 pending_fds = fd_count(proc)
                 with ExitStack() as competitors:
-                    peers = [competitors.enter_context(start_source(mice_port, bytes([i]))) for i in range(6)]
+                    peers = [
+                        competitors.enter_context(start_source(mice_port, bytes([i]), allow_reset=True))
+                        for i in range(6)
+                    ]
                     for extra in peers:
                         expect_closed(extra)
                 assert fd_count(proc) == pending_fds

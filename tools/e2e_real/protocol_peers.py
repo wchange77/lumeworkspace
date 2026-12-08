@@ -362,7 +362,7 @@ class WfdRtspSourceServer:
                 conn.sendall(
                     f"RTSP/1.0 200 OK\r\nCSeq: {c6}\r\n"
                     f"Session: {self.session_id};timeout=60\r\n"
-                    f"Transport: RTP/AVP/UDP;unicast;client_port={self.rtp_port}\r\n\r\n".encode()
+                    f"Transport: RTP/AVP/UDP;unicast;client_port={self.rtp_port};server_port=19000\r\n\r\n".encode()
                 )
                 self.stages.append("M6")
 

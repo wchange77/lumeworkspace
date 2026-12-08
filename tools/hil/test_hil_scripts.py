@@ -1126,6 +1126,36 @@ class HilScriptsTest(unittest.TestCase):
                 text=True, capture_output=True, env=env, check=False,
             )
             self.assertNotEqual(mmap_stalled_shared.returncode, 0)
+            # Negative: shared MMAP stream for app port 52 closed between audio_flinger and
+            # media.aaudio dumps while another client (port 53) still plays on endpoint 41 ->
+            # missing stream record for port 52 must FAIL (never assume exclusive on absence).
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    Registered Streams:\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000002 10199     53 yes     4      1    96    2      384     48000     47904      96       0\n",
+                encoding="utf-8",
+            )
+            mmap_vanished_shared = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_vanished_shared.returncode, 0)
+            # Negative: exclusive stream for app port 52 registered under endpoint 41 with Run=no -> must FAIL.
+            aaudio_file.write_text(
+                "------------ AAudio Service ------------\n"
+                "  MMAP: framesTransferred = 48000, HW nanos = 123456, port handle = 41, audio data FD = 15\n"
+                "    Registered Streams:\n"
+                "    T   Handle   UId   Port Run State Format Burst Chan Capacity    Write#     Read#   Avail   XRuns\n"
+                "    0x00000001 10132     52  no     5      1    96    2      384\n",
+                encoding="utf-8",
+            )
+            mmap_stopped_excl = subprocess.run(
+                [str(BOARD_SMOKE), "--serial", "RK3566-TEST", "--input-mode", "keyevent", "--settle-sec", "0", "--audio-mode", "strict"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            self.assertNotEqual(mmap_stopped_excl.returncode, 0)
             # Positive 1: Exclusive MMAP endpoint progress on thread endpoint port 41 with DISTINCT
             # active app client track Port Id 52 (real Android 11 AudioFlinger + AAudio dump).
             aaudio_file.write_text(

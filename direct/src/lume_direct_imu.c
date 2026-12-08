@@ -25,7 +25,15 @@
 
 #define IMU_PI_F 3.14159265358979323846f
 #define IMU_DEG_TO_RAD_F (IMU_PI_F / 180.0f)
+#define IMU_RAD_TO_DEG_F (180.0f / IMU_PI_F)
 #define IMU_GRAVITY_MPS2 9.80665f
+#define IMU_DEFAULT_QUAT_Q30_SCALE 1073741824.0f
+#define IMU_DEFAULT_QUAT_NORM_TOL 0.03f
+#define IMU_DEFAULT_DRIFT_ABSORB_RATE_RAD_S (0.6f * IMU_DEG_TO_RAD_F)
+#define IMU_DEFAULT_DRIFT_ABSORB_WINDOW_S 0.5f
+#define IMU_DEFAULT_ONE_EURO_MIN_CUTOFF_HZ 0.4f
+#define IMU_DEFAULT_ONE_EURO_BETA 0.08f
+#define IMU_DEFAULT_ONE_EURO_D_CUTOFF_HZ 1.0f
 
 #define IMU_MAX_GYRO_RAD_S 70.0f
 #define IMU_MAX_ACCEL_MPS2 200.0f
@@ -105,6 +113,57 @@ static QuatF quat_from_rotvec(float rx, float ry, float rz)
     float s = sinf(half) / angle;
     QuatF q = {rx * s, ry * s, rz * s, cosf(half)};
     return quat_normalize(q);
+}
+
+static void quat_to_rotvec(QuatF q, float out[3])
+{
+    q = quat_normalize(q);
+    if (q.w < 0.0f) {
+        q.x = -q.x;
+        q.y = -q.y;
+        q.z = -q.z;
+        q.w = -q.w;
+    }
+    float vnorm = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z);
+    if (!isfinite(vnorm) || vnorm < 1e-7f) {
+        out[0] = 2.0f * q.x;
+        out[1] = 2.0f * q.y;
+        out[2] = 2.0f * q.z;
+        return;
+    }
+    float angle = 2.0f * atan2f(vnorm, q.w);
+    float scale = angle / vnorm;
+    out[0] = q.x * scale;
+    out[1] = q.y * scale;
+    out[2] = q.z * scale;
+}
+
+static float quat_yaw_rad(QuatF q)
+{
+    q = quat_normalize(q);
+    float siny = 2.0f * (q.w * q.y + q.x * q.z);
+    float cosy = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
+    return atan2f(siny, cosy);
+}
+
+static float wrap_pi_f(float rad)
+{
+    while (rad > IMU_PI_F) {
+        rad -= 2.0f * IMU_PI_F;
+    }
+    while (rad < -IMU_PI_F) {
+        rad += 2.0f * IMU_PI_F;
+    }
+    return rad;
+}
+
+static float one_euro_alpha(float cutoff_hz, float dt_s)
+{
+    if (cutoff_hz <= 0.0f || dt_s <= 0.0f) {
+        return 1.0f;
+    }
+    float tau = 1.0f / (2.0f * IMU_PI_F * cutoff_hz);
+    return 1.0f / (1.0f + tau / dt_s);
 }
 
 static QuatF quat_slerp(QuatF a, QuatF b, float t)
@@ -283,6 +342,19 @@ void lume_direct_imu_profile_default(LumeDirectImuProfile* out_profile)
     out_profile->axis_sign[2] = -1;
     out_profile->checksum_mode = LUME_IMU_CHECKSUM_SUM8;
     out_profile->checksum_offset = 49u;
+    out_profile->report_format = LUME_IMU_FORMAT_ACCEL_GYRO;
+    out_profile->quat_offset = 4u;
+    out_profile->quat_order = LUME_IMU_QUAT_WXYZ;
+    out_profile->quat_scale = IMU_DEFAULT_QUAT_Q30_SCALE;
+    out_profile->quat_norm_tol = IMU_DEFAULT_QUAT_NORM_TOL;
+    out_profile->stall_reopen_ns = LUME_IMU_DEFAULT_STALL_REOPEN_NS;
+    out_profile->enable_quat_drift_absorber = false;
+    out_profile->drift_absorb_rate_rad_s = IMU_DEFAULT_DRIFT_ABSORB_RATE_RAD_S;
+    out_profile->drift_absorb_window_s = IMU_DEFAULT_DRIFT_ABSORB_WINDOW_S;
+    out_profile->enable_one_euro_filter = false;
+    out_profile->one_euro_min_cutoff_hz = IMU_DEFAULT_ONE_EURO_MIN_CUTOFF_HZ;
+    out_profile->one_euro_beta = IMU_DEFAULT_ONE_EURO_BETA;
+    out_profile->one_euro_d_cutoff_hz = IMU_DEFAULT_ONE_EURO_D_CUTOFF_HZ;
 }
 
 LumeImuStatus lume_direct_imu_profile_validate(const LumeDirectImuProfile* p)
@@ -299,26 +371,56 @@ LumeImuStatus lume_direct_imu_profile_validate(const LumeDirectImuProfile* p)
     if (p->byte_order != LUME_IMU_ENDIAN_LITTLE && p->byte_order != LUME_IMU_ENDIAN_BIG) {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
-    size_t vec_bytes = 0u;
-    if (p->value_encoding == LUME_IMU_ENCODING_F32) {
-        vec_bytes = 12u;
-    } else if (p->value_encoding == LUME_IMU_ENCODING_I16) {
-        vec_bytes = 6u;
+    if (p->report_format == LUME_IMU_FORMAT_ACCEL_GYRO) {
+        size_t vec_bytes = 0u;
+        if (p->value_encoding == LUME_IMU_ENCODING_F32) {
+            vec_bytes = 12u;
+        } else if (p->value_encoding == LUME_IMU_ENCODING_I16) {
+            vec_bytes = 6u;
+        } else {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
+        if (p->accel_offset < 1u || p->gyro_offset < 1u ||
+            (size_t)p->accel_offset + vec_bytes > p->packet_bytes ||
+            (size_t)p->gyro_offset + vec_bytes > p->packet_bytes) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
+        if (!isfinite(p->accel_scale) || p->accel_scale <= 0.0f ||
+            !isfinite(p->gyro_scale) || p->gyro_scale <= 0.0f) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
+    } else if (p->report_format == LUME_IMU_FORMAT_QUAT_Q30) {
+        if (p->quat_order != LUME_IMU_QUAT_WXYZ && p->quat_order != LUME_IMU_QUAT_XYZW) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
+        if (p->quat_offset < 1u || (size_t)p->quat_offset + 16u > p->packet_bytes) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
+        if (!isfinite(p->quat_scale) || p->quat_scale <= 0.0f ||
+            !isfinite(p->quat_norm_tol) || p->quat_norm_tol <= 0.0f || p->quat_norm_tol > 0.5f) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
     } else {
-        return LUME_IMU_ERR_INVALID_PROFILE;
-    }
-    if (p->accel_offset < 1u || p->gyro_offset < 1u ||
-        (size_t)p->accel_offset + vec_bytes > p->packet_bytes ||
-        (size_t)p->gyro_offset + vec_bytes > p->packet_bytes) {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
     if (p->timestamp_offset != 0u &&
         ((size_t)p->timestamp_offset + 4u > p->packet_bytes || p->timestamp_tick_ns == 0u)) {
         return LUME_IMU_ERR_INVALID_PROFILE;
     }
-    if (!isfinite(p->accel_scale) || p->accel_scale <= 0.0f ||
-        !isfinite(p->gyro_scale) || p->gyro_scale <= 0.0f) {
-        return LUME_IMU_ERR_INVALID_PROFILE;
+    if (p->enable_quat_drift_absorber) {
+        if (!isfinite(p->drift_absorb_rate_rad_s) || p->drift_absorb_rate_rad_s <= 0.0f ||
+            p->drift_absorb_rate_rad_s > 0.5f ||
+            !isfinite(p->drift_absorb_window_s) || p->drift_absorb_window_s < 0.01f ||
+            p->drift_absorb_window_s > 10.0f) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
+    }
+    if (p->enable_one_euro_filter) {
+        if (!isfinite(p->one_euro_min_cutoff_hz) || p->one_euro_min_cutoff_hz <= 0.0f ||
+            !isfinite(p->one_euro_beta) || p->one_euro_beta < 0.0f ||
+            !isfinite(p->one_euro_d_cutoff_hz) || p->one_euro_d_cutoff_hz <= 0.0f) {
+            return LUME_IMU_ERR_INVALID_PROFILE;
+        }
     }
     bool seen[3] = {false, false, false};
     for (int i = 0; i < 3; ++i) {
@@ -384,6 +486,37 @@ static bool parse_float_strict(const char* s, float* out)
         return false;
     }
     *out = v;
+    return true;
+}
+
+static bool parse_bool_strict(const char* s, bool* out)
+{
+    if (s == NULL) {
+        return false;
+    }
+    if (strcmp(s, "true") == 0 || strcmp(s, "1") == 0) {
+        *out = true;
+        return true;
+    }
+    if (strcmp(s, "false") == 0 || strcmp(s, "0") == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_u64_strict(const char* s, uint64_t* out)
+{
+    if (s == NULL || s[0] == '\0' || s[0] == '-' || s[0] == '+' || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    errno = 0;
+    char* end = NULL;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (end == s || *end != '\0' || errno == ERANGE) {
+        return false;
+    }
+    *out = (uint64_t)v;
     return true;
 }
 
@@ -541,6 +674,92 @@ static bool apply_profile_kv(LumeDirectImuProfile* p,
     if (strcmp(kbuf, "checksum_offset") == 0) {
         if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
         p->checksum_offset = (uint16_t)u32;
+        return true;
+    }
+    if (strcmp(kbuf, "report_format") == 0) {
+        if (strcmp(vbuf, "accel_gyro") == 0) {
+            p->report_format = LUME_IMU_FORMAT_ACCEL_GYRO;
+            return true;
+        }
+        if (strcmp(vbuf, "quat_q30") == 0) {
+            p->report_format = LUME_IMU_FORMAT_QUAT_Q30;
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(kbuf, "quat_offset") == 0) {
+        if (!parse_u32_strict(vbuf, 65535u, &u32)) return false;
+        p->quat_offset = (uint16_t)u32;
+        return true;
+    }
+    if (strcmp(kbuf, "quat_order") == 0) {
+        if (strcmp(vbuf, "wxyz") == 0) {
+            p->quat_order = LUME_IMU_QUAT_WXYZ;
+            return true;
+        }
+        if (strcmp(vbuf, "xyzw") == 0) {
+            p->quat_order = LUME_IMU_QUAT_XYZW;
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(kbuf, "quat_scale") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->quat_scale = f32;
+        return true;
+    }
+    if (strcmp(kbuf, "quat_norm_tol") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->quat_norm_tol = f32;
+        return true;
+    }
+    if (strcmp(kbuf, "stall_reopen_ms") == 0) {
+        uint64_t ms = 0u;
+        if (!parse_u64_strict(vbuf, &ms) || ms > UINT64_MAX / 1000000ull) return false;
+        p->stall_reopen_ns = ms * 1000000ull;
+        return true;
+    }
+    if (strcmp(kbuf, "stall_reopen_ns") == 0) {
+        uint64_t ns = 0u;
+        if (!parse_u64_strict(vbuf, &ns)) return false;
+        p->stall_reopen_ns = ns;
+        return true;
+    }
+    if (strcmp(kbuf, "enable_quat_drift_absorber") == 0) {
+        bool b = false;
+        if (!parse_bool_strict(vbuf, &b)) return false;
+        p->enable_quat_drift_absorber = b;
+        return true;
+    }
+    if (strcmp(kbuf, "drift_absorb_rate_rad_s") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->drift_absorb_rate_rad_s = f32;
+        return true;
+    }
+    if (strcmp(kbuf, "drift_absorb_window_s") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->drift_absorb_window_s = f32;
+        return true;
+    }
+    if (strcmp(kbuf, "enable_one_euro_filter") == 0) {
+        bool b = false;
+        if (!parse_bool_strict(vbuf, &b)) return false;
+        p->enable_one_euro_filter = b;
+        return true;
+    }
+    if (strcmp(kbuf, "one_euro_min_cutoff_hz") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->one_euro_min_cutoff_hz = f32;
+        return true;
+    }
+    if (strcmp(kbuf, "one_euro_beta") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->one_euro_beta = f32;
+        return true;
+    }
+    if (strcmp(kbuf, "one_euro_d_cutoff_hz") == 0) {
+        if (!parse_float_strict(vbuf, &f32)) return false;
+        p->one_euro_d_cutoff_hz = f32;
         return true;
     }
     return false;
@@ -751,6 +970,9 @@ LumeImuStatus lume_direct_imu_encode_report(const LumeDirectImuProfile* profile,
     if (profile == NULL || accel_sensor == NULL || gyro_sensor == NULL || out_buf == NULL) {
         return LUME_IMU_ERR_INVALID_ARG;
     }
+    if (profile->report_format != LUME_IMU_FORMAT_ACCEL_GYRO) {
+        return LUME_IMU_ERR_INVALID_PROFILE;
+    }
     LumeImuStatus vst = lume_direct_imu_profile_validate(profile);
     if (vst != LUME_IMU_OK) {
         return vst;
@@ -782,6 +1004,64 @@ LumeImuStatus lume_direct_imu_encode_report(const LumeDirectImuProfile* profile,
             write_u16_bo(out_buf + profile->accel_offset + (size_t)i * 2u, (uint16_t)a, profile->byte_order);
             write_u16_bo(out_buf + profile->gyro_offset + (size_t)i * 2u, (uint16_t)g, profile->byte_order);
         }
+    }
+    if (profile->timestamp_offset != 0u) {
+        write_u32_bo(out_buf + profile->timestamp_offset, raw_ts, profile->byte_order);
+    }
+    if (profile->checksum_mode != LUME_IMU_CHECKSUM_NONE) {
+        out_buf[profile->checksum_offset] = compute_checksum(
+            out_buf, profile->packet_bytes, profile->checksum_offset, profile->checksum_mode);
+    }
+    if (out_len != NULL) {
+        *out_len = profile->packet_bytes;
+    }
+    return LUME_IMU_OK;
+}
+
+LumeImuStatus lume_direct_imu_encode_quat_q30_report(const LumeDirectImuProfile* profile,
+                                                     const float quat_sensor_xyzw[4],
+                                                     uint32_t raw_ts,
+                                                     uint8_t* out_buf,
+                                                     size_t buf_cap,
+                                                     size_t* out_len)
+{
+    if (profile == NULL || quat_sensor_xyzw == NULL || out_buf == NULL) {
+        return LUME_IMU_ERR_INVALID_ARG;
+    }
+    if (profile->report_format != LUME_IMU_FORMAT_QUAT_Q30) {
+        return LUME_IMU_ERR_INVALID_PROFILE;
+    }
+    LumeImuStatus vst = lume_direct_imu_profile_validate(profile);
+    if (vst != LUME_IMU_OK) {
+        return vst;
+    }
+    if (buf_cap < profile->packet_bytes) {
+        return LUME_IMU_ERR_INVALID_ARG;
+    }
+    memset(out_buf, 0, profile->packet_bytes);
+    out_buf[0] = profile->report_id;
+
+    float ordered[4];
+    if (profile->quat_order == LUME_IMU_QUAT_WXYZ) {
+        ordered[0] = quat_sensor_xyzw[3];
+        ordered[1] = quat_sensor_xyzw[0];
+        ordered[2] = quat_sensor_xyzw[1];
+        ordered[3] = quat_sensor_xyzw[2];
+    } else {
+        ordered[0] = quat_sensor_xyzw[0];
+        ordered[1] = quat_sensor_xyzw[1];
+        ordered[2] = quat_sensor_xyzw[2];
+        ordered[3] = quat_sensor_xyzw[3];
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (!isfinite(ordered[i])) {
+            return LUME_IMU_ERR_INVALID_ARG;
+        }
+        double scaled = (double)ordered[i] * (double)profile->quat_scale;
+        if (scaled < -2147483648.0) scaled = -2147483648.0;
+        if (scaled > 2147483647.0) scaled = 2147483647.0;
+        int32_t q30 = (int32_t)llround(scaled);
+        write_u32_bo(out_buf + profile->quat_offset + (size_t)i * 4u, (uint32_t)q30, profile->byte_order);
     }
     if (profile->timestamp_offset != 0u) {
         write_u32_bo(out_buf + profile->timestamp_offset, raw_ts, profile->byte_order);
@@ -1045,6 +1325,7 @@ struct LumeDirectImu {
     bool connected;
 
     QuatF raw_orientation;
+    QuatF filtered_orientation;
     float integral_fb[3];
 
     /* Stationary zero-bias calibration (aligned with box/crates/pose DriftConfig) */
@@ -1067,6 +1348,24 @@ struct LumeDirectImu {
     bool has_raw_ts;
     uint32_t prev_raw_ts;
     uint64_t unwrapped_sensor_ns;
+
+    /* Stalled-stream watchdog (monotonic ns of last received packet or connect). */
+    uint64_t last_activity_ns;
+    bool last_activity_is_monotonic;
+    bool stream_restarted;
+
+    /* Pre-fused quaternion stream differential angular velocity & optional yaw-drift absorber. */
+    bool has_prev_quat;
+    QuatF prev_raw_quat;
+    bool drift_has_anchor;
+    float drift_anchor_yaw;
+    uint64_t drift_anchor_ts_ns;
+    float drift_absorbed_yaw;
+
+    /* Opt-in 1-Euro tangent-space orientation smoother. */
+    bool one_euro_init;
+    QuatF one_euro_quat;
+    float one_euro_dx[3];
 
     /* Latest published Contract 2 sample */
     bool has_pose;
@@ -1105,6 +1404,7 @@ LumeImuStatus lume_direct_imu_create(const LumeDirectImuProfile* profile,
         imu->ops = *ops;
     }
     imu->raw_orientation = quat_identity();
+    imu->filtered_orientation = quat_identity();
     imu->recenter_offset = quat_identity();
     imu->recenter_start = quat_identity();
     imu->recenter_target = quat_identity();
@@ -1139,6 +1439,18 @@ LumeImuStatus lume_direct_imu_connect(LumeDirectImu* imu)
     imu->connected = true;
     imu->stats.connected = true;
     imu->has_raw_ts = false;
+    imu->has_prev_quat = false;
+    imu->drift_has_anchor = false;
+    imu->one_euro_init = false;
+    imu->one_euro_dx[0] = 0.0f;
+    imu->one_euro_dx[1] = 0.0f;
+    imu->one_euro_dx[2] = 0.0f;
+    imu->has_mean_gyro = false;
+    imu->stationary_accum_ns = 0u;
+    imu->is_stationary = false;
+    imu->stream_restarted = imu->has_pose;
+    imu->last_activity_ns = monotonic_now_ns();
+    imu->last_activity_is_monotonic = (imu->last_activity_ns > 0u);
     return LUME_IMU_OK;
 }
 
@@ -1182,13 +1494,215 @@ LumeImuStatus lume_direct_imu_request_recenter(LumeDirectImu* imu,
         now_ns = imu->latest.sensor_ts_ns;
     }
 
-    /* Target offset aligns current raw orientation smoothly to identity (forward -Z). */
-    imu->recenter_start = imu->recenter_offset;
-    imu->recenter_target = quat_conjugate(imu->raw_orientation);
+    /* Snap 1-Euro filter baseline to raw_orientation so post-turn filter lag stops
+     * chasing old motion, while preserving t=0 published-pose continuity via recenter_start. */
+    QuatF raw_q = quat_normalize(imu->raw_orientation);
+    QuatF prev_out = quat_normalize(quat_mul(imu->recenter_offset, imu->filtered_orientation));
+    QuatF raw_conj = quat_conjugate(raw_q);
+    if (imu->profile.enable_one_euro_filter) {
+        imu->one_euro_init = true;
+        imu->one_euro_quat = raw_q;
+        imu->one_euro_dx[0] = 0.0f;
+        imu->one_euro_dx[1] = 0.0f;
+        imu->one_euro_dx[2] = 0.0f;
+    }
+    imu->filtered_orientation = raw_q;
+    imu->recenter_start = quat_normalize(quat_mul(prev_out, raw_conj));
+    imu->recenter_target = raw_conj;
     imu->recenter_start_ns = now_ns;
     imu->recenter_duration_ns = duration_ns;
     imu->recenter_active = true;
     imu->recenter_ack_pending = true;
+    return LUME_IMU_OK;
+}
+
+static QuatF apply_one_euro_quat(LumeDirectImu* imu, QuatF raw_q, float dt_s)
+{
+    if (!imu->profile.enable_one_euro_filter) {
+        return raw_q;
+    }
+    if (!imu->one_euro_init || dt_s <= 0.0f) {
+        imu->one_euro_init = true;
+        imu->one_euro_quat = raw_q;
+        imu->one_euro_dx[0] = 0.0f;
+        imu->one_euro_dx[1] = 0.0f;
+        imu->one_euro_dx[2] = 0.0f;
+        return raw_q;
+    }
+    QuatF prev = imu->one_euro_quat;
+    if (prev.x * raw_q.x + prev.y * raw_q.y + prev.z * raw_q.z + prev.w * raw_q.w < 0.0f) {
+        raw_q.x = -raw_q.x;
+        raw_q.y = -raw_q.y;
+        raw_q.z = -raw_q.z;
+        raw_q.w = -raw_q.w;
+    }
+    float err[3];
+    quat_to_rotvec(quat_mul(quat_conjugate(prev), raw_q), err);
+    float a_d = one_euro_alpha(imu->profile.one_euro_d_cutoff_hz, dt_s);
+    float speed_sq = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        float d_raw = err[i] / dt_s;
+        imu->one_euro_dx[i] = a_d * d_raw + (1.0f - a_d) * imu->one_euro_dx[i];
+        speed_sq += imu->one_euro_dx[i] * imu->one_euro_dx[i];
+    }
+    float speed_deg_s = sqrtf(speed_sq) * IMU_RAD_TO_DEG_F;
+    float cutoff = imu->profile.one_euro_min_cutoff_hz + imu->profile.one_euro_beta * speed_deg_s;
+    float a = one_euro_alpha(cutoff, dt_s);
+    QuatF out = quat_normalize(quat_mul(prev, quat_from_rotvec(a * err[0], a * err[1], a * err[2])));
+    imu->one_euro_quat = out;
+    return out;
+}
+
+static void publish_pose(LumeDirectImu* imu,
+                         uint64_t sensor_ts_ns,
+                         float dt_s,
+                         const float omega[3],
+                         bool stationary,
+                         LumePoseSample* out_pose)
+{
+    uint32_t flags = stationary ? LUME_POSE_FLAG_STATIONARY : 0u;
+    if (imu->recenter_active) {
+        float t = 1.0f;
+        if (imu->recenter_duration_ns > 0u && sensor_ts_ns > imu->recenter_start_ns) {
+            uint64_t elapsed = sensor_ts_ns - imu->recenter_start_ns;
+            t = (elapsed >= imu->recenter_duration_ns)
+                    ? 1.0f
+                    : (float)((double)elapsed / (double)imu->recenter_duration_ns);
+        } else if (sensor_ts_ns <= imu->recenter_start_ns) {
+            t = 0.0f;
+        }
+        imu->recenter_offset = quat_slerp(imu->recenter_start, imu->recenter_target, t);
+        flags |= LUME_POSE_FLAG_RECENTER_ACK;
+        if (t >= 1.0f) {
+            imu->recenter_active = false;
+            imu->recenter_ack_pending = false;
+        }
+    } else if (imu->recenter_ack_pending) {
+        flags |= LUME_POSE_FLAG_RECENTER_ACK;
+        imu->recenter_ack_pending = false;
+    }
+
+    /* Filter raw orientation first so recenter completes within <= 15 ms without filter lag. */
+    QuatF filtered_q = apply_one_euro_quat(imu, imu->raw_orientation, dt_s);
+    imu->filtered_orientation = filtered_q;
+    QuatF out_q = quat_normalize(quat_mul(imu->recenter_offset, filtered_q));
+
+    LumePoseSample pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.seq = imu->has_pose ? (imu->latest.seq + 1u) : 1u;
+    pose.sensor_ts_ns = sensor_ts_ns;
+    pose.predicted_for_ns = sensor_ts_ns;
+    pose.quat_xyzw[0] = out_q.x;
+    pose.quat_xyzw[1] = out_q.y;
+    pose.quat_xyzw[2] = out_q.z;
+    pose.quat_xyzw[3] = out_q.w;
+    pose.ang_vel_rad_s[0] = omega[0];
+    pose.ang_vel_rad_s[1] = omega[1];
+    pose.ang_vel_rad_s[2] = omega[2];
+    pose.confidence = 1.0f;
+    pose.flags = flags;
+
+    imu->latest = pose;
+    imu->has_pose = true;
+    imu->stats.stationary = stationary;
+    imu->stats.gyro_bias_rad_s[0] = imu->gyro_bias[0];
+    imu->stats.gyro_bias_rad_s[1] = imu->gyro_bias[1];
+    imu->stats.gyro_bias_rad_s[2] = imu->gyro_bias[2];
+
+    if (out_pose != NULL) {
+        *out_pose = pose;
+    }
+}
+
+LumeImuStatus lume_direct_imu_push_quat(LumeDirectImu* imu,
+                                        const float quat_xyzw[4],
+                                        uint64_t sensor_ts_ns,
+                                        LumePoseSample* out_pose)
+{
+    if (imu == NULL || quat_xyzw == NULL) {
+        return LUME_IMU_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (!isfinite(quat_xyzw[i])) {
+            return LUME_IMU_ERR_BAD_PACKET;
+        }
+    }
+    float n2 = quat_xyzw[0] * quat_xyzw[0] + quat_xyzw[1] * quat_xyzw[1] +
+               quat_xyzw[2] * quat_xyzw[2] + quat_xyzw[3] * quat_xyzw[3];
+    float tol = (imu->profile.quat_norm_tol > 0.0f) ? imu->profile.quat_norm_tol : IMU_DEFAULT_QUAT_NORM_TOL;
+    if (!isfinite(n2) || fabsf(n2 - 1.0f) > tol) {
+        return LUME_IMU_ERR_BAD_PACKET;
+    }
+    if (imu->has_pose && sensor_ts_ns <= imu->latest.sensor_ts_ns) {
+        return LUME_IMU_ERR_BAD_PACKET;
+    }
+
+    QuatF q = quat_normalize((QuatF){quat_xyzw[0], quat_xyzw[1], quat_xyzw[2], quat_xyzw[3]});
+    if (imu->has_prev_quat) {
+        float dot = imu->prev_raw_quat.x * q.x + imu->prev_raw_quat.y * q.y +
+                    imu->prev_raw_quat.z * q.z + imu->prev_raw_quat.w * q.w;
+        if (dot < 0.0f) {
+            q.x = -q.x;
+            q.y = -q.y;
+            q.z = -q.z;
+            q.w = -q.w;
+        }
+    }
+
+    float dt_s = 0.0f;
+    float omega[3] = {0.0f, 0.0f, 0.0f};
+    bool restarted = imu->stream_restarted;
+    if (imu->has_pose && !restarted) {
+        uint64_t dt_ns = sensor_ts_ns - imu->latest.sensor_ts_ns;
+        uint64_t clamped_ns = (dt_ns > LUME_IMU_MAX_PREDICT_NS) ? LUME_IMU_MAX_PREDICT_NS : dt_ns;
+        dt_s = (float)clamped_ns * 1e-9f;
+        if (imu->has_prev_quat && dt_ns > 0u && dt_ns <= 100000000ull) {
+            float real_dt = (float)dt_ns * 1e-9f;
+            float rv[3];
+            quat_to_rotvec(quat_mul(quat_conjugate(imu->prev_raw_quat), q), rv);
+            for (int i = 0; i < 3; ++i) {
+                float w = rv[i] / real_dt;
+                if (w > IMU_MAX_GYRO_RAD_S) w = IMU_MAX_GYRO_RAD_S;
+                if (w < -IMU_MAX_GYRO_RAD_S) w = -IMU_MAX_GYRO_RAD_S;
+                omega[i] = w;
+            }
+        }
+    }
+    imu->prev_raw_quat = q;
+    imu->has_prev_quat = true;
+    imu->stream_restarted = false;
+
+    QuatF corrected_q = q;
+    bool stationary = false;
+    if (imu->profile.enable_quat_drift_absorber) {
+        float yaw = quat_yaw_rad(q);
+        if (!imu->drift_has_anchor) {
+            imu->drift_has_anchor = true;
+            imu->drift_anchor_yaw = yaw;
+            imu->drift_anchor_ts_ns = sensor_ts_ns;
+        } else if (sensor_ts_ns > imu->drift_anchor_ts_ns) {
+            float span_s = (float)(sensor_ts_ns - imu->drift_anchor_ts_ns) * 1e-9f;
+            if (span_s >= imu->profile.drift_absorb_window_s) {
+                float dyaw = wrap_pi_f(yaw - imu->drift_anchor_yaw);
+                imu->drift_anchor_yaw = yaw;
+                imu->drift_anchor_ts_ns = sensor_ts_ns;
+                if (span_s <= imu->profile.drift_absorb_window_s * 3.0f &&
+                    fabsf(dyaw) < imu->profile.drift_absorb_rate_rad_s * span_s) {
+                    imu->drift_absorbed_yaw = wrap_pi_f(imu->drift_absorbed_yaw + dyaw);
+                    stationary = true;
+                }
+            }
+        }
+        QuatF yaw_fix = quat_from_rotvec(0.0f, -imu->drift_absorbed_yaw, 0.0f);
+        corrected_q = quat_normalize(quat_mul(yaw_fix, q));
+        if (stationary) {
+            omega[1] = 0.0f;
+        }
+    }
+
+    imu->raw_orientation = corrected_q;
+    imu->is_stationary = stationary;
+    publish_pose(imu, sensor_ts_ns, dt_s, omega, stationary, out_pose);
     return LUME_IMU_OK;
 }
 
@@ -1221,13 +1735,15 @@ LumeImuStatus lume_direct_imu_push_sample(LumeDirectImu* imu,
 
     uint64_t dt_ns = 0u;
     float dt_s = 0.0f;
-    if (imu->has_pose) {
+    bool restarted = imu->stream_restarted;
+    if (imu->has_pose && !restarted) {
         dt_ns = sensor_ts_ns - imu->latest.sensor_ts_ns;
         if (dt_ns > LUME_IMU_MAX_PREDICT_NS) {
             dt_ns = LUME_IMU_MAX_PREDICT_NS;
         }
         dt_s = (float)dt_ns * 1e-9f;
     }
+    imu->stream_restarted = false;
 
     /* 1. Stationary detection & zero-bias calibration (aligned with box/crates/pose).
      * Strictly requires BOTH low residual speed AND low jitter (no delta-only bypass),
@@ -1324,56 +1840,8 @@ LumeImuStatus lume_direct_imu_push_sample(LumeDirectImu* imu,
         imu->raw_orientation = quat_normalize(quat_mul(imu->raw_orientation, dq));
     }
 
-    /* 3. Smooth <= 1 frame recenter Slerp. */
-    uint32_t flags = imu->is_stationary ? LUME_POSE_FLAG_STATIONARY : 0u;
-    if (imu->recenter_active) {
-        float t = 1.0f;
-        if (imu->recenter_duration_ns > 0u && sensor_ts_ns > imu->recenter_start_ns) {
-            uint64_t elapsed = sensor_ts_ns - imu->recenter_start_ns;
-            t = (elapsed >= imu->recenter_duration_ns)
-                    ? 1.0f
-                    : (float)((double)elapsed / (double)imu->recenter_duration_ns);
-        } else if (sensor_ts_ns <= imu->recenter_start_ns) {
-            t = 0.0f;
-        }
-        imu->recenter_offset = quat_slerp(imu->recenter_start, imu->recenter_target, t);
-        flags |= LUME_POSE_FLAG_RECENTER_ACK;
-        if (t >= 1.0f) {
-            imu->recenter_active = false;
-            imu->recenter_ack_pending = false;
-        }
-    } else if (imu->recenter_ack_pending) {
-        flags |= LUME_POSE_FLAG_RECENTER_ACK;
-        imu->recenter_ack_pending = false;
-    }
-
-    QuatF out_q = quat_normalize(quat_mul(imu->recenter_offset, imu->raw_orientation));
-
-    LumePoseSample pose;
-    memset(&pose, 0, sizeof(pose));
-    pose.seq = imu->has_pose ? (imu->latest.seq + 1u) : 1u;
-    pose.sensor_ts_ns = sensor_ts_ns;
-    pose.predicted_for_ns = sensor_ts_ns;
-    pose.quat_xyzw[0] = out_q.x;
-    pose.quat_xyzw[1] = out_q.y;
-    pose.quat_xyzw[2] = out_q.z;
-    pose.quat_xyzw[3] = out_q.w;
-    pose.ang_vel_rad_s[0] = omega[0];
-    pose.ang_vel_rad_s[1] = omega[1];
-    pose.ang_vel_rad_s[2] = omega[2];
-    pose.confidence = 1.0f;
-    pose.flags = flags;
-
-    imu->latest = pose;
-    imu->has_pose = true;
-    imu->stats.stationary = imu->is_stationary;
-    imu->stats.gyro_bias_rad_s[0] = imu->gyro_bias[0];
-    imu->stats.gyro_bias_rad_s[1] = imu->gyro_bias[1];
-    imu->stats.gyro_bias_rad_s[2] = imu->gyro_bias[2];
-
-    if (out_pose != NULL) {
-        *out_pose = pose;
-    }
+    /* 3. Smooth <= 1 frame recenter Slerp & publish Contract 2 pose. */
+    publish_pose(imu, sensor_ts_ns, dt_s, omega, imu->is_stationary, out_pose);
     return LUME_IMU_OK;
 }
 
@@ -1401,27 +1869,6 @@ LumeImuStatus lume_direct_imu_push_report(LumeDirectImu* imu,
             imu->stats.packets_bad_checksum += 1u;
             return LUME_IMU_ERR_BAD_PACKET;
         }
-    }
-
-    float raw_a[3] = {0.0f, 0.0f, 0.0f};
-    float raw_g[3] = {0.0f, 0.0f, 0.0f};
-    if (p->value_encoding == LUME_IMU_ENCODING_F32) {
-        for (int i = 0; i < 3; ++i) {
-            raw_a[i] = read_f32_bo(report + p->accel_offset + (size_t)i * 4u, p->byte_order);
-            raw_g[i] = read_f32_bo(report + p->gyro_offset + (size_t)i * 4u, p->byte_order);
-        }
-    } else {
-        for (int i = 0; i < 3; ++i) {
-            raw_a[i] = (float)(int16_t)read_u16_bo(report + p->accel_offset + (size_t)i * 2u, p->byte_order);
-            raw_g[i] = (float)(int16_t)read_u16_bo(report + p->gyro_offset + (size_t)i * 2u, p->byte_order);
-        }
-    }
-
-    float head_a[3];
-    float head_g[3];
-    for (int i = 0; i < 3; ++i) {
-        head_a[i] = raw_a[p->axis_map[i]] * (float)p->axis_sign[i] * p->accel_scale;
-        head_g[i] = raw_g[p->axis_map[i]] * (float)p->axis_sign[i] * p->gyro_scale;
     }
 
     uint64_t ts_ns = recv_ns;
@@ -1475,7 +1922,65 @@ LumeImuStatus lume_direct_imu_push_report(LumeDirectImu* imu,
         ts_ns = next_unwrapped_ns;
     }
 
-    LumeImuStatus st = lume_direct_imu_push_sample(imu, head_g, head_a, ts_ns, out_pose);
+    LumeImuStatus st = LUME_IMU_ERR_BAD_PACKET;
+    if (p->report_format == LUME_IMU_FORMAT_QUAT_Q30) {
+        float raw_q[4];
+        for (int i = 0; i < 4; ++i) {
+            int32_t q30 = (int32_t)read_u32_bo(report + p->quat_offset + (size_t)i * 4u, p->byte_order);
+            raw_q[i] = (float)((double)q30 / (double)p->quat_scale);
+        }
+        float sv[3];
+        float sw;
+        if (p->quat_order == LUME_IMU_QUAT_WXYZ) {
+            sw = raw_q[0];
+            sv[0] = raw_q[1];
+            sv[1] = raw_q[2];
+            sv[2] = raw_q[3];
+        } else {
+            sv[0] = raw_q[0];
+            sv[1] = raw_q[1];
+            sv[2] = raw_q[2];
+            sw = raw_q[3];
+        }
+        /* Signed-permutation parity (det = +1 proper rotation, -1 improper reflection). */
+        int inv_parity = 1;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = i + 1; j < 3; ++j) {
+                if (p->axis_map[i] > p->axis_map[j]) {
+                    inv_parity = -inv_parity;
+                }
+            }
+        }
+        int det = inv_parity * (int)p->axis_sign[0] * (int)p->axis_sign[1] * (int)p->axis_sign[2];
+        float head_q[4];
+        for (int i = 0; i < 3; ++i) {
+            head_q[i] = sv[p->axis_map[i]] * (float)p->axis_sign[i] * (float)det;
+        }
+        head_q[3] = sw;
+        st = lume_direct_imu_push_quat(imu, head_q, ts_ns, out_pose);
+    } else {
+        float raw_a[3] = {0.0f, 0.0f, 0.0f};
+        float raw_g[3] = {0.0f, 0.0f, 0.0f};
+        if (p->value_encoding == LUME_IMU_ENCODING_F32) {
+            for (int i = 0; i < 3; ++i) {
+                raw_a[i] = read_f32_bo(report + p->accel_offset + (size_t)i * 4u, p->byte_order);
+                raw_g[i] = read_f32_bo(report + p->gyro_offset + (size_t)i * 4u, p->byte_order);
+            }
+        } else {
+            for (int i = 0; i < 3; ++i) {
+                raw_a[i] = (float)(int16_t)read_u16_bo(report + p->accel_offset + (size_t)i * 2u, p->byte_order);
+                raw_g[i] = (float)(int16_t)read_u16_bo(report + p->gyro_offset + (size_t)i * 2u, p->byte_order);
+            }
+        }
+
+        float head_a[3];
+        float head_g[3];
+        for (int i = 0; i < 3; ++i) {
+            head_a[i] = raw_a[p->axis_map[i]] * (float)p->axis_sign[i] * p->accel_scale;
+            head_g[i] = raw_g[p->axis_map[i]] * (float)p->axis_sign[i] * p->gyro_scale;
+        }
+        st = lume_direct_imu_push_sample(imu, head_g, head_a, ts_ns, out_pose);
+    }
     if (st == LUME_IMU_OK) {
         if (p->timestamp_offset != 0u) {
             imu->has_raw_ts = next_has_raw_ts;
@@ -1501,10 +2006,29 @@ LumeImuStatus lume_direct_imu_poll(LumeDirectImu* imu, int timeout_ms, LumePoseS
         return LUME_IMU_ERR_DISCONNECTED;
     }
 
+    int read_timeout_ms = timeout_ms;
+    if (imu->profile.stall_reopen_ns > 0u) {
+        uint64_t rem_ns = imu->profile.stall_reopen_ns;
+        if (imu->last_activity_is_monotonic && imu->last_activity_ns > 0u) {
+            uint64_t before_ns = monotonic_now_ns();
+            if (before_ns > imu->last_activity_ns) {
+                uint64_t elapsed_ns = before_ns - imu->last_activity_ns;
+                rem_ns = (elapsed_ns >= imu->profile.stall_reopen_ns)
+                             ? 0u
+                             : (imu->profile.stall_reopen_ns - elapsed_ns);
+            }
+        }
+        uint64_t rem_ms_u64 = (rem_ns == 0u) ? 0u : ((rem_ns + 999999ull) / 1000000ull);
+        int rem_ms = (rem_ms_u64 > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms_u64;
+        if (read_timeout_ms < 0 || read_timeout_ms > rem_ms) {
+            read_timeout_ms = rem_ms;
+        }
+    }
+
     uint8_t buf[LUME_IMU_MAX_PACKET_BYTES];
     size_t n = 0u;
     uint64_t recv_ns = 0u;
-    int rc = imu->ops.read_report(imu->ops.ctx, buf, sizeof(buf), timeout_ms, &n, &recv_ns);
+    int rc = imu->ops.read_report(imu->ops.ctx, buf, sizeof(buf), read_timeout_ms, &n, &recv_ns);
     if (rc < 0) {
         if (imu->ops.close_device != NULL) {
             imu->ops.close_device(imu->ops.ctx);
@@ -1517,10 +2041,44 @@ LumeImuStatus lume_direct_imu_poll(LumeDirectImu* imu, int timeout_ms, LumePoseS
         }
         return LUME_IMU_ERR_DISCONNECTED;
     }
+    uint64_t mono_after_ns = monotonic_now_ns();
+    uint64_t now_ns = (recv_ns > 0u) ? recv_ns : mono_after_ns;
+    bool now_is_monotonic = (recv_ns == 0u) ||
+                            (mono_after_ns > 0u &&
+                             ((recv_ns >= mono_after_ns) ? (recv_ns - mono_after_ns <= 1000000000ull)
+                                                         : (mono_after_ns - recv_ns <= 1000000000ull)));
     if (n == 0u) {
+        if (imu->profile.stall_reopen_ns > 0u && now_ns > 0u) {
+            if (imu->last_activity_ns == 0u ||
+                (!now_is_monotonic && imu->last_activity_is_monotonic && now_ns < imu->last_activity_ns)) {
+                imu->last_activity_ns = now_ns;
+                imu->last_activity_is_monotonic = now_is_monotonic;
+            } else if (now_ns >= imu->last_activity_ns &&
+                       (now_ns - imu->last_activity_ns) >= imu->profile.stall_reopen_ns) {
+                LumeImuStatus rst = lume_direct_imu_reconnect(imu);
+                if (rst == LUME_IMU_OK) {
+                    imu->stats.stall_reopen_count += 1u;
+                    if (!now_is_monotonic) {
+                        imu->last_activity_ns = now_ns;
+                        imu->last_activity_is_monotonic = false;
+                    }
+                    return LUME_IMU_NO_DATA;
+                }
+                imu->stats.disconnect_count += 1u;
+                if (imu->has_pose) {
+                    imu->latest.confidence = 0.0f;
+                }
+                return LUME_IMU_ERR_DISCONNECTED;
+            }
+        }
         return LUME_IMU_NO_DATA;
     }
-    return lume_direct_imu_push_report(imu, buf, n, recv_ns, out_pose);
+    LumeImuStatus st = lume_direct_imu_push_report(imu, buf, n, recv_ns, out_pose);
+    if (st == LUME_IMU_OK && now_ns > 0u) {
+        imu->last_activity_ns = now_ns;
+        imu->last_activity_is_monotonic = now_is_monotonic;
+    }
+    return st;
 }
 
 LumeImuStatus lume_direct_imu_latest_pose(const LumeDirectImu* imu, LumePoseSample* out_pose)

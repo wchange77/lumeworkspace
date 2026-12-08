@@ -37,6 +37,7 @@ extern "C" {
 #define LUME_IMU_MAX_PREDICT_NS        25000000ull /* 25 ms ceiling */
 #define LUME_IMU_MAX_RECENTER_NS       15000000ull /* <= 1 frame at 60 Hz */
 #define LUME_IMU_DEFAULT_RECENTER_NS   12000000ull /* 12 ms smooth Slerp */
+#define LUME_IMU_DEFAULT_STALL_REOPEN_NS 6000000000ull /* 6 s silent-stream HID auto-reopen */
 #define LUME_IMU_MAX_PROFILE_BYTES     4096u
 
 /* Generic USB HID descriptor constants (aligned with box/linux/src/hid_imu.rs). */
@@ -104,6 +105,16 @@ typedef enum LumeImuChecksumMode {
     LUME_IMU_CHECKSUM_XOR8 = 2
 } LumeImuChecksumMode;
 
+typedef enum LumeImuReportFormat {
+    LUME_IMU_FORMAT_ACCEL_GYRO = 0,
+    LUME_IMU_FORMAT_QUAT_Q30 = 1
+} LumeImuReportFormat;
+
+typedef enum LumeImuQuatOrder {
+    LUME_IMU_QUAT_WXYZ = 0,
+    LUME_IMU_QUAT_XYZW = 1
+} LumeImuQuatOrder;
+
 /*
  * Generic external HID IMU report profile (zero hardcoded vendor VID/PIDs).
  */
@@ -123,6 +134,23 @@ typedef struct LumeDirectImuProfile {
     int8_t axis_sign[3];     /* +1 or -1 per output axis */
     LumeImuChecksumMode checksum_mode;
     uint16_t checksum_offset;
+    /* Optional pre-fused Q30 quaternion report format (profile-driven; zero hardcoded firmware IDs). */
+    LumeImuReportFormat report_format;
+    uint16_t quat_offset;
+    LumeImuQuatOrder quat_order;
+    float quat_scale;        /* Divisor from raw int32 to unit quat (default 1073741824.0f = 2^30) */
+    float quat_norm_tol;     /* Max |norm^2 - 1| before rejecting corrupt quat packet (default 0.03f) */
+    /* Stalled HID stream recovery (0 disables auto-reopen; default 6 s). */
+    uint64_t stall_reopen_ns;
+    /* Opt-in slow yaw-drift absorption for magnetometer-free pre-fused quaternion streams. */
+    bool enable_quat_drift_absorber;
+    float drift_absorb_rate_rad_s; /* Default 0.0104719755f (~0.6 deg/s) */
+    float drift_absorb_window_s;   /* Default 0.5f */
+    /* Opt-in Casiez 2012 1-Euro adaptive filter (cutoff_hz = min_cutoff + beta * |speed_deg_s|). */
+    bool enable_one_euro_filter;
+    float one_euro_min_cutoff_hz;  /* Default 0.4f */
+    float one_euro_beta;           /* Default 0.08f (Hz per deg/s) */
+    float one_euro_d_cutoff_hz;    /* Default 1.0f */
 } LumeDirectImuProfile;
 
 /* ============================================================================
@@ -232,6 +260,7 @@ typedef struct LumeDirectImuStats {
     uint64_t packets_malformed;
     uint64_t disconnect_count;
     uint64_t reconnect_count;
+    uint64_t stall_reopen_count;
     float gyro_bias_rad_s[3];
     bool stationary;
 } LumeDirectImuStats;
@@ -267,6 +296,13 @@ LumeImuStatus lume_direct_imu_push_sample(LumeDirectImu* imu,
                                           uint64_t sensor_ts_ns,
                                           LumePoseSample* out_pose);
 
+/* Pushes a pre-fused head-frame unit quaternion [x, y, z, w], computes differential angular
+ * velocity for scanout prediction, and applies optional yaw-drift absorption / 1-Euro filtering. */
+LumeImuStatus lume_direct_imu_push_quat(LumeDirectImu* imu,
+                                        const float quat_xyzw[4],
+                                        uint64_t sensor_ts_ns,
+                                        LumePoseSample* out_pose);
+
 /* Requests smooth 3DoF recenter settling within <= 1 frame (default 12 ms <= 15 ms). */
 LumeImuStatus lume_direct_imu_request_recenter(LumeDirectImu* imu,
                                                uint64_t now_ns,
@@ -291,6 +327,14 @@ LumeImuStatus lume_direct_imu_encode_report(const LumeDirectImuProfile* profile,
                                             uint8_t* out_buf,
                                             size_t buf_cap,
                                             size_t* out_len);
+
+/* Utility: encodes a synthetic Q30 quaternion report conforming to `profile` (for tests). */
+LumeImuStatus lume_direct_imu_encode_quat_q30_report(const LumeDirectImuProfile* profile,
+                                                     const float quat_sensor_xyzw[4],
+                                                     uint32_t raw_ts,
+                                                     uint8_t* out_buf,
+                                                     size_t buf_cap,
+                                                     size_t* out_len);
 
 #ifdef __cplusplus
 }

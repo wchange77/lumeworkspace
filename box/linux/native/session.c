@@ -59,6 +59,36 @@ int linux_box_sign(EVP_PKEY *key, const uint8_t *msg, size_t len, uint8_t sig[64
     return ok;
 }
 
+static int drain_decoded(LinuxDecoder *decoder, LinuxDecoderNextFn next, uint32_t tile,
+                         LumeFramePool *pool, LumeTileQos *qos, uint64_t now_us) {
+    LumeFrameDescriptor desc;
+    int rc;
+    while ((rc = next(decoder, &desc)) > 0) {
+        desc.tile_id = tile;
+        bool shown = lume_frame_pool_submit_direct(pool, &desc) == LUME_POOL_OK;
+        if (!shown && desc.release_cb)
+            desc.release_cb(desc.release_ctx, desc.frame_seq);
+        if (qos)
+            lume_tile_qos_frame_done(qos, shown, now_us);
+    }
+    return rc;
+}
+
+int linux_decoder_feed(LinuxDecoder *decoder, LinuxDecoderPushFn push, LinuxDecoderNextFn next,
+                       uint32_t tile, LumeFramePool *pool, LumeTileQos *qos,
+                       const uint8_t *au, size_t len, uint64_t capture_us, uint64_t now_us) {
+    int rc = push(decoder, au, len, capture_us);
+    if (rc == -EAGAIN) {
+        rc = drain_decoded(decoder, next, tile, pool, qos, now_us);
+        if (rc < 0)
+            return rc;
+        rc = push(decoder, au, len, capture_us);
+    }
+    if (rc < 0)
+        return rc;
+    return drain_decoded(decoder, next, tile, pool, qos, now_us);
+}
+
 #ifdef LUME_LINUX_KMS
 static void key_request(LinuxMedia *m, LumeQosActions actions) {
     if (actions.idr_reason)
@@ -76,17 +106,8 @@ static int decode(LinuxMedia *m, uint64_t seq, uint64_t capture, const uint8_t *
         return verdict;
     if (reset)
         linux_decoder_reset(m->decoder);
-    int rc = linux_decoder_push(m->decoder, au, len, capture);
-    if (rc >= 0) {
-        LumeFrameDescriptor desc;
-        while ((rc = linux_decoder_next(m->decoder, &desc)) > 0) {
-            desc.tile_id = m->tile;
-            bool shown = lume_frame_pool_submit_direct(m->pool, &desc) == LUME_POOL_OK;
-            if (!shown)
-                desc.release_cb(desc.release_ctx, desc.frame_seq);
-            lume_tile_qos_frame_done(&m->qos, shown, now);
-        }
-    }
+    int rc = linux_decoder_feed(m->decoder, linux_decoder_push, linux_decoder_next,
+                                m->tile, m->pool, &m->qos, au, len, capture, now);
     if (rc < 0) {
         lume_frame_pool_drain(m->pool, NULL);
         key_request(m, lume_tile_qos_on_decode_error(&m->qos, now));

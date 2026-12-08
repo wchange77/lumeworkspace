@@ -91,7 +91,7 @@ int linux_decoder_push(LinuxDecoder *d, const uint8_t *au, size_t len, uint64_t 
     d->packet->pts = (int64_t)capture;
     rc = avcodec_send_packet(d->codec, d->packet);
     av_packet_unref(d->packet);
-    return rc;
+    return rc == AVERROR(EAGAIN) ? -EAGAIN : rc;
 }
 
 static void release_frame(void *ctx, uint64_t seq) {

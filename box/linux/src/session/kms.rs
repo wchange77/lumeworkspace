@@ -41,11 +41,79 @@ extern "C" {
     fn linux_scanout_present(scanout: *mut c_void) -> i32;
 }
 
+pub(super) trait Scanout {
+    fn import_texture(&mut self, desc: &LumeFrameDescriptor) -> std::io::Result<u32>;
+    fn delete_texture(&mut self, texture: u32);
+    fn begin(&mut self);
+    fn draw(
+        &mut self,
+        texture: u32,
+        viewport: &[u32; 4],
+        clip: &Matrix4,
+        view: &Matrix4,
+        vertices: &[Vertex],
+        indices: &[u16],
+    );
+    fn present(&mut self) -> std::io::Result<()>;
+}
+
+struct NativeScanout(NonNull<c_void>);
+
+impl Scanout for NativeScanout {
+    fn import_texture(&mut self, desc: &LumeFrameDescriptor) -> std::io::Result<u32> {
+        let mut id = 0;
+        let rc = unsafe { linux_scanout_texture(self.0.as_ptr(), desc, &mut id) };
+        os_result(rc)?;
+        Ok(id)
+    }
+
+    fn delete_texture(&mut self, texture: u32) {
+        unsafe { linux_scanout_delete_texture(texture) };
+    }
+
+    fn begin(&mut self) {
+        unsafe { linux_scanout_begin() };
+    }
+
+    fn draw(
+        &mut self,
+        texture: u32,
+        viewport: &[u32; 4],
+        clip: &Matrix4,
+        view: &Matrix4,
+        vertices: &[Vertex],
+        indices: &[u16],
+    ) {
+        unsafe {
+            linux_scanout_draw(
+                self.0.as_ptr(),
+                texture,
+                viewport,
+                clip,
+                view,
+                vertices.as_ptr(),
+                indices.as_ptr(),
+                indices.len() as i32,
+            );
+        }
+    }
+
+    fn present(&mut self) -> std::io::Result<()> {
+        os_result(unsafe { linux_scanout_present(self.0.as_ptr()) })
+    }
+}
+
+impl Drop for NativeScanout {
+    fn drop(&mut self) {
+        unsafe { linux_scanout_close(self.0.as_ptr()) };
+    }
+}
+
 // shortcut: KMS/GBM uses EGL to sample DMA-BUF and keeps one GPU copy per
 // visible tile. Import into Vulkan and add optical warp after display HIL.
 pub(super) struct Kms {
-    handle: NonNull<c_void>,
-    textures: BTreeMap<u32, Texture>,
+    scanout: Box<dyn Scanout>,
+    textures: BTreeMap<u32, u32>,
     failed: bool,
     presented: bool,
 }
@@ -74,42 +142,59 @@ impl Kms {
         ))?;
         let handle = NonNull::new(handle).ok_or("DRM/KMS did not return a display")?;
         Ok(Self {
-            handle,
+            scanout: Box::new(NativeScanout(handle)),
             textures: BTreeMap::new(),
             failed: false,
             presented: false,
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn with_scanout(scanout: Box<dyn Scanout>) -> Self {
+        Self {
+            scanout,
+            textures: BTreeMap::new(),
+            failed: false,
+            presented: false,
+        }
+    }
+
     pub(super) fn draw(&mut self, frame: &FrameDraw<'_, ()>) -> Result<(), String> {
-        self.textures
-            .retain(|id, _| frame.tiles.iter().any(|tile| tile.tile_id == *id));
+        let mut stale = Vec::new();
+        self.textures.retain(|id, texture| {
+            let keep = frame.tiles.iter().any(|tile| tile.tile_id == *id);
+            if !keep {
+                stale.push(*texture);
+            }
+            keep
+        });
+        for texture in stale {
+            self.scanout.delete_texture(texture);
+        }
         for tile in frame.tiles {
             if let Some((desc, _)) = tile.image() {
-                let mut id = 0;
-                let rc = unsafe { linux_scanout_texture(self.handle.as_ptr(), desc, &mut id) };
-                os_result(rc)
+                let id = self
+                    .scanout
+                    .import_texture(desc)
                     .map_err(|e| format!("KMS DMA-BUF import for tile {}: {e}", tile.tile_id))?;
-                self.textures.insert(tile.tile_id, Texture(id));
+                if let Some(old) = self.textures.insert(tile.tile_id, id) {
+                    self.scanout.delete_texture(old);
+                }
             }
         }
-        unsafe { linux_scanout_begin() };
+        self.scanout.begin();
         for eye in frame.eyes {
             let clip = egl_clip(eye.clip_from_eye);
             for tile in frame.tiles {
-                if let Some(texture) = self.textures.get(&tile.tile_id) {
-                    unsafe {
-                        linux_scanout_draw(
-                            self.handle.as_ptr(),
-                            texture.0,
-                            &eye.viewport,
-                            &clip,
-                            &eye.eye_from_world,
-                            tile.mesh.vertices.as_ptr(),
-                            tile.mesh.indices.as_ptr(),
-                            tile.mesh.indices.len() as i32,
-                        );
-                    }
+                if let Some(&texture) = self.textures.get(&tile.tile_id) {
+                    self.scanout.draw(
+                        texture,
+                        &eye.viewport,
+                        &clip,
+                        &eye.eye_from_world,
+                        &tile.mesh.vertices,
+                        &tile.mesh.indices,
+                    );
                 }
             }
         }
@@ -118,16 +203,25 @@ impl Kms {
     }
 
     fn present(&mut self) -> std::io::Result<()> {
-        os_result(unsafe { linux_scanout_present(self.handle.as_ptr()) })
+        self.scanout
+            .present()
             .inspect_err(|_| self.failed = true)?;
         self.presented = true;
         Ok(())
     }
 
+    pub(super) fn drop_tile_texture(&mut self, tile_id: u32) {
+        if let Some(texture) = self.textures.remove(&tile_id) {
+            self.scanout.delete_texture(texture);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
-        self.textures.clear();
+        for (_, texture) in std::mem::take(&mut self.textures) {
+            self.scanout.delete_texture(texture);
+        }
         if self.presented && !self.failed {
-            unsafe { linux_scanout_begin() };
+            self.scanout.begin();
             let _ = self.present();
         }
     }
@@ -144,16 +238,9 @@ fn egl_clip(mut projection: Matrix4) -> Matrix4 {
 
 impl Drop for Kms {
     fn drop(&mut self) {
-        self.textures.clear();
-        unsafe { linux_scanout_close(self.handle.as_ptr()) };
-    }
-}
-
-struct Texture(u32);
-
-impl Drop for Texture {
-    fn drop(&mut self) {
-        unsafe { linux_scanout_delete_texture(self.0) };
+        for (_, texture) in std::mem::take(&mut self.textures) {
+            self.scanout.delete_texture(texture);
+        }
     }
 }
 

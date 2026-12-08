@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 import copy
 import ctypes
 from ctypes import wintypes
@@ -14,9 +15,10 @@ from apply_branding import DEFAULT_CONFIG_PATH, load_config
 from bringup_check import (
     JOURNAL_MAGIC, JOURNAL_MAX_BYTES, check_isolation, check_mit_vdd_hardening,
     check_topology_journal, detect_conflicting_idd_drivers, detect_hdr_capture_state,
-    detect_hybrid_gpu, detect_remote_session, fnv1a_64_hex, format_doctor_text, known_folder,
-    local_query, macos_signing_status, main as bringup_main, profile_roots, run_doctor,
-    validate_manifests, windows_service_status,
+    detect_hybrid_gpu, detect_os_build, detect_powershell_policy, detect_remote_session,
+    detect_smart_app_control, detect_wgc_support, fnv1a_64_hex, format_doctor_text,
+    is_discrete_gpu, known_folder, local_query, macos_signing_status, main as bringup_main,
+    preferred_journal_path, profile_roots, run_doctor, validate_manifests, windows_service_status,
 )
 import vdd_mit_config
 
@@ -158,6 +160,84 @@ class BringupCheckTest(unittest.TestCase):
         self.assertEqual(dup.severity, "warn")
         self.assertIn("2 Root\\MttVDD", dup.detail)
 
+        # Generalized ROOT\DISPLAY\* conflict detection without any brand keywords.
+        generic_root = detect_conflicting_idd_drivers([
+            {"name": "Generic Display Adapter", "hardware_id": r"ROOT\CUSTOM_IDD", "instance_id": r"root\display\0003"},
+            {"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0000"},
+        ])
+        self.assertEqual(generic_root.severity, "warn")
+        self.assertIn("Generic Display Adapter", generic_root.detail)
+
+        basic = detect_conflicting_idd_drivers([
+            {"name": "Microsoft Basic Display Adapter", "hardware_id": r"ROOT\BASICDISPLAY", "instance_id": r"ROOT\BASICDISPLAY\0000"},
+            {"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0000"},
+        ])
+        self.assertEqual(basic.severity, "pass")
+
+    def test_doctor_is_discrete_gpu_matrix(self):
+        gib = 1024 * 1024 * 1024
+        cases = [
+            ("NVIDIA GeForce RTX 4070", 0x10DE, 12 * gib, True),
+            ("NVIDIA GeForce GT 710", 0x10DE, 1 * gib, False),
+            ("Intel(R) Arc(TM) A770 Graphics", 0x8086, 16 * gib, True),
+            ("Intel(R) Arc(TM) B580 Graphics", 0x8086, 12 * gib, True),
+            ("Intel(R) Arc(TM) Pro A60", 0x8086, 12 * gib, True),
+            ("Intel(R) Arc(TM) Graphics", 0x8086, 4 * gib, False),
+            ("Intel(R) Arc(TM) 140V GPU", 0x8086, 4 * gib, False),
+            ("Intel(R) Iris(R) Xe Graphics", 0x8086, 4 * gib, False),
+            ("Intel(R) UHD Graphics 770", 0x8086, 4 * gib, False),
+            ("AMD Radeon RX 7800 XT", 0x1002, 16 * gib, True),
+            ("AMD Radeon RX 7900M", 0x1002, 16 * gib, True),
+            ("AMD Radeon(TM) Graphics", 0x1002, 4 * gib, False),
+            ("AMD Radeon(TM) Vega 8 Graphics", 0x1002, 2 * gib, False),
+            ("AMD Radeon(TM) 780M", 0x1002, 4 * gib, False),
+            ("AMD Radeon 890M Graphics", 0x1002, 4 * gib, False),
+            ("AMD Radeon RX 6400", 0x1002, 1 * gib, False),
+            ("Microsoft Basic Render Driver", 0x1414, 4 * gib, False),
+        ]
+        for desc, vid, vram, expected in cases:
+            with self.subTest(desc=desc, vram=vram):
+                self.assertEqual(is_discrete_gpu(desc, vid, vram), expected)
+
+    def test_doctor_os_build_sac_powershell_wgc_matrix(self):
+        self.assertEqual(detect_os_build(None).severity, "info")
+        self.assertEqual(detect_os_build(18363).severity, "fail")
+        self.assertEqual(detect_os_build(19041).severity, "pass")
+        self.assertEqual(detect_os_build(22631).severity, "pass")
+
+        self.assertEqual(detect_smart_app_control("win32", 1).severity, "fail")
+        self.assertEqual(detect_smart_app_control("win32", 2).severity, "warn")
+        self.assertEqual(detect_smart_app_control("win32", 0).severity, "pass")
+        self.assertEqual(detect_smart_app_control("win32", None).severity, "pass")
+        self.assertEqual(detect_smart_app_control("darwin", None).severity, "info")
+
+        self.assertEqual(detect_powershell_policy(None).severity, "info")
+        self.assertEqual(detect_powershell_policy("Restricted").severity, "warn")
+        self.assertEqual(detect_powershell_policy("AllSigned").severity, "warn")
+        self.assertEqual(detect_powershell_policy("RemoteSigned").severity, "pass")
+        self.assertEqual(detect_powershell_policy("Bypass").severity, "pass")
+
+        self.assertEqual(detect_wgc_support(None).severity, "info")
+        self.assertEqual(detect_wgc_support(True).severity, "pass")
+        self.assertEqual(detect_wgc_support(False).severity, "warn")
+
+    def test_preferred_journal_path_prefers_privileged_recovery_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            priv_dir = base / "ProgramFiles" / "LumeWorkspace"
+            priv_dir.mkdir(parents=True)
+            fallback = base / "LocalAppData" / "LumeWorkspace" / "display-topology.journal"
+            binding = priv_dir / "vdd-mit-device.txt"
+            with patch("bringup_check.default_journal_path", return_value=fallback), \
+                    patch("bringup_check.default_vdd_binding_path", return_value=binding):
+                self.assertEqual(preferred_journal_path("win32", self.brand), fallback)
+                std = priv_dir / "vdd-recovery-ROOT~DISPLAY~0001.journal"
+                std.write_text("stub", encoding="ascii")
+                self.assertEqual(preferred_journal_path("win32", self.brand), std)
+                alt = priv_dir / "vdd-mit-recovery-ROOT~DISPLAY~0000.journal"
+                alt.write_text("stub", encoding="ascii")
+                self.assertEqual(preferred_journal_path("win32", self.brand), alt)
+
     def test_doctor_detects_rdp_hybrid_gpu_and_hdr(self):
         rdp = detect_remote_session("win32", is_rdp=True, env={"SESSIONNAME": "RDP-Tcp#0"})
         self.assertEqual(rdp.severity, "warn")
@@ -271,21 +351,52 @@ class BringupCheckTest(unittest.TestCase):
                 "hdr_10bit_capture",
                 "stale_topology_journal",
                 "mit_vdd_hardening",
+                "os_build",
+                "smart_app_control",
+                "powershell_policy",
+                "wgc_supported",
             })
+            self.assertIn("facts", payload)
+            for key in (
+                "os_build", "smart_app_control", "powershell_policy", "wgc_supported",
+                "remote_session", "has_discrete_gpu", "discrete_gpu_name",
+                "discrete_gpu_vram_bytes", "hardware_gpu_count", "hybrid_gpu",
+                "hdr_active", "conflicting_idd", "mttvdd_instance_count", "stale_journal",
+            ):
+                self.assertIn(key, payload["facts"])
             self.assertIn("LumeWorkspace Host Doctor", format_doctor_text(payload))
 
+            gib = 1024 * 1024 * 1024
             report = run_doctor(
                 platform="win32",
                 brand=self.brand,
                 journal_path=jpath,
                 binding_path=Path(directory) / "vdd-mit-device.txt",
-                drivers=[],
-                adapters=[],
-                displays=[],
+                drivers=[{"name": "MttVDD", "hardware_id": r"Root\MttVDD", "instance_id": r"ROOT\DISPLAY\0000"}],
+                adapters=[{
+                    "description": "NVIDIA GeForce RTX 4070",
+                    "vendor_id": 0x10DE,
+                    "dedicated_vram_bytes": 12 * gib,
+                    "is_software": False,
+                    "is_high_performance": True,
+                    "has_active_outputs": True,
+                }],
+                displays=[{"name": "DISPLAY1", "hdr_enabled": False, "bits_per_color": 8}],
                 is_rdp=False,
                 env={"SESSIONNAME": "Console"},
+                os_build=22631,
+                smart_app_control=0,
+                powershell_policy="RemoteSigned",
+                wgc_supported=True,
             )
             self.assertTrue(report["ok"])
+            self.assertEqual(report["facts"]["os_build"], 22631)
+            self.assertEqual(report["facts"]["smart_app_control"], 0)
+            self.assertEqual(report["facts"]["powershell_policy"], "RemoteSigned")
+            self.assertTrue(report["facts"]["wgc_supported"])
+            self.assertTrue(report["facts"]["has_discrete_gpu"])
+            self.assertEqual(report["facts"]["discrete_gpu_name"], "NVIDIA GeForce RTX 4070")
+            self.assertEqual(report["facts"]["discrete_gpu_vram_bytes"], 12 * gib)
 
             bad_binding = Path(directory) / "bad-binding.txt"
             bad_binding.write_text("not-valid-binding\n", encoding="ascii")
@@ -294,14 +405,20 @@ class BringupCheckTest(unittest.TestCase):
                 brand=self.brand,
                 journal_path=jpath,
                 binding_path=bad_binding,
-                drivers=[],
+                drivers=[{"name": "Generic IDD", "hardware_id": r"ROOT\OTHER", "instance_id": r"ROOT\DISPLAY\0002"}],
                 adapters=[],
                 displays=[],
                 is_rdp=False,
                 env={"SESSIONNAME": "Console"},
+                os_build=18363,
+                smart_app_control=1,
+                powershell_policy="Restricted",
+                wgc_supported=False,
             )
             self.assertFalse(failed["ok"])
-            self.assertEqual(failed["summary"]["fail"], 1)
+            self.assertEqual(failed["summary"]["fail"], 3)
+            self.assertTrue(failed["facts"]["conflicting_idd"])
+            self.assertFalse(failed["facts"]["wgc_supported"])
 
 
 if __name__ == "__main__":

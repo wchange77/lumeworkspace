@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from apply_branding import DEFAULT_CONFIG_PATH, load_config
@@ -19,6 +20,25 @@ from desktop_release import CHECKSUMS_NAME, HUBBRIDGE_NAME, normalize_version, v
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=90, **kwargs).stdout
+
+
+def _hdiutil_with_retry(action: str, *args, **kwargs) -> None:
+    for attempt in range(1, 4):
+        try:
+            run("hdiutil", action, *args, stderr=subprocess.PIPE, **kwargs)
+            return
+        except subprocess.CalledProcessError as exc:
+            diagnostic = (exc.stderr or b"").decode(errors="replace").strip()
+            if diagnostic:
+                print(diagnostic, file=sys.stderr, flush=True)
+            lower = diagnostic.casefold()
+            transient = "resource busy" in lower or "resource temporarily unavailable" in lower
+            if attempt == 3 or not transient:
+                raise
+            delay = 2 ** attempt
+            print(f"hdiutil {action} transient error (attempt {attempt}/3); retrying in {delay}s",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
 
 
 def require(condition: bool, message: str) -> None:
@@ -125,8 +145,8 @@ def smoke(artifact: Path, config: dict, *, version: str | None = None,
                           env={**os.environ, "LD_LIBRARY_PATH": str(library)})
             verify_hubbridge(library / HUBBRIDGE_NAME, bundle_hubbridge, scratch)
         elif artifact.suffix == ".dmg" and sys.platform == "darwin":
-            run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", root, artifact,
-                stdout=subprocess.DEVNULL)
+            _hdiutil_with_retry("attach", "-readonly", "-nobrowse", "-mountpoint", root, artifact,
+                                stdout=subprocess.DEVNULL)
             try:
                 app = root / f"{product}.app"
                 scan_payload(app, config)
@@ -141,7 +161,7 @@ def smoke(artifact: Path, config: dict, *, version: str | None = None,
                 verify_native(executable / product, config, version=version)
                 verify_hubbridge(executable / HUBBRIDGE_NAME, bundle_hubbridge, scratch)
             finally:
-                run("hdiutil", "detach", root, stdout=subprocess.DEVNULL)
+                _hdiutil_with_retry("detach", root, stdout=subprocess.DEVNULL)
         else:
             raise ValueError(f"Run the smoke test on the platform for {artifact.suffix}")
 

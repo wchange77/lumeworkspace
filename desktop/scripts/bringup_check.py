@@ -23,6 +23,9 @@ from desktop_release import validate_xmake_lock
 
 JOURNAL_MAGIC = "lume_display_topology_v1"
 JOURNAL_MAX_BYTES = 256 * 1024
+MIN_SUPPORTED_WINDOWS_BUILD = 19041
+MIN_DISCRETE_GPU_VRAM_BYTES = 2 * 1024 * 1024 * 1024
+_UNSET = object()
 CONFLICTING_IDD_NEEDLES = (
     "parsec virtual display",
     "spacedesk",
@@ -218,6 +221,46 @@ def default_vdd_binding_path(platform: str, brand: dict | None = None) -> Path |
     return prog_files / dir_name / "vdd-mit-device.txt"
 
 
+def preferred_journal_path(platform: str, brand: dict | None = None) -> Path:
+    fallback = default_journal_path(platform, brand)
+    if platform != "win32":
+        return fallback
+    binding = default_vdd_binding_path(platform, brand)
+    if binding is None:
+        return fallback
+    priv_dir = binding.parent
+    try:
+        st = priv_dir.lstat()
+    except OSError:
+        return fallback
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return fallback
+    alt_matches: list[Path] = []
+    std_matches: list[Path] = []
+    try:
+        entries = list(priv_dir.iterdir())
+    except OSError:
+        return fallback
+    for entry in entries:
+        name = entry.name
+        is_alt = name.startswith("vdd-mit-recovery-") and name.endswith(".journal") and len(name) > len("vdd-mit-recovery-.journal")
+        is_std = (not is_alt) and name.startswith("vdd-recovery-") and name.endswith(".journal") and len(name) > len("vdd-recovery-.journal")
+        if not is_alt and not is_std:
+            continue
+        try:
+            est = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+            continue
+        (alt_matches if is_alt else std_matches).append(entry)
+    if alt_matches:
+        return sorted(alt_matches)[0]
+    if std_matches:
+        return sorted(std_matches)[0]
+    return fallback
+
+
 def _parse_json_list(raw: str | None) -> list[dict]:
     if not raw or not raw.strip():
         return []
@@ -253,23 +296,92 @@ def query_windows_display_drivers() -> list[dict[str, str]] | None:
     ]
 
 
+def _parse_pci_vendor_id(pnp_device_id: str) -> int:
+    match = re.search(r"VEN_([0-9A-Fa-f]{4})", pnp_device_id or "")
+    return int(match.group(1), 16) if match else 0
+
+
 def query_windows_gpu_adapters() -> list[dict] | None:
     output = local_query([
         "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
         "$g = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | "
-        "Select-Object Name,AdapterCompatibility,Status; "
+        "Select-Object Name,AdapterCompatibility,Status,AdapterRAM,PNPDeviceID; "
         "if ($g) { $g | ConvertTo-Json -Compress } else { '[]' }",
     ])
     if output is None:
         return None
-    return [
-        {
+    adapters: list[dict] = []
+    for item in _parse_json_list(output):
+        raw_ram = item.get("AdapterRAM")
+        vram = int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram > 0 else 0
+        adapters.append({
             "description": str(item.get("Name") or ""),
             "vendor": str(item.get("AdapterCompatibility") or ""),
             "status": str(item.get("Status") or ""),
-        }
-        for item in _parse_json_list(output)
-    ]
+            "vendor_id": _parse_pci_vendor_id(str(item.get("PNPDeviceID") or "")),
+            "dedicated_vram_bytes": vram,
+        })
+    return adapters
+
+
+def query_windows_os_build() -> int | None:
+    get_ver = getattr(sys, "getwindowsversion", None)
+    if get_ver is None:
+        return None
+    try:
+        build = int(get_ver().build)
+        return build if build > 0 else None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def query_windows_smart_app_control() -> int | None:
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\CI\Policy",
+        ) as key:
+            value, reg_type = winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")
+            if reg_type == winreg.REG_DWORD:
+                return int(value)
+    except OSError:
+        return None
+    return None
+
+
+def query_windows_powershell_policy() -> str | None:
+    output = local_query([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "Get-ExecutionPolicy",
+    ])
+    if output is None:
+        return None
+    policy = output.strip()
+    return policy or None
+
+
+def query_windows_wgc_supported() -> bool | None:
+    output = local_query([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "try { "
+        "$null = [Windows.Graphics.Capture.GraphicsCaptureSession,"
+        "Windows.Graphics.Capture,ContentType=WindowsRuntime]; "
+        "if ([Windows.Graphics.Capture.GraphicsCaptureSession]::IsSupported()) { 'true' } "
+        "else { 'false' } "
+        "} catch { 'false' }",
+    ])
+    if output is None:
+        return None
+    low = output.strip().casefold()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return None
 
 
 def query_windows_hdr_displays() -> list[dict] | None:
@@ -322,7 +434,8 @@ def detect_conflicting_idd_drivers(drivers: Sequence[Mapping[str, str]] | None) 
         if hardware_ids & {r"root\mttvdd", "mttvdd"}:
             mttvdd_instances.append(inst or name or "Root\\MttVDD")
             continue
-        if (any(needle in combined for needle in CONFLICTING_IDD_NEEDLES)
+        if (inst.casefold().startswith("root\\display\\")
+                or any(needle in combined for needle in CONFLICTING_IDD_NEEDLES)
                 or "virtual display" in combined
                 or "indirect display" in combined):
             conflicts.append(name or hwid or inst)
@@ -383,6 +496,148 @@ def detect_remote_session(platform: str, *, is_rdp: bool | None = None,
         severity="pass",
         summary="Local interactive host environment",
         detail=f"Platform: {platform}.",
+    )
+
+
+def is_discrete_gpu(description: str, vendor_id: int, dedicated_vram_bytes: int) -> bool:
+    """Classify discrete hardware GPUs matching lume::host_doctor::IsDiscreteGpu."""
+    if dedicated_vram_bytes < MIN_DISCRETE_GPU_VRAM_BYTES:
+        return False
+    low = (description or "").casefold()
+    if "microsoft basic" in low or vendor_id == 0x1414:
+        return False
+
+    if vendor_id == 0x10DE or (vendor_id == 0 and "nvidia" in low):
+        return True
+
+    if vendor_id == 0x8086 or (vendor_id == 0 and "intel" in low):
+        return bool(re.search(
+            r"(?<![a-z0-9])arc(?:\s*\((?:tm|r)\))?(?:[\s-]+pro)?[\s-]+[ab][0-9]",
+            low,
+        ))
+
+    if vendor_id in (0x1002, 0x1022) or (vendor_id == 0 and ("amd" in low or "radeon" in low)):
+        if ("radeon(tm) graphics" in low
+                or "radeon graphics" in low
+                or "vega" in low
+                or re.search(r"(?<!\d)\d{3}m(?![a-z0-9])", low)):
+            return False
+        return True
+
+    return False
+
+
+def detect_os_build(os_build: int | None) -> DoctorCheck:
+    if os_build is None or os_build <= 0:
+        return DoctorCheck(
+            id="os_build",
+            severity="info",
+            summary="Windows OS build version unavailable",
+            detail="Run --doctor on Windows to verify OS build >= 19041.",
+        )
+    if os_build >= MIN_SUPPORTED_WINDOWS_BUILD:
+        return DoctorCheck(
+            id="os_build",
+            severity="pass",
+            summary="Windows OS build meets minimum requirement (>= 19041)",
+            detail=f"Detected Windows build {os_build}.",
+        )
+    return DoctorCheck(
+        id="os_build",
+        severity="fail",
+        summary="Windows OS build is below required minimum 19041",
+        detail=(
+            f"Detected Windows build {os_build}; "
+            "Windows 10 2004 (19041) or newer is required for WGC capture."
+        ),
+    )
+
+
+def detect_smart_app_control(platform: str, state: int | None) -> DoctorCheck:
+    is_win = platform.casefold() in {"win32", "windows"}
+    if not is_win and state is None:
+        return DoctorCheck(
+            id="smart_app_control",
+            severity="info",
+            summary="Smart App Control check is Windows-only",
+            detail="VerifiedAndReputablePolicyState applies only to Windows hosts.",
+        )
+    if state == 1:
+        return DoctorCheck(
+            id="smart_app_control",
+            severity="fail",
+            summary="Smart App Control is enforced (VerifiedAndReputablePolicyState=1)",
+            detail="Smart App Control blocks unsigned local executables and scripts.",
+        )
+    if state == 2:
+        return DoctorCheck(
+            id="smart_app_control",
+            severity="warn",
+            summary="Smart App Control is in evaluation mode (VerifiedAndReputablePolicyState=2)",
+            detail="Evaluation mode may promote to enforcement and block unsigned local binaries.",
+        )
+    if state is None or state <= 0:
+        return DoctorCheck(
+            id="smart_app_control",
+            severity="pass",
+            summary="Smart App Control is disabled or absent",
+            detail=(
+                "VerifiedAndReputablePolicyState=0 (Off)."
+                if state == 0
+                else "VerifiedAndReputablePolicyState registry value not present."
+            ),
+        )
+    return DoctorCheck(
+        id="smart_app_control",
+        severity="warn",
+        summary="Unexpected Smart App Control policy state",
+        detail=f"VerifiedAndReputablePolicyState={state}.",
+    )
+
+
+def detect_powershell_policy(policy: str | None) -> DoctorCheck:
+    if not policy:
+        return DoctorCheck(
+            id="powershell_policy",
+            severity="info",
+            summary="PowerShell execution policy unavailable",
+            detail="Run --doctor on Windows to inspect PowerShell ExecutionPolicy.",
+        )
+    if policy.casefold() in {"restricted", "allsigned"}:
+        return DoctorCheck(
+            id="powershell_policy",
+            severity="warn",
+            summary=f"PowerShell execution policy restricts local scripts ({policy})",
+            detail="Use RemoteSigned/Bypass or pass -ExecutionPolicy Bypass for local .ps1 bringup scripts.",
+        )
+    return DoctorCheck(
+        id="powershell_policy",
+        severity="pass",
+        summary="PowerShell execution policy permits local scripts",
+        detail=f"ExecutionPolicy: {policy}.",
+    )
+
+
+def detect_wgc_support(supported: bool | None) -> DoctorCheck:
+    if supported is None:
+        return DoctorCheck(
+            id="wgc_supported",
+            severity="info",
+            summary="Windows Graphics Capture (WGC) availability unavailable",
+            detail="Run --doctor on Windows to probe GraphicsCaptureSession::IsSupported().",
+        )
+    if supported:
+        return DoctorCheck(
+            id="wgc_supported",
+            severity="pass",
+            summary="Windows Graphics Capture (WGC) is supported",
+            detail="GraphicsCaptureSession::IsSupported() returned true.",
+        )
+    return DoctorCheck(
+        id="wgc_supported",
+        severity="warn",
+        summary="Windows Graphics Capture (WGC) is not supported in this environment",
+        detail="Single-window capture and direct WGC capture require WGC support.",
     )
 
 
@@ -719,12 +974,16 @@ def run_doctor(
     is_rdp: bool | None = None,
     env: Mapping[str, str] | None = None,
     now_epoch: float | None = None,
+    os_build: int | None | object = _UNSET,
+    smart_app_control: int | None | object = _UNSET,
+    powershell_policy: str | None | object = _UNSET,
+    wgc_supported: bool | None | object = _UNSET,
     pin_path: Path = vdd_mit_config.DEFAULT_PIN_PATH,
     repo_root: Path = vdd_mit_config.DEFAULT_REPO_ROOT,
 ) -> dict:
     plat = sys.platform if platform is None else platform
     cfg = load_config(DEFAULT_CONFIG_PATH) if brand is None else brand
-    jpath = default_journal_path(plat, cfg) if journal_path is None else journal_path
+    jpath = preferred_journal_path(plat, cfg) if journal_path is None else journal_path
     bpath = default_vdd_binding_path(plat, cfg) if binding_path is None else binding_path
 
     if plat == "win32":
@@ -734,28 +993,119 @@ def run_doctor(
             adapters = query_windows_gpu_adapters()
         if displays is None:
             displays = query_windows_hdr_displays()
+        if os_build is _UNSET:
+            os_build = query_windows_os_build()
+        if smart_app_control is _UNSET:
+            smart_app_control = query_windows_smart_app_control()
+        if powershell_policy is _UNSET:
+            powershell_policy = query_windows_powershell_policy()
+        if wgc_supported is _UNSET:
+            wgc_supported = query_windows_wgc_supported()
+    else:
+        if os_build is _UNSET:
+            os_build = None
+        if smart_app_control is _UNSET:
+            smart_app_control = None
+        if powershell_policy is _UNSET:
+            powershell_policy = None
+        if wgc_supported is _UNSET:
+            wgc_supported = None
+
+    os_build_val = os_build if isinstance(os_build, int) and not isinstance(os_build, bool) and os_build > 0 else None
+    sac_val = smart_app_control if isinstance(smart_app_control, int) and not isinstance(smart_app_control, bool) and smart_app_control >= 0 else None
+    ps_val = str(powershell_policy) if isinstance(powershell_policy, str) and powershell_policy else None
+    wgc_val = wgc_supported if isinstance(wgc_supported, bool) else None
+
+    idd_check = detect_conflicting_idd_drivers(drivers)
+    remote_check = detect_remote_session(plat, is_rdp=is_rdp, env=env)
+    gpu_check = detect_hybrid_gpu(adapters)
+    hdr_check = detect_hdr_capture_state(displays)
+    journal_check = check_topology_journal(jpath, now_epoch=now_epoch)
+    vdd_check = check_mit_vdd_hardening(
+        platform=plat,
+        binding_path=bpath,
+        pin_path=pin_path,
+        repo_root=repo_root,
+    )
 
     checks = [
-        detect_conflicting_idd_drivers(drivers),
-        detect_remote_session(plat, is_rdp=is_rdp, env=env),
-        detect_hybrid_gpu(adapters),
-        detect_hdr_capture_state(displays),
-        check_topology_journal(jpath, now_epoch=now_epoch),
-        check_mit_vdd_hardening(
-            platform=plat,
-            binding_path=bpath,
-            pin_path=pin_path,
-            repo_root=repo_root,
-        ),
+        idd_check,
+        remote_check,
+        gpu_check,
+        hdr_check,
+        journal_check,
+        vdd_check,
+        detect_os_build(os_build_val),
+        detect_smart_app_control(plat, sac_val),
+        detect_powershell_policy(ps_val),
+        detect_wgc_support(wgc_val),
     ]
     counts = {"pass": 0, "info": 0, "warn": 0, "fail": 0}
     for item in checks:
         counts[item.severity] = counts.get(item.severity, 0) + 1
 
+    # Compute structured host facts aligned with desktop/extensions/host_doctor_win.h.
+    hw_adapters: list[Mapping[str, object]] = []
+    has_discrete = False
+    discrete_name = ""
+    discrete_vram = 0
+    for adapter in (adapters or []):
+        desc = str(adapter.get("description") or adapter.get("name") or "")
+        low = desc.casefold()
+        if (bool(adapter.get("is_software"))
+                or "microsoft basic" in low
+                or "mttvdd" in low
+                or "virtual display" in low
+                or not desc):
+            continue
+        hw_adapters.append(adapter)
+        raw_vid = adapter.get("vendor_id", 0)
+        vid = int(raw_vid) if isinstance(raw_vid, int) and not isinstance(raw_vid, bool) else 0
+        raw_vram = adapter.get("dedicated_vram_bytes", 0)
+        vram = int(raw_vram) if isinstance(raw_vram, (int, float)) and not isinstance(raw_vram, bool) and raw_vram > 0 else 0
+        if is_discrete_gpu(desc, vid, vram) and (not has_discrete or vram > discrete_vram):
+            has_discrete = True
+            discrete_name = desc
+            discrete_vram = vram
+
+    mttvdd_count = 0
+    conflicting_idd = False
+    for drv in (drivers or []):
+        name = str(drv.get("name") or "")
+        hwid = str(drv.get("hardware_id") or "")
+        inst = str(drv.get("instance_id") or "")
+        combined = f"{name} {hwid}".casefold()
+        hardware_ids = {part.casefold() for part in hwid.split(";")}
+        if hardware_ids & {r"root\mttvdd", "mttvdd"}:
+            mttvdd_count += 1
+        elif (inst.casefold().startswith("root\\display\\")
+              or any(needle in combined for needle in CONFLICTING_IDD_NEEDLES)
+              or "virtual display" in combined
+              or "indirect display" in combined):
+            conflicting_idd = True
+
+    facts = {
+        "os_build": os_build_val,
+        "smart_app_control": sac_val,
+        "powershell_policy": ps_val,
+        "wgc_supported": wgc_val,
+        "remote_session": remote_check.severity == "warn",
+        "has_discrete_gpu": has_discrete,
+        "discrete_gpu_name": discrete_name,
+        "discrete_gpu_vram_bytes": discrete_vram,
+        "hardware_gpu_count": len(hw_adapters),
+        "hybrid_gpu": len(hw_adapters) > 1,
+        "hdr_active": hdr_check.severity == "warn",
+        "conflicting_idd": conflicting_idd,
+        "mttvdd_instance_count": mttvdd_count,
+        "stale_journal": journal_check.severity in {"warn", "fail"},
+    }
+
     return {
         "platform": plat,
         "ok": counts["fail"] == 0,
         "summary": counts,
+        "facts": facts,
         "checks": [asdict(item) for item in checks],
     }
 

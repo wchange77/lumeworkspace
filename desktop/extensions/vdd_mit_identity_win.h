@@ -25,6 +25,7 @@
 namespace lume::mit_vdd {
 
 inline constexpr std::wstring_view kRecoveryJournalPrefix = L"vdd-recovery-";
+inline constexpr std::wstring_view kAltRecoveryJournalPrefix = L"vdd-mit-recovery-";
 inline constexpr std::wstring_view kRecoveryJournalSuffix = L".journal";
 
 // A binding ID cannot contain '~', so rebinding never consumes another device's journal.
@@ -34,11 +35,19 @@ inline std::wstring RecoveryJournalName(std::wstring instance_id) {
 }
 
 inline std::wstring RecoveryJournalBinding(std::wstring_view name) {
-  const auto prefix = kRecoveryJournalPrefix.size();
   const auto suffix = kRecoveryJournalSuffix.size();
-  if (name.size() <= prefix + suffix || name.substr(0, prefix) != kRecoveryJournalPrefix ||
-      name.substr(name.size() - suffix) != kRecoveryJournalSuffix) return {};
-  std::wstring id(name.substr(prefix, name.size() - prefix - suffix));
+  std::wstring_view prefix;
+  if (name.size() > kAltRecoveryJournalPrefix.size() + suffix &&
+      name.substr(0, kAltRecoveryJournalPrefix.size()) == kAltRecoveryJournalPrefix) {
+    prefix = kAltRecoveryJournalPrefix;
+  } else if (name.size() > kRecoveryJournalPrefix.size() + suffix &&
+             name.substr(0, kRecoveryJournalPrefix.size()) == kRecoveryJournalPrefix) {
+    prefix = kRecoveryJournalPrefix;
+  } else {
+    return {};
+  }
+  if (name.substr(name.size() - suffix) != kRecoveryJournalSuffix) return {};
+  std::wstring id(name.substr(prefix.size(), name.size() - prefix.size() - suffix));
   std::replace(id.begin(), id.end(), L'~', L'\\');
   return id;
 }

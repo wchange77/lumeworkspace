@@ -24,6 +24,15 @@
 #include <dxgi1_6.h>
 #include <setupapi.h>
 #include <shlobj.h>
+#if defined(__has_include)
+#if __has_include(<windows.graphics.capture.h>) && __has_include(<roapi.h>) && __has_include(<winstring.h>)
+#include <inspectable.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.graphics.capture.h>
+#define LUME_HAS_WIN32_WGC_ABI 1
+#endif
+#endif
 #endif
 
 namespace lume::host_doctor {
@@ -68,6 +77,7 @@ struct GpuAdapterInfo {
   bool is_software = false;
   bool has_active_outputs = false;
   bool is_high_performance = false;
+  uint64_t dedicated_vram_bytes = 0;
 };
 
 struct DisplayColorInfo {
@@ -99,6 +109,10 @@ struct HostProbeData {
   std::string platform = "windows";
   bool remote_session = false;
   std::string session_name;
+  uint32_t os_build = 0;
+  int smart_app_control = -1;  // -1=absent/unknown, 0=off, 1=enforced, 2=evaluation
+  std::string powershell_policy;
+  std::optional<bool> wgc_supported;
   std::vector<DisplayDriverEntry> display_drivers;
   std::vector<GpuAdapterInfo> gpu_adapters;
   std::vector<DisplayColorInfo> active_displays;
@@ -113,6 +127,23 @@ struct HostProbeData {
   VddHardeningProbe vdd;
 };
 
+struct DoctorFacts {
+  uint32_t os_build = 0;
+  int smart_app_control = -1;
+  std::string powershell_policy;
+  std::optional<bool> wgc_supported;
+  bool remote_session = false;
+  bool has_discrete_gpu = false;
+  std::string discrete_gpu_name;
+  uint64_t discrete_gpu_vram_bytes = 0;
+  size_t hardware_gpu_count = 0;
+  bool hybrid_gpu = false;
+  bool hdr_active = false;
+  bool conflicting_idd = false;
+  size_t mttvdd_instance_count = 0;
+  bool stale_journal = false;
+};
+
 struct DoctorReport {
   std::string platform;
   bool overall_ok = true;
@@ -120,6 +151,7 @@ struct DoctorReport {
   size_t info_count = 0;
   size_t warn_count = 0;
   size_t fail_count = 0;
+  DoctorFacts facts;
   std::vector<DoctorCheck> checks;
 };
 
@@ -139,6 +171,64 @@ inline bool ContainsCI(std::string_view haystack, std::string_view needle) {
   return LowerAscii(haystack).find(LowerAscii(needle)) != std::string::npos;
 }
 
+inline bool StartsWithCI(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         LowerAscii(text.substr(0, prefix.size())) == LowerAscii(prefix);
+}
+
+inline bool IsAsciiAlnum(char c) noexcept {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+inline bool IsAsciiDigit(char c) noexcept {
+  return c >= '0' && c <= '9';
+}
+
+inline bool HasThreeDigitMModel(std::string_view lower_desc) noexcept {
+  for (size_t i = 0; i + 4 <= lower_desc.size(); ++i) {
+    if (IsAsciiDigit(lower_desc[i]) && IsAsciiDigit(lower_desc[i + 1]) &&
+        IsAsciiDigit(lower_desc[i + 2]) && lower_desc[i + 3] == 'm') {
+      const bool prev_digit = (i > 0 && IsAsciiDigit(lower_desc[i - 1]));
+      const bool next_alnum = (i + 4 < lower_desc.size() && IsAsciiAlnum(lower_desc[i + 4]));
+      if (!prev_digit && !next_alnum) return true;
+    }
+  }
+  return false;
+}
+
+inline bool IsIntelArcDiscreteName(std::string_view lower_desc) noexcept {
+  size_t pos = 0;
+  while ((pos = lower_desc.find("arc", pos)) != std::string_view::npos) {
+    const bool boundary_before = (pos == 0 || !IsAsciiAlnum(lower_desc[pos - 1]));
+    size_t idx = pos + 3;
+    pos += 3;
+    if (!boundary_before) continue;
+    if (idx < lower_desc.size() && IsAsciiAlnum(lower_desc[idx])) continue;
+    // Skip optional "(tm)" / "(r)" trademark suffix and whitespace.
+    auto skip_ws = [&]() {
+      while (idx < lower_desc.size() && (lower_desc[idx] == ' ' || lower_desc[idx] == '\t' ||
+                                         lower_desc[idx] == '-')) {
+        ++idx;
+      }
+    };
+    skip_ws();
+    if (lower_desc.substr(idx, 4) == "(tm)") idx += 4;
+    else if (lower_desc.substr(idx, 3) == "(r)") idx += 3;
+    skip_ws();
+    if (lower_desc.substr(idx, 3) == "pro" &&
+        (idx + 3 == lower_desc.size() || !IsAsciiAlnum(lower_desc[idx + 3]))) {
+      idx += 3;
+      skip_ws();
+    }
+    if (idx + 1 < lower_desc.size() &&
+        (lower_desc[idx] == 'a' || lower_desc[idx] == 'b') &&
+        IsAsciiDigit(lower_desc[idx + 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline bool IsMttVddEntry(const DisplayDriverEntry& entry) {
   std::string_view ids = entry.hardware_id;
   while (!ids.empty()) {
@@ -152,6 +242,8 @@ inline bool IsMttVddEntry(const DisplayDriverEntry& entry) {
 
 inline bool IsConflictingVirtualDisplayDriver(const DisplayDriverEntry& entry) {
   if (IsMttVddEntry(entry)) return false;
+  // Any non-MttVDD root-enumerated display driver (ROOT\DISPLAY\*) is a third-party indirect adapter.
+  if (StartsWithCI(entry.instance_id, "ROOT\\DISPLAY\\")) return true;
   const std::string combined = LowerAscii(entry.name + " " + entry.hardware_id);
   static constexpr std::array<std::string_view, 9> kConflictingNeedles = {
       "parsec virtual display",
@@ -258,9 +350,49 @@ inline std::optional<ParsedBinding> ParseBindingText(std::string_view text) {
 
 }  // namespace detail
 
+inline constexpr uint64_t kMinDiscreteGpuVramBytes = 2ull * 1024ull * 1024ull * 1024ull;
+inline constexpr uint32_t kMinSupportedWindowsBuild = 19041u;
+
+inline bool IsDiscreteGpu(std::string_view description, uint32_t vendor_id,
+                          uint64_t dedicated_vram_bytes) {
+  if (dedicated_vram_bytes < kMinDiscreteGpuVramBytes) return false;
+  const std::string lower = detail::LowerAscii(description);
+  if (lower.find("microsoft basic") != std::string::npos) return false;
+  if (vendor_id == 0x1414u) return false;  // Microsoft software/WARP
+
+  const bool is_nvidia = (vendor_id == 0x10DEu) ||
+                         (vendor_id == 0u && lower.find("nvidia") != std::string::npos);
+  if (is_nvidia) return true;
+
+  const bool is_intel = (vendor_id == 0x8086u) ||
+                        (vendor_id == 0u && lower.find("intel") != std::string::npos);
+  if (is_intel) return detail::IsIntelArcDiscreteName(lower);
+
+  const bool is_amd = (vendor_id == 0x1002u || vendor_id == 0x1022u) ||
+                      (vendor_id == 0u && (lower.find("amd") != std::string::npos ||
+                                           lower.find("radeon") != std::string::npos));
+  if (is_amd) {
+    if (lower.find("radeon(tm) graphics") != std::string::npos ||
+        lower.find("radeon graphics") != std::string::npos ||
+        lower.find("vega") != std::string::npos ||
+        detail::HasThreeDigitMModel(lower)) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
   DoctorReport report{};
   report.platform = probe.platform;
+  report.facts.os_build = probe.os_build;
+  report.facts.smart_app_control = probe.smart_app_control;
+  report.facts.powershell_policy = probe.powershell_policy;
+  report.facts.wgc_supported = probe.wgc_supported;
+  const bool is_windows_platform =
+      (detail::LowerAscii(probe.platform) == "windows" || detail::LowerAscii(probe.platform) == "win32");
 
   // 1. Conflicting third-party IDD / virtual display drivers + multiple MttVDD instances.
   {
@@ -271,10 +403,13 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
       if (detail::IsMttVddEntry(drv)) {
         ++counted_mttvdd;
       } else if (detail::IsConflictingVirtualDisplayDriver(drv)) {
-        conflicts.push_back(drv.name.empty() ? drv.hardware_id : drv.name);
+        conflicts.push_back(drv.name.empty() ? (drv.hardware_id.empty() ? drv.instance_id : drv.hardware_id)
+                                             : drv.name);
       }
     }
     if (counted_mttvdd > mttvdd_count) mttvdd_count = counted_mttvdd;
+    report.facts.conflicting_idd = !conflicts.empty();
+    report.facts.mttvdd_instance_count = mttvdd_count;
 
     if (!conflicts.empty() || mttvdd_count > 1) {
       std::ostringstream detail_msg;
@@ -304,7 +439,8 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
   // 2. RDP / remote session detection.
   {
     const bool rdp_name = detail::ContainsCI(probe.session_name, "rdp-");
-    if (probe.remote_session || rdp_name) {
+    report.facts.remote_session = probe.remote_session || rdp_name;
+    if (report.facts.remote_session) {
       report.checks.push_back({"remote_session", Severity::kWarn,
                                "Remote desktop (RDP) session detected",
                                "WGC hardware capture and physical display topology control require a local interactive console session."});
@@ -316,7 +452,7 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
     }
   }
 
-  // 3. Multi-GPU hybrid adapter mismatch warnings.
+  // 3. Multi-GPU hybrid adapter mismatch warnings + discrete GPU classification.
   {
     std::vector<const GpuAdapterInfo*> hw;
     const GpuAdapterInfo* high_perf = nullptr;
@@ -326,6 +462,14 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
       if (a.is_software) continue;
       if (detail::ContainsCI(a.description, "microsoft basic")) continue;
       hw.push_back(&a);
+      if (IsDiscreteGpu(a.description, a.vendor_id, a.dedicated_vram_bytes)) {
+        if (!report.facts.has_discrete_gpu ||
+            a.dedicated_vram_bytes > report.facts.discrete_gpu_vram_bytes) {
+          report.facts.has_discrete_gpu = true;
+          report.facts.discrete_gpu_name = a.description;
+          report.facts.discrete_gpu_vram_bytes = a.dedicated_vram_bytes;
+        }
+      }
       if (a.is_high_performance && !high_perf) {
         high_perf = &a;
         high_perf_owns_output = a.has_active_outputs;
@@ -333,6 +477,8 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
         other_hw_owns_output = true;
       }
     }
+    report.facts.hardware_gpu_count = hw.size();
+    report.facts.hybrid_gpu = (hw.size() > 1);
     if (hw.size() > 1 && (!high_perf_owns_output || other_hw_owns_output)) {
       std::ostringstream detail_msg;
       detail_msg << "Detected " << hw.size() << " hardware GPUs (";
@@ -365,6 +511,7 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
         hdr_names.push_back(d.name.empty() ? "display" : d.name);
       }
     }
+    report.facts.hdr_active = !hdr_names.empty();
     if (!hdr_names.empty()) {
       std::ostringstream detail_msg;
       detail_msg << "HDR or >=10-bit output active on: ";
@@ -389,6 +536,7 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
 
   // 5. Stale display topology crash journal detection.
   {
+    report.facts.stale_journal = probe.journal_exists || probe.journal_symlink;
     if (probe.journal_symlink) {
       report.checks.push_back({"stale_topology_journal", Severity::kFail,
                                "Display topology journal path is a symlink or reparse point",
@@ -459,6 +607,90 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
     }
   }
 
+  // 7. Windows OS build check (>= 19041 / Windows 10 2004).
+  {
+    if (probe.os_build == 0) {
+      report.checks.push_back({"os_build", Severity::kInfo,
+                               "Windows OS build version unavailable",
+                               "Run on Windows to verify OS build >= 19041."});
+    } else if (probe.os_build >= kMinSupportedWindowsBuild) {
+      report.checks.push_back({"os_build", Severity::kPass,
+                               "Windows OS build meets minimum requirement (>= 19041)",
+                               "Detected Windows build " + std::to_string(probe.os_build) + "."});
+    } else {
+      report.checks.push_back({"os_build", Severity::kFail,
+                               "Windows OS build is below required minimum 19041",
+                               "Detected Windows build " + std::to_string(probe.os_build) +
+                                   "; Windows 10 2004 (19041) or newer is required for WGC capture."});
+    }
+  }
+
+  // 8. Smart App Control (VerifiedAndReputablePolicyState: 1=fail, 2=warn, 0/absent=pass).
+  {
+    if (!is_windows_platform && probe.smart_app_control < 0) {
+      report.checks.push_back({"smart_app_control", Severity::kInfo,
+                               "Smart App Control check is Windows-only",
+                               "VerifiedAndReputablePolicyState applies only to Windows hosts."});
+    } else if (probe.smart_app_control == 1) {
+      report.checks.push_back({"smart_app_control", Severity::kFail,
+                               "Smart App Control is enforced (VerifiedAndReputablePolicyState=1)",
+                               "Smart App Control blocks unsigned local executables and scripts."});
+    } else if (probe.smart_app_control == 2) {
+      report.checks.push_back({"smart_app_control", Severity::kWarn,
+                               "Smart App Control is in evaluation mode (VerifiedAndReputablePolicyState=2)",
+                               "Evaluation mode may promote to enforcement and block unsigned local binaries."});
+    } else if (probe.smart_app_control <= 0) {
+      report.checks.push_back({"smart_app_control", Severity::kPass,
+                               "Smart App Control is disabled or absent",
+                               probe.smart_app_control == 0
+                                   ? "VerifiedAndReputablePolicyState=0 (Off)."
+                                   : "VerifiedAndReputablePolicyState registry value not present."});
+    } else {
+      report.checks.push_back({"smart_app_control", Severity::kWarn,
+                               "Unexpected Smart App Control policy state",
+                               "VerifiedAndReputablePolicyState=" +
+                                   std::to_string(probe.smart_app_control) + "."});
+    }
+  }
+
+  // 9. PowerShell ExecutionPolicy (Restricted / AllSigned -> warn).
+  {
+    if (probe.powershell_policy.empty()) {
+      report.checks.push_back({"powershell_policy", Severity::kInfo,
+                               "PowerShell execution policy unavailable",
+                               "Run on Windows to inspect PowerShell ExecutionPolicy."});
+    } else {
+      const std::string pol = detail::LowerAscii(probe.powershell_policy);
+      if (pol == "restricted" || pol == "allsigned") {
+        report.checks.push_back({"powershell_policy", Severity::kWarn,
+                                 "PowerShell execution policy restricts local scripts (" +
+                                     probe.powershell_policy + ")",
+                                 "Use RemoteSigned/Bypass or pass -ExecutionPolicy Bypass when running local .ps1 bringup scripts."});
+      } else {
+        report.checks.push_back({"powershell_policy", Severity::kPass,
+                                 "PowerShell execution policy permits local scripts",
+                                 "ExecutionPolicy: " + probe.powershell_policy + "."});
+      }
+    }
+  }
+
+  // 10. Windows Graphics Capture (WGC) support probe (read-only).
+  {
+    if (!probe.wgc_supported.has_value()) {
+      report.checks.push_back({"wgc_supported", Severity::kInfo,
+                               "Windows Graphics Capture (WGC) availability unavailable",
+                               "Run on Windows to probe GraphicsCaptureSession::IsSupported()."});
+    } else if (*probe.wgc_supported) {
+      report.checks.push_back({"wgc_supported", Severity::kPass,
+                               "Windows Graphics Capture (WGC) is supported",
+                               "GraphicsCaptureSession::IsSupported() returned true."});
+    } else {
+      report.checks.push_back({"wgc_supported", Severity::kWarn,
+                               "Windows Graphics Capture (WGC) is not supported in this environment",
+                               "Single-window capture and direct WGC capture require WGC support; desktop fallback may still work."});
+    }
+  }
+
   for (const auto& c : report.checks) {
     switch (c.severity) {
       case Severity::kPass:
@@ -480,6 +712,7 @@ inline DoctorReport EvaluateHostDoctor(const HostProbeData& probe) {
 }
 
 inline std::string FormatDoctorJson(const DoctorReport& report) {
+  const auto& f = report.facts;
   std::ostringstream out;
   out << "{\n"
       << "  \"platform\": \"" << detail::JsonEscape(report.platform) << "\",\n"
@@ -489,6 +722,31 @@ inline std::string FormatDoctorJson(const DoctorReport& report) {
       << "    \"info\": " << report.info_count << ",\n"
       << "    \"warn\": " << report.warn_count << ",\n"
       << "    \"fail\": " << report.fail_count << "\n"
+      << "  },\n"
+      << "  \"facts\": {\n"
+      << "    \"os_build\": ";
+  if (f.os_build > 0) out << f.os_build;
+  else out << "null";
+  out << ",\n    \"smart_app_control\": ";
+  if (f.smart_app_control >= 0) out << f.smart_app_control;
+  else out << "null";
+  out << ",\n    \"powershell_policy\": ";
+  if (!f.powershell_policy.empty()) out << "\"" << detail::JsonEscape(f.powershell_policy) << "\"";
+  else out << "null";
+  out << ",\n    \"wgc_supported\": ";
+  if (f.wgc_supported.has_value()) out << (*f.wgc_supported ? "true" : "false");
+  else out << "null";
+  out << ",\n"
+      << "    \"remote_session\": " << (f.remote_session ? "true" : "false") << ",\n"
+      << "    \"has_discrete_gpu\": " << (f.has_discrete_gpu ? "true" : "false") << ",\n"
+      << "    \"discrete_gpu_name\": \"" << detail::JsonEscape(f.discrete_gpu_name) << "\",\n"
+      << "    \"discrete_gpu_vram_bytes\": " << f.discrete_gpu_vram_bytes << ",\n"
+      << "    \"hardware_gpu_count\": " << f.hardware_gpu_count << ",\n"
+      << "    \"hybrid_gpu\": " << (f.hybrid_gpu ? "true" : "false") << ",\n"
+      << "    \"hdr_active\": " << (f.hdr_active ? "true" : "false") << ",\n"
+      << "    \"conflicting_idd\": " << (f.conflicting_idd ? "true" : "false") << ",\n"
+      << "    \"mttvdd_instance_count\": " << f.mttvdd_instance_count << ",\n"
+      << "    \"stale_journal\": " << (f.stale_journal ? "true" : "false") << "\n"
       << "  },\n"
       << "  \"checks\": [\n";
   for (size_t i = 0; i < report.checks.size(); ++i) {
@@ -569,12 +827,155 @@ inline bool VerifyDriverHostProcess(HANDLE pipe) {
                         std::wstring(sysdir, sys_len) + L"\\WUDFHost.exe");
 }
 
+inline std::optional<DWORD> ReadRegDword(HKEY root, const wchar_t* subkey, const wchar_t* value) {
+  DWORD data = 0;
+  DWORD size = sizeof(data);
+  if (RegGetValueW(root, subkey, value, RRF_RT_REG_DWORD, nullptr, &data, &size) == ERROR_SUCCESS) {
+    return data;
+  }
+  return std::nullopt;
+}
+
+inline std::optional<std::string> ReadRegString(HKEY root, const wchar_t* subkey,
+                                                const wchar_t* value) {
+  wchar_t buf[256]{};
+  DWORD size = sizeof(buf);
+  if (RegGetValueW(root, subkey, value, RRF_RT_REG_SZ, nullptr, buf, &size) == ERROR_SUCCESS &&
+      size >= sizeof(wchar_t)) {
+    buf[255] = L'\0';
+    std::string out = display_topology::detail::WideToUtf8(buf);
+    if (!out.empty()) return out;
+  }
+  return std::nullopt;
+}
+
+inline uint32_t QueryWindowsBuildNumber() {
+  struct RtlOsVersionInfoW {
+    ULONG dwOSVersionInfoSize;
+    ULONG dwMajorVersion;
+    ULONG dwMinorVersion;
+    ULONG dwBuildNumber;
+    ULONG dwPlatformId;
+    WCHAR szCSDVersion[128];
+  };
+  using RtlGetVersionFn = LONG(WINAPI*)(RtlOsVersionInfoW*);
+  if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+    const auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")));
+    if (rtl_get_version) {
+      RtlOsVersionInfoW info{};
+      info.dwOSVersionInfoSize = sizeof(info);
+      if (rtl_get_version(&info) == 0 && info.dwBuildNumber > 0) {
+        return static_cast<uint32_t>(info.dwBuildNumber);
+      }
+    }
+  }
+  if (const auto reg_build = ReadRegString(
+          HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+          L"CurrentBuildNumber")) {
+    uint32_t parsed = 0;
+    if (display_topology::detail::ParseInt(*reg_build, &parsed)) return parsed;
+  }
+  return 0;
+}
+
+inline int QuerySmartAppControlState() {
+  const auto val = ReadRegDword(HKEY_LOCAL_MACHINE,
+                                L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy",
+                                L"VerifiedAndReputablePolicyState");
+  return val ? static_cast<int>(*val) : -1;
+}
+
+inline std::string QueryPowerShellPolicy() {
+  const auto check_gpo = [](HKEY hive) -> std::optional<std::string> {
+    constexpr const wchar_t* kKey = L"SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell";
+    if (const auto enabled = ReadRegDword(hive, kKey, L"EnableScripts")) {
+      if (*enabled == 0) return std::string("Restricted");
+    }
+    return ReadRegString(hive, kKey, L"ExecutionPolicy");
+  };
+  if (auto p = check_gpo(HKEY_LOCAL_MACHINE)) return *p;
+  if (auto p = check_gpo(HKEY_CURRENT_USER)) return *p;
+  constexpr const wchar_t* kShellKey =
+      L"SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell";
+  if (auto p = ReadRegString(HKEY_CURRENT_USER, kShellKey, L"ExecutionPolicy")) return *p;
+  if (auto p = ReadRegString(HKEY_LOCAL_MACHINE, kShellKey, L"ExecutionPolicy")) return *p;
+  return "Undefined";
+}
+
+inline std::optional<bool> QueryWgcSupported() {
+#if defined(LUME_HAS_WIN32_WGC_ABI)
+  using RoInitializeFn = HRESULT(WINAPI*)(RO_INIT_TYPE);
+  using RoUninitializeFn = void(WINAPI*)();
+  using RoGetActivationFactoryFn = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
+  using WindowsCreateStringRefFn = HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+
+  static const HMODULE combase = []() noexcept -> HMODULE {
+    HMODULE mod = GetModuleHandleW(L"combase.dll");
+    if (!mod) mod = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return mod;
+  }();
+  if (combase) {
+    const auto ro_init = reinterpret_cast<RoInitializeFn>(
+        reinterpret_cast<void*>(GetProcAddress(combase, "RoInitialize")));
+    const auto ro_uninit = reinterpret_cast<RoUninitializeFn>(
+        reinterpret_cast<void*>(GetProcAddress(combase, "RoUninitialize")));
+    const auto ro_factory = reinterpret_cast<RoGetActivationFactoryFn>(
+        reinterpret_cast<void*>(GetProcAddress(combase, "RoGetActivationFactory")));
+    const auto str_ref = reinterpret_cast<WindowsCreateStringRefFn>(
+        reinterpret_cast<void*>(GetProcAddress(combase, "WindowsCreateStringReference")));
+    if (ro_init && ro_uninit && ro_factory && str_ref) {
+      const HRESULT init_hr = ro_init(RO_INIT_MULTITHREADED);
+      const bool should_uninit = (init_hr == S_OK || init_hr == S_FALSE);
+      if (SUCCEEDED(init_hr) || init_hr == RPC_E_CHANGED_MODE) {
+        const wchar_t* cls_name = RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureSession;
+        HSTRING_HEADER header{};
+        HSTRING hstr = nullptr;
+        std::optional<bool> result;
+        if (SUCCEEDED(str_ref(cls_name, static_cast<UINT32>(std::wcslen(cls_name)), &header,
+                              &hstr))) {
+          ABI::Windows::Graphics::Capture::IGraphicsCaptureSessionStatics* statics = nullptr;
+          const HRESULT hr = ro_factory(
+              hstr, __uuidof(ABI::Windows::Graphics::Capture::IGraphicsCaptureSessionStatics),
+              reinterpret_cast<void**>(&statics));
+          if (SUCCEEDED(hr) && statics) {
+            boolean supported = 0;
+            if (SUCCEEDED(statics->IsSupported(&supported))) {
+              result = (supported != 0);
+            }
+            statics->Release();
+          } else if (hr == REGDB_E_CLASSNOTREG) {
+            result = false;
+          }
+        }
+        if (should_uninit) ro_uninit();
+        if (result.has_value()) return result;
+      }
+    }
+  }
+#endif
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\"
+          L"Windows.Graphics.Capture.GraphicsCaptureSession",
+          0, KEY_READ, &key) == ERROR_SUCCESS) {
+    RegCloseKey(key);
+    return true;
+  }
+  return false;
+}
+
 }  // namespace win32_detail
 
 inline HostProbeData CollectWin32HostProbe(const std::filesystem::path& journal_path) {
   HostProbeData probe{};
   probe.platform = "windows";
   probe.journal_path = display_topology::detail::WideToUtf8(journal_path.wstring());
+  probe.os_build = win32_detail::QueryWindowsBuildNumber();
+  probe.smart_app_control = win32_detail::QuerySmartAppControlState();
+  probe.powershell_policy = win32_detail::QueryPowerShellPolicy();
+  probe.wgc_supported = win32_detail::QueryWgcSupported();
 
   // 1. Remote session (RDP).
   probe.remote_session = (GetSystemMetrics(SM_REMOTESESSION) != 0);
@@ -640,6 +1041,7 @@ inline HostProbeData CollectWin32HostProbe(const std::filesystem::path& journal_
         GpuAdapterInfo info{};
         info.description = display_topology::detail::WideToUtf8(desc.Description);
         info.vendor_id = desc.VendorId;
+        info.dedicated_vram_bytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
         info.is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
         if (!info.is_software && !marked_high_perf) {
           info.is_high_performance = true;

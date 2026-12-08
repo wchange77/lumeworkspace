@@ -25,6 +25,11 @@
 #define MICE_DEADLINE_MS 5000u
 #define DTLS_REPLY_MS 1000u
 #define PIN_DEADLINE_MS 120000u
+#define PIN_BACKOFF_IP_THRESHOLD 2u
+#define PIN_BACKOFF_GLOBAL_THRESHOLD 3u
+#define PIN_BACKOFF_BASE_MS 2000u
+#define PIN_BACKOFF_MAX_MS 3600000u
+#define PIN_BACKOFF_IP_SLOTS 16u
 #define DTLS_RECORD_OVERHEAD_MAX 256u
 #define CONSENT_DEADLINE_MS 10000u
 #define RTSP_DEADLINE_MS 10000u
@@ -67,6 +72,13 @@ typedef struct {
 } ReceiverSession;
 
 typedef struct {
+    uint32_t addr;
+    uint32_t failures;
+    uint64_t blocked_until_ms;
+    uint64_t last_seen_ms;
+} PinIpBackoff;
+
+typedef struct {
     const LumeMiracastServeConfig *cfg;
     struct sockaddr_in local;
     ReceiverSession session;
@@ -74,6 +86,9 @@ typedef struct {
     SSL_CTX *dtls_ctx;
     int pin_fd;
     bool fixture_pin_used;
+    uint32_t pin_failures_global;
+    uint64_t pin_blocked_until_ms;
+    PinIpBackoff pin_ip_backoff[PIN_BACKOFF_IP_SLOTS];
     uint64_t req_seq;
     char control[CONTROL_MAX_LINE];
     size_t control_len;
@@ -168,8 +183,86 @@ static int write_peer(int fd, const void *data, size_t len) {
     return len == 0u ? 0 : lume_mc_send_all(fd, data, len, NETWORK_WRITE_MS);
 }
 
-static void finish_session(Receiver *r) {
+static uint64_t backoff_duration_ms(uint32_t failures, uint32_t threshold) {
+    if (failures < threshold) return 0u;
+    uint32_t shift = failures - threshold;
+    if (shift >= 12u) return PIN_BACKOFF_MAX_MS;
+    uint64_t delay = (uint64_t)PIN_BACKOFF_BASE_MS << shift;
+    return delay > PIN_BACKOFF_MAX_MS ? PIN_BACKOFF_MAX_MS : delay;
+}
+
+static bool pin_backoff_active(const Receiver *r, uint32_t peer_addr, uint64_t now) {
+    if (now < r->pin_blocked_until_ms) return true;
+    for (size_t i = 0u; i < PIN_BACKOFF_IP_SLOTS; ++i) {
+        const PinIpBackoff *e = &r->pin_ip_backoff[i];
+        if (e->failures > 0u && e->addr == peer_addr && now < e->blocked_until_ms) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void pin_backoff_record_failure(Receiver *r, uint32_t peer_addr,
+                                       bool timed_out, uint64_t now) {
+    if (r->pin_failures_global < UINT32_MAX) r->pin_failures_global++;
+    uint64_t global_delay = backoff_duration_ms(r->pin_failures_global,
+                                                PIN_BACKOFF_GLOBAL_THRESHOLD);
+    if (global_delay > 0u && now + global_delay > r->pin_blocked_until_ms) {
+        r->pin_blocked_until_ms = now + global_delay;
+    }
+
+    PinIpBackoff *slot = NULL;
+    PinIpBackoff *free_slot = NULL;
+    PinIpBackoff *evict_expired = NULL;
+    PinIpBackoff *evict_oldest = &r->pin_ip_backoff[0];
+    for (size_t i = 0u; i < PIN_BACKOFF_IP_SLOTS; ++i) {
+        PinIpBackoff *e = &r->pin_ip_backoff[i];
+        if (e->failures > 0u && e->addr == peer_addr) {
+            slot = e;
+            break;
+        }
+        if (e->failures == 0u) {
+            if (!free_slot) free_slot = e;
+        } else {
+            if (now >= e->blocked_until_ms &&
+                (!evict_expired || e->last_seen_ms < evict_expired->last_seen_ms)) {
+                evict_expired = e;
+            }
+            if (e->last_seen_ms < evict_oldest->last_seen_ms) {
+                evict_oldest = e;
+            }
+        }
+    }
+    if (!slot) {
+        slot = free_slot ? free_slot : (evict_expired ? evict_expired : evict_oldest);
+        *slot = (PinIpBackoff){0};
+    }
+    if (slot->failures == 0u) slot->addr = peer_addr;
+    if (slot->failures < UINT32_MAX) slot->failures++;
+    slot->last_seen_ms = now;
+    uint32_t ip_threshold = timed_out ? 1u : PIN_BACKOFF_IP_THRESHOLD;
+    uint64_t ip_delay = backoff_duration_ms(slot->failures, ip_threshold);
+    if (ip_delay > 0u && now + ip_delay > slot->blocked_until_ms) {
+        slot->blocked_until_ms = now + ip_delay;
+    }
+}
+
+static void pin_backoff_clear(Receiver *r, uint32_t peer_addr) {
+    r->pin_failures_global = 0u;
+    r->pin_blocked_until_ms = 0u;
+    for (size_t i = 0u; i < PIN_BACKOFF_IP_SLOTS; ++i) {
+        if (r->pin_ip_backoff[i].failures > 0u && r->pin_ip_backoff[i].addr == peer_addr) {
+            r->pin_ip_backoff[i] = (PinIpBackoff){0};
+        }
+    }
+}
+
+static void finish_session(Receiver *r, bool timed_out) {
     ReceiverSession *s = &r->session;
+    if (s->mice_fd >= 0 && r->cfg->pin_required && !s->source.pin_verified &&
+        (s->dtls != NULL || timed_out)) {
+        pin_backoff_record_failure(r, s->peer.sin_addr.s_addr, timed_out, lume_mc_mono_ms());
+    }
     lume_miracast_egress_set_consent(s->egress, false);
     lume_wfd_mpegts_destroy(s->demux);
     lume_miracast_egress_close(s->egress);
@@ -316,6 +409,7 @@ static int check_pin(Receiver *r, const LumeMiceMessage *msg) {
     if (!valid) return -EACCES;
 
     s->source.pin_verified = true;
+    pin_backoff_clear(r, s->peer.sin_addr.s_addr);
     s->phase = WAIT_SECURE_READY;
     s->deadline_ms = lume_mc_mono_ms() + MICE_DEADLINE_MS;
     if (s->deadline_ms > s->security_limit_ms) s->deadline_ms = s->security_limit_ms;
@@ -598,7 +692,7 @@ static void handle_control(Receiver *r, const char *line, size_t len) {
         lume_miracast_parse_source_decision(line, len, &decision) == 0 &&
         lume_miracast_consent_apply_decision(&s->consent, &decision) == 0) {
         if (decision.action == LUME_CONSENT_ACTION_DENY || start_rtsp(r) != 0) {
-            finish_session(r);
+            finish_session(r, false);
         }
         return;
     }
@@ -606,7 +700,7 @@ static void handle_control(Receiver *r, const char *line, size_t len) {
     LumeMiracastSourceEvict eviction;
     if (lume_miracast_parse_source_evict(line, len, &eviction) == 0 &&
         lume_miracast_consent_apply_evict(&s->consent, &eviction) == 0) {
-        finish_session(r);
+        finish_session(r, false);
     }
 }
 
@@ -633,7 +727,9 @@ static void accept_source(Receiver *r, int listener) {
     int fd = accept(listener, (struct sockaddr *)&peer, &size);
     if (fd < 0) return;
     ReceiverSession *s = &r->session;
-    if (s->mice_fd >= 0) {
+    uint64_t now = lume_mc_mono_ms();
+    if (s->mice_fd >= 0 ||
+        (r->cfg->pin_required && pin_backoff_active(r, peer.sin_addr.s_addr, now))) {
         close(fd);
         return;
     }
@@ -647,7 +743,7 @@ static void accept_source(Receiver *r, int listener) {
     s->mice_fd = fd;
     s->peer = peer;
     s->phase = WAIT_MICE;
-    s->deadline_ms = lume_mc_mono_ms() + MICE_DEADLINE_MS;
+    s->deadline_ms = now + MICE_DEADLINE_MS;
 }
 
 int lume_miracast_serve(const LumeMiracastServeConfig *cfg) {
@@ -705,7 +801,7 @@ int lume_miracast_serve(const LumeMiracastServeConfig *cfg) {
             break;
         }
         if (r.lifecycle.exit_requested) break;
-        if (s->mice_fd >= 0 && now >= s->deadline_ms) finish_session(&r);
+        if (s->mice_fd >= 0 && now >= s->deadline_ms) finish_session(&r, true);
 
         // Process trusted local decisions and both control connections before media.
         struct pollfd fds[] = {
@@ -730,15 +826,18 @@ int lume_miracast_serve(const LumeMiracastServeConfig *cfg) {
             }
             if ((fds[0].revents & POLLHUP) != 0) break;
         }
-        if (s->mice_fd >= 0 && (lume_mc_mono_ms() >= s->deadline_ms ||
-            (fds[1].revents != 0 && receive_mice(&r) != 0))) {
-            finish_session(&r);
+        if (s->mice_fd >= 0) {
+            if (lume_mc_mono_ms() >= s->deadline_ms) {
+                finish_session(&r, true);
+            } else if (fds[1].revents != 0 && receive_mice(&r) != 0) {
+                finish_session(&r, false);
+            }
         }
         if (s->rtsp_fd >= 0 && fds[2].revents != 0 && receive_rtsp(&r, fds[2].revents) != 0) {
-            finish_session(&r);
+            finish_session(&r, false);
         }
         if (s->phase == PLAYING && fds[3].revents != 0 && receive_rtp(&r) != 0) {
-            finish_session(&r);
+            finish_session(&r, false);
         }
         if ((fds[4].revents & POLLIN) != 0) accept_source(&r, listener);
         if ((fds[4].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
@@ -748,7 +847,7 @@ int lume_miracast_serve(const LumeMiracastServeConfig *cfg) {
     }
 
     close(listener);
-    finish_session(&r);
+    finish_session(&r, false);
     if (r.pin_fd >= 0) close(r.pin_fd);
     SSL_CTX_free(r.dtls_ctx);
     lume_miracast_lifecycle_begin_drain(&r.lifecycle);

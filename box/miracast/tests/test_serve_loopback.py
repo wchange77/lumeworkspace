@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import termios
-from time import monotonic
+from time import monotonic, sleep
 
 from mice_dtls_peer import DtlsPeer
 
@@ -330,8 +330,8 @@ def check_media(udp, client_port, video, audio, peer):
     assert_quiet(video)
 
 
-def start_source(port, offer, *, allow_reset=False):
-    sock = socket.create_connection((SINK, port), timeout=3, source_address=(SOURCE, 0))
+def start_source(port, offer, *, allow_reset=False, source_ip=SOURCE):
+    sock = socket.create_connection((SINK, port), timeout=3, source_address=(source_ip, 0))
     try:
         if offer[:3]:
             sock.sendall(offer[:3])
@@ -469,14 +469,104 @@ def begin_dtls(stack, library, mice):
     return peer
 
 
-def check_pin_exchange(peer, mice, pin, *, accepted):
-    digest = sha256(pin + socket.inet_aton(SOURCE)).digest()
+def check_pin_exchange(peer, mice, pin, *, accepted, source_ip=SOURCE):
+    digest = sha256(pin + socket.inet_aton(source_ip)).digest()
     mice.sendall(mice_message(5, peer.seal(tlv(3, SOURCE_ID) + tlv(6, digest))))
     reply = parse_tlvs(peer.open(read_mice(mice, 6)))
     expected = {3: SOURCE_ID, 7: b"\x00" if accepted else b"\x01"}
     if accepted:
         expected[6] = sha256(pin + socket.inet_aton(SINK)).digest()
     assert reply == expected
+
+
+def assert_no_pin(proc, wait=0.15):
+    assert not select.select([proc.terminal], [], [], wait)[0], "unexpected PIN printed during cooldown"
+
+
+def wrong_pin(pin):
+    return b"00000000" if pin != b"00000000" else b"99999999"
+
+
+def check_pin_backoff(binary, library):
+    port = free_port(socket.SOCK_STREAM)
+    with ExitStack() as stack:
+        video_listener = stack.enter_context(tcp_listener())
+        proc = Process(binary, "--serve", "--listen-address", SINK, "--listen-port", str(port),
+                       "--lau1-host", SOURCE, "--lau1-port", str(video_listener.getsockname()[1]),
+                       "--pin-required", "--heartbeat-ms", "500", pin_terminal=True)
+        stack.callback(proc.close)
+        proc.event("adapter.heartbeat", state="idle")
+        fds = fd_count(proc)
+
+        # Two consecutive PIN failures from SOURCE trigger per-IP cooldown (2 s).
+        for _ in range(2):
+            with start_source(port, session_request()) as mice:
+                pin = proc.pin()
+                peer = begin_dtls(stack, library, mice)
+                check_pin_exchange(peer, mice, wrong_pin(pin), accepted=False)
+                expect_closed(mice)
+
+        # Immediate retry from SOURCE is rejected before DTLS and prints no PIN.
+        with start_source(port, session_request(), allow_reset=True) as mice:
+            expect_closed(mice)
+        assert_no_pin(proc)
+
+        # Third failure from another IP triggers global cooldown (2 s) across all IPs.
+        alt_ip_a, alt_ip_b = "127.0.0.3", "127.0.0.4"
+        with start_source(port, session_request(), source_ip=alt_ip_a) as mice:
+            pin = proc.pin()
+            peer = begin_dtls(stack, library, mice)
+            check_pin_exchange(peer, mice, wrong_pin(pin), accepted=False, source_ip=alt_ip_a)
+            expect_closed(mice)
+        cooldown_start = monotonic()
+
+        with start_source(port, session_request(), allow_reset=True, source_ip=alt_ip_b) as mice:
+            expect_closed(mice)
+        assert_no_pin(proc)
+
+        # After cooldown expires, a valid PIN succeeds and clears backoff counters.
+        remaining = 2.15 - (monotonic() - cooldown_start)
+        if remaining > 0:
+            sleep(remaining)
+        with start_source(port, session_request()) as mice:
+            pin = proc.pin()
+            peer = begin_dtls(stack, library, mice)
+            check_pin_exchange(peer, mice, pin, accepted=True)
+            assert_no_pin(proc, wait=0.05)
+
+        # Because valid PIN cleared backoff, one subsequent failure does not immediately block.
+        with start_source(port, session_request()) as mice:
+            pin = proc.pin()
+            peer = begin_dtls(stack, library, mice)
+            check_pin_exchange(peer, mice, wrong_pin(pin), accepted=False)
+            expect_closed(mice)
+        with start_source(port, session_request()) as mice:
+            pin = proc.pin()
+            peer = begin_dtls(stack, library, mice)
+            check_pin_exchange(peer, mice, pin, accepted=True)
+
+        assert_quiet(video_listener)
+        proc.event("adapter.heartbeat", state="idle")
+        assert not any(event["type"] == "source.request" for event in proc.events)
+        assert fd_count(proc) == fds
+        print("PIN per-IP/global exponential backoff, no-PIN cooldown and reset passed.", flush=True)
+
+
+def check_dtls_peer_hygiene(library):
+    peer = DtlsPeer(library)
+    try:
+        if not peer._use_dgram_mem:
+            peer._ssl_sock.send(b"A" * 4100)
+            try:
+                list(peer.packets())
+            except AssertionError as exc:
+                assert "4096" in str(exc), str(exc)
+            else:
+                raise AssertionError("expected DtlsPeer.packets() to reject >4096B UDP datagram")
+    finally:
+        peer.close()
+        peer.close()  # Must be idempotent.
+    print("DtlsPeer cleanup idempotence and UDP truncation rejection passed.", flush=True)
 
 
 def check_pin_rejection(binary, library):
@@ -508,7 +598,9 @@ def check_pin_rejection(binary, library):
 
 if __name__ == "__main__":
     binary, ssl_library = sys.argv[1:]
+    check_dtls_peer_hygiene(ssl_library)
     check_pin_rejection(binary, ssl_library)
+    check_pin_backoff(binary, ssl_library)
     for profile, mode in [("1080p", None), ("720p30", None), ("1080p", ssl_library)]:
         with tempfile.TemporaryDirectory(prefix="mice-") as scratch:
             check_receiver(binary, scratch, profile, mode)

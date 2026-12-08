@@ -25,7 +25,10 @@ from tools.e2e_real.protocol_peers import (  # noqa: E402
     MICE_CMD_SESSION_REQUEST,
     MICE_TLV_FRIENDLY_NAME,
     MICE_TLV_SECURITY_OPTIONS,
+    MiracastRtpStreamer,
     SunshinePeerServer,
+    WfdRtspSourceServer,
+    _read_rtsp_msg,
     build_ts_pat,
     build_ts_pmt,
     encode_pts90,
@@ -111,16 +114,80 @@ class TestRealAdaptersE2EOffline(unittest.TestCase):
         self.assertEqual(len(pts), 5)
         self.assertEqual(pts[0] & 0xF1, 0x21)
 
-        pcm_be = struct.pack(">hh", 1024, -1024) * 64
+        # Full 480-frame (1920-byte) 48 kHz stereo WFD 0x83 LPCM PES per WFD Table 106 (no HDCP).
+        pcm_be = struct.pack(">hh", 1024, -1024) * 480
+        self.assertEqual(len(pcm_be), 1920)
         pkts, next_cc = packetize_wfd_lpcm_ts(pcm_be, 90000, audio_pid=0x0101, cc_start=0)
-        self.assertGreaterEqual(len(pkts), 2)
+        self.assertGreaterEqual(len(pkts), 11)
         self.assertTrue(all(len(p) == 188 and p[0] == 0x47 for p in pkts))
         self.assertEqual(next_cc, len(pkts) & 0x0F)
+
+        pes_reassembled = bytearray()
+        for pkt in pkts:
+            afc = (pkt[3] >> 4) & 0x03
+            if afc == 1:
+                pes_reassembled.extend(pkt[4:])
+            elif afc == 3:
+                pes_reassembled.extend(pkt[5 + pkt[4] :])
+            else:
+                self.fail(f"unexpected adaptation field control: {afc}")
+        pes = bytes(pes_reassembled)
+        self.assertEqual(pes[0:4], b"\x00\x00\x01\xBD")
+        self.assertEqual(struct.unpack("!H", pes[4:6])[0], 0x078E)
+        self.assertEqual(pes[6:9], b"\x80\x80\x07")
+        self.assertEqual(pes[9:14], pts)
+        self.assertEqual(pes[14:16], b"\xFF\xFF")
+        self.assertEqual(pes[16:20], b"\xA0\x06\x00\x11")
+        self.assertEqual(pes[20:], pcm_be)
 
         rtp = wrap_rtp_mp2t(7, b"".join(pkts))
         self.assertEqual(rtp[0], 0x80)
         self.assertEqual(rtp[1], 33)
         self.assertEqual(struct.unpack("!H", rtp[2:4])[0], 7)
+
+    def test_miracast_rtsp_m6_server_port_matches_bound_rtp_sender(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink_udp:
+            sink_udp.bind(("127.0.0.1", 0))
+            sink_udp.settimeout(2.0)
+            client_port = sink_udp.getsockname()[1]
+
+            streamer = MiracastRtpStreamer("127.0.0.1", client_port, bind_host="127.0.0.1")
+            self.assertGreater(streamer.local_port, 0)
+            srv = WfdRtspSourceServer("127.0.0.1", client_port, server_rtp_port=streamer.local_port)
+            srv.start()
+            try:
+                with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as rtsp_sock:
+                    m1 = _read_rtsp_msg(rtsp_sock)
+                    self.assertTrue(m1.startswith("OPTIONS *"))
+                    rtsp_sock.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: org.wfa.wfd1.0\r\n\r\n")
+                    rtsp_sock.sendall(b"OPTIONS * RTSP/1.0\r\nCSeq: 10\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+                    self.assertIn("200 OK", _read_rtsp_msg(rtsp_sock))
+                    m3 = _read_rtsp_msg(rtsp_sock)
+                    self.assertTrue(m3.startswith("GET_PARAMETER "))
+                    m3_resp = "wfd_audio_codecs: LPCM 00000002 00\r\n"
+                    rtsp_sock.sendall(
+                        f"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: {len(m3_resp)}\r\n\r\n{m3_resp}".encode()
+                    )
+                    self.assertTrue(_read_rtsp_msg(rtsp_sock).startswith("SET_PARAMETER "))
+                    rtsp_sock.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n")
+                    self.assertTrue(_read_rtsp_msg(rtsp_sock).startswith("SET_PARAMETER "))
+                    rtsp_sock.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
+                    rtsp_sock.sendall(
+                        f"SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 11\r\n"
+                        f"Transport: RTP/AVP/UDP;unicast;client_port={client_port}\r\n\r\n".encode()
+                    )
+                    m6_resp = _read_rtsp_msg(rtsp_sock)
+                    self.assertIn(f"server_port={streamer.local_port}", m6_resp)
+
+                # Sending on the pre-bound streamer socket preserves the advertised source port.
+                assert streamer._sock is not None
+                streamer._sock.sendto(wrap_rtp_mp2t(1, build_ts_pat()), ("127.0.0.1", client_port))
+                _pkt, addr = sink_udp.recvfrom(2048)
+                self.assertEqual(addr[1], streamer.local_port)
+            finally:
+                srv.stop()
+                streamer.stop()
+            self.assertIsNone(streamer._sock)
 
     def test_sunshine_peer_pairing_and_hmac(self) -> None:
         salt = b"\x11" * 16

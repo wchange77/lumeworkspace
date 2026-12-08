@@ -46,6 +46,7 @@ extern "C" {
 #define LUME_ML_GS_RTSP_URL_MAX 256u
 #define LUME_ML_GS_VERSION_MAX 32u
 #define LUME_ML_GS_HOSTNAME_MAX 128u
+#define LUME_ML_GS_IP_MAX 64u
 #define LUME_ML_GS_APP_TITLE_MAX 128u
 #define LUME_ML_GS_QUERY_EXTRA_MAX 256u
 /* SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(AUDIO_CONFIGURATION_STEREO) in Limelight.h. */
@@ -64,10 +65,11 @@ void lume_ml_gs_identity_free(LumeMlGsIdentity *id);
 int lume_ml_gs_identity_cert_fp(const LumeMlGsIdentity *id, char out_hex[LUME_ML_SHA256_HEX_LEN + 1u]);
 
 typedef struct LumeMlGsHost {
-    char address[128];   /* IPv4 / IPv6 literal or host name */
+    char address[128];   /* IPv4 / IPv6 literal or host name (used for Host header and TLS SNI) */
     uint16_t http_port;  /* 0 = 47989 */
     uint16_t https_port; /* 0 = 47984 */
     uint32_t timeout_ms; /* per-request connect + I/O timeout; 0 = 10000 */
+    char connect_ip[LUME_ML_GS_IP_MAX]; /* optional pre-resolved numeric IP literal; dialed with AI_NUMERICHOST (no DNS) */
 } LumeMlGsHost;
 
 typedef struct LumeMlGsServerInfo {
@@ -83,6 +85,8 @@ typedef struct LumeMlGsServerInfo {
     /* Certificate the host presented on this HTTPS connection (empty for plain HTTP). */
     uint8_t server_cert_der[LUME_ML_GS_MAX_CERT_DER];
     size_t server_cert_der_len;
+    /* Numeric peer IP address actually connected to for this /serverinfo request (empty if unknown). */
+    char resolved_ip[LUME_ML_GS_IP_MAX];
 } LumeMlGsServerInfo;
 
 typedef struct LumeMlGsPairResult {

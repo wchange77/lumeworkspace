@@ -437,6 +437,11 @@ static bool rt_step_host(LumeMlRuntime *rt) {
         rt_stop(rt, host_error_reason(rc), -rc);
         return false;
     }
+    /* Reuse the numeric peer IP resolved during initial pinned /serverinfo so later /applist,
+     * /launch, /resume and streaming connections never block on DNS (AI_NUMERICHOST). */
+    if (rt->info.resolved_ip[0] != '\0') {
+        snprintf(rt->host.connect_ip, sizeof(rt->host.connect_ip), "%s", rt->info.resolved_ip);
+    }
     if (!rt->info.paired) { /* the host no longer lists this client */
         rt_stop(rt, LUME_ML_RT_REASON_UNPAIRED, 0);
         return false;
@@ -541,7 +546,8 @@ static bool rt_step_request(LumeMlRuntime *rt) {
         return false;
     }
     char req_json[512];
-    int rc = lume_ml_adapter_open_session(&rt->ad, rt->req_id, rt->info.unique_id, rt->label, cfg->host_address,
+    const char *stream_addr = rt->host.connect_ip[0] != '\0' ? rt->host.connect_ip : cfg->host_address;
+    int rc = lume_ml_adapter_open_session(&rt->ad, rt->req_id, rt->info.unique_id, rt->label, stream_addr,
                                           rt->info.server_cert_der, rt->info.server_cert_der_len,
                                           rt->codec, lume_ml_mono_ms(), req_json, sizeof(req_json));
     if (rc != 0) {

@@ -12,8 +12,10 @@
 #include "lume_ml_adapter.h"
 #include "lume_ml_crypto.h"
 #include "lume_ml_pairing.h"
+#include "ml_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -352,10 +354,225 @@ static int test_pairing_trust_store_and_fail_closed(void) {
     return 0;
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+typedef struct FailingStreamCtx {
+    const char *chunk1;
+    size_t chunk1_len;
+    const char *chunk2;
+    size_t chunk2_len;
+    bool fail_on_second;
+    int step;
+} FailingStreamCtx;
+
+#if defined(__APPLE__)
+static int failing_stream_read(void *cookie, char *buf, int n) {
+    FailingStreamCtx *c = (FailingStreamCtx *)cookie;
+    if (n <= 0) return 0;
+    if (c->step == 0) {
+        c->step = 1;
+        size_t cp = c->chunk1_len < (size_t)n ? c->chunk1_len : (size_t)n;
+        memcpy(buf, c->chunk1, cp);
+        return (int)cp;
+    }
+    if (c->step == 1) {
+        c->step = 2;
+        if (c->fail_on_second) {
+            errno = EIO;
+            return -1;
+        }
+        size_t cp = c->chunk2_len < (size_t)n ? c->chunk2_len : (size_t)n;
+        memcpy(buf, c->chunk2, cp);
+        return (int)cp;
+    }
+    return 0;
+}
+#else
+static ssize_t failing_stream_read(void *cookie, char *buf, size_t n) {
+    FailingStreamCtx *c = (FailingStreamCtx *)cookie;
+    if (n == 0u) return 0;
+    if (c->step == 0) {
+        c->step = 1;
+        size_t cp = c->chunk1_len < n ? c->chunk1_len : n;
+        memcpy(buf, c->chunk1, cp);
+        return (ssize_t)cp;
+    }
+    if (c->step == 1) {
+        c->step = 2;
+        if (c->fail_on_second) {
+            errno = EIO;
+            return -1;
+        }
+        size_t cp = c->chunk2_len < n ? c->chunk2_len : n;
+        memcpy(buf, c->chunk2, cp);
+        return (ssize_t)cp;
+    }
+    return 0;
+}
+#endif
+
+static FILE *open_failing_stream(FailingStreamCtx *ctx) {
+#if defined(__APPLE__)
+    return funopen(ctx, failing_stream_read, NULL, NULL, NULL);
+#else
+    cookie_io_functions_t funcs = {0};
+    funcs.read = failing_stream_read;
+    return fopencookie(ctx, "r", funcs);
+#endif
+}
+#endif
+
+static int read_entire_file(const char *path, char *buf, size_t cap, size_t *out_len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t total = 0u;
+    for (;;) {
+        if (total + 1u >= cap) {
+            close(fd);
+            return -1;
+        }
+        ssize_t n = read(fd, buf + total, cap - 1u - total);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    *out_len = total;
+    return 0;
+}
+
+static int test_trust_store_read_error_aborts_without_truncation(void) {
+    char cli_fp[LUME_ML_SHA256_HEX_LEN + 1u];
+    char srv_fp[LUME_ML_SHA256_HEX_LEN + 1u];
+    CHECK(lume_ml_cert_fingerprint_hex((const uint8_t *)"CLI-READ-ERR", 12u, cli_fp) == 0);
+    CHECK(lume_ml_cert_fingerprint_hex((const uint8_t *)"SRV-READ-ERR", 12u, srv_fp) == 0);
+
+    /* 1. Simulated mid-file read error on FILE* (first row succeeds, second read returns EIO)
+     * MUST return -EIO and clear the store instead of treating the error as EOF. */
+#if defined(__APPLE__) || defined(__linux__)
+    char chunk1[512], chunk2[512];
+    int n1 = snprintf(chunk1, sizeof(chunk1),
+                      "# host_id\tclient_cert_sha256\tserver_cert_sha256\tpaired_epoch\tlabel\n"
+                      "host-one\t%s\t%s\t1733356800\tPC One\n",
+                      cli_fp, srv_fp);
+    int n2 = snprintf(chunk2, sizeof(chunk2),
+                      "host-two\t%s\t%s\t1733356801\tPC Two\n",
+                      cli_fp, srv_fp);
+    CHECK(n1 > 0 && (size_t)n1 < sizeof(chunk1));
+    CHECK(n2 > 0 && (size_t)n2 < sizeof(chunk2));
+
+    /* Control: clean EOF across both chunks loads both hosts. */
+    {
+        FailingStreamCtx ctx = {chunk1, (size_t)n1, chunk2, (size_t)n2, false, 0};
+        FILE *fp = open_failing_stream(&ctx);
+        CHECK(fp != NULL);
+        LumeMlTrustStore s;
+        memset(&s, 0, sizeof(s));
+        CHECK(lume_ml_trust_store_load_stream(fp, &s) == 0);
+        CHECK(s.count == 2u);
+        CHECK(lume_ml_trust_store_find(&s, "host-one") != NULL);
+        CHECK(lume_ml_trust_store_find(&s, "host-two") != NULL);
+        CHECK(fclose(fp) == 0);
+    }
+
+    /* Fault: EIO after reading host-one aborts fail-closed with -EIO and zero entries. */
+    {
+        FailingStreamCtx ctx = {chunk1, (size_t)n1, chunk2, (size_t)n2, true, 0};
+        FILE *fp = open_failing_stream(&ctx);
+        CHECK(fp != NULL);
+        LumeMlTrustStore s;
+        memset(&s, 0, sizeof(s));
+        CHECK(lume_ml_trust_store_load_stream(fp, &s) == -EIO);
+        CHECK(s.count == 0u);
+        CHECK(lume_ml_trust_store_find(&s, "host-one") == NULL);
+        (void)fclose(fp);
+    }
+#endif
+
+    /* Unreadable write-only FILE* also fails closed on ferror(). */
+    {
+        FILE *fp = fopen("/dev/null", "w");
+        CHECK(fp != NULL);
+        LumeMlTrustStore s;
+        memset(&s, 0, sizeof(s));
+        CHECK(lume_ml_trust_store_load_stream(fp, &s) < 0);
+        CHECK(s.count == 0u);
+        CHECK(fclose(fp) == 0);
+    }
+
+    /* 2. On-disk protection: when locked re-read fails (e.g. unreadable 0000 or bad mode 0644),
+     * neither upsert nor revoke may write back a partial/empty trust store. */
+    char dir_tmpl[] = "/tmp/lume_ml_rerr_test_XXXXXX";
+    char *tmp_dir = mkdtemp(dir_tmpl);
+    CHECK(tmp_dir != NULL);
+    char store_dir[256];
+    snprintf(store_dir, sizeof(store_dir), "%s/trust", tmp_dir);
+
+    LumeMlTrustStore store;
+    CHECK(lume_ml_trust_store_init(&store, store_dir) == 0);
+    LumeMlTrustedHost e1, e2, e3;
+    memset(&e1, 0, sizeof(e1));
+    snprintf(e1.host_id, sizeof(e1.host_id), "host-keep-a");
+    snprintf(e1.label, sizeof(e1.label), "Keep A");
+    memcpy(e1.client_cert_fp, cli_fp, sizeof(e1.client_cert_fp));
+    memcpy(e1.server_cert_fp, srv_fp, sizeof(e1.server_cert_fp));
+    e1.paired_epoch_sec = 1733356800ULL;
+    e2 = e1;
+    snprintf(e2.host_id, sizeof(e2.host_id), "host-keep-b");
+    snprintf(e2.label, sizeof(e2.label), "Keep B");
+    e3 = e1;
+    snprintf(e3.host_id, sizeof(e3.host_id), "host-new-c");
+    snprintf(e3.label, sizeof(e3.label), "New C");
+
+    CHECK(lume_ml_trust_store_upsert(&store, &e1) == 0);
+    CHECK(lume_ml_trust_store_upsert(&store, &e2) == 0);
+    CHECK(store.count == 2u);
+
+    char before_bytes[4096], after_bytes[4096];
+    size_t before_len = 0u, after_len = 0u;
+    CHECK(read_entire_file(store.store_file, before_bytes, sizeof(before_bytes), &before_len) == 0);
+
+    static const mode_t k_bad_modes[] = {0644, 0000};
+    for (size_t i = 0u; i < sizeof(k_bad_modes) / sizeof(k_bad_modes[0]); i++) {
+        if (k_bad_modes[i] == 0000 && geteuid() == 0) continue; /* root bypasses DAC read bits */
+        CHECK(chmod(store.store_file, k_bad_modes[i]) == 0);
+
+        LumeMlTrustStore probe;
+        CHECK(lume_ml_trust_store_init(&probe, store_dir) == 0);
+        CHECK(lume_ml_trust_store_load(&probe) < 0);
+        CHECK(probe.count == 0u);
+        CHECK(lume_ml_trust_store_upsert(&store, &e3) < 0);
+        CHECK(lume_ml_trust_store_revoke(&store, "host-keep-a") < 0);
+        CHECK(store.count == 2u); /* in-memory snapshot untouched on error */
+
+        CHECK(chmod(store.store_file, 0600) == 0);
+        CHECK(read_entire_file(store.store_file, after_bytes, sizeof(after_bytes), &after_len) == 0);
+        CHECK(after_len == before_len && memcmp(after_bytes, before_bytes, before_len) == 0);
+    }
+
+    LumeMlTrustStore verify;
+    CHECK(lume_ml_trust_store_init(&verify, store_dir) == 0);
+    CHECK(lume_ml_trust_store_load(&verify) == 0);
+    CHECK(verify.count == 2u);
+    CHECK(lume_ml_trust_store_find(&verify, "host-keep-a") != NULL);
+    CHECK(lume_ml_trust_store_find(&verify, "host-keep-b") != NULL);
+    CHECK(lume_ml_trust_store_find(&verify, "host-new-c") == NULL);
+
+    (void)unlink(store.store_file);
+    (void)rmdir(store_dir);
+    (void)rmdir(tmp_dir);
+    return 0;
+}
+
 int main(void) {
     if (test_sha256_and_hex() != 0) return 1;
     if (test_stream_config_prepare() != 0) return 1;
     if (test_pairing_trust_store_and_fail_closed() != 0) return 1;
+    if (test_trust_store_read_error_aborts_without_truncation() != 0) return 1;
     printf("test_pairing_crypto: PASS\n");
     return 0;
 }

@@ -630,6 +630,7 @@ static int test_pair_success(void) {
     CHECK(strcmp(si.hostname, "Gaming PC <&>") == 0);
     CHECK(strcmp(si.app_version, "7.1.431.-1") == 0 && strcmp(si.gfe_version, "3.23.0.74") == 0);
     CHECK(si.codec_mode_support == 259u && si.current_game == 0u && si.https_port == h.https_port);
+    CHECK(strcmp(si.resolved_ip, "127.0.0.1") == 0);
     CHECK(si.server_cert_der_len > 100u);
     char der_fp[65];
     CHECK(lume_ml_cert_fingerprint_hex(si.server_cert_der, si.server_cert_der_len, der_fp) == 0);
@@ -1188,6 +1189,101 @@ static int test_launch_and_resume_cancel(void) {
     return 0;
 }
 
+static int test_launch_uses_resolved_ip_and_pre_cancel(void) {
+    Fx fx;
+    CHECK(fx_open(&fx, NULL, 5000u) == 0);
+    gs_stub_add_paired_client_fp(fx.stub, fx.client_fp);
+
+    /* 1. Initial pinned /serverinfo captures the resolved numeric peer IP. */
+    LumeMlGsServerInfo si;
+    CHECK_RC(lume_ml_gs_serverinfo(&fx.host, g_id, fx.server_fp, &si), 0);
+    CHECK(strcmp(si.resolved_ip, "127.0.0.1") == 0);
+
+    /* 2. With connect_ip set to the captured numeric IP, /launch and /resume connect via
+     * AI_NUMERICHOST without resolving host.address, while preserving the Host header and TLS pin. */
+    LumeMlGsHost h = fx.host;
+    snprintf(h.address, sizeof(h.address), "unresolvable.lume.invalid");
+    snprintf(h.connect_ip, sizeof(h.connect_ip), "%s", si.resolved_ip);
+
+    char want_host[160], got_host[160];
+    snprintf(want_host, sizeof(want_host), "unresolvable.lume.invalid:%u", (unsigned)h.https_port);
+
+    for (int is_resume = 0; is_resume < 2; is_resume++) {
+        LumeMlGsLaunchRequest req = {
+            .app_id = GS_STUB_APP_DESKTOP_ID,
+            .width = 1920u,
+            .height = 1080u,
+            .fps = 60u,
+            .ri_key_id = (uint32_t)(10u + (unsigned)is_resume),
+            .resume = is_resume != 0,
+        };
+        LumeMlGsLaunchResult lr;
+        CHECK_RC(lume_ml_gs_launch(&h, g_id, fx.server_fp, &req, &lr), 0);
+        CHECK(strcmp(lr.rtsp_session_url, GS_STUB_RTSP_URL) == 0);
+        CHECK(gs_stub_last_host_header(fx.stub, got_host, sizeof(got_host)));
+        CHECK(strcmp(got_host, want_host) == 0);
+        CHECK(gs_stub_request_count(fx.stub, is_resume ? "/resume" : "/launch", true) == 1u);
+    }
+    CHECK(gs_stub_bad_requests(fx.stub) == 0u);
+
+    /* Cert pinning is still strictly enforced on the pre-resolved numeric path. */
+    uint32_t parsed_before = gs_stub_https_requests_parsed(fx.stub);
+    char wrong_fp[65];
+    memset(wrong_fp, '0', 64);
+    wrong_fp[64] = '\0';
+    LumeMlGsLaunchRequest pin_req = {.app_id = GS_STUB_APP_DESKTOP_ID, .width = 1280u, .height = 720u, .fps = 60u};
+    LumeMlGsLaunchResult pin_lr;
+    CHECK_RC(lume_ml_gs_launch(&h, g_id, wrong_fp, &pin_req, &pin_lr), -EPERM);
+    CHECK(gs_stub_https_requests_parsed(fx.stub) == parsed_before);
+
+    /* A non-numeric connect_ip (hostname) is rejected immediately with -EINVAL (AI_NUMERICHOST). */
+    LumeMlGsHost bad_ip = h;
+    snprintf(bad_ip.connect_ip, sizeof(bad_ip.connect_ip), "unresolvable.lume.invalid");
+    CHECK_RC(lume_ml_gs_launch(&bad_ip, g_id, fx.server_fp, &pin_req, &pin_lr), -EINVAL);
+    snprintf(bad_ip.connect_ip, sizeof(bad_ip.connect_ip), "localhost");
+    CHECK_RC(lume_ml_gs_launch(&bad_ip, g_id, fx.server_fp, &pin_req, &pin_lr), -EINVAL);
+    CHECK(gs_stub_https_requests_parsed(fx.stub) == parsed_before);
+
+    /* 3. Pre-cancelled cancel_flag returns -ECANCELED immediately without touching DNS or sockets,
+     * even for an unresolvable hostname with no connect_ip (both launch/resume and raw gs_http_get). */
+    LumeMlGsHost dns_host = fx.host;
+    snprintf(dns_host.address, sizeof(dns_host.address), "unresolvable.lume.invalid");
+    dns_host.connect_ip[0] = '\0';
+    volatile int canceled = 1;
+
+    for (int is_resume = 0; is_resume < 2; is_resume++) {
+        LumeMlGsLaunchRequest creq = {
+            .app_id = GS_STUB_APP_DESKTOP_ID,
+            .width = 1920u,
+            .height = 1080u,
+            .fps = 60u,
+            .resume = is_resume != 0,
+            .cancel_flag = &canceled,
+        };
+        LumeMlGsLaunchResult clr;
+        uint64_t t0 = mono_ms();
+        CHECK_RC(lume_ml_gs_launch(&dns_host, g_id, fx.server_fp, &creq, &clr), -ECANCELED);
+        CHECK(mono_ms() - t0 < 500u);
+    }
+
+    GsHttpRequest hrq;
+    memset(&hrq, 0, sizeof(hrq));
+    hrq.host = &dns_host;
+    hrq.https = true;
+    hrq.target = "/launch?uniqueid=" GS_CLIENT_UNIQUE_ID "&uuid=00000000000000000000000000000000";
+    hrq.id = g_id;
+    hrq.pin_fp = fx.server_fp;
+    hrq.cancel = &canceled;
+    GsHttpResponse hresp;
+    uint64_t t0 = mono_ms();
+    CHECK_RC(gs_http_get(&hrq, &hresp), -ECANCELED);
+    CHECK(mono_ms() - t0 < 500u);
+    CHECK(gs_stub_https_requests_parsed(fx.stub) == parsed_before);
+
+    fx_close(&fx);
+    return 0;
+}
+
 static int test_malformed_answers(void) {
     struct {
         GsStubFault fault;
@@ -1269,6 +1365,7 @@ static int test_host_name_with_several_addresses(void) {
         printf("  (skipped: localhost does not resolve here)\n");
     } else {
         CHECK(rc == 0 && si.paired);
+        CHECK(strcmp(si.resolved_ip, "127.0.0.1") == 0);
     }
     fx_close(&fx);
     return 0;
@@ -1641,6 +1738,7 @@ int main(int argc, char **argv) {
         T(test_launch_and_resume_parameters),
         T(test_launch_reply_validation),
         T(test_launch_and_resume_cancel),
+        T(test_launch_uses_resolved_ip_and_pre_cancel),
         T(test_malformed_answers),
         T(test_cli_pair_and_forget),
         T(test_cli_pair_preserves_concurrent_forget),

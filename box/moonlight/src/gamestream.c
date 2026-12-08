@@ -273,6 +273,7 @@ int lume_ml_gs_serverinfo(const LumeMlGsHost *host, const LumeMlGsIdentity *id,
     if (rc == 0) {
         memcpy(out->server_cert_der, resp.cert_der, resp.cert_der_len);
         out->server_cert_der_len = resp.cert_der_len;
+        snprintf(out->resolved_ip, sizeof(out->resolved_ip), "%s", resp.peer_ip);
     }
     gs_http_response_free(&resp);
     return rc;
@@ -472,7 +473,7 @@ static int challenge_hash(PairState *st, const uint8_t *first, const uint8_t *si
     return 0;
 }
 
-static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const char *pin, const char *device_name,
+static int do_pair(LumeMlGsHost *host, const LumeMlGsIdentity *id, const char *pin, const char *device_name,
                    uint32_t pin_wait_ms, const volatile int *cancel, LumeMlTrustStore *store,
                    LumeMlGsPairResult *out, bool *started) {
     const size_t extra_cap = 2u * GS_PEM_MAX + 1024u;
@@ -497,6 +498,9 @@ static int do_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const c
      * are discarded and re-read over cert-pinned HTTPS in step 6b. */
     rc = xml_call(host, false, NULL, NULL, "serverinfo", "", 0u, cancel, &resp);
     if (rc != 0) goto done;
+    if (host->connect_ip[0] == '\0' && resp.peer_ip[0] != '\0') {
+        snprintf(host->connect_ip, sizeof(host->connect_ip), "%s", resp.peer_ip);
+    }
     rc = parse_serverinfo(&resp, &st->info);
     gs_http_response_free(&resp);
     if (rc != 0) goto done;
@@ -738,12 +742,13 @@ int lume_ml_gs_pair(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const 
     }
     if (is_canceled(cancel_flag)) return -ECANCELED;
 
+    LumeMlGsHost pair_host = *host;
     bool started = false;
-    int rc = do_pair(host, id, pin, device_name, pin_wait_ms, cancel_flag, store, out, &started);
+    int rc = do_pair(&pair_host, id, pin, device_name, pin_wait_ms, cancel_flag, store, out, &started);
     if (rc != 0) {
         /* Whatever the host half-did (a pending PIN request, a stored client certificate), ask it to
          * forget. Nothing to ask when we never reached it. */
-        if (started && rc != -ECONNREFUSED) best_effort_unpair(host);
+        if (started && rc != -ECONNREFUSED) best_effort_unpair(&pair_host);
         memset(out, 0, sizeof(*out));
     }
     return rc;

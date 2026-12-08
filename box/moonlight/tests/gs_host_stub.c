@@ -321,6 +321,7 @@ struct GsStub {
     PathCount paths[MAX_PATHS];
     uint32_t https_parsed, handshakes, unpairs, bad_requests;
     char last_device[130];
+    char last_host_hdr[160];
     GsStubLaunch launch;
 };
 
@@ -479,7 +480,8 @@ static long qget(const Req *rq, const char *key, char *out, size_t cap) {
     return -1;
 }
 
-static bool parse_request(char *buf, size_t len, Req *rq, bool *has_host, bool *has_ua) {
+static bool parse_request(char *buf, size_t len, Req *rq, bool *has_host, bool *has_ua,
+                          char *host_hdr, size_t host_hdr_cap) {
     memset(rq, 0, sizeof(*rq));
     if (len < 16 || strncmp(buf, "GET /", 5) != 0) return false;
     char *sp = memchr(buf + 4, ' ', len - 4);
@@ -490,7 +492,38 @@ static bool parse_request(char *buf, size_t len, Req *rq, bool *has_host, bool *
     memcpy(rq->path, buf + 4, (size_t)(pend - (buf + 4)));
     rq->query = q ? q + 1 : sp;
     rq->query_len = q ? (size_t)(sp - q - 1) : 0;
-    *has_host = strstr(sp, "\r\nHost: 127.0.0.1:") != NULL || strstr(sp, "\r\nHost: localhost:") != NULL;
+    *has_host = false;
+    if (host_hdr && host_hdr_cap > 0u) host_hdr[0] = '\0';
+    const char *hp = strstr(sp, "\r\nHost: ");
+    if (hp) {
+        hp += 8;
+        const char *he = strstr(hp, "\r\n");
+        if (he && he > hp) {
+            const char *colon = NULL;
+            for (const char *p = he; p > hp; p--) {
+                if (p[-1] == ':') {
+                    colon = p - 1;
+                    break;
+                }
+            }
+            bool ok = colon && colon > hp && colon + 1 < he;
+            for (const char *p = hp; ok && p < he; p++) {
+                if ((unsigned char)*p <= 0x20u || (unsigned char)*p >= 0x7Fu) ok = false;
+            }
+            for (const char *p = colon ? colon + 1 : he; ok && p < he; p++) {
+                if (*p < '0' || *p > '9') ok = false;
+            }
+            if (ok) {
+                *has_host = true;
+                if (host_hdr && host_hdr_cap > 0u) {
+                    size_t hlen = (size_t)(he - hp);
+                    size_t cp = hlen < host_hdr_cap - 1u ? hlen : host_hdr_cap - 1u;
+                    memcpy(host_hdr, hp, cp);
+                    host_hdr[cp] = '\0';
+                }
+            }
+        }
+    }
     *has_ua = strstr(sp, "\r\nUser-Agent: LumeWorkspace\r\n") != NULL;
     return true;
 }
@@ -1031,7 +1064,8 @@ static void *conn_main(void *arg) {
 
     Req rq;
     bool has_host = false, has_ua = false;
-    if (!parse_request(buf, len, &rq, &has_host, &has_ua)) goto out;
+    char host_hdr[160];
+    if (!parse_request(buf, len, &rq, &has_host, &has_ua, host_hdr, sizeof(host_hdr))) goto out;
     rq.https = c->tls;
     char tmp[64];
     rq.conformant = has_host && has_ua && qget(&rq, "uniqueid", tmp, sizeof(tmp)) > 0 && strcmp(tmp, CLIENT_UNIQUE_ID) == 0;
@@ -1045,6 +1079,7 @@ static void *conn_main(void *arg) {
     count_request(s, rq.path, c->tls);
 
     pthread_mutex_lock(&s->mu);
+    if (has_host) snprintf(s->last_host_hdr, sizeof(s->last_host_hdr), "%s", host_hdr);
     if (fault_matches(s, rq.path)) {
         rq.fault = s->fault;
         rq.fault_arg = s->fault_arg;
@@ -1305,6 +1340,15 @@ bool gs_stub_last_device_name(const GsStub *s, char *out, size_t cap) {
     pthread_mutex_lock(&m->mu);
     bool ok = s->last_device[0] != '\0';
     snprintf(out, cap, "%s", s->last_device);
+    pthread_mutex_unlock(&m->mu);
+    return ok;
+}
+
+bool gs_stub_last_host_header(const GsStub *s, char *out, size_t cap) {
+    GsStub *m = (GsStub *)s;
+    pthread_mutex_lock(&m->mu);
+    bool ok = s->last_host_hdr[0] != '\0';
+    snprintf(out, cap, "%s", s->last_host_hdr);
     pthread_mutex_unlock(&m->mu);
     return ok;
 }

@@ -84,6 +84,11 @@ typedef struct HostFake {
     LumeMlGsLaunchRequest launch;
     char launch_query[96];
     char title_seen[64];
+    char resolved_ip[LUME_ML_GS_IP_MAX];
+    char find_app_addr[128];
+    char find_app_connect_ip[LUME_ML_GS_IP_MAX];
+    char launch_addr[128];
+    char launch_connect_ip[LUME_ML_GS_IP_MAX];
 } HostFake;
 
 static HostFake g_host = { .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -108,6 +113,11 @@ static void host_reset(void) {
     memset(&g_host.launch, 0, sizeof(g_host.launch));
     g_host.launch_query[0] = '\0';
     g_host.title_seen[0] = '\0';
+    g_host.resolved_ip[0] = '\0';
+    g_host.find_app_addr[0] = '\0';
+    g_host.find_app_connect_ip[0] = '\0';
+    g_host.launch_addr[0] = '\0';
+    g_host.launch_connect_ip[0] = '\0';
     pthread_mutex_unlock(&g_host.mu);
 }
 
@@ -138,6 +148,7 @@ static int fake_serverinfo(const LumeMlGsHost *host, const LumeMlGsIdentity *id,
         out->paired = g_host.paired;
         memcpy(out->server_cert_der, g_host.cert, g_host.cert_len);
         out->server_cert_der_len = g_host.cert_len;
+        snprintf(out->resolved_ip, sizeof(out->resolved_ip), "%s", g_host.resolved_ip);
     }
     pthread_mutex_unlock(&g_host.mu);
     return rc;
@@ -145,9 +156,11 @@ static int fake_serverinfo(const LumeMlGsHost *host, const LumeMlGsIdentity *id,
 
 static int fake_find_app(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const char *expected_fp,
                          const char *title, uint32_t *app_id_out) {
-    (void)host; (void)id; (void)expected_fp;
+    (void)id; (void)expected_fp;
     pthread_mutex_lock(&g_host.mu);
     g_host.find_app_calls++;
+    snprintf(g_host.find_app_addr, sizeof(g_host.find_app_addr), "%s", host ? host->address : "");
+    snprintf(g_host.find_app_connect_ip, sizeof(g_host.find_app_connect_ip), "%s", host ? host->connect_ip : "");
     if (title) snprintf(g_host.title_seen, sizeof(g_host.title_seen), "%s", title);
     int rc = g_host.find_app_rc;
     if (rc == 0) *app_id_out = APP_ID;
@@ -157,9 +170,11 @@ static int fake_find_app(const LumeMlGsHost *host, const LumeMlGsIdentity *id, c
 
 static int fake_launch(const LumeMlGsHost *host, const LumeMlGsIdentity *id, const char *expected_fp,
                        const LumeMlGsLaunchRequest *req, LumeMlGsLaunchResult *out) {
-    (void)host; (void)id; (void)expected_fp;
+    (void)id; (void)expected_fp;
     pthread_mutex_lock(&g_host.mu);
     g_host.launch_calls++;
+    snprintf(g_host.launch_addr, sizeof(g_host.launch_addr), "%s", host ? host->address : "");
+    snprintf(g_host.launch_connect_ip, sizeof(g_host.launch_connect_ip), "%s", host ? host->connect_ip : "");
     g_host.launch = *req;
     snprintf(g_host.launch_query, sizeof(g_host.launch_query), "%s", req->extra_query ? req->extra_query : "(null)");
     g_host.launch.extra_query = g_host.launch_query;
@@ -1223,6 +1238,34 @@ static int test_abort_during_launch(void) {
     return 0;
 }
 
+static int test_runtime_reuses_resolved_ip(void) {
+    for (int is_resume = 0; is_resume < 2; is_resume++) {
+        Fx fx;
+        FxOpts o = fx_default_opts();
+        CHECK(fx_setup(&fx, &o) == 0);
+        fx.cfg.host_address = "unresolvable.lume.invalid";
+        pthread_mutex_lock(&g_host.mu);
+        snprintf(g_host.resolved_ip, sizeof(g_host.resolved_ip), "127.0.0.1");
+        if (is_resume) g_host.current_game = APP_ID;
+        pthread_mutex_unlock(&g_host.mu);
+
+        CHECK(drive_to_streaming(&fx) == 0);
+        pthread_mutex_lock(&g_host.mu);
+        CHECK(strcmp(g_host.find_app_addr, "unresolvable.lume.invalid") == 0);
+        CHECK(strcmp(g_host.find_app_connect_ip, "127.0.0.1") == 0);
+        CHECK(strcmp(g_host.launch_addr, "unresolvable.lume.invalid") == 0);
+        CHECK(strcmp(g_host.launch_connect_ip, "127.0.0.1") == 0);
+        CHECK(g_host.launch.resume == (is_resume != 0));
+        pthread_mutex_unlock(&g_host.mu);
+
+        ctl_send(&fx, "QUIT");
+        CHECK(fx_wait_done(&fx, 8000));
+        CHECK(fx.rc == 0 && fx.res.reason == LUME_ML_RT_REASON_QUIT);
+        fx_teardown(&fx);
+    }
+    return 0;
+}
+
 static int test_hub_loss_and_control_close(void) {
     {   /* The hub goes away while streaming: held input is released, exit 1. */
         Fx fx;
@@ -1410,6 +1453,7 @@ int main(void) {
     if (test_host_busy_resume_codec() != 0) return 1;
     if (test_abort_during_connect() != 0) return 1;
     if (test_abort_during_launch() != 0) return 1;
+    if (test_runtime_reuses_resolved_ip() != 0) return 1;
     if (test_hub_loss_and_control_close() != 0) return 1;
     if (test_input_gating_and_reset() != 0) return 1;
 #if defined(__linux__)

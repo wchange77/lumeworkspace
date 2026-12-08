@@ -195,38 +195,27 @@ int lume_ml_trust_store_init(LumeMlTrustStore *store, const char *dir_path) {
     return 0;
 }
 
-static int trust_store_load_locked(int dir_fd, LumeMlTrustStore *store) {
+int lume_ml_trust_store_load_stream(FILE *fp, LumeMlTrustStore *store) {
+    if (!fp || !store) return -EINVAL;
     store->count = 0u;
+    memset(store->entries, 0, sizeof(store->entries));
 
-    int fd = openat(dir_fd, "trusted_hosts.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT) return 0;
-        if (errno == ELOOP) return -EPERM;
-        return -errno;
-    }
-
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        int err = errno;
-        close(fd);
-        return -err;
-    }
-    /* Fail-closed integrity: must be a regular file owned by euid with zero group/other bits (0600). */
-    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
-        close(fd);
-        return -EPERM;
-    }
-
-    FILE *fp = fdopen(fd, "r");
-    if (!fp) {
-        int err = errno;
-        close(fd);
-        return -err;
-    }
-
+    int read_err = 0;
     char line[512];
-    while (fgets(line, (int)sizeof(line), fp) != NULL &&
-           store->count < LUME_ML_MAX_TRUSTED_HOSTS) {
+    for (;;) {
+        errno = 0;
+        if (fgets(line, (int)sizeof(line), fp) == NULL) {
+            if (ferror(fp)) {
+                read_err = errno != 0 ? errno : EIO;
+            }
+            break;
+        }
+        if (ferror(fp)) {
+            read_err = errno != 0 ? errno : EIO;
+            break;
+        }
+        if (store->count >= LUME_ML_MAX_TRUSTED_HOSTS) continue;
+
         size_t len = strlen(line);
         while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
             line[--len] = '\0';
@@ -278,8 +267,55 @@ static int trust_store_load_locked(int dir_fd, LumeMlTrustStore *store) {
         sanitize_tsv_label(e->label, sizeof(e->label), f_label);
     }
 
-    fclose(fp);
+    if (read_err == 0 && ferror(fp)) {
+        read_err = EIO;
+    }
+    if (read_err != 0) {
+        store->count = 0u;
+        memset(store->entries, 0, sizeof(store->entries));
+        return -read_err;
+    }
     return 0;
+}
+
+static int trust_store_load_locked(int dir_fd, LumeMlTrustStore *store) {
+    store->count = 0u;
+    memset(store->entries, 0, sizeof(store->entries));
+
+    int fd = openat(dir_fd, "trusted_hosts.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return 0;
+        if (errno == ELOOP) return -EPERM;
+        return -errno;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    /* Fail-closed integrity: must be a regular file owned by euid with zero group/other bits (0600). */
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+        close(fd);
+        return -EPERM;
+    }
+
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+
+    int rc = lume_ml_trust_store_load_stream(fp, store);
+    errno = 0;
+    if (fclose(fp) != 0 && rc == 0) {
+        rc = -(errno != 0 ? errno : EIO);
+        store->count = 0u;
+        memset(store->entries, 0, sizeof(store->entries));
+    }
+    return rc;
 }
 
 int lume_ml_trust_store_load(LumeMlTrustStore *store) {

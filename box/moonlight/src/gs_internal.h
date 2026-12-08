@@ -76,6 +76,7 @@ typedef struct GsHttpResponse {
     size_t body_len;
     uint8_t cert_der[LUME_ML_GS_MAX_CERT_DER]; /* https: the certificate that matched the pin */
     size_t cert_der_len;
+    char peer_ip[LUME_ML_GS_IP_MAX];           /* numeric peer IP connected to, empty if unknown */
 } GsHttpResponse;
 
 /* One GET over a fresh connection. Errors: -EINVAL, -ECONNREFUSED (cannot connect), -ETIMEDOUT,

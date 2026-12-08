@@ -118,6 +118,8 @@ uint32_t gs_stub_unpair_count(const GsStub *stub);
 uint32_t gs_stub_bad_requests(const GsStub *stub);
 /* URL-decoded devicename of the last getservercert. */
 bool gs_stub_last_device_name(const GsStub *stub, char *out, size_t cap);
+/* Value of the Host header received on the last request. */
+bool gs_stub_last_host_header(const GsStub *stub, char *out, size_t cap);
 
 typedef struct GsStubLaunch {
     uint32_t count;            /* accepted /launch and /resume requests so far */

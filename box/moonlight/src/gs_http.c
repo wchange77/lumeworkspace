@@ -72,18 +72,41 @@ typedef struct GsConn {
     GsPin pin;
     uint64_t deadline_ms;
     const volatile int *cancel;
+    char peer_ip[LUME_ML_GS_IP_MAX];
 } GsConn;
+
+static bool valid_host_chars(const char *s, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        char c = s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '-' || c == '_' || c == ':' || c == '%';
+        if (!ok) return false; /* also keeps CR/LF and spaces out of the Host header */
+    }
+    return true;
+}
+
+static bool valid_numeric_ip(const char *ip) {
+    if (!ip) return false;
+    size_t n = strnlen(ip, LUME_ML_GS_IP_MAX);
+    if (n == 0u || n >= LUME_ML_GS_IP_MAX || !valid_host_chars(ip, n)) return false;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    int gai = getaddrinfo(ip, "80", &hints, &res);
+    if (gai != 0 || !res) return false;
+    freeaddrinfo(res);
+    return true;
+}
 
 int gs_host_resolve(const LumeMlGsHost *host, uint16_t *http_port, uint16_t *https_port, uint32_t *timeout_ms) {
     if (!host) return -EINVAL;
     size_t n = strnlen(host->address, sizeof(host->address));
-    if (n == 0u || n >= sizeof(host->address)) return -EINVAL;
-    for (size_t i = 0u; i < n; i++) {
-        char c = host->address[i];
-        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                  c == '.' || c == '-' || c == '_' || c == ':' || c == '%';
-        if (!ok) return -EINVAL; /* also keeps CR/LF and spaces out of the Host header */
-    }
+    if (n == 0u || n >= sizeof(host->address) || !valid_host_chars(host->address, n)) return -EINVAL;
+    size_t cn = strnlen(host->connect_ip, sizeof(host->connect_ip));
+    if (cn >= sizeof(host->connect_ip)) return -EINVAL;
+    if (cn > 0u && !valid_numeric_ip(host->connect_ip)) return -EINVAL;
     if (http_port) *http_port = host->http_port ? host->http_port : (uint16_t)LUME_ML_GS_DEFAULT_HTTP_PORT;
     if (https_port) *https_port = host->https_port ? host->https_port : (uint16_t)LUME_ML_GS_DEFAULT_HTTPS_PORT;
     if (timeout_ms) *timeout_ms = host->timeout_ms ? host->timeout_ms : LUME_ML_GS_DEFAULT_TIMEOUT_MS;
@@ -323,20 +346,29 @@ static int connect_one(GsConn *c, const struct addrinfo *ai, uint64_t attempt_de
     return 0;
 }
 
-static int connect_host(GsConn *c, const char *address, uint16_t port) {
+static int connect_host(GsConn *c, const char *address, const char *connect_ip, uint16_t port) {
+    if (is_canceled(c->cancel)) return -ECANCELED;
+    if (lume_ml_mono_ms() >= c->deadline_ms) return -ETIMEDOUT;
+
+    bool use_numeric = connect_ip && connect_ip[0] != '\0';
+    const char *dial_addr = use_numeric ? connect_ip : address;
     char port_str[8];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
+    hints.ai_flags = AI_NUMERICSERV | ((use_numeric || is_ip_literal(dial_addr)) ? AI_NUMERICHOST : 0);
     struct addrinfo *res = NULL;
-    /* shortcut: getaddrinfo itself cannot be cancelled; literals (the normal case) return at once,
-     * a host name may block for the resolver's own timeout. Upgrade to a resolver thread if names
-     * on slow DNS become common. */
-    int gai = getaddrinfo(address, port_str, &hints, &res);
-    if (gai != 0 || !res) return gai == EAI_MEMORY ? -ENOMEM : -ECONNREFUSED;
+    /* When connect_ip is supplied (e.g. captured from initial /serverinfo) or dial_addr is a
+     * literal IP, AI_NUMERICHOST guarantees getaddrinfo never invokes DNS.
+     * shortcut: initial hostname resolution without connect_ip uses blocking getaddrinfo;
+     * upgrade to an async resolver thread if initial /serverinfo on slow DNS needs cancel. */
+    int gai = getaddrinfo(dial_addr, port_str, &hints, &res);
+    if (gai != 0 || !res) {
+        if (gai == EAI_MEMORY) return -ENOMEM;
+        return use_numeric ? -EINVAL : -ECONNREFUSED;
+    }
 
     size_t n_addr = 0u;
     for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) n_addr++;
@@ -355,6 +387,10 @@ static int connect_host(GsConn *c, const char *address, uint16_t port) {
         uint64_t budget = (c->deadline_ms - now) / left; /* share the time between candidates */
         int rc = connect_one(c, ai, now + (budget ? budget : 1u));
         if (rc == 0) {
+            if (getnameinfo(ai->ai_addr, ai->ai_addrlen, c->peer_ip, (socklen_t)sizeof(c->peer_ip),
+                            NULL, 0, NI_NUMERICHOST) != 0) {
+                c->peer_ip[0] = '\0';
+            }
             last = 0;
             break;
         }
@@ -583,7 +619,8 @@ int gs_http_get(const GsHttpRequest *rq, GsHttpResponse *out) {
     uint8_t *req = NULL;
     size_t req_len = 0u;
     if (is_canceled(c.cancel)) return -ECANCELED;
-    rc = connect_host(&c, rq->host->address, port);
+    const char *connect_ip = rq->host->connect_ip[0] != '\0' ? rq->host->connect_ip : NULL;
+    rc = connect_host(&c, rq->host->address, connect_ip, port);
     if (rc != 0) goto done;
     if (rq->https) {
         rc = tls_start(&c, rq);
@@ -606,9 +643,12 @@ int gs_http_get(const GsHttpRequest *rq, GsHttpResponse *out) {
     if (rc != 0) goto done;
     if (rq->response_wait_ms != 0u) c.deadline_ms = lume_ml_mono_ms() + rq->response_wait_ms;
     rc = read_response(&c, out);
-    if (rc == 0 && rq->https) {
-        memcpy(out->cert_der, c.pin.der, c.pin.der_len);
-        out->cert_der_len = c.pin.der_len;
+    if (rc == 0) {
+        snprintf(out->peer_ip, sizeof(out->peer_ip), "%s", c.peer_ip);
+        if (rq->https) {
+            memcpy(out->cert_der, c.pin.der, c.pin.der_len);
+            out->cert_der_len = c.pin.der_len;
+        }
     }
 
 done:

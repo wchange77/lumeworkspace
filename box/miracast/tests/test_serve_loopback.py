@@ -534,13 +534,22 @@ def check_pin_backoff(binary, library):
             check_pin_exchange(peer, mice, pin, accepted=True)
             assert_no_pin(proc, wait=0.05)
 
-        # Normal disconnects / user cancellations after DTLS (without submitting a wrong PIN)
-        # must NOT accumulate global PIN failure backoff or block another source IP.
-        for _ in range(3):
-            with start_source(port, session_request()) as mice:
+        # Repeated post-PIN-display disconnects/cancellations from one IP must trigger per-IP
+        # cooldown (blocking its 3rd rapid reconnect before displaying a new PIN) WITHOUT
+        # triggering global backoff or blocking a different source IP.
+        abandon_ip = "127.0.0.6"
+        for _ in range(2):
+            with start_source(port, session_request(), source_ip=abandon_ip) as mice:
                 _ = proc.pin()
                 peer = begin_dtls(stack, library, mice)
                 peer.close()
+        # Give receiver one poll cycle to observe EOF and record the 2nd abandon.
+        sleep(0.08)
+        with start_source(port, session_request(), allow_reset=True, source_ip=abandon_ip) as mice:
+            expect_closed(mice)
+        assert_no_pin(proc)
+
+        # Another IP is completely unaffected by abandon_ip's per-IP cooldown and pairs immediately.
         with start_source(port, session_request(), source_ip="127.0.0.5") as mice:
             pin = proc.pin()
             peer = begin_dtls(stack, library, mice)

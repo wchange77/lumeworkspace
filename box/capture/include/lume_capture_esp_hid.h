@@ -11,8 +11,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "lume_ehid_bridge.h"
+#include "lume_ehid_frame.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,7 +31,8 @@ typedef enum LumeEspHidReleaseReason {
     LUME_ESPHID_RELEASE_INPUT_CMD     = 1, /* Contract 3 input.release_all */
     LUME_ESPHID_RELEASE_SOURCE_EVICT  = 2, /* Contract 3 source.evict */
     LUME_ESPHID_RELEASE_HOTPLUG_LOSS  = 3, /* Capture cable/signal loss */
-    LUME_ESPHID_RELEASE_TEARDOWN      = 4  /* Adapter unbind / teardown */
+    LUME_ESPHID_RELEASE_TEARDOWN      = 4, /* Adapter unbind / teardown */
+    LUME_ESPHID_RELEASE_NAK_RECOVERY  = 5  /* Dongle NAK_NOT_READY unlock after USB re-enum */
 } LumeEspHidReleaseReason;
 
 typedef struct LumeEspHidDeviceInfo {
@@ -49,6 +52,7 @@ typedef int (*LumeEspHidScanFn)(void* ctx,
                                 size_t* out_count);
 typedef int (*LumeEspHidOpenFn)(void* ctx, const char* dev_path);
 typedef int (*LumeEspHidWriteFn)(void* ctx, const uint8_t* frame, size_t len);
+typedef ssize_t (*LumeEspHidReadFn)(void* ctx, uint8_t* out, size_t cap);
 typedef void (*LumeEspHidCloseFn)(void* ctx);
 
 typedef struct LumeEspHidHooks {
@@ -62,6 +66,7 @@ typedef struct LumeEspHidHooks {
     LumeEspHidScanFn scan_fn;
     LumeEspHidOpenFn open_fn;
     LumeEspHidWriteFn write_fn;
+    LumeEspHidReadFn read_fn;
     LumeEspHidCloseFn close_fn;
     void* ctx;
 } LumeEspHidHooks;
@@ -69,15 +74,18 @@ typedef struct LumeEspHidHooks {
 typedef struct LumeCaptureEspHidBinder {
     LumeEspHidHooks hooks;
     LumeEhidBridge bridge;
+    LumeEhidStream rx_stream;
     uint32_t bound_tile_id;
     char bound_path[LUME_CAPTURE_ESP_HID_PATH_MAX];
     int serial_fd;
     bool open;
     bool bound;
+    bool in_nak_recovery;
     uint64_t frames_sent;
     uint64_t input_events_forwarded;
     uint64_t release_all_sent;
     uint64_t heartbeats_sent;
+    uint64_t nak_not_ready_recoveries;
     LumeEspHidReleaseReason last_release_reason;
 } LumeCaptureEspHidBinder;
 
@@ -113,6 +121,11 @@ int lume_capture_esp_hid_release_all(LumeCaptureEspHidBinder* binder,
 
 /* Emits LUME_EHID_CMD_HEARTBEAT (0x25, 0-byte payload). */
 int lume_capture_esp_hid_send_heartbeat(LumeCaptureEspHidBinder* binder);
+
+/* Drains pending dongle UART replies non-blockingly. If NAK_NOT_READY (reason 5) is
+ * received (e.g. after controlled-PC USB re-enumeration), emits RELEASE_ALL to unlock
+ * firmware input and returns 1. Returns 0 when idle or <0 on error. */
+int lume_capture_esp_hid_poll_replies(LumeCaptureEspHidBinder* binder);
 
 /* Parses and routes one Contract 3 NDJSON line ("input.event", "input.release_all",
  * or "source.evict"). On source.evict matching bound_tile_id, guarantees RELEASE_ALL

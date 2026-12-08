@@ -587,6 +587,78 @@ static int write_fd_exact(int fd, const uint8_t* data, size_t len) {
     return 0;
 }
 
+static ssize_t binder_read_nonblock(LumeCaptureEspHidBinder* binder, uint8_t* buf, size_t cap) {
+    if (!binder || !binder->open || !buf || cap == 0u) {
+        return 0;
+    }
+    if (binder->hooks.read_fn) {
+        return binder->hooks.read_fn(binder->hooks.ctx, buf, cap);
+    }
+    if (binder->serial_fd < 0) {
+        return 0;
+    }
+    struct pollfd pfd;
+    pfd.fd = binder->serial_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int prc;
+    do {
+        prc = poll(&pfd, 1, 0);
+    } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) {
+        return (prc < 0) ? -errno : 0;
+    }
+    if ((pfd.revents & POLLIN) == 0) {
+        return 0;
+    }
+    ssize_t n;
+    do {
+        n = read(binder->serial_fd, buf, cap);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -errno;
+    }
+    return n;
+}
+
+int lume_capture_esp_hid_poll_replies(LumeCaptureEspHidBinder* binder) {
+    if (!binder || !binder->open) {
+        return 0;
+    }
+    bool saw_not_ready = false;
+    uint8_t buf[64];
+    for (unsigned pass = 0u; pass < 16u; pass++) {
+        ssize_t n = binder_read_nonblock(binder, buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            uint8_t cmd = 0u;
+            const uint8_t* data = NULL;
+            size_t dlen = 0u;
+            int frc = lume_ehid_stream_byte(&binder->rx_stream, buf[i], &cmd, &data, &dlen);
+            if (frc > 0 && cmd == LUME_EHID_CMD_NAK && dlen >= 2u &&
+                data[1] == LUME_EHID_NAK_NOT_READY) {
+                saw_not_ready = true;
+            }
+        }
+    }
+    if (saw_not_ready && !binder->in_nak_recovery) {
+        binder->in_nak_recovery = true;
+        int rrc = lume_capture_esp_hid_release_all(binder, LUME_ESPHID_RELEASE_NAK_RECOVERY);
+        binder->in_nak_recovery = false;
+        if (rrc != 0) {
+            return rrc;
+        }
+        binder->nak_not_ready_recoveries++;
+        return 1;
+    }
+    return 0;
+}
+
 static int binder_write_frame(LumeCaptureEspHidBinder* binder, const uint8_t* frame, size_t len) {
     if (!binder || !binder->open || !frame || len == 0u) {
         return -ENOTCONN;
@@ -665,6 +737,7 @@ int lume_capture_esp_hid_auto_bind(LumeCaptureEspHidBinder* binder,
     binder->bound_tile_id = tile_id;
     (void)snprintf(binder->bound_path, sizeof(binder->bound_path), "%s", chosen_path);
     lume_ehid_bridge_init(&binder->bridge);
+    memset(&binder->rx_stream, 0, sizeof(binder->rx_stream));
 
     /* Ensure target starts in a clean neutral state on bind. */
     uint8_t frame[LUME_EHID_MAX_FRAME];
@@ -687,6 +760,13 @@ int lume_capture_esp_hid_send_input(LumeCaptureEspHidBinder* binder,
         return -ENOENT;
     }
 
+    /* Drain any pending NAK_NOT_READY before translating so RELEASE_ALL unlocks the dongle
+     * and clears pre-reboot held state prior to encoding this fresh event. */
+    int prc = lume_capture_esp_hid_poll_replies(binder);
+    if (prc < 0) {
+        return prc;
+    }
+
     uint8_t frame[LUME_EHID_MAX_FRAME];
     size_t flen = 0u;
     LumeEhidBridgeStatus st = lume_ehid_bridge_translate(&binder->bridge, ev, frame, sizeof(frame), &flen);
@@ -703,6 +783,7 @@ int lume_capture_esp_hid_send_input(LumeCaptureEspHidBinder* binder,
     int rc = binder_write_frame(binder, frame, flen);
     if (rc == 0) {
         binder->input_events_forwarded++;
+        (void)lume_capture_esp_hid_poll_replies(binder);
     }
     return rc;
 }
@@ -733,6 +814,10 @@ int lume_capture_esp_hid_send_heartbeat(LumeCaptureEspHidBinder* binder) {
     if (!binder || !binder->open) {
         return -ENOTCONN;
     }
+    int prc = lume_capture_esp_hid_poll_replies(binder);
+    if (prc < 0) {
+        return prc;
+    }
     uint8_t frame[LUME_EHID_FRAME_OVERHEAD];
     size_t flen = lume_ehid_frame_build(LUME_EHID_CMD_HEARTBEAT, NULL, 0u, frame, sizeof(frame));
     if (flen == 0u) {
@@ -741,6 +826,7 @@ int lume_capture_esp_hid_send_heartbeat(LumeCaptureEspHidBinder* binder) {
     int rc = binder_write_frame(binder, frame, flen);
     if (rc == 0) {
         binder->heartbeats_sent++;
+        (void)lume_capture_esp_hid_poll_replies(binder);
     }
     return rc;
 }
@@ -772,6 +858,7 @@ void lume_capture_esp_hid_close(LumeCaptureEspHidBinder* binder) {
         }
         binder->open = false;
     }
+    memset(&binder->rx_stream, 0, sizeof(binder->rx_stream));
     binder->bound = false;
     binder->bound_tile_id = 0u;
     binder->bound_path[0] = '\0';

@@ -154,3 +154,51 @@ func TestInvalidHIDInputPreservesSixHeldKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestBridgeRelToAbsButtonReleaseDoesNotEmitExtraRelReport(t *testing.T) {
+	wire := &bufferTransport{}
+	b := Bridge{conn: wire}
+	ctx := context.Background()
+
+	// Hold buttons 0 and 1 in relative mode, switch to absolute mode, then release button 0.
+	// Hardened firmware clears the old relative report on mode switch; Bridge must NOT emit
+	// a synthetic follow-up relative report that would force firmware to bounce button 1.
+	events := []bus.InputEvent{
+		input(bus.InputKindPointerRel, 0, false, 4, 0),
+		input(bus.InputKindMouseBtn, 0, true, 0, 0),
+		input(bus.InputKindMouseBtn, 1, true, 0, 0),
+		input(bus.InputKindPointerAbs, 0, false, 0.5, 0.5),
+		input(bus.InputKindMouseBtn, 0, false, 0, 0),
+		input(bus.InputKindWheel, 0, false, 0, -1),
+		input(bus.InputKindMouseBtn, 1, false, 0, 0),
+	}
+	for i, ev := range events {
+		if err := b.Input(ctx, ev); err != nil {
+			t.Fatalf("event %d (%s): %v", i, ev.Kind, err)
+		}
+	}
+
+	var frames []Frame
+	for wire.Len() > 0 {
+		f, err := Read(wire)
+		if err != nil {
+			t.Fatalf("read frame %d: %v", len(frames), err)
+		}
+		frames = append(frames, f)
+	}
+	if len(frames) != len(events) {
+		t.Fatalf("sent %d frames for %d events (unexpected extra follow-up frame): %+v", len(frames), len(events), frames)
+	}
+	// Event 4 (release button 0 while in abs mode): single abs report keeping button 1 (0x02) held.
+	if frames[4].Command != CmdHIDReport || frames[4].Payload[0] != reportAbsolute || frames[4].Payload[1] != 0x02 {
+		t.Fatalf("frame 4 = %+v, want abs report with buttons=0x02", frames[4])
+	}
+	// Event 5 (wheel during abs drag): button-free relative report.
+	if frames[5].Command != CmdHIDReport || !bytes.Equal(frames[5].Payload, []byte{reportRelative, 0, 0, 0, 0xff}) {
+		t.Fatalf("frame 5 = %+v, want button-free wheel report", frames[5])
+	}
+	// Event 6 (release button 1 in abs mode): single abs report with buttons=0x00.
+	if frames[6].Command != CmdHIDReport || frames[6].Payload[0] != reportAbsolute || frames[6].Payload[1] != 0x00 {
+		t.Fatalf("frame 6 = %+v, want abs report with buttons=0x00", frames[6])
+	}
+}

@@ -406,7 +406,7 @@ int lume_mice_parse_message(const uint8_t *buf, size_t buf_len, LumeMiceMessage 
                 break;
 
             case LUME_MICE_TLV_SECURITY_OPTIONS:
-                if (out->has_security_options || tlv_len != 1u) {
+                if (out->has_security_options || tlv_len == 0u) {
                     return -EBADMSG;
                 }
                 out->security_options = val[0];
@@ -756,10 +756,7 @@ int lume_mice_read_frame_fd(int fd,
     return 0;
 }
 
-int lume_mice_write_frame_fd(int fd,
-                             const uint8_t *buf,
-                             size_t len,
-                             int timeout_ms) {
+int lume_mc_send_all(int fd, const uint8_t *buf, size_t len, int timeout_ms) {
     if (fd < 0 || !buf || len == 0u || timeout_ms <= 0) {
         return -EINVAL;
     }
@@ -781,7 +778,7 @@ int lume_mice_write_frame_fd(int fd,
         if (pr == 0) {
             return -ETIMEDOUT;
         }
-        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) return -EINTR;
             if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -793,6 +790,13 @@ int lume_mice_write_frame_fd(int fd,
         sent += (size_t)n;
     }
     return 0;
+}
+
+int lume_mice_write_frame_fd(int fd,
+                             const uint8_t *buf,
+                             size_t len,
+                             int timeout_ms) {
+    return lume_mc_send_all(fd, buf, len, timeout_ms);
 }
 
 static int read_csprng_nonce(uint8_t out[LUME_MICE_PIN_NONCE_BYTES]) {

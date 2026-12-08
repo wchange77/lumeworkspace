@@ -68,6 +68,9 @@ static bool g_rtsp_init = false;
 /* UDP RTP/MPEG-TS + Egress state */
 static int g_rtp_fd = -1;
 static uint16_t g_rtp_port = 0u;
+static _Atomic uint16_t g_expected_server_rtp_port = 0u;
+static _Atomic uint16_t g_rtp_last_src_port = 0u;
+static _Atomic uint64_t g_rtp_wrong_src_port_drops = 0u;
 static LumeMiracastEgress *g_egress = NULL;
 static LumeWfdMpegTsDemux *g_demux = NULL;
 static pthread_t g_rtp_th;
@@ -203,8 +206,17 @@ static void *rtp_recv_thread(void *arg) {
         struct pollfd pfd = { g_rtp_fd, POLLIN, 0 };
         int pr = poll(&pfd, 1, 50);
         if (pr <= 0) continue;
-        ssize_t n = recv(g_rtp_fd, pkt, sizeof(pkt), 0);
+        struct sockaddr_in src;
+        socklen_t srclen = sizeof(src);
+        ssize_t n = recvfrom(g_rtp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &srclen);
         if (n > 0 && g_demux) {
+            uint16_t src_port = (srclen >= (socklen_t)sizeof(src)) ? ntohs(src.sin_port) : 0u;
+            uint16_t expected_port = atomic_load(&g_expected_server_rtp_port);
+            if (expected_port != 0u && src_port != expected_port) {
+                atomic_fetch_add(&g_rtp_wrong_src_port_drops, 1u);
+                continue;
+            }
+            atomic_store(&g_rtp_last_src_port, src_port);
             (void)lume_wfd_mpegts_push_rtp(g_demux, pkt, (size_t)n, lume_mc_mono_us());
         }
     }
@@ -225,6 +237,9 @@ static void stop_media(void) {
         g_rtp_fd = -1;
     }
     g_rtp_port = 0u;
+    atomic_store(&g_expected_server_rtp_port, 0u);
+    atomic_store(&g_rtp_last_src_port, 0u);
+    atomic_store(&g_rtp_wrong_src_port_drops, 0u);
     if (g_demux) {
         lume_wfd_mpegts_destroy(g_demux);
         g_demux = NULL;
@@ -389,13 +404,19 @@ static void cmd_run_rtsp(const char *args) {
         }
     }
 
+    if (g_rtsp.server_rtp_port != 0u) {
+        atomic_store(&g_expected_server_rtp_port, g_rtsp.server_rtp_port);
+    }
+
     printf("{\"ok\":%s,\"state\":\"%s\",\"session_id\":\"%s\""
-           ",\"lpcm_selected\":%s,\"keepalive_count\":%" PRIu64 "}\n",
+           ",\"lpcm_selected\":%s,\"keepalive_count\":%" PRIu64
+           ",\"server_rtp_port\":%u}\n",
            (g_rtsp.state == LUME_WFD_RTSP_PLAYING) ? "true" : "false",
            lume_wfd_rtsp_state_str(g_rtsp.state),
            g_rtsp.session_id,
            g_rtsp.audio_lpcm_selected ? "true" : "false",
-           g_rtsp.keepalive_count);
+           g_rtsp.keepalive_count,
+           (unsigned)g_rtsp.server_rtp_port);
 }
 
 static void cmd_send_teardown(void) {
@@ -522,12 +543,17 @@ static void cmd_media_stats(void) {
            ",\"audio_send_errors\":%" PRIu64
            ",\"rtp_packets_ok\":%" PRIu64 ",\"ts_packets_ok\":%" PRIu64
            ",\"demux_video_aus\":%" PRIu64 ",\"demux_audio_frames\":%" PRIu64
+           ",\"expected_server_rtp_port\":%u,\"rtp_last_src_port\":%u"
+           ",\"rtp_wrong_src_port_drops\":%" PRIu64
            ",\"rtsp_state\":\"%s\"}\n",
            (unsigned)g_rtp_port, es.consent_approved ? "true" : "false",
            es.video_aus_sent, es.video_gated_drops, es.video_send_errors,
            es.audio_frames_sent, es.audio_gated_drops, es.audio_send_errors,
            ds.rtp_packets_ok, ds.ts_packets_ok,
            ds.video_aus_emitted, ds.audio_frames_emitted,
+           (unsigned)atomic_load(&g_expected_server_rtp_port),
+           (unsigned)atomic_load(&g_rtp_last_src_port),
+           (uint64_t)atomic_load(&g_rtp_wrong_src_port_drops),
            g_rtsp_init ? lume_wfd_rtsp_state_str(g_rtsp.state) : "none");
 }
 

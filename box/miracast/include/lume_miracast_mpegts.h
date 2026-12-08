@@ -25,6 +25,7 @@ extern "C" {
 #define LUME_WFD_TS_SYNC_BYTE         0x47u
 #define LUME_WFD_RTP_MIN_HEADER       12u
 #define LUME_WFD_RTP_PT_MP2T          33u
+#define LUME_WFD_RTP_MAX_DATAGRAM     4096u
 
 #define LUME_WFD_STREAM_TYPE_H264     0x1Bu
 #define LUME_WFD_STREAM_TYPE_H265     0x24u
@@ -91,7 +92,10 @@ int lume_wfd_mpegts_create(uint32_t tile_id,
 void lume_wfd_mpegts_destroy(LumeWfdMpegTsDemux *d);
 void lume_wfd_mpegts_reset(LumeWfdMpegTsDemux *d);
 
-/* Feeds one RTP/UDP datagram containing N * 188-byte MPEG-TS packets. */
+/* Discard incomplete TS/PES after a transport loss, preserving decoder parameter sets. */
+void lume_wfd_mpegts_mark_discontinuity(LumeWfdMpegTsDemux *d);
+
+/* Feeds one bounded RTP/UDP datagram and accumulates any split MPEG-TS packet. */
 int lume_wfd_mpegts_push_rtp(LumeWfdMpegTsDemux *d,
                              const uint8_t *rtp_pkt,
                              size_t rtp_len,

@@ -81,7 +81,7 @@ static void build_ts_pat(uint8_t pkt[188], uint16_t pmt_pid) {
     s[8] = 0x00u; s[9] = 0x01u;
     s[10] = (uint8_t)(0xE0u | ((pmt_pid >> 8) & 0x1Fu));
     s[11] = (uint8_t)(pmt_pid & 0xFFu);
-    s[12] = 0; s[13] = 0; s[14] = 0; s[15] = 0;
+    lume_mc_put_be32(s + 12u, lume_mc_mpeg_crc32(s, 12u));
 }
 
 static void build_ts_pmt(uint8_t pkt[188],
@@ -114,7 +114,7 @@ static void build_ts_pmt(uint8_t pkt[188],
     s[18] = (uint8_t)(0xE0u | ((audio_pid >> 8) & 0x1Fu));
     s[19] = (uint8_t)(audio_pid & 0xFFu);
     s[20] = 0xF0u; s[21] = 0x00u;
-    s[22] = 0; s[23] = 0; s[24] = 0; s[25] = 0;
+    lume_mc_put_be32(s + 22u, lume_mc_mpeg_crc32(s, 22u));
 }
 
 static size_t build_ts_pes_single(uint8_t pkt[188],
@@ -167,6 +167,36 @@ static size_t wrap_rtp(uint8_t *out, uint16_t seq, const uint8_t *ts_data, size_
     lume_mc_put_be32(out + 8u, 0x11223344u);
     memcpy(out + 12u, ts_data, ts_len);
     return 12u + ts_len;
+}
+
+static int push_lpcm_pes(LumeWfdMpegTsDemux *d, uint16_t seq, uint64_t now) {
+    uint8_t pes[16u + 4u + 1920u] = {0u, 0u, 1u, 0xBDu, 0x07u, 0x8Eu, 0x80u, 0x80u, 7u};
+    encode_pts_5bytes(2u, 90000u, pes + 9u);
+    pes[14] = pes[15] = 0xFFu;
+    pes[16] = 0xA0u;
+    pes[17] = 6u;
+    pes[19] = 0x11u;
+    memset(pes + 20u, 0x11, 1920u);
+    uint8_t ts[11u * 188u], rtp[sizeof(ts) + 12u];
+    for (size_t i = 0, offset = 0; offset < sizeof(pes); ++i) {
+        uint8_t *packet = ts + i * 188u;
+        size_t n = sizeof(pes) - offset;
+        if (n > 184u) n = 184u;
+        size_t pad = 184u - n;
+        memset(packet, 0xFF, 188u);
+        packet[0] = 0x47u;
+        packet[1] = i == 0u ? 0x41u : 0x01u;
+        packet[2] = 0x02u;
+        packet[3] = (uint8_t)((pad ? 0x30u : 0x10u) | i);
+        if (pad) {
+            packet[4] = (uint8_t)(pad - 1u);
+            if (pad > 1u) packet[5] = 0u;
+        }
+        memcpy(packet + 4u + pad, pes + offset, n);
+        offset += n;
+    }
+    size_t len = wrap_rtp(rtp, seq, ts, sizeof(ts));
+    return lume_wfd_mpegts_push_rtp(d, rtp, len, now);
 }
 
 /* ---- Capture Contexts ---- */
@@ -267,29 +297,24 @@ static void test_pes_length_pts_dts_rtp_gap_shared_anchor_and_pmt_change(void) {
     CHECK(lume_wfd_mpegts_push_rtp(d, rtp, rlen, 5000000u) == 0);
 
     /* 1. Bounded PES_packet_length flushes immediately AND clamps trailing stuffing bytes! */
-    const uint8_t h264_idr[] = {0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x65, 0xAA};
-    uint8_t stuffed_es[20];
+    const uint8_t h264_idr[] = {0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xEE,
+                                0, 0, 0, 1, 0x65, 0xAA};
+    uint8_t stuffed_es[sizeof(h264_idr) + 8u];
     memcpy(stuffed_es, h264_idr, sizeof(h264_idr));
     memset(stuffed_es + sizeof(h264_idr), 0xFF, sizeof(stuffed_es) - sizeof(h264_idr));
     uint8_t ts[188];
-    /* pes_len = 3 + 5 (PTS) + 12 (h264_idr) = 20 -> ignore the 8 trailing 0xFF bytes! */
+    /* Bounded length excludes the eight trailing stuffing bytes. */
     build_ts_pes_single(ts, 0x0101u, 0xE0u, (uint16_t)(3u + 5u + sizeof(h264_idr)),
                         90000u, stuffed_es, sizeof(stuffed_es));
     rlen = wrap_rtp(rtp, 2u, ts, 188u);
     CHECK(lume_wfd_mpegts_push_rtp(d, rtp, rlen, 5000000u) == 0);
-    /* Flushed automatically WITHOUT calling lume_wfd_mpegts_flush(), with exact clamped length 12! */
+    /* Declared length ends this PES before the next PUSI. */
     CHECK(cap.video_count == 1u && cap.last_video_len == sizeof(h264_idr));
     CHECK(cap.last_video_pts == 5000000u);
 
     /* 2. Shared program PTS anchor: LPCM audio at identical 90000 PTS gets identical 5000000 us! */
-    uint8_t lpcm_es[4u + 4u * 4u];
-    lpcm_es[0] = 0xA0u; lpcm_es[1] = 0x01u; lpcm_es[2] = 0x08u; lpcm_es[3] = 0x80u;
-    memset(lpcm_es + 4u, 0x11, 16u);
-    build_ts_pes_single(ts, 0x0102u, 0xBDu, (uint16_t)(3u + 5u + sizeof(lpcm_es)),
-                        90000u, lpcm_es, sizeof(lpcm_es));
-    rlen = wrap_rtp(rtp, 3u, ts, 188u);
-    /* Feed at later wall-clock time (5050000) — shared anchor keeps audio PTS synced to 5000000! */
-    CHECK(lume_wfd_mpegts_push_rtp(d, rtp, rlen, 5050000u) == 0);
+
+    CHECK(push_lpcm_pes(d, 3u, 5050000u) == 0);
     CHECK(cap.audio_count == 1u && cap.last_audio_pts == 5000000u);
 
     /* 3. Invalid PES_packet_length (< 3 + hdr_data_len) rejected cleanly. */
@@ -352,14 +377,20 @@ static void test_pes_length_pts_dts_rtp_gap_shared_anchor_and_pmt_change(void) {
                         99000u, h265_idr_only, sizeof(h265_idr_only));
     rlen = wrap_rtp(rtp, 12u, ts, 188u);
     CHECK(lume_wfd_mpegts_push_rtp(d, rtp, rlen, 5120000u) == 0);
+    CHECK(cap.video_count == 2u); /* Existing H.264 parameter sets cannot prime H.265. */
+    const uint8_t h265_irap[] = {0, 0, 0, 1, 0x40, 1, 0xAA, 0, 0, 0, 1, 0x42, 1, 0xBB,
+                                 0, 0, 0, 1, 0x44, 1, 0xCC, 0, 0, 0, 1, 0x26, 1, 0x55};
+    build_ts_pes_single(ts, 0x0201u, 0xE0u, (uint16_t)(8u + sizeof(h265_irap)),
+                        99000u, h265_irap, sizeof(h265_irap));
+    rlen = wrap_rtp(rtp, 13u, ts, 188u);
+    CHECK(lume_wfd_mpegts_push_rtp(d, rtp, rlen, 5120000u) == 0);
     CHECK(cap.video_count == 3u && cap.last_video_codec == LUME_WFD_VIDEO_CODEC_H265);
-    /* Length MUST be exact 8 bytes — H.264 SPS/PPS was cleared on PMT switch! */
-    CHECK(cap.last_video_len == sizeof(h265_idr_only));
+    CHECK(cap.last_video_len == sizeof(h265_irap));
 
     const uint8_t aac_stub[8] = {0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0x00};
     build_ts_pes_single(ts, 0x0202u, 0xC0u, (uint16_t)(3u + 5u + sizeof(aac_stub)),
                         99000u, aac_stub, sizeof(aac_stub));
-    rlen = wrap_rtp(rtp, 13u, ts, 188u);
+    rlen = wrap_rtp(rtp, 14u, ts, 188u);
     CHECK(lume_wfd_mpegts_push_rtp(d, rtp, rlen, 5120000u) == 0);
     lume_wfd_mpegts_get_stats(d, &st);
     CHECK(st.unsupported_audio_pes_dropped == 1u);
@@ -481,16 +512,8 @@ static void test_d2_local_media_and_laf1_audio_loopback(void) {
     CHECK(lume_miracast_egress_push_video(eg, &wrong_codec) == -EINVAL);
 
     /* Unconfigured audio egress returns -ENOTCONN without bumping audio_frames_sent! */
-    uint8_t lpcm_es[4u + 16u * 4u];
-    lpcm_es[0] = 0xA0u; lpcm_es[1] = 0x01u; lpcm_es[2] = 0x08u; lpcm_es[3] = 0x80u;
-    for (size_t i = 0u; i < 16u; i++) {
-        lume_mc_put_be16(lpcm_es + 4u + i * 4u, 0x1000u);
-        lume_mc_put_be16(lpcm_es + 4u + i * 4u + 2u, 0xF000u);
-    }
-    build_ts_pes_single(ts_pkt, 0x0102u, 0xBDu, (uint16_t)(3u + 5u + sizeof(lpcm_es)),
-                        90000u, lpcm_es, sizeof(lpcm_es));
-    rtp_len = wrap_rtp(rtp_buf, 3u, ts_pkt, 188u);
-    CHECK(lume_wfd_mpegts_push_rtp(demux, rtp_buf, rtp_len, 1000000u) == 0);
+
+    CHECK(push_lpcm_pes(demux, 3u, 1000000u) == 0);
     CHECK(pctx.audio_cb_count == 1u && pctx.last_audio_rc == -ENOTCONN);
     LumeMiracastEgressStats est;
     lume_miracast_egress_get_stats(eg, &est);
@@ -625,7 +648,9 @@ static void test_lau1_tcp_fallback_against_real_au_receiver(void) {
     ecfg.tile_id = 3u;
     ecfg.stream_id = 99u;
     ecfg.codec = LUME_WFD_VIDEO_CODEC_H265;
-    ecfg.d2_unix_path = "/tmp/lume_nonexistent_d2_socket_fallback_test.sock";
+    char unavailable[96];
+    make_sock_path(unavailable, "absent");
+    ecfg.d2_unix_path = unavailable;
     ecfg.lau1_host = "127.0.0.1";
     ecfg.lau1_port = port;
 

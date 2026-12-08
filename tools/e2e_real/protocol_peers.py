@@ -260,9 +260,18 @@ def _parse_cseq(msg: str) -> int:
 class WfdRtspSourceServer:
     """Real TCP WFD RTSP Source exercising box/miracast M1-M7 + M16 + M8."""
 
-    def __init__(self, bind_host: str, rtp_port: int, session_id: str = "WFD-REAL-001") -> None:
+    def __init__(
+        self,
+        bind_host: str,
+        rtp_port: int,
+        session_id: str = "WFD-REAL-001",
+        server_rtp_port: int = 19000,
+    ) -> None:
+        if not (1 <= int(server_rtp_port) <= 65535):
+            raise ValueError(f"invalid server_rtp_port: {server_rtp_port}")
         self.bind_host = bind_host
         self.rtp_port = rtp_port
+        self.server_rtp_port = int(server_rtp_port)
         self.session_id = session_id
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -360,7 +369,7 @@ class WfdRtspSourceServer:
                 conn.sendall(
                     f"RTSP/1.0 200 OK\r\nCSeq: {c6}\r\n"
                     f"Session: {self.session_id};timeout=60\r\n"
-                    f"Transport: RTP/AVP/UDP;unicast;client_port={self.rtp_port}\r\n\r\n".encode()
+                    f"Transport: RTP/AVP/UDP;unicast;client_port={self.rtp_port};server_port={self.server_rtp_port}\r\n\r\n".encode()
                 )
                 self.stages.append("M6")
 
@@ -405,14 +414,23 @@ class WfdRtspSourceServer:
 # 4. Live FFmpeg-Backed Miracast RTP/MPEG-TS + WFD 0x83 LPCM Streamer
 # ---------------------------------------------------------------------------
 
+def _mpeg_crc32(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (((crc << 1) ^ 0x04C11DB7) if (crc & 0x80000000) else (crc << 1)) & 0xFFFFFFFF
+    return crc
+
+
 def build_ts_pat(pmt_pid: int = 0x1000) -> bytes:
     pkt = bytearray([0xFF] * 188)
     pkt[0:5] = bytes([0x47, 0x40, 0x00, 0x10, 0x00])
-    sec = bytearray([
+    body = bytes([
         0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00,
         0x00, 0x01, 0xE0 | ((pmt_pid >> 8) & 0x1F), pmt_pid & 0xFF,
-        0, 0, 0, 0,
     ])
+    sec = body + struct.pack("!I", _mpeg_crc32(body))
     pkt[5 : 5 + len(sec)] = sec
     return bytes(pkt)
 
@@ -420,14 +438,14 @@ def build_ts_pat(pmt_pid: int = 0x1000) -> bytes:
 def build_ts_pmt(pmt_pid: int = 0x1000, video_pid: int = 0x0100, audio_pid: int = 0x0101) -> bytes:
     pkt = bytearray([0xFF] * 188)
     pkt[0:5] = bytes([0x47, 0x40 | ((pmt_pid >> 8) & 0x1F), pmt_pid & 0xFF, 0x10, 0x00])
-    sec = bytearray([
+    body = bytes([
         0x02, 0xB0, 23, 0x00, 0x01, 0xC1, 0x00, 0x00,
         0xE0 | ((video_pid >> 8) & 0x1F), video_pid & 0xFF,
         0xF0, 0x00,
         0x1B, 0xE0 | ((video_pid >> 8) & 0x1F), video_pid & 0xFF, 0xF0, 0x00,
         0x83, 0xE0 | ((audio_pid >> 8) & 0x1F), audio_pid & 0xFF, 0xF0, 0x00,
-        0, 0, 0, 0,
     ])
+    sec = body + struct.pack("!I", _mpeg_crc32(body))
     pkt[5 : 5 + len(sec)] = sec
     return bytes(pkt)
 
@@ -449,15 +467,17 @@ def packetize_wfd_lpcm_ts(
     audio_pid: int = 0x0101,
     cc_start: int = 0,
 ) -> Tuple[List[bytes], int]:
-    """Wraps 48 kHz stereo PCM_S16BE into WFD 0x83 LPCM PES + 188-byte TS packets."""
-    lpcm_hdr = bytes([0xA0, 0x01, 0x08, 0x80])  # 16-bit, 48 kHz, stereo
+    """Wraps 48 kHz stereo PCM_S16BE into WFD 0x83 LPCM PES + 188-byte TS packets (WFD Table 106)."""
+    lpcm_hdr = bytes([0xA0, 0x06, 0x00, 0x11])  # 6 AUs x 80 samples, 16-bit, 48 kHz, stereo
     es = lpcm_hdr + pcm_s16be
-    pes_len = 3 + 5 + len(es)
+    # WFD Table 106 (without HDCP): 5-byte PTS + 2 stuffing bytes (0xFF, 0xFF) => header_data_length = 0x07.
+    pes_len = 3 + 7 + len(es)
     pes = (
         bytes([0x00, 0x00, 0x01, 0xBD])
         + struct.pack("!H", pes_len)
-        + bytes([0x80, 0x80, 0x05])
+        + bytes([0x80, 0x80, 0x07])
         + encode_pts90(0x02, pts90)
+        + b"\xFF\xFF"
         + es
     )
     pkts: List[bytes] = []
@@ -523,17 +543,34 @@ def _extract_ts_video_pts90(pkt: bytes) -> Optional[int]:
 class MiracastRtpStreamer:
     """Streams live FFmpeg H.264 MPEG-TS + 48 kHz stereo WFD 0x83 LPCM over real RTP/UDP."""
 
-    def __init__(self, target_host: str, target_port: int, ffmpeg_bin: str = "ffmpeg") -> None:
+    def __init__(
+        self,
+        target_host: str,
+        target_port: int,
+        ffmpeg_bin: str = "ffmpeg",
+        bind_host: Optional[str] = None,
+    ) -> None:
         self.target_host = target_host
         self.target_port = target_port
+        self.bind_host = bind_host if bind_host is not None else target_host
         self.ffmpeg_bin = ffmpeg_bin
+        self._sock: Optional[socket.socket] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock.bind((self.bind_host, 0))
+            self.local_port: int = self._sock.getsockname()[1]
+        except Exception:
+            self._sock.close()
+            self._sock = None
+            raise
         self._stop = threading.Event()
+        self._started = False
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self.rtp_packets_sent = 0
         self.error: Optional[str] = None
 
     def start(self) -> None:
+        self._started = True
         self._thread.start()
 
     def stop(self) -> None:
@@ -548,10 +585,18 @@ class MiracastRtpStreamer:
                     self._proc.wait(timeout=2.0)
                 except Exception:
                     pass
-        self._thread.join(timeout=3.0)
+        if self._started:
+            self._thread.join(timeout=3.0)
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
 
     def _run(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock = self._sock
+        assert sock is not None
         try:
             self._proc = subprocess.Popen(
                 [
@@ -649,7 +694,12 @@ class MiracastRtpStreamer:
         except Exception as exc:
             self.error = str(exc)
         finally:
-            sock.close()
+            try:
+                sock.close()
+            except OSError:
+                pass
+            if self._sock is sock:
+                self._sock = None
 
 
 # ---------------------------------------------------------------------------

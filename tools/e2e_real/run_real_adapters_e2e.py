@@ -907,8 +907,13 @@ def run_live_e2e(args: argparse.Namespace) -> Dict[str, Any]:
         _assert(mc_media.get("ok") is True and mc_media["consented"] is False, f"START_MEDIA failed: {mc_media}")
         mc_rtp_port = int(mc_media["bound_rtp_port"])
 
+        # Pre-bind the RTP sender UDP socket so WFD RTSP M6 advertises the exact sender source port.
+        rtp_streamer = MiracastRtpStreamer(
+            media_host, mc_rtp_port, ffmpeg_bin=ffmpeg_bin, bind_host=media_host
+        )
+
         # Start real WFD RTSP Source server & complete real [MS-MICE] PIN handshake + RTSP M1-M7 + M16.
-        rtsp_srv = WfdRtspSourceServer(media_host, mc_rtp_port)
+        rtsp_srv = WfdRtspSourceServer(media_host, mc_rtp_port, server_rtp_port=rtp_streamer.local_port)
         rtsp_srv.start()
 
         good_mice = mice_client_handshake(
@@ -927,13 +932,13 @@ def run_live_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             rtsp_res.get("ok") is True
             and rtsp_res["state"] == "playing"
             and rtsp_res["lpcm_selected"] is True
-            and rtsp_res["keepalive_count"] >= 1,
+            and rtsp_res["keepalive_count"] >= 1
+            and int(rtsp_res.get("server_rtp_port", 0)) == rtp_streamer.local_port,
             f"WFD RTSP M1-M7+M16 failed: {rtsp_res} srv_err={rtsp_srv.error}",
         )
         _assert(rtsp_srv.playing.wait(timeout=3.0), f"RTSP source did not reach PLAYING: {rtsp_srv.stages}")
 
         # Start live FFmpeg H.264 MPEG-TS + WFD 0x83 LPCM RTP streamer while consent is STILL FALSE -> verify fail-closed!
-        rtp_streamer = MiracastRtpStreamer(media_host, mc_rtp_port, ffmpeg_bin=ffmpeg_bin)
         rtp_streamer.start()
         time.sleep(0.7)
         pre_mc = miracast_ad.call("MEDIA_STATS")
@@ -957,7 +962,9 @@ def run_live_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             and t3_aud["input_rms"] > 0.05
             and t3_aud["pts_non_monotonic"] == 0
             and post_mc["video_aus_sent"] >= 4
-            and post_mc["audio_frames_sent"] >= 5,
+            and post_mc["audio_frames_sent"] >= 5
+            and post_mc.get("rtp_last_src_port") == rtp_streamer.local_port
+            and post_mc.get("rtp_wrong_src_port_drops") == 0,
             f"Miracast live RTP/MPEG-TS/LAF1 failed: aud={t3_aud} mc={post_mc}",
         )
         summary["scenarios"]["miracast_mice_rtsp_mpegts_lpcm"] = {
@@ -965,6 +972,7 @@ def run_live_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             "mice_wrong_pin_rejected": True,
             "mice_pin_verified": True,
             "rtsp_stages": list(rtsp_srv.stages),
+            "server_rtp_port": rtp_streamer.local_port,
             "pre_consent_gated_drops": pre_mc["video_gated_drops"] + pre_mc["audio_gated_drops"],
             "frames_decoded": t3_rtc["frames_submitted"],
             "audio_rms": round(t3_aud["input_rms"], 4),

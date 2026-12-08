@@ -64,6 +64,8 @@
 
 #define LUME_MC_D2_DEFAULT_SLOT_BYTES (256u * 1024u)
 #define LUME_MC_D2_AUTH_TIMEOUT_MS    2000
+#define LUME_MC_EGRESS_CONNECT_MS     500
+#define LUME_MC_EGRESS_WRITE_MS       200
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 static _Atomic uint32_t g_mc_shm_seq = 1u;
@@ -154,22 +156,24 @@ static int poll_retry(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
     }
 }
 
-static int write_exact(int fd, const uint8_t *buf, size_t len) {
-    size_t sent = 0u;
-    while (sent < len) {
-        ssize_t n;
-        do {
-            n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
-        } while (n < 0 && errno == EINTR);
-        if (n < 0) {
-            return -errno;
-        }
-        if (n == 0) {
-            return -EPIPE;
-        }
-        sent += (size_t)n;
+static int connect_bounded(int fd, const struct sockaddr *addr, socklen_t len) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return -errno;
+    if (connect(fd, addr, len) != 0) {
+        if (errno != EINPROGRESS) return -errno;
+        struct pollfd pending = {.fd = fd, .events = POLLOUT};
+        int rc = poll_retry(&pending, 1, LUME_MC_EGRESS_CONNECT_MS);
+        if (rc <= 0) return rc == 0 ? -ETIMEDOUT : -errno;
+        int error = 0;
+        socklen_t size = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) return -errno;
+        if (error != 0) return -error;
     }
-    return 0;
+    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -errno;
+}
+
+static int write_exact(int fd, const uint8_t *buf, size_t len) {
+    return lume_mc_send_all(fd, buf, len, LUME_MC_EGRESS_WRITE_MS);
 }
 
 static int read_exact(int fd, uint8_t *buf, size_t len) {
@@ -469,7 +473,7 @@ static int d2_send_msg(int fd, const LumeLocalMediaMsg *msg, int pass_fd) {
 
         ssize_t n;
         do {
-            n = sendmsg(fd, &mh, MSG_NOSIGNAL);
+            n = sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (n < 0 && errno == EINTR);
         if (n < 0) {
             return -errno;
@@ -487,11 +491,11 @@ static int d2_send_msg(int fd, const LumeLocalMediaMsg *msg, int pass_fd) {
     return 0;
 }
 
-static ssize_t d2_recv_msg(int fd, LumeLocalMediaMsg *out, bool nonblock) {
+static ssize_t d2_recv_msg(int fd, LumeLocalMediaMsg *out) {
     uint8_t *dst = (uint8_t *)out;
     size_t got = 0u;
     size_t need = sizeof(*out);
-    int flags = MSG_CMSG_CLOEXEC | (nonblock ? MSG_DONTWAIT : 0);
+    int flags = MSG_CMSG_CLOEXEC | MSG_DONTWAIT;
 
     while (got < need) {
         struct iovec iov;
@@ -508,7 +512,7 @@ static ssize_t d2_recv_msg(int fd, LumeLocalMediaMsg *out, bool nonblock) {
         } while (n < 0 && errno == EINTR);
         if (n < 0) {
             int err = errno;
-            if ((err == EAGAIN || err == EWOULDBLOCK) && nonblock) {
+            if (err == EAGAIN || err == EWOULDBLOCK) {
                 if (got == 0u) {
                     return -EAGAIN;
                 }
@@ -531,7 +535,7 @@ static ssize_t d2_recv_msg(int fd, LumeLocalMediaMsg *out, bool nonblock) {
         }
         got += (size_t)n;
 #if LUME_MC_D2_IS_SEQPACKET
-        if (got != need) {
+        if (got != need || (mh.msg_flags & MSG_TRUNC) != 0) {
             return -EBADMSG;
         }
 #endif
@@ -569,10 +573,10 @@ static int connect_d2_local(LumeMiracastEgress *eg, const LumeMiracastEgressConf
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, cfg->d2_unix_path, sizeof(addr.sun_path) - 1u);
-    if (connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
-        int err = errno;
+    int connected = connect_bounded(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    if (connected != 0) {
         close(fd);
-        return -err;
+        return connected;
     }
 
     struct pollfd pfd;
@@ -586,7 +590,7 @@ static int connect_d2_local(LumeMiracastEgress *eg, const LumeMiracastEgressConf
     }
 
     LumeLocalMediaMsg auth;
-    ssize_t rn = d2_recv_msg(fd, &auth, false);
+    ssize_t rn = d2_recv_msg(fd, &auth);
     if (rn <= 0 || auth.magic != LUME_LOCAL_MEDIA_MAGIC ||
         auth.version != LUME_LOCAL_MEDIA_VERSION ||
         auth.type != LUME_LOCAL_MSG_AUTH_RESULT) {
@@ -668,11 +672,8 @@ static int connect_lau1_tcp(LumeMiracastEgress *eg, const char *host, uint16_t p
             continue;
         }
         configure_fd(fd);
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-            last_err = 0;
-            break;
-        }
-        last_err = -errno;
+        last_err = connect_bounded(fd, ai->ai_addr, ai->ai_addrlen);
+        if (last_err == 0) break;
         close(fd);
         fd = -1;
     }
@@ -702,10 +703,10 @@ static int connect_audio_unix(const char *path) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1u);
-    if (connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
-        int err = errno;
+    int connected = connect_bounded(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    if (connected != 0) {
         close(fd);
-        return -err;
+        return connected;
     }
     return fd;
 }
@@ -951,7 +952,7 @@ int lume_miracast_egress_poll_key_request(LumeMiracastEgress *eg,
         return (pr < 0) ? -errno : 0;
     }
     LumeLocalMediaMsg m;
-    ssize_t n = d2_recv_msg(eg->d2_fd, &m, true);
+    ssize_t n = d2_recv_msg(eg->d2_fd, &m);
     if (n == -EAGAIN) {
         return 0;
     }

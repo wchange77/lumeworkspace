@@ -23,6 +23,7 @@ message(STATUS
     "Miracast / [MS-MICE] adapter plugin (separate_process, on_demand)")
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
 
 set(LUME_MIRACAST_WARNINGS -Wall -Wextra -Werror -Wpedantic)
 if(LUME_MIRACAST_ENABLE_SANITIZERS)
@@ -54,9 +55,9 @@ target_include_directories(lume_miracast
 target_link_libraries(lume_miracast PUBLIC Threads::Threads)
 target_compile_options(lume_miracast PRIVATE ${LUME_MIRACAST_WARNINGS})
 
-add_executable(lume-miracast src/main.c)
+add_executable(lume-miracast src/main.c src/serve.c src/mice_dtls.c)
 target_include_directories(lume-miracast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(lume-miracast PRIVATE lume_miracast)
+target_link_libraries(lume-miracast PRIVATE lume_miracast OpenSSL::SSL OpenSSL::Crypto)
 target_compile_options(lume-miracast PRIVATE ${LUME_MIRACAST_WARNINGS})
 
 if(ANDROID)
@@ -133,10 +134,18 @@ if(LUME_MIRACAST_BUILD_TESTS AND NOT ANDROID)
     add_test(NAME miracast_consent_lifecycle COMMAND test_consent_lifecycle)
     set_tests_properties(miracast_consent_lifecycle PROPERTIES TIMEOUT 30)
 
-    # Runs the real binary: in v0.6.0 --serve must refuse, not pretend to receive.
-    add_executable(test_serve_not_enabled tests/test_serve_not_enabled.c)
-    target_compile_options(test_serve_not_enabled PRIVATE ${LUME_MIRACAST_WARNINGS})
-    add_test(NAME miracast_serve_not_enabled
-             COMMAND test_serve_not_enabled $<TARGET_FILE:lume-miracast>)
-    set_tests_properties(miracast_serve_not_enabled PROPERTIES TIMEOUT 60)
+    # Runs the real binary with invalid and diagnostic CLI configurations.
+    add_executable(test_serve_cli tests/test_serve_not_enabled.c)
+    target_compile_options(test_serve_cli PRIVATE ${LUME_MIRACAST_WARNINGS})
+    add_test(NAME miracast_serve_cli
+             COMMAND test_serve_cli $<TARGET_FILE:lume-miracast>)
+    set_tests_properties(miracast_serve_cli PROPERTIES TIMEOUT 60)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME miracast_serve_loopback
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serve_loopback.py
+                         $<TARGET_FILE:lume-miracast> $<TARGET_FILE:OpenSSL::SSL>)
+        set_tests_properties(miracast_serve_loopback PROPERTIES TIMEOUT 45)
+    endif()
 endif()

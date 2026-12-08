@@ -21,6 +21,7 @@ typedef struct {
     size_t content_length;
     bool has_session;
     char session_id[LUME_WFD_RTSP_SESSION_ID_MAX];
+    char transport[LUME_WFD_RTSP_MAX_LINE + 1u];
     const char *body;
     size_t body_len;
 } ParsedRtspMsg;
@@ -65,16 +66,12 @@ static bool valid_rtsp_token(const char *s, size_t len, size_t max_len) {
     return true;
 }
 
-static int parse_rtsp_message(const char *msg, size_t msg_len, ParsedRtspMsg *out) {
-    if (!msg || !out || msg_len == 0u || msg_len > LUME_WFD_RTSP_MAX_MESSAGE) {
+static int parse_rtsp_message(const char *msg, size_t msg_len, ParsedRtspMsg *out,
+                              size_t *message_len) {
+    if (!msg || !out || msg_len > LUME_WFD_RTSP_MAX_MESSAGE) {
         return -EBADMSG;
     }
     memset(out, 0, sizeof(*out));
-
-    /* Reject embedded NUL bytes to prevent parser/C-string desynchronization. */
-    if (memchr(msg, '\0', msg_len) != NULL) {
-        return -EBADMSG;
-    }
 
     /* Locate mandatory CRLFCRLF header terminator. */
     size_t hdr_end = 0u;
@@ -88,11 +85,12 @@ static int parse_rtsp_message(const char *msg, size_t msg_len, ParsedRtspMsg *ou
         }
     }
     if (!found_end) {
+        return msg_len == LUME_WFD_RTSP_MAX_MESSAGE ? -EMSGSIZE : -EAGAIN;
+    }
+    size_t header_len = hdr_end + 4u;
+    if (memchr(msg, '\0', header_len) != NULL) {
         return -EBADMSG;
     }
-
-    const char *body = msg + hdr_end + 4u;
-    size_t body_len = msg_len - (hdr_end + 4u);
 
     /* Parse start line. */
     size_t line_start = 0u;
@@ -188,6 +186,10 @@ static int parse_rtsp_message(const char *msg, size_t msg_len, ParsedRtspMsg *ou
             return -EBADMSG;
         }
         size_t klen = (size_t)(colon - h);
+        if (!valid_rtsp_token(h, klen, LUME_WFD_RTSP_MAX_LINE) ||
+            (klen == 17u && ascii_ieq_n(h, "Transfer-Encoding", 17u))) {
+            return -EBADMSG;
+        }
         const char *val = colon + 1;
         size_t vlen = hlen - klen - 1u;
         while (vlen > 0u && (*val == ' ' || *val == '\t')) {
@@ -227,6 +229,11 @@ static int parse_rtsp_message(const char *msg, size_t msg_len, ParsedRtspMsg *ou
             memcpy(out->session_id, val, sid_len);
             out->session_id[sid_len] = '\0';
             out->has_session = true;
+        } else if (klen == 9u && ascii_ieq_n(h, "Transport", 9u)) {
+            if (out->transport[0] != '\0' || vlen == 0u || vlen >= sizeof(out->transport)) {
+                return -EBADMSG;
+            }
+            memcpy(out->transport, val, vlen);
         }
 
         line_start = next_end + 2u;
@@ -235,17 +242,28 @@ static int parse_rtsp_message(const char *msg, size_t msg_len, ParsedRtspMsg *ou
     if (!out->has_cseq) {
         return -EBADMSG;
     }
-    if (out->has_content_length) {
-        if (out->content_length != body_len) {
-            return -EBADMSG;
-        }
-    } else if (body_len != 0u) {
+    size_t total = header_len + out->content_length;
+    if (total > LUME_WFD_RTSP_MAX_MESSAGE) {
+        return -EMSGSIZE;
+    }
+    if (msg_len < total) {
+        return -EAGAIN;
+    }
+    out->body = msg + header_len;
+    out->body_len = out->content_length;
+    if (memchr(out->body, '\0', out->body_len) != NULL) {
         return -EBADMSG;
     }
-
-    out->body = body;
-    out->body_len = body_len;
+    *message_len = total;
     return 0;
+}
+
+int lume_wfd_rtsp_peek_message_size(const char *buf, size_t len, size_t *message_len) {
+    if (!message_len) {
+        return -EINVAL;
+    }
+    ParsedRtspMsg parsed;
+    return parse_rtsp_message(buf, len, &parsed, message_len);
 }
 
 static int emit_rtsp_reply(char *reply_buf,
@@ -324,13 +342,14 @@ static bool body_requests_param(const char *body, size_t body_len, const char *k
     return false;
 }
 
-static bool body_extract_param(const char *body,
+static int body_extract_param(const char *body,
                                size_t body_len,
                                const char *key,
                                char *out,
                                size_t out_cap) {
     size_t klen = strlen(key);
     size_t pos = 0u;
+    bool found = false;
     while (pos < body_len) {
         size_t end = pos;
         while (end < body_len && body[end] != '\r' && body[end] != '\n') {
@@ -338,7 +357,11 @@ static bool body_extract_param(const char *body,
         }
         size_t len = end - pos;
         const char *line = body + pos;
-        if (len > klen + 1u && memcmp(line, key, klen) == 0 && line[klen] == ':') {
+        while (len > 0u && (*line == ' ' || *line == '\t')) {
+            line++;
+            len--;
+        }
+        if (len > klen && memcmp(line, key, klen) == 0 && line[klen] == ':') {
             const char *v = line + klen + 1u;
             size_t vlen = len - klen - 1u;
             while (vlen > 0u && (*v == ' ' || *v == '\t')) {
@@ -348,19 +371,17 @@ static bool body_extract_param(const char *body,
             while (vlen > 0u && (v[vlen - 1u] == ' ' || v[vlen - 1u] == '\t')) {
                 vlen--;
             }
-            if (vlen >= out_cap) {
-                return false;
-            }
+            if (found || vlen == 0u || vlen >= out_cap) return -EBADMSG;
             memcpy(out, v, vlen);
             out[vlen] = '\0';
-            return true;
+            found = true;
         }
         pos = end;
         while (pos < body_len && (body[pos] == '\r' || body[pos] == '\n')) {
             pos++;
         }
     }
-    return false;
+    return found ? 1 : 0;
 }
 
 static int append_str(char *dst, size_t cap, size_t *len, const char *s) {
@@ -387,6 +408,7 @@ int lume_wfd_rtsp_init(LumeWfdRtspSession *s,
     s->state = LUME_WFD_RTSP_INIT;
     s->profile = profile;
     s->client_rtp_port = client_rtp_port;
+    s->audio_enabled = true;
     s->next_cseq = 1u;
     return 0;
 }
@@ -414,7 +436,7 @@ static int handle_m3_get_parameter(LumeWfdRtspSession *s,
         if (append_str(body, sizeof(body), &blen, line) != 0) return -ENOBUFS;
     }
     if (!specific || body_requests_param(p->body, p->body_len, "wfd_audio_codecs")) {
-        snprintf(line, sizeof(line), "wfd_audio_codecs: %s\r\n", acaps);
+        snprintf(line, sizeof(line), "wfd_audio_codecs: %s\r\n", s->audio_enabled ? acaps : "none");
         if (append_str(body, sizeof(body), &blen, line) != 0) return -ENOBUFS;
     }
     if (!specific || body_requests_param(p->body, p->body_len, "wfd_client_rtp_ports")) {
@@ -441,61 +463,118 @@ static int handle_m3_get_parameter(LumeWfdRtspSession *s,
         if (append_str(body, sizeof(body), &blen, "wfd_standby_resume_capability: none\r\n") != 0) return -ENOBUFS;
     }
 
-    s->state = LUME_WFD_RTSP_M3_DONE;
+    if (s->state == LUME_WFD_RTSP_M2_DONE) s->state = LUME_WFD_RTSP_M3_DONE;
     return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p->cseq, NULL, body);
 }
+
 
 static int handle_m4_set_parameter(LumeWfdRtspSession *s,
                                    const ParsedRtspMsg *p,
                                    char *reply_buf,
                                    size_t reply_cap,
                                    size_t *reply_len) {
-    char vfmt[256];
-    if (!body_extract_param(p->body, p->body_len, "wfd_video_formats", vfmt, sizeof(vfmt))) {
-        (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
-        return -EBADMSG;
-    }
-    LumeWfdNegotiatedVideo neg;
-    int rc = lume_wfd_validate_negotiated_video(s->profile, vfmt, &neg);
-    if (rc != 0) {
-        (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
-        return rc;
-    }
-
-    char purl_line[384];
-    if (!body_extract_param(p->body, p->body_len, "wfd_presentation_URL", purl_line, sizeof(purl_line))) {
-        (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
-        return -EBADMSG;
-    }
-    /* First whitespace-delimited token is primary presentation URL. */
-    size_t ulen = 0u;
-    while (purl_line[ulen] != '\0' && purl_line[ulen] != ' ' && purl_line[ulen] != '\t') {
-        ulen++;
-    }
-    if (ulen < 8u || ulen >= sizeof(s->presentation_url) ||
-        strncmp(purl_line, "rtsp://", 7) != 0 ||
-        !valid_rtsp_token(purl_line, ulen, sizeof(s->presentation_url) - 1u)) {
-        (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
-        return -EBADMSG;
+    /* M4 can span several requests. Commit only after validating this entire request. */
+    LumeWfdRtspSession next = *s;
+    int failure = -EBADMSG;
+    char value[384];
+    int rc = body_extract_param(p->body, p->body_len, "wfd_video_formats", value, sizeof(value));
+    if (rc < 0) goto rejected;
+    if (rc > 0) {
+        if (lume_wfd_validate_negotiated_video(s->profile, value, &next.negotiated_video) != 0) {
+            goto rejected;
+        }
+        next.has_negotiated_video = true;
     }
 
-    char audio_val[128];
-    bool lpcm_selected = false;
-    if (body_extract_param(p->body, p->body_len, "wfd_audio_codecs", audio_val, sizeof(audio_val))) {
-        rc = lume_wfd_validate_negotiated_audio(audio_val, &lpcm_selected);
-        if (rc != 0) {
-            (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
-            return rc;
+    rc = body_extract_param(p->body, p->body_len, "wfd_presentation_URL", value, sizeof(value));
+    if (rc < 0) goto rejected;
+    if (rc > 0) {
+        size_t n = strcspn(value, " \t");
+        if (n < 8u || strncmp(value, "rtsp://", 7u) != 0 ||
+            !valid_rtsp_token(value, n, sizeof(next.presentation_url) - 1u)) {
+            goto rejected;
+        }
+        memcpy(next.presentation_url, value, n);
+        next.presentation_url[n] = '\0';
+    }
+
+    rc = body_extract_param(p->body, p->body_len, "wfd_audio_codecs", value, sizeof(value));
+    if (rc < 0) goto rejected;
+    if (rc > 0) {
+        rc = lume_wfd_validate_negotiated_audio(value, &next.audio_lpcm_selected);
+        if (rc != 0 || (next.audio_lpcm_selected && !next.audio_enabled)) {
+            failure = rc != 0 ? rc : -ENOTSUP;
+            goto rejected;
         }
     }
 
-    memcpy(s->presentation_url, purl_line, ulen);
-    s->presentation_url[ulen] = '\0';
-    s->negotiated_video = neg;
-    s->has_negotiated_video = true;
-    s->audio_lpcm_selected = lpcm_selected;
-    s->state = LUME_WFD_RTSP_M4_DONE;
-    return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p->cseq, NULL, NULL);
+    rc = body_extract_param(p->body, p->body_len, "wfd_content_protection", value, sizeof(value));
+    if (rc < 0 || (rc > 0 && strcmp(value, "none") != 0)) goto rejected;
+
+    rc = body_extract_param(p->body, p->body_len, "wfd_client_rtp_ports", value, sizeof(value));
+    if (rc < 0) goto rejected;
+    if (rc > 0) {
+        char ports[80];
+        snprintf(ports, sizeof(ports), "RTP/AVP/UDP;unicast %u 0 mode=play", (unsigned)s->client_rtp_port);
+        if (strcmp(value, ports) != 0) goto rejected;
+    }
+
+    if (next.has_negotiated_video && next.presentation_url[0]) next.state = LUME_WFD_RTSP_M4_DONE;
+    rc = emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p->cseq, NULL, NULL);
+    if (rc == 0) *s = next;
+    return rc;
+
+rejected:
+    (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", p->cseq, NULL, NULL);
+    return failure;
+}
+
+static bool parse_rtp_port(const char *value, size_t len, uint16_t *port) {
+    const char *dash = memchr(value, '-', len);
+    uint32_t first, second;
+    size_t first_len = dash ? (size_t)(dash - value) : len;
+    if (!parse_strict_u32(value, first_len, &first) || first == 0u || first > UINT16_MAX) {
+        return false;
+    }
+    if (dash && (!parse_strict_u32(dash + 1, len - first_len - 1u, &second) ||
+                 second != first + 1u || second > UINT16_MAX)) {
+        return false;
+    }
+    *port = (uint16_t)first;
+    return true;
+}
+
+static bool parse_setup_transport(const char *value, uint16_t client_port, uint16_t *server_port) {
+    const char *semi = strchr(value, ';');
+    size_t profile_len = semi ? (size_t)(semi - value) : 0u;
+    if (!((profile_len == 11u && ascii_ieq_n(value, "RTP/AVP/UDP", 11u)) ||
+          (profile_len == 7u && ascii_ieq_n(value, "RTP/AVP", 7u))) || strchr(value, ',')) {
+        return false;
+    }
+
+    bool unicast = false;
+    bool have_client = false;
+    uint16_t server = 0u;
+    while (semi) {
+        const char *param = semi + 1;
+        semi = strchr(param, ';');
+        size_t len = semi ? (size_t)(semi - param) : strlen(param);
+        if (len == 7u && ascii_ieq_n(param, "unicast", len)) {
+            unicast = true;
+        } else if (len > 12u && ascii_ieq_n(param, "server_port=", 12u)) {
+            if (server != 0u || !parse_rtp_port(param + 12u, len - 12u, &server)) return false;
+        } else if (len > 12u && ascii_ieq_n(param, "client_port=", 12u)) {
+            uint16_t selected;
+            if (have_client || !parse_rtp_port(param + 12u, len - 12u, &selected) ||
+                selected != client_port) return false;
+            have_client = true;
+        } else if (len == 9u && ascii_ieq_n(param, "multicast", len)) {
+            return false;
+        }
+    }
+    if (!unicast || server == 0u) return false;
+    *server_port = server;
+    return true;
 }
 
 int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
@@ -517,12 +596,13 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
     }
 
     ParsedRtspMsg p;
-    int rc = parse_rtsp_message(msg, msg_len, &p);
-    if (rc != 0) {
+    size_t frame_len = 0u;
+    int rc = parse_rtsp_message(msg, msg_len, &p, &frame_len);
+    if (rc != 0 || frame_len != msg_len) {
         if (reply_buf && reply_cap > 0u) {
             (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request", 0u, NULL, NULL);
         }
-        return rc;
+        return -EBADMSG;
     }
 
     if (p.is_response) {
@@ -537,13 +617,16 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
                 s->state = LUME_WFD_RTSP_M2_DONE;
                 return 0;
             case LUME_WFD_RTSP_M6_SENT:
-                if (!p.has_session) {
+                if (!p.has_session ||
+                    (p.transport[0] && !parse_setup_transport(p.transport, s->client_rtp_port,
+                                                             &s->server_rtp_port))) {
                     return -EBADMSG;
                 }
                 memcpy(s->session_id, p.session_id, sizeof(s->session_id));
                 s->state = LUME_WFD_RTSP_M6_DONE;
                 return 0;
             case LUME_WFD_RTSP_M7_SENT:
+                if (p.has_session && strcmp(p.session_id, s->session_id) != 0) return -EBADMSG;
                 s->state = LUME_WFD_RTSP_PLAYING;
                 s->last_keepalive_us = now_us;
                 return 0;
@@ -569,17 +652,18 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
     }
 
     if (strcmp(p.method, "GET_PARAMETER") == 0) {
-        if (s->state == LUME_WFD_RTSP_M2_DONE) {
+        if (s->state == LUME_WFD_RTSP_M2_DONE || s->state == LUME_WFD_RTSP_M3_DONE ||
+            s->state == LUME_WFD_RTSP_M4_DONE) {
             return handle_m3_get_parameter(s, &p, reply_buf, reply_cap, reply_len);
         }
         if (s->state == LUME_WFD_RTSP_PLAYING) {
-            /* M16 Keep-Alive GET_PARAMETER (empty body + mandatory matching Session). */
+            /* M16 comes over the existing source connection. Check Session when present. */
             if (p.body_len != 0u) {
                 (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 400, "Bad Request",
                                       p.cseq, NULL, NULL);
                 return -EBADMSG;
             }
-            if (!p.has_session || strcmp(p.session_id, s->session_id) != 0) {
+            if (p.has_session && strcmp(p.session_id, s->session_id) != 0) {
                 (void)emit_rtsp_reply(reply_buf, reply_cap, reply_len, 454, "Session Not Found",
                                       p.cseq, NULL, NULL);
                 return -ENOENT;
@@ -596,11 +680,14 @@ int lume_wfd_rtsp_handle_incoming(LumeWfdRtspSession *s,
     }
 
     if (strcmp(p.method, "SET_PARAMETER") == 0) {
-        if (s->state == LUME_WFD_RTSP_M3_DONE) {
+        char trig[32];
+        int triggered = body_extract_param(p.body, p.body_len, "wfd_trigger_method", trig, sizeof(trig));
+        if (triggered < 0) return triggered;
+        if (triggered == 0 &&
+            (s->state == LUME_WFD_RTSP_M3_DONE || s->state == LUME_WFD_RTSP_M4_DONE)) {
             return handle_m4_set_parameter(s, &p, reply_buf, reply_cap, reply_len);
         }
-        char trig[32];
-        if (body_extract_param(p.body, p.body_len, "wfd_trigger_method", trig, sizeof(trig))) {
+        if (triggered > 0) {
             if (strcmp(trig, "SETUP") == 0 && s->state == LUME_WFD_RTSP_M4_DONE) {
                 s->state = LUME_WFD_RTSP_M5_DONE;
                 return emit_rtsp_reply(reply_buf, reply_cap, reply_len, 200, "OK", p.cseq, NULL, NULL);

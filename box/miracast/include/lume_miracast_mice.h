@@ -27,7 +27,7 @@ extern "C" {
 #define LUME_MICE_MAX_TLVS            16u
 #define LUME_MICE_FRIENDLY_NAME_MAX   128u
 #define LUME_MICE_SOURCE_ID_MAX       64u
-#define LUME_MICE_SECURITY_TOKEN_MAX  1024u
+#define LUME_MICE_SECURITY_TOKEN_MAX  (LUME_MICE_MAX_MSG_SIZE - 26u)
 #define LUME_MICE_PIN_HASH_BYTES      32u /* SHA-256 digest */
 #define LUME_MICE_PIN_NONCE_BYTES     16u /* Challenge nonce */
 
@@ -46,8 +46,8 @@ typedef enum LumeMiceCommand {
  *   0x00: Friendly Name (UTF-16LE string)
  *   0x02: RTSP Port (uint16 BE)
  *   0x03: Source ID (1..64 bytes, typically 16-byte GUID)
- *   0x04: Security Token (1..1024 bytes)
- *   0x05: Security Options (1-byte bitfield)
+ *   0x04: Security Token (DTLS payload within the bounded MICE frame)
+ *   0x05: Security Options (bitfield in byte 0, optional reserved bytes)
  *   0x06: PIN Challenge / Response payload (16-byte nonce or 32-byte SHA-256 hash)
  *   0x07: PIN Response Reason (1-byte status code)
  */
@@ -143,6 +143,7 @@ int lume_mice_build_stop_projection(const uint8_t *source_id,
                                     size_t out_cap,
                                     size_t *out_len);
 
+/* Legacy harness PIN helper. The --serve wire path uses [MS-MICE] DTLS and §3.1.5.6.1. */
 /* Computes SHA-256("lume-mice-pin-v1:" || nonce || ":" || pin) with volatile context wipe. */
 int lume_mice_compute_pin_hash(const uint8_t nonce[LUME_MICE_PIN_NONCE_BYTES],
                                const char *pin,

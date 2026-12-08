@@ -8,11 +8,14 @@
 
 #include "lume_ml_backend.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef LUME_HAVE_MOONLIGHT_COMMON_C
 #include <Limelight.h>
@@ -35,6 +38,117 @@ static uint32_t default_scm_for_codec(LumeMlVideoCodec codec) {
         case LUME_ML_CODEC_H264:
         default:                 return LUME_ML_SCM_H264;
     }
+}
+
+static bool is_local_ipv4(const uint8_t b[4]) {
+    uint32_t addr = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                    ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+    /* 127.0.0.0/8 loopback, RFC 1918 (10/8, 172.16/12, 192.168/16), RFC 3927 link-local (169.254/16).
+     * Excludes CGNAT/Tailscale 100.64.0.0/10 to match moonlight-common-c's remote MTU cap. */
+    if ((addr & 0xFF000000u) == 0x7F000000u) return true;
+    if ((addr & 0xFF000000u) == 0x0A000000u) return true;
+    if ((addr & 0xFFF00000u) == 0xAC100000u) return true;
+    if ((addr & 0xFFFF0000u) == 0xC0A80000u) return true;
+    if ((addr & 0xFFFF0000u) == 0xA9FE0000u) return true;
+    return false;
+}
+
+static bool is_loopback_v6(const uint8_t b[16]) {
+    for (size_t i = 0u; i < 15u; i++) {
+        if (b[i] != 0u) return false;
+    }
+    return b[15] == 1u;
+}
+
+static bool is_ipv4_mapped_v6(const uint8_t b[16]) {
+    for (size_t i = 0u; i < 10u; i++) {
+        if (b[i] != 0u) return false;
+    }
+    return b[10] == 0xFFu && b[11] == 0xFFu;
+}
+
+static bool is_well_known_nat64_v6(const uint8_t b[16]) {
+    /* RFC 6052 well-known prefix 64:ff9b::/96 */
+    if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu &&
+        b[4] == 0x00u && b[5] == 0x00u && b[6] == 0x00u && b[7] == 0x00u &&
+        b[8] == 0x00u && b[9] == 0x00u && b[10] == 0x00u && b[11] == 0x00u) {
+        return true;
+    }
+    /* RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48 */
+    if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu &&
+        b[4] == 0x00u && b[5] == 0x01u) {
+        return true;
+    }
+    return false;
+}
+
+static bool parse_ipv6_literal(const char *addr, struct in6_addr *out) {
+    if (!addr || !out) return false;
+    const char *pct = strchr(addr, '%');
+    if (!pct) {
+        return inet_pton(AF_INET6, addr, out) == 1;
+    }
+    /* Scoped IPv6 literal from getnameinfo(NI_NUMERICHOST), e.g. "fe80::1%eth0". */
+    if (pct == addr || pct[1] == '\0' || strchr(pct + 1, '%') != NULL) return false;
+    size_t ip_len = (size_t)(pct - addr);
+    char buf[INET6_ADDRSTRLEN];
+    if (ip_len >= sizeof(buf)) return false;
+    memcpy(buf, addr, ip_len);
+    buf[ip_len] = '\0';
+    return inet_pton(AF_INET6, buf, out) == 1;
+}
+
+/* Resolves LUME_ML_STREAM_CFG_AUTO purely locally (zero DNS) into LOCAL or REMOTE and applies
+ * the remote MTU packet-size cap (1024 for IPv4/NAT64/non-numeric, 1184 for end-to-end IPv6).
+ * Upstream moonlight-common-c's STREAM_CFG_AUTO runs a synchronous getaddrinfo("ipv4only.arpa.")
+ * NAT64 probe on every IPv6 address that ignores LiInterruptConnection and would block QUIT /
+ * hub-disconnect teardown if DNS is unresponsive.
+ * shortcut: skips ipv4only.arpa. DNS discovery so custom ULA NAT64 prefixes are treated as LOCAL;
+ * upgrade only if non-blocking cancellable NAT64 prefix discovery is ever required. */
+static void resolve_auto_streaming_mode(const char *server_address,
+                                        int *mode_out,
+                                        uint32_t *packet_size_inout) {
+    struct in_addr in4;
+    if (inet_pton(AF_INET, server_address, &in4) == 1) {
+        uint8_t b[4];
+        memcpy(b, &in4, sizeof(b));
+        if (is_local_ipv4(b)) {
+            *mode_out = LUME_ML_STREAM_CFG_LOCAL;
+        } else {
+            *mode_out = LUME_ML_STREAM_CFG_REMOTE;
+            if (*packet_size_inout > 1024u) *packet_size_inout = 1024u;
+        }
+        return;
+    }
+
+    struct in6_addr in6;
+    if (parse_ipv6_literal(server_address, &in6)) {
+        const uint8_t *b = in6.s6_addr;
+        if (is_ipv4_mapped_v6(b)) {
+            if (is_local_ipv4(b + 12)) {
+                *mode_out = LUME_ML_STREAM_CFG_LOCAL;
+            } else {
+                *mode_out = LUME_ML_STREAM_CFG_REMOTE;
+                if (*packet_size_inout > 1024u) *packet_size_inout = 1024u;
+            }
+            return;
+        }
+        bool is_link_local = (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u); /* fe80::/10 */
+        bool is_site_local = (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u); /* fec0::/10 */
+        bool is_ula = ((b[0] & 0xFEu) == 0xFCu);                         /* fc00::/7 */
+        if (is_loopback_v6(b) || is_link_local || is_site_local || is_ula) {
+            *mode_out = LUME_ML_STREAM_CFG_LOCAL;
+        } else {
+            *mode_out = LUME_ML_STREAM_CFG_REMOTE;
+            uint32_t cap = is_well_known_nat64_v6(b) ? 1024u : 1184u;
+            if (*packet_size_inout > cap) *packet_size_inout = cap;
+        }
+        return;
+    }
+
+    /* Non-numeric fallback: never leave AUTO unresolved (conservative REMOTE + 1024 MTU cap). */
+    *mode_out = LUME_ML_STREAM_CFG_REMOTE;
+    if (*packet_size_inout > 1024u) *packet_size_inout = 1024u;
 }
 
 int lume_ml_stream_config_prepare(const LumeMlStreamConfig *in, LumeMlStreamConfig *out) {
@@ -74,6 +188,9 @@ int lume_ml_stream_config_prepare(const LumeMlStreamConfig *in, LumeMlStreamConf
         prep.streaming_remotely != LUME_ML_STREAM_CFG_LOCAL &&
         prep.streaming_remotely != LUME_ML_STREAM_CFG_REMOTE) {
         return -EINVAL;
+    }
+    if (prep.streaming_remotely == LUME_ML_STREAM_CFG_AUTO) {
+        resolve_auto_streaming_mode(prep.server_address, &prep.streaming_remotely, &prep.packet_size);
     }
 
     *out = prep;
@@ -172,8 +289,35 @@ static int mock_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStre
     int rc = lume_ml_stream_config_prepare(cfg, &prep);
     if (rc != 0) return rc;
 
+    /* Test seam: a slow connect that the runtime must be able to abort via interrupt_connection. */
     pthread_mutex_lock(&m->mu);
+    uint32_t delay_ms = m->start_delay_ms;
+    pthread_mutex_unlock(&m->mu);
+    for (uint32_t waited = 0u; waited < delay_ms; waited += 2u) {
+        pthread_mutex_lock(&m->mu);
+        bool intr = m->interrupted;
+        pthread_mutex_unlock(&m->mu);
+        if (intr) return -ECANCELED;
+        struct timespec ts = { 0, 2000000L };
+        nanosleep(&ts, NULL);
+    }
+
+    pthread_mutex_lock(&m->mu);
+    if (m->interrupted) {
+        pthread_mutex_unlock(&m->mu);
+        return -ECANCELED;
+    }
     m->last_cfg = prep;
+    /* The mock's strings are borrowed from the caller; keep none of them past this call. */
+    m->last_cfg.server_address = NULL;
+    m->last_cfg.server_app_version = NULL;
+    m->last_cfg.server_gfe_version = NULL;
+    m->last_cfg.rtsp_session_url = NULL;
+    snprintf(m->last_server_address, sizeof(m->last_server_address), "%s",
+             prep.server_address ? prep.server_address : "");
+    snprintf(m->last_rtsp_url, sizeof(m->last_rtsp_url), "%s", prep.rtsp_session_url ? prep.rtsp_session_url : "");
+    snprintf(m->last_gfe_version, sizeof(m->last_gfe_version), "%s", prep.server_gfe_version ? prep.server_gfe_version : "");
+    snprintf(m->last_app_version, sizeof(m->last_app_version), "%s", prep.server_app_version ? prep.server_app_version : "");
     m->cbs = *cbs;
     m->connected = true;
     mock_record_locked(m, LUME_ML_MOCK_EV_START, (int32_t)prep.width, (int32_t)prep.height,
@@ -191,7 +335,16 @@ static int mock_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStre
         }
     }
     if (local_cbs.on_audio_init) {
-        rc = local_cbs.on_audio_init(local_cbs.ctx, 48000u, 2u, 240u);
+        LumeMlOpusConfig oc;
+        memset(&oc, 0, sizeof(oc));
+        oc.sample_rate_hz = 48000u;
+        oc.channels = 2u;
+        oc.streams = 1u;
+        oc.coupled_streams = 1u;
+        oc.samples_per_frame = 240u;
+        oc.mapping[0] = 0u;
+        oc.mapping[1] = 1u;
+        rc = local_cbs.on_audio_init(local_cbs.ctx, &oc);
         if (rc != 0) {
             pthread_mutex_lock(&m->mu);
             m->connected = false;
@@ -219,6 +372,20 @@ static void mock_stop(void *ctx) {
         if (local_cbs.on_video_cleanup) local_cbs.on_video_cleanup(local_cbs.ctx);
         if (local_cbs.on_audio_cleanup) local_cbs.on_audio_cleanup(local_cbs.ctx);
     }
+}
+
+static void mock_interrupt(void *ctx) {
+    LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
+    if (!m) return;
+    pthread_mutex_lock(&m->mu);
+    mock_record_locked(m, LUME_ML_MOCK_EV_INTERRUPT, 0, 0, 0, 0, 0, 0, 0, NULL, 0u);
+    m->interrupted = true;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static const char *mock_launch_query(void *ctx) {
+    LumeMlMockBackend *m = (LumeMlMockBackend *)ctx;
+    return m ? m->launch_query : "";
 }
 
 static int mock_send_key(void *ctx, int16_t key_code, int8_t action, int8_t modifiers) {
@@ -368,6 +535,8 @@ void lume_ml_mock_backend_init(LumeMlMockBackend *mock,
     out_ops->ctx = mock;
     out_ops->start_connection = mock_start;
     out_ops->stop_connection = mock_stop;
+    out_ops->interrupt_connection = mock_interrupt;
+    out_ops->launch_url_query_params = mock_launch_query;
     out_ops->send_keyboard_event = mock_send_key;
     out_ops->send_mouse_move_event = mock_send_mouse_move;
     out_ops->send_mouse_position_event = mock_send_mouse_pos;
@@ -418,12 +587,15 @@ int lume_ml_mock_inject_audio(LumeMlMockBackend *mock, const uint8_t *data, size
 void lume_ml_mock_inject_disconnect(LumeMlMockBackend *mock, int error_code) {
     if (!mock) return;
     pthread_mutex_lock(&mock->mu);
-    mock->connected = false;
     LumeMlStreamCallbacks local_cbs = mock->cbs;
     pthread_mutex_unlock(&mock->mu);
+    /* The terminate callback runs while sends still succeed, so a held key's release is observable. */
     if (local_cbs.on_connection_terminated) {
         local_cbs.on_connection_terminated(local_cbs.ctx, error_code);
     }
+    pthread_mutex_lock(&mock->mu);
+    mock->connected = false;
+    pthread_mutex_unlock(&mock->mu);
 }
 
 /* ---- Real Upstream moonlight-common-c (Limelight.h) Backend Bridge ---- */
@@ -518,10 +690,27 @@ static int li_ar_init(int audio_config, const POPUS_MULTISTREAM_CONFIGURATION op
     (void)ar_flags;
     LumeMlStreamCallbacks cbs = li_snapshot_cbs();
     if (!cbs.on_audio_init) return 0;
-    uint32_t rate = opus_cfg ? (uint32_t)opus_cfg->sampleRate : 48000u;
-    uint16_t ch = opus_cfg ? (uint16_t)opus_cfg->channelCount : 2u;
-    uint32_t spf = opus_cfg ? (uint32_t)opus_cfg->samplesPerFrame : 240u;
-    return cbs.on_audio_init(cbs.ctx, rate, ch, spf);
+    /* Hand the host's real Opus layout over (never assume stereo): the decoder must be built from it. */
+    LumeMlOpusConfig oc;
+    memset(&oc, 0, sizeof(oc));
+    if (opus_cfg) {
+        oc.sample_rate_hz = (uint32_t)opus_cfg->sampleRate;
+        oc.channels = (uint32_t)opus_cfg->channelCount;
+        oc.streams = (uint32_t)opus_cfg->streams;
+        oc.coupled_streams = (uint32_t)opus_cfg->coupledStreams;
+        oc.samples_per_frame = (uint32_t)opus_cfg->samplesPerFrame;
+        for (size_t i = 0u; i < LUME_ML_OPUS_MAX_CHANNELS && i < sizeof(opus_cfg->mapping); i++) {
+            oc.mapping[i] = opus_cfg->mapping[i];
+        }
+    } else {
+        oc.sample_rate_hz = 48000u;
+        oc.channels = 2u;
+        oc.streams = 1u;
+        oc.coupled_streams = 1u;
+        oc.samples_per_frame = 240u;
+        oc.mapping[1] = 1u;
+    }
+    return cbs.on_audio_init(cbs.ctx, &oc);
 }
 
 static void li_ar_start(void) {}
@@ -564,6 +753,9 @@ static int li_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStream
     LiInitializeServerInformation(&srv);
     srv.address = prep.server_address;
     srv.serverInfoAppVersion = prep.server_app_version;
+    srv.serverInfoGfeVersion = (prep.server_gfe_version && prep.server_gfe_version[0] != '\0')
+                                   ? prep.server_gfe_version
+                                   : NULL;
     srv.rtspSessionUrl = prep.rtsp_session_url;
     srv.serverCodecModeSupport = (int)prep.server_codec_mode_support;
 
@@ -577,10 +769,10 @@ static int li_start(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStream
     sc.clientRefreshRateX100 = (int)(prep.fps * 100u);
     if (prep.streaming_remotely == LUME_ML_STREAM_CFG_LOCAL) {
         sc.streamingRemotely = STREAM_CFG_LOCAL;
-    } else if (prep.streaming_remotely == LUME_ML_STREAM_CFG_REMOTE) {
-        sc.streamingRemotely = STREAM_CFG_REMOTE;
     } else {
-        sc.streamingRemotely = STREAM_CFG_AUTO;
+        /* lume_ml_stream_config_prepare() always resolves AUTO locally without DNS; never pass
+         * STREAM_CFG_AUTO to LiStartConnection (it triggers synchronous ipv4only.arpa. DNS on IPv6). */
+        sc.streamingRemotely = STREAM_CFG_REMOTE;
     }
     sc.encryptionFlags = (int)prep.encryption_flags;
     sc.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
@@ -634,6 +826,17 @@ static void li_stop(void *ctx) {
     pthread_mutex_unlock(&g_li_mu);
 }
 
+static void li_interrupt(void *ctx) {
+    (void)ctx;
+    LiInterruptConnection();
+}
+
+static const char *li_launch_query(void *ctx) {
+    (void)ctx;
+    const char *q = LiGetLaunchUrlQueryParameters();
+    return q ? q : "";
+}
+
 static int li_send_key(void *ctx, int16_t key_code, int8_t action, int8_t modifiers) {
     (void)ctx;
     return LiSendKeyboardEvent((short)key_code, (char)action, (char)modifiers);
@@ -680,6 +883,8 @@ int lume_ml_limelight_backend_init(LumeMlBackendOps *out_ops) {
     out_ops->ctx = NULL;
     out_ops->start_connection = li_start;
     out_ops->stop_connection = li_stop;
+    out_ops->interrupt_connection = li_interrupt;
+    out_ops->launch_url_query_params = li_launch_query;
     out_ops->send_keyboard_event = li_send_key;
     out_ops->send_mouse_move_event = li_send_mouse_move;
     out_ops->send_mouse_position_event = li_send_mouse_pos;

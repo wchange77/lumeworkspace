@@ -41,6 +41,46 @@ typedef void (*LumeMlReclaimFn)(void *ctx, uint32_t tile_id);
 
 typedef int (*LumeMlRngFn)(uint8_t *out, size_t len);
 
+/* What the adapter hands the host-launch hook once consent is granted. ri_key / ri_key_id are the
+ * remote-input AES key and its id for this session; the stream's AES IV is BE32(ri_key_id)
+ * followed by 12 zero bytes (the host rebuilds the IV from rikeyid that way). Secret: never log,
+ * copy only into the launch request. query_params is backend->launch_url_query_params(). */
+typedef struct LumeMlLaunchRequest {
+    uint8_t ri_key[16];
+    uint32_t ri_key_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps;
+    LumeMlVideoCodec codec;
+    const char *query_params; /* never NULL */
+} LumeMlLaunchRequest;
+
+typedef struct LumeMlLaunchResult {
+    char rtsp_session_url[256]; /* empty = none (old hosts) */
+    char server_app_version[32]; /* empty = adapter default */
+    char server_gfe_version[32]; /* empty = none */
+    uint32_t server_codec_mode_support; /* SCM_* bits, 0 = derive from the codec */
+} LumeMlLaunchResult;
+
+/* Optional host-launch hook. Called OUTSIDE the adapter mutex, on the thread that handled the
+ * consent decision, before backend->start_connection. Non-zero = fail closed (no backend start). */
+typedef int (*LumeMlLaunchFn)(void *ctx, const LumeMlLaunchRequest *req, LumeMlLaunchResult *out);
+/* Optional: the host's Opus layout, as soon as the backend negotiated it (before any audio packet).
+ * Non-zero fails the connection. */
+typedef int (*LumeMlAudioInitFn)(void *ctx, const LumeMlOpusConfig *cfg);
+/* Optional: the host ended the stream (any thread, outside the adapter mutex, after input was released). */
+typedef void (*LumeMlTerminatedFn)(void *ctx, int error_code);
+/* Optional: source.evict was handled up to (and including) release_all, strictly before the backend
+ * is stopped; the runtime acks the hub here so a slow stop cannot time the hub out. */
+typedef void (*LumeMlEvictReleasedFn)(void *ctx);
+
+typedef enum LumeMlStartFailure {
+    LUME_ML_START_OK = 0,
+    LUME_ML_START_FAIL_SETUP = 1,   /* CSPRNG / stream config */
+    LUME_ML_START_FAIL_LAUNCH = 2,  /* launch hook refused or failed */
+    LUME_ML_START_FAIL_CONNECT = 3  /* backend->start_connection failed */
+} LumeMlStartFailure;
+
 typedef struct LumeMlAdapterConfig {
     uint32_t tile_id;
     uint32_t width;
@@ -59,6 +99,18 @@ typedef struct LumeMlAdapterConfig {
     uint64_t *shared_seq_counter;          /* Optional shared monotonic counter for audit ordering */
     LumeMlReclaimFn on_reclaimed;
     void *on_reclaimed_ctx;
+
+    /* Live runtime (all optional; absent = behaviour of the offline tests). */
+    LumeMlLaunchFn launch_fn;
+    void *launch_ctx;
+    LumeMlAudioInitFn audio_init_fn;
+    void *audio_init_ctx;
+    LumeMlTerminatedFn on_terminated;
+    void *on_terminated_ctx;
+    LumeMlEvictReleasedFn on_evict_released;
+    void *on_evict_released_ctx;
+    bool flush_video_on_submit;   /* flush the pipeline on the decode-unit callback thread */
+    bool hold_video_until_bound;  /* no pipeline bound yet: answer DR_NEED_IDR instead of dropping */
 } LumeMlAdapterConfig;
 
 typedef struct LumeMlAdapter {
@@ -101,6 +153,21 @@ typedef struct LumeMlAdapter {
     LumeMlReclaimFn on_reclaimed;
     void *on_reclaimed_ctx;
     bool reclaimed;
+
+    LumeMlLaunchFn launch_fn;
+    void *launch_ctx;
+    LumeMlAudioInitFn audio_init_fn;
+    void *audio_init_ctx;
+    LumeMlTerminatedFn on_terminated;
+    void *on_terminated_ctx;
+    LumeMlEvictReleasedFn on_evict_released;
+    void *on_evict_released_ctx;
+    bool flush_video_on_submit;
+    bool hold_video_until_bound;
+    bool backend_active;   /* start_connection succeeded and stop_connection has not run yet */
+    bool terminated;       /* the host ended the stream (connection_terminated fired) */
+    int terminated_code;
+    LumeMlStartFailure start_failure;
 } LumeMlAdapter;
 
 int lume_ml_adapter_init(LumeMlAdapter *ad, const LumeMlAdapterConfig *cfg, uint64_t now_ms);
@@ -129,6 +196,19 @@ int lume_ml_adapter_handle_bus_line(LumeMlAdapter *ad,
                                     const char *json_line,
                                     size_t len,
                                     uint64_t now_ms);
+
+/* Binds the video pipeline once its egress is connected (the runtime attaches it after the hub
+ * accepted the tile). Never unbind while the backend may still deliver decode units. */
+void lume_ml_adapter_set_video(LumeMlAdapter *ad, LumeMlVideoPipeline *vp);
+
+/* Why the last consent-triggered start failed (LUME_ML_START_OK if it did not). */
+LumeMlStartFailure lume_ml_adapter_start_failure(LumeMlAdapter *ad);
+
+/* True once the host ended the stream; *code_out (may be NULL) gets the error code. */
+bool lume_ml_adapter_host_terminated(LumeMlAdapter *ad, int *code_out);
+
+/* True while a successful backend start has not been stopped yet. */
+bool lume_ml_adapter_backend_active(LumeMlAdapter *ad);
 
 /* Direct focus-loss hook: enforces immediate input.release_all flush. */
 int lume_ml_adapter_on_focus_lost(LumeMlAdapter *ad);

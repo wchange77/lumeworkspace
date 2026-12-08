@@ -326,6 +326,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      - name: Install OpenSSL headers (GameStream pairing and HTTPS)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl-dev
+
       - name: Build and test box/moonlight with ASan/UBSan
         working-directory: box/moonlight
         run: |
@@ -335,6 +341,19 @@ jobs:
           ctest --test-dir build --output-on-failure -V
           ./build/lume-moonlight --self-test
           ./build/lume-moonlight --manifest adapter-manifest.json
+
+      - name: Build and test the live adapter (pinned moonlight-common-c + libopus) with ASan/UBSan
+        working-directory: box/moonlight
+        run: |
+          set -euo pipefail
+          tp="$RUNNER_TEMP/moonlight-third-party"
+          bash fetch_moonlight_common_c.sh --out "$tp"
+          cmake -S . -B build-live -DLUME_MOONLIGHT_ENABLE_SANITIZERS=ON \
+            -DLUME_MOONLIGHT_COMMON_C_DIR="$tp/moonlight-common-c" -DLUME_MOONLIGHT_OPUS_DIR="$tp/opus"
+          cmake --build build-live
+          ctest --test-dir build-live --output-on-failure -V
+          ./build-live/lume-moonlight --self-test
+          ./build-live/lume-moonlight --manifest adapter-manifest.json | grep -F '"auth_strength":"cryptographic"'
 
       - name: Verify moonlight-common-c pin, scripts, and Contract 6 manifest
         run: |
@@ -1378,7 +1397,7 @@ jobs:
       - name: Install CMake, Ninja, GCC, FFmpeg and iproute2
         run: |
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build gcc g++ ffmpeg iproute2 curl
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build gcc g++ ffmpeg iproute2 curl libssl-dev
 
       - name: Allow unprivileged user namespaces for the rootless netns
         run: |

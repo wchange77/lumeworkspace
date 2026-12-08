@@ -5,6 +5,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+
+struct LumeMlTrustStore;
+
+/* Parses a trusted_hosts.tsv stream into store, failing closed on any stream read error. */
+int lume_ml_trust_store_load_stream(FILE *fp, struct LumeMlTrustStore *store);
 
 uint64_t lume_ml_mono_us(void);
 uint64_t lume_ml_mono_ms(void);

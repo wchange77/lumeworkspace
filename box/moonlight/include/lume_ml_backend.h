@@ -84,6 +84,7 @@ typedef struct LumeMlDecodeUnit {
 typedef struct LumeMlStreamConfig {
     const char *server_address;
     const char *server_app_version;      /* Default "7.1.431.0" if NULL */
+    const char *server_gfe_version;      /* <GfeVersion> from /serverinfo; NULL or "" if the host sent none */
     const char *rtsp_session_url;
     uint32_t server_codec_mode_support;  /* SCM_* bitmask; auto-populated from codec if 0 */
     uint32_t width;
@@ -92,13 +93,14 @@ typedef struct LumeMlStreamConfig {
     uint32_t bitrate_kbps;
     uint32_t packet_size;                /* Default 1024 if 0; validated in [512, 1472] */
     uint32_t encryption_flags;           /* Default LUME_ML_ENCFLG_ALL if 0 */
-    int streaming_remotely;              /* LUME_ML_STREAM_CFG_AUTO (default) / LOCAL / REMOTE */
+    int streaming_remotely;              /* LUME_ML_STREAM_CFG_AUTO (default; resolved locally without DNS) / LOCAL / REMOTE */
     LumeMlVideoCodec codec;
     uint8_t aes_key[16];
     uint8_t aes_iv[16];
 } LumeMlStreamConfig;
 
-/* Populates safe defaults and validates required non-empty/non-zero fields (fail-closed). */
+/* Populates safe defaults, resolves LUME_ML_STREAM_CFG_AUTO locally without DNS into LOCAL or
+ * REMOTE (applying the remote MTU packet-size cap), and validates required fields (fail-closed). */
 int lume_ml_stream_config_prepare(const LumeMlStreamConfig *in, LumeMlStreamConfig *out);
 
 /* Translates an arbitrary-length slice array (including >64 slices via heap fallback,
@@ -115,13 +117,25 @@ int lume_ml_backend_dispatch_slices(int frame_number,
                                     int (*submit_cb)(void *ctx, const LumeMlDecodeUnit *du),
                                     void *submit_ctx);
 
+/* The host's Opus multistream layout, as negotiated for this stream (OPUS_MULTISTREAM_CONFIGURATION).
+ * Sunshine stereo: 48000 Hz, 2 channels, 1 stream, 1 coupled stream, mapping {0,1}, 240 samples. */
+#define LUME_ML_OPUS_MAX_CHANNELS 8u
+typedef struct LumeMlOpusConfig {
+    uint32_t sample_rate_hz;
+    uint32_t channels;
+    uint32_t streams;
+    uint32_t coupled_streams;
+    uint32_t samples_per_frame;
+    uint8_t mapping[LUME_ML_OPUS_MAX_CHANNELS];
+} LumeMlOpusConfig;
+
 typedef struct LumeMlStreamCallbacks {
     void *ctx;
     int (*on_video_setup)(void *ctx, LumeMlVideoCodec codec, uint32_t width, uint32_t height, uint32_t fps);
     int (*on_video_decode_unit)(void *ctx, const LumeMlDecodeUnit *du);
     void (*on_video_cleanup)(void *ctx);
 
-    int (*on_audio_init)(void *ctx, uint32_t sample_rate_hz, uint16_t channels, uint32_t samples_per_frame);
+    int (*on_audio_init)(void *ctx, const LumeMlOpusConfig *cfg);
     void (*on_audio_packet)(void *ctx, const uint8_t *data, size_t len, bool is_opus);
     void (*on_audio_cleanup)(void *ctx);
 
@@ -134,6 +148,12 @@ typedef struct LumeMlBackendOps {
     void *ctx;
     int (*start_connection)(void *ctx, const LumeMlStreamConfig *cfg, const LumeMlStreamCallbacks *cbs);
     void (*stop_connection)(void *ctx);
+    /* Aborts a start_connection that is still running on another thread (it then returns an
+     * error). Safe to call at any time; asynchronous, so join the starter before reusing. */
+    void (*interrupt_connection)(void *ctx);
+    /* Extra query string the /launch and /resume request must carry ("" or "&key=value..."),
+     * owned by the backend. Valid until the next call. */
+    const char *(*launch_url_query_params)(void *ctx);
     int (*send_keyboard_event)(void *ctx, int16_t key_code, int8_t action, int8_t modifiers);
     int (*send_mouse_move_event)(void *ctx, int16_t dx, int16_t dy);
     int (*send_mouse_position_event)(void *ctx, int16_t x, int16_t y, int16_t ref_w, int16_t ref_h);
@@ -161,7 +181,8 @@ typedef enum LumeMlMockEventKind {
     LUME_ML_MOCK_EV_MOUSE_BTN = 6,
     LUME_ML_MOCK_EV_SCROLL = 7,
     LUME_ML_MOCK_EV_TEXT = 8,
-    LUME_ML_MOCK_EV_CONTROLLER = 9
+    LUME_ML_MOCK_EV_CONTROLLER = 9,
+    LUME_ML_MOCK_EV_INTERRUPT = 10
 } LumeMlMockEventKind;
 
 typedef struct LumeMlMockEvent {
@@ -192,6 +213,14 @@ typedef struct LumeMlMockBackend {
     size_t event_count;
     int last_decode_unit_rc;
     uint32_t idr_requests_observed;
+    char launch_query[64];     /* what launch_url_query_params returns (test seam; default "") */
+    uint32_t start_delay_ms;   /* test seam: start_connection blocks this long unless interrupted */
+    bool interrupted;          /* set by interrupt_connection; start_connection then returns -ECANCELED */
+    /* Copies of the strings the last start_connection was given (last_cfg's pointers are cleared). */
+    char last_server_address[128];
+    char last_rtsp_url[256];
+    char last_gfe_version[32];
+    char last_app_version[32];
 } LumeMlMockBackend;
 
 void lume_ml_mock_backend_init(LumeMlMockBackend *mock,

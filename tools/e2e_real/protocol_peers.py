@@ -7,16 +7,14 @@ over real TCP/UDP/HTTP sockets:
   2. [MS-MICE] TCP client (UTF-16LE FriendlyName, SourceID, SHA-256 PIN challenge/response)
   3. Wi-Fi Display (WFD) RTSP/1.0 Source TCP server (M1-M7 + M16 keepalive + M8 TEARDOWN)
   4. Live FFmpeg-backed Miracast RTP/MPEG-TS + WFD 0x83 LPCM UDP streamer
-  5. Sunshine-compatible TCP peer (4-digit PIN + HMAC-SHA-256 pairing, live H.264/PCM stream,
+  5. Sunshine-compatible TCP peer (live H.264/PCM stream,
      and ordered input event observer for anti-stuck-key verification)
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
 import math
-import os
 import socket
 import struct
 import subprocess
@@ -655,31 +653,9 @@ class MiracastRtpStreamer:
 
 
 # ---------------------------------------------------------------------------
-# 5. Sunshine-Compatible TCP Peer Stub (Pairing + Live Media + Input Observer)
+# 5. Sunshine-Compatible TCP Peer Stub (Live Media + Input Observer; GameStream pairing
+#    is tested against a host stand-in in box/moonlight ctest)
 # ---------------------------------------------------------------------------
-
-def sunshine_compute_server_hmac(
-    pin: str,
-    salt: bytes,
-    nonce: int,
-    client_challenge: bytes,
-    server_challenge: bytes,
-    client_cert_fp: bytes,
-    server_cert_der: bytes,
-) -> bytes:
-    """Matches box/moonlight/src/pairing.c lume_ml_pairing_compute_server_hmac() byte-for-byte."""
-    key = hashlib.sha256(salt + pin.encode("ascii")).digest()
-    srv_fp = hashlib.sha256(server_cert_der).digest()
-    transcript = (
-        b"LUME-ML-SRV-V1"
-        + struct.pack(">Q", nonce)
-        + client_challenge
-        + server_challenge
-        + client_cert_fp
-        + srv_fp
-    )
-    return hmac.new(key, transcript, hashlib.sha256).digest()
-
 
 @dataclass
 class SunshineInputRecord:
@@ -690,16 +666,14 @@ class SunshineInputRecord:
 
 
 class SunshinePeerServer:
-    """Local Sunshine-compatible TCP peer for real box/moonlight pairing, streaming & input."""
+    """Local Sunshine-compatible TCP peer for real box/moonlight streaming & input."""
 
     def __init__(
         self,
         bind_host: str,
-        pin: str = "7391",
         h264_idr_au: Optional[bytes] = None,
     ) -> None:
         self.bind_host = bind_host
-        self.pin = pin
         self.server_cert_der = b"LUME-SUNSHINE-PEER-X509-DER-CERT-V1"
         self.h264_idr_au = h264_idr_au or bytes([
             0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x47, 0xFE, 0xB0, 0x11, 0, 0, 3, 0, 1,
@@ -713,7 +687,6 @@ class SunshinePeerServer:
         self.port: int = self._sock.getsockname()[1]
         self._stop = threading.Event()
         self._mu = threading.Lock()
-        self.pair_requests = 0
         self.stream_sessions = 0
         self.input_events: List[SunshineInputRecord] = []
         self._seq = 0
@@ -770,24 +743,6 @@ class SunshinePeerServer:
                 if ch != b"\r":
                     line_buf.extend(ch)
             line = line_buf.decode("utf-8", errors="replace").strip()
-            if line.startswith("PAIR "):
-                parts = line.split()
-                if len(parts) != 6:
-                    return
-                salt = bytes.fromhex(parts[2])
-                cch = bytes.fromhex(parts[3])
-                cfp = bytes.fromhex(parts[4])
-                nonce = int(parts[5])
-                sch = os.urandom(32)
-                mac = sunshine_compute_server_hmac(
-                    self.pin, salt, nonce, cch, sch, cfp, self.server_cert_der
-                )
-                with self._mu:
-                    self.pair_requests += 1
-                resp = f"PAIR_OK {mac.hex()} {sch.hex()} {self.server_cert_der.hex()} {nonce}\n"
-                conn.sendall(resp.encode("ascii"))
-                return
-
             if line.startswith("STREAM "):
                 with self._mu:
                     self.stream_sessions += 1

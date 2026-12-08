@@ -124,7 +124,7 @@ if [[ -z $airplay_bin && ${LUME_BUILD_AIRPLAY:-0} == 1 ]]; then
     airplay_bin="$work/liblumeairplay.so"
 fi
 scrcpy_bin="$work/scrcpy/liblumescrcpy.so"
-bash "$repo/box/scrcpy/build_android_arm64.sh" --ndk "$ndk" --work "$work/scrcpy" --out "$scrcpy_bin"
+bash "$repo/box/scrcpy/build_android_arm64.sh" --ndk "$ndk" --target "$rust_target" --work "$work/scrcpy" --out "$scrcpy_bin"
 for input in "$box_so" "$rtc_so" "$hub_bin" "$scrcpy_bin" ${airplay_bin:+"$airplay_bin"}; do
     [[ -f $input ]] || die "missing native input"
     header=$("$llvm/llvm-readelf" -h "$input")
@@ -187,7 +187,7 @@ if [[ ! $rtc_so -ef "$out/liblume_rtc.so" ]]; then
     install -m 0644 -- "$rtc_so" "$out/liblume_rtc.so"
 fi
 # box/audio (AAudio output and the AirPlay audio socket) is linked statically into the JNI library.
-bash "$repo/box/audio/build_android_arm64.sh" --ndk "$ndk" --work "$work/audio"
+bash "$repo/box/audio/build_android_arm64.sh" --ndk "$ndk" --target "$rust_target" --work "$work/audio"
 "$cc" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wpedantic -fvisibility=hidden \
     -ffile-prefix-map="$repo"=. -I"$work" -I"$repo/box/include" -I"$repo/rtc/include" -I"$repo/box/audio/include" \
     "$android/jni/lume_box_jni.c" "$android/jni/vulkan_window.c" "$android/jni/vulkan_scene.c" \

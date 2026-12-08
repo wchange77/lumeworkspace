@@ -56,12 +56,14 @@ notice	**Avahi (`avahi-daemon`)**	-	https://avahi.org/	-	LGPL-2.1-or-later
 notice	**CrossDesk Server**	-	https://github.com/kunkundi/crossdesk-server	-	LGPL-3.0-only
 notice	**CrossDesk**	-	https://github.com/kunkundi/crossdesk	-	GPL-3.0-only
 notice	**Deskflow (`deskflow-core`, `deskflow-client`)**	-	https://github.com/deskflow/deskflow	76be3c39b77c6f539a2ac061ec1641755f94877eb0bdc48c5db2c4903c4db0fb	GPL-2.0-only
+notice	**ENet (cgutman fork)**	-	https://github.com/cgutman/enet	-	MIT
 notice	**FFmpeg**	-	https://ffmpeg.org/	-	LGPL-2.1-or-later / GPL-3.0-or-later
 notice	**FreeRDP (`xfreerdp`, `wlfreerdp`)**	-	https://github.com/FreeRDP/FreeRDP	-	Apache-2.0
 notice	**MediaMTX**	-	https://github.com/bluenviron/mediamtx	-	MIT
 notice	**MiniRTC**	-	https://github.com/kunkundi/minirtc	-	LGPL-3.0-only
 notice	**MiracleCast (`miracle-wifid`, `miracle-sinkctl`)**	-	https://github.com/albfan/miraclecast	-	LGPL-2.1-or-later
-notice	**OpenSSL (`libcrypto`)**	-	https://github.com/openssl/openssl	-	Apache-2.0
+notice	**OpenSSL (`libcrypto`, `libssl`)**	-	https://github.com/openssl/openssl	-	Apache-2.0
+notice	**Opus (`libopus`)**	-	https://opus-codec.org/	-	BSD-3-Clause
 notice	**PipeWire (`libpipewire-0.3`)**	-	https://gitlab.freedesktop.org/pipewire/pipewire	-	MIT
 notice	**QR Code generator library**	-	https://www.nayuki.io/page/qr-code-generator-library	-	MIT
 notice	**Rockchip MPP (`librockchip_mpp`)**	-	https://github.com/rockchip-linux/mpp	-	Apache-2.0
@@ -84,10 +86,11 @@ notice	**libplist**	-	https://github.com/libimobiledevice/libplist	-	LGPL-2.1-or
 notice	**libva (`libva.so.2`, `libva-drm.so.2`)**	-	https://github.com/intel/libva	-	MIT
 notice	**libvncserver**	-	https://github.com/LibVNC/libvncserver	-	GPL-2.0-or-later
 notice	**moonlight-common-c**	-	https://github.com/moonlight-stream/moonlight-common-c	-	GPL-3.0-or-later
+notice	**nanors**	-	https://github.com/sleepybishop/nanors	-	MIT
 notice	**scrcpy (`scrcpy-server`)**	-	https://github.com/Genymobile/scrcpy	-	Apache-2.0
 notice	**usbmuxd**	-	https://github.com/libimobiledevice/usbmuxd	-	GPL-2.0-or-later / GPL-3.0-or-later
 notice	**xdg-desktop-portal**	-	https://github.com/flatpak/xdg-desktop-portal	-	LGPL-2.1-or-later
-pin	box/moonlight/MOONLIGHT_COMMON_C_PIN.txt	-	https://github.com/moonlight-stream/moonlight-common-c	24888f12fcd247af29ce72a572ed0a3e6873c02bd852e7dc4da45ec82e0a9f1f	GPL-3.0-or-later
+pin	box/moonlight/MOONLIGHT_COMMON_C_PIN.txt	-	https://github.com/moonlight-stream/moonlight-common-c	b3cf8073cec74dca4881b964e9cc2c6d0aa9690217d45af8c2534135af7caee9	GPL-3.0-or-later
 pin	box/scrcpy/SCRCPY_SERVER_PIN.txt	-	https://github.com/Genymobile/scrcpy	df1d7e47f280c91a75188093b49172e46efbf8fd7fa3cf3ab42f50c5610407b1	Apache-2.0
 pin	box/stream/MEDIAMTX_PIN.txt	-	https://github.com/bluenviron/mediamtx	e7cbd216ec1d9e56bf66f1969df4651615bddbdcf60aed23385473ae3af313b9	MIT
 pin	desktop/extensions/VDD_MIT_PIN.txt	-	https://github.com/VirtualDrivers/Virtual-Display-Driver	abac3ba9b39f2b862259d52ff7e2b749bf6c53169ec444b989174d992766d414	MIT

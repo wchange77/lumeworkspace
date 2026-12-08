@@ -149,6 +149,67 @@ func TestWriteFileAtomicExclusiveAndSymlinkRefusal(t *testing.T) {
 		t.Fatalf("SyncDir on symlink err = %v, want ErrSymlink", err)
 	}
 
+	// Direct publishExclusive must enforce kernel-level exclusivity (no overwrite,
+	// no symlink clobber, temp removed on success).
+	tmp1 := filepath.Join(dir, ".tmp-excl-1")
+	if err := os.WriteFile(tmp1, []byte("alpha"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exclDst := filepath.Join(dir, "direct-excl.key")
+	if err := publishExclusive(tmp1, exclDst); err != nil {
+		t.Fatalf("publishExclusive first: %v", err)
+	}
+	if _, err := os.Lstat(tmp1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publishExclusive left temp file behind: %v", err)
+	}
+	tmp2 := filepath.Join(dir, ".tmp-excl-2")
+	if err := os.WriteFile(tmp2, []byte("beta"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishExclusive(tmp2, exclDst); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("publishExclusive existing err = %v, want os.ErrExist", err)
+	}
+	_ = os.Remove(tmp2)
+	if got, err := os.ReadFile(exclDst); err != nil || string(got) != "alpha" {
+		t.Fatalf("publishExclusive clobbered existing file: %q (%v)", got, err)
+	}
+	tmp3 := filepath.Join(dir, ".tmp-excl-3")
+	if err := os.WriteFile(tmp3, []byte("gamma"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishExclusive(tmp3, dangling); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("publishExclusive dangling symlink err = %v, want os.ErrExist", err)
+	}
+	_ = os.Remove(tmp3)
+	if _, err := os.Lstat(missingTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publishExclusive created dangling symlink target: %v", err)
+	}
+
+	// Concurrent Exclusive writes: exactly one succeeds, the rest get os.ErrExist.
+	raceDst := filepath.Join(dir, "race-excl.key")
+	const workers = 8
+	errs := make(chan error, workers)
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		go func(id int) {
+			<-start
+			errs <- WriteFileAtomic(raceDst, []byte{byte('A' + id)}, WriteOptions{RestrictPrivate: true, Exclusive: true})
+		}(i)
+	}
+	close(start)
+	wins := 0
+	for i := 0; i < workers; i++ {
+		err := <-errs
+		if err == nil {
+			wins++
+		} else if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("concurrent exclusive write unexpected err = %v", err)
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("concurrent exclusive wins = %d, want 1", wins)
+	}
+
 	// Symlinked ancestors are allowed (Android <= 10 reaches app data through
 	// /data/user/0 -> /data/data; hosts keep /home on another volume). Missing
 	// segments are created as real private directories below the resolved ancestor.

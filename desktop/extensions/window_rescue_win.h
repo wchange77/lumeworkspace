@@ -197,6 +197,7 @@ inline int32_t ScaleDimension(int32_t value, uint32_t src_dpi, uint32_t dst_dpi)
 inline bool HasReachableIntersection(const Rect& window_rect,
                                      const std::vector<MonitorInfo>& monitors,
                                      const RescueOptions& opts) noexcept {
+  if (window_rect.empty()) return false;
   for (const auto& m : monitors) {
     if (!m.active || (opts.evacuate_virtual_displays && m.is_virtual_vdd) || m.work_area.empty()) {
       continue;
@@ -213,19 +214,36 @@ inline bool HasReachableIntersection(const Rect& window_rect,
   return false;
 }
 
-inline bool IsWithinSafeWorkArea(const Rect& window_rect,
-                                 const std::vector<MonitorInfo>& monitors,
-                                 const RescueOptions& opts) noexcept {
-  if (window_rect.empty()) return false;
+inline const MonitorInfo* FindDominantActiveMonitor(const Rect& window_rect,
+                                                    const std::vector<MonitorInfo>& monitors) noexcept {
+  if (window_rect.empty()) return nullptr;
+  const MonitorInfo* best = nullptr;
+  int64_t best_area = 0;
   for (const auto& m : monitors) {
-    if (!m.active || (opts.evacuate_virtual_displays && m.is_virtual_vdd) || m.work_area.empty()) {
-      continue;
-    }
-    if (ContainsRect(m.work_area, window_rect)) {
-      return true;
+    if (!m.active) continue;
+    const Rect& bounds = !m.monitor_rect.empty() ? m.monitor_rect : m.work_area;
+    const int64_t overlap = Area(RectIntersection(window_rect, bounds));
+    if (overlap > best_area) {
+      best_area = overlap;
+      best = &m;
     }
   }
-  return false;
+  return best;
+}
+
+// Reuses the same safe-monitor and reachable/operable criterion as initial rescue planning so
+// windows legitimately spanning multiple physical monitors (with a reachable title bar) are not
+// snapped back during settle, while off-screen, VDD-stranded, or title-bar-inaccessible windows
+// are still pulled back.
+inline bool IsReachableOnSafeMonitor(const Rect& window_rect,
+                                     const std::vector<MonitorInfo>& monitors,
+                                     const RescueOptions& opts) noexcept {
+  if (window_rect.empty()) return false;
+  const MonitorInfo* dominant = FindDominantActiveMonitor(window_rect, monitors);
+  if (!dominant || (opts.evacuate_virtual_displays && dominant->is_virtual_vdd)) {
+    return false;
+  }
+  return HasReachableIntersection(window_rect, monitors, opts);
 }
 
 }  // namespace detail
@@ -361,8 +379,8 @@ inline RescueReport RescueStrandedWindows(IWindowBackend& backend, const RescueO
       if (!backend.GetWindowBounds(move->handle, &observed)) {
         continue;
       }
-      if (observed == move->to_rect || detail::IsWithinSafeWorkArea(observed, monitors, opts)) {
-        continue;  // Already settled or moved by the user into a safe visible work area.
+      if (observed == move->to_rect || detail::IsReachableOnSafeMonitor(observed, monitors, opts)) {
+        continue;  // Already settled or still reachable/operable on an active safe monitor.
       }
       RescueMove settle = *move;
       settle.from_rect = observed;

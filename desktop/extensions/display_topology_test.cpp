@@ -678,7 +678,7 @@ void TestMultiDeviceRecoveryMatrix() {
     Expect(res.ok && res.changed && verify.ok && verify.active_vdd_count == 0, tc.name);
     Expect(!std::filesystem::exists(journal_path), tc.name);
     for (size_t i = 0; i < tc.saved_targets.size(); ++i) {
-      Expect(SameLayout(tc.saved_targets[i], mock.state.targets[i], /*strict_refresh=*/true), tc.name);
+      Expect(SameLayout(tc.saved_targets[i], mock.state.targets[i], RefreshMatchMode::kExact), tc.name);
     }
   }
 
@@ -769,9 +769,10 @@ void TestMultiDeviceRecoveryMatrix() {
     Expect(!std::filesystem::exists(journal_path),
            "journal should be removed after verified refresh-downgrade recovery");
     Expect(mock.state.targets[0].refresh_num == 120000 &&
-               SameLayout(panel, mock.state.targets[0], /*strict_refresh=*/false) &&
-               !SameLayout(panel, mock.state.targets[0], /*strict_refresh=*/true),
-           "SameLayout strict_refresh semantics mismatch");
+               SameLayout(panel, mock.state.targets[0], RefreshMatchMode::kAnyValid) &&
+               !SameLayout(panel, mock.state.targets[0], RefreshMatchMode::kTolerant) &&
+               !SameLayout(panel, mock.state.targets[0], RefreshMatchMode::kExact),
+           "SameLayout RefreshMatchMode semantics mismatch");
   }
 
   // First fail_apply=true preserves journal -> second retry succeeds and cleans journal.
@@ -1023,6 +1024,125 @@ void TestSetDisplayConfigFallbackParametersAndIndependentProtection() {
         });
     Expect(flagged_indep, "verification issues must identify the degraded independent display");
   }
+
+  // 4. Two-monitor snapshot where Monitor A needs fallback (mode vanished) while Monitor B is
+  //    ALREADY active at exact 144Hz in the live state:
+  //    (a) Monitor B stays preserve=true so ClearRefreshForFallback never clears its refresh/scanline;
+  //    (b) Monitor B retains exact 144Hz on success;
+  //    (c) negative control: downgrading Monitor B to 60Hz during fallback FAILS verification and keeps journal.
+  {
+    ScopedTempDir tmp("lume-topo-snapshot-unchanged-fallback");
+    const auto journal_path = tmp.path / "snapshot-unchanged-fallback.journal";
+    MockTopologyBackend mock;
+    auto monitor_a =
+        MakePhysical(80, 0, true, 0, 2560, 1440, 0x10AC, 0x8001, "\\\\?\\DISPLAY#SNAP_A#80");
+    monitor_a.refresh_num = 165000;
+    monitor_a.refresh_den = 1000;
+    auto monitor_b =
+        MakePhysical(81, 1, false, 2560, 1920, 1080, 0x1E6D, 0x8002, "\\\\?\\DISPLAY#SNAP_B#81");
+    monitor_b.refresh_num = 144000;
+    monitor_b.refresh_den = 1000;
+    mock.state.targets = {monitor_a, monitor_b};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "two-monitor unchanged snapshot failed");
+
+    auto live_a = monitor_a;
+    live_a.active = false;
+    live_a.primary = false;
+    live_a.refresh_num = 120000;  // 165Hz mode vanished on Monitor A.
+    live_a.refresh_den = 1000;
+    // Monitor B is ALREADY active at exact saved layout & 144Hz (even on a reassigned live source_id=0!).
+    auto live_b = monitor_b;
+    live_b.source_id = 0;
+    mock.state.targets = {live_a, live_b, MakeVdd(1, 2, true, 4480)};
+    mock.reject_refresh_match = true;
+
+    VerificationReport verify{};
+    const auto res = RestoreFromJournalFile(mock, journal_path, &verify);
+    Expect(res.ok && res.changed && verify.ok && !std::filesystem::exists(journal_path),
+           "two-monitor snapshot fallback should succeed while preserving unchanged Monitor B");
+    Expect(mock.last_request.restored_targets.size() == 3 &&
+               mock.last_request.restored_targets[0] &&
+               !mock.last_request.restored_targets[1] &&
+               !mock.last_request.restored_targets[2],
+           "unchanged snapshot Monitor B must not be marked restored in ApplyRequest::restored_targets");
+    Expect(!display_topology::detail::ShouldPreserveTargetOnApply(mock.last_request, 0) &&
+               display_topology::detail::ShouldPreserveTargetOnApply(mock.last_request, 1),
+           "ShouldPreserveTargetOnApply must preserve unchanged snapshot Monitor B only");
+
+    // (a) Feed the exact preserve_paths derived from mock.last_request into ClearRefreshForFallback:
+    //     Monitor A (restored) gets cleared to 0/0 + kUnspecified; Monitor B stays 144000/1000 + kProgressive.
+    std::vector<TestPathInfo> fallback_paths;
+    std::vector<bool> fallback_preserve;
+    for (size_t idx = 0; idx < mock.last_request.desired_targets.size(); ++idx) {
+      const auto& t = mock.last_request.desired_targets[idx];
+      if (!t.active) continue;
+      TestPathInfo path{};
+      path.targetInfo = {t.target_id, {t.refresh_num, t.refresh_den}, kProgressive};
+      fallback_paths.push_back(path);
+      fallback_preserve.push_back(
+          display_topology::detail::ShouldPreserveTargetOnApply(mock.last_request, idx));
+    }
+    Expect(fallback_paths.size() == 2 && !fallback_preserve[0] && fallback_preserve[1],
+           "active apply paths preserve mask mismatch for two-monitor snapshot");
+    Expect(display_topology::detail::ClearRefreshForFallback(
+               fallback_paths, fallback_preserve, kUnspecified),
+           "ClearRefreshForFallback should clear Monitor A refresh");
+    Expect(fallback_paths[0].targetInfo.refreshRate.Numerator == 0 &&
+               fallback_paths[0].targetInfo.refreshRate.Denominator == 0 &&
+               fallback_paths[0].targetInfo.scanLineOrdering == kUnspecified,
+           "ClearRefreshForFallback did not clear Monitor A refresh/scanLineOrdering");
+    Expect(fallback_paths[1].targetInfo.refreshRate.Numerator == 144000 &&
+               fallback_paths[1].targetInfo.refreshRate.Denominator == 1000 &&
+               fallback_paths[1].targetInfo.scanLineOrdering == kProgressive,
+           "ClearRefreshForFallback cleared unchanged snapshot Monitor B refresh or scanLineOrdering");
+
+    // (b) Monitor A fell back to 120Hz (with non-colliding source_id) while Monitor B retained exact 144Hz.
+    Expect(mock.state.targets[0].active && mock.state.targets[0].refresh_num == 120000 &&
+               mock.state.targets[0].source_id != mock.state.targets[1].source_id &&
+               mock.state.targets[1].active && mock.state.targets[1].refresh_num == 144000 &&
+               mock.state.targets[1].refresh_den == 1000 &&
+               mock.state.targets[1].source_id == live_b.source_id,
+           "unchanged snapshot Monitor B did not retain exact 144Hz and live source_id on success");
+
+    // (c) Negative control: if Monitor B is downgraded to 60Hz during fallback, verification MUST FAIL
+    //     under RefreshMatchMode::kExact and keep the journal.
+    mock.state.targets = {monitor_a, monitor_b};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok,
+           "two-monitor negative control snapshot failed");
+    mock.state.targets = {live_a, live_b, MakeVdd(1, 2, true, 4480)};
+    mock.reject_refresh_match = true;
+    mock.degrade_independent_refresh_on_apply = true;
+
+    VerificationReport bad_verify{};
+    const auto bad_res = RestoreFromJournalFile(mock, journal_path, &bad_verify);
+    Expect(!bad_res.ok && bad_res.action == "verification_failed" && !bad_verify.ok &&
+               std::filesystem::exists(journal_path),
+           "downgraded unchanged snapshot Monitor B must fail verification and keep journal");
+    const bool flagged_b = std::any_of(
+        bad_verify.issues.begin(), bad_verify.issues.end(), [&](const std::string& issue) {
+          return issue == ("display_layout_not_restored:" + monitor_b.stable_key);
+        });
+    Expect(flagged_b, "verification issues must identify downgraded unchanged snapshot Monitor B");
+    std::string rm_err;
+    Expect(RemoveJournal(journal_path, &rm_err), "cleanup failed");
+
+    // (d) Primary promotion edge case: if Monitor A is unplugged so Monitor B gets promoted to
+    //     primary at (0,0), Monitor B changed layout and MUST be marked restored (not preserved).
+    mock.degrade_independent_refresh_on_apply = false;
+    mock.reject_refresh_match = false;
+    mock.state.targets = {monitor_a, monitor_b};
+    Expect(SnapshotBeforeSession(mock, journal_path).ok, "primary-promotion snapshot failed");
+    mock.state.targets = {monitor_b, MakeVdd(1, 2, true, 0)};
+    mock.state.targets[1].primary = true;
+    VerificationReport promo_verify{};
+    const auto promo_res = RestoreFromJournalFile(mock, journal_path, &promo_verify);
+    Expect(promo_res.ok && promo_verify.ok && !std::filesystem::exists(journal_path) &&
+               mock.last_request.restored_targets.size() == 2 &&
+               mock.last_request.restored_targets[0] &&
+               mock.state.targets[0].primary && mock.state.targets[0].pos_x == 0 &&
+               mock.state.targets[0].pos_y == 0,
+           "promoted snapshot Monitor B must be treated as restored rather than preserved");
+  }
 }
 
 void TestWindowRescuePlannerAndExecutor() {
@@ -1049,9 +1169,9 @@ void TestWindowRescuePlannerAndExecutor() {
       {205, {2100, 100, 2900, 700}, 2, 96, true, false, false, false, false, true, false},
   };
 
-  // Simulate WM_DPICHANGED drift on window 102 after first SetWindowPos!
+  // Simulate WM_DPICHANGED drift bouncing window 102 back onto the VDD after first SetWindowPos!
   backend.drift_once_handle = 102;
-  backend.drift_dx = 500;
+  backend.drift_dx = 1900;
   backend.drift_dy = 300;
 
   const auto report = RescueStrandedWindows(backend);
@@ -1109,9 +1229,9 @@ void TestWindowRescuePlannerAndExecutor() {
         {306, {2100, 100, 2400, 139}, 2, 144, true, false, false, false, false, true, true, false, false},
         {307, {2100, 100, 2120, 120}, 2, 144, true, false, false, false, false, true, true, false, false},
     };
-    // Simulate async app DPI blowup during SleepMs that overflows primary work area [0,0,1920,1040]!
+    // Simulate async app DPI blowup during SleepMs that pushes the title bar off-screen above primary!
     mixed.async_resize_handle = 301;
-    mixed.async_resize_rect = {100, 60, 2100, 1150};
+    mixed.async_resize_rect = {100, -80, 2100, 1150};
 
     RescueOptions opts{};
     opts.settle_delay_ms = 250;
@@ -1169,6 +1289,77 @@ void TestWindowRescuePlannerAndExecutor() {
                drag_side.executed_moves.size() == 1 &&
                drag_side.GetWindowBounds(402, &obs_b) && obs_b == user_side_drag,
            "settle pass undid a user drag onto secondary physical monitor safe work area");
+
+    // Case C: User drags rescued window so it spans TWO active physical monitors with an accessible
+    // title bar (not contained in either single work area) -> settle must NOT undo it after 250ms.
+    MockWindowBackend drag_span;
+    drag_span.monitors = {phys_main, phys_side, virt_vdd};
+    drag_span.windows = {
+        {403, {3940, 100, 4740, 700}, 3, 96, true, false, false, false, false, true, true, false, false,
+         {1111, 2224, "Notepad"}},
+    };
+    const Rect user_span_drag{1520, 140, 2320, 740};
+    drag_span.async_resize_handle = 403;
+    drag_span.async_resize_rect = user_span_drag;
+    const auto rep_c = RescueStrandedWindows(drag_span);
+    Rect obs_c{};
+    Expect(rep_c.ok && rep_c.moved == 1 && rep_c.settled_reapplied == 0 &&
+               drag_span.executed_moves.size() == 1 &&
+               drag_span.GetWindowBounds(403, &obs_c) && obs_c == user_span_drag,
+           "settle pass undid a reachable user drag spanning two physical monitors");
+
+    // Case D: Off-screen bounds after 250ms settle MUST still be pulled back.
+    MockWindowBackend bounce_offscreen;
+    bounce_offscreen.monitors = {phys_main, phys_side, virt_vdd};
+    bounce_offscreen.windows = {
+        {404, {3940, 100, 4740, 700}, 3, 96, true, false, false, false, false, true, true, false, false,
+         {1111, 2225, "Notepad"}},
+    };
+    bounce_offscreen.async_resize_handle = 404;
+    bounce_offscreen.async_resize_rect = {-2400, -400, -1600, 200};
+    const auto rep_d = RescueStrandedWindows(bounce_offscreen);
+    Rect obs_d{};
+    Expect(rep_d.ok && rep_d.moved == 1 && rep_d.settled_reapplied == 1 &&
+               bounce_offscreen.executed_moves.size() == 2 &&
+               bounce_offscreen.GetWindowBounds(404, &obs_d) &&
+               obs_d == bounce_offscreen.executed_moves[0].to_rect,
+           "settle pass failed to pull back an off-screen window");
+
+    // Case E: Window bouncing back onto the virtual VDD (even slightly overlapping a physical edge)
+    // MUST still be pulled back after 250ms.
+    MockWindowBackend bounce_vdd;
+    bounce_vdd.monitors = {phys_main, phys_side, virt_vdd};
+    bounce_vdd.windows = {
+        {405, {3940, 100, 4740, 700}, 3, 96, true, false, false, false, false, true, true, false, false,
+         {1111, 2226, "Notepad"}},
+    };
+    bounce_vdd.async_resize_handle = 405;
+    bounce_vdd.async_resize_rect = {3740, 100, 4540, 700};  // 100px on phys_side, 700px on virt_vdd.
+    const auto rep_e = RescueStrandedWindows(bounce_vdd);
+    Rect obs_e{};
+    Expect(rep_e.ok && rep_e.moved == 1 && rep_e.settled_reapplied == 1 &&
+               bounce_vdd.executed_moves.size() == 2 &&
+               bounce_vdd.GetWindowBounds(405, &obs_e) &&
+               obs_e == bounce_vdd.executed_moves[0].to_rect,
+           "settle pass failed to pull back a VDD-stranded window");
+
+    // Case F: Async-blown-up window with title bar pushed above the monitor top edge (inaccessible)
+    // MUST still be pulled back after 250ms.
+    MockWindowBackend bounce_inaccessible;
+    bounce_inaccessible.monitors = {phys_main, phys_side, virt_vdd};
+    bounce_inaccessible.windows = {
+        {406, {3940, 100, 4740, 700}, 3, 96, true, false, false, false, false, true, true, false, false,
+         {1111, 2227, "Notepad"}},
+    };
+    bounce_inaccessible.async_resize_handle = 406;
+    bounce_inaccessible.async_resize_rect = {100, -90, 2200, 1150};
+    const auto rep_f = RescueStrandedWindows(bounce_inaccessible);
+    Rect obs_f{};
+    Expect(rep_f.ok && rep_f.moved == 1 && rep_f.settled_reapplied == 1 &&
+               bounce_inaccessible.executed_moves.size() == 2 &&
+               bounce_inaccessible.GetWindowBounds(406, &obs_f) &&
+               obs_f == bounce_inaccessible.executed_moves[0].to_rect,
+           "settle pass failed to pull back an async-blown-up inaccessible window");
   }
 
   // Recycled HWND (PID/TID/class changed) or closed HWND during 250ms sleep must skip second move.

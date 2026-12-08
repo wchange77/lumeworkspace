@@ -124,8 +124,10 @@ struct TopologySnapshot {
 
 struct ApplyRequest {
   std::vector<DisplayTarget> desired_targets;
-  // Optional mask aligned with desired_targets: true for targets being restored from
-  // snapshot (or fallback-activated), false for unaffected independent displays that
+  // Optional mask aligned with desired_targets: true for targets that actually need
+  // restoration/change from the snapshot (or fallback activation), false for unaffected
+  // displays (independent displays not in the snapshot as well as snapshot displays
+  // whose live state already matches the snapshot layout and exact refresh rate) that
   // must retain their exact live path, target mode, refresh rate, and scanline order.
   std::vector<bool> restored_targets;
   bool allow_changes = true;
@@ -329,9 +331,22 @@ inline bool TargetsOverlap(const DisplayTarget& a, const DisplayTarget& b) noexc
   return a_left < b_right && b_left < a_right && a_top < b_bottom && b_top < a_bottom;
 }
 
+// Returns true when an active target in ApplyRequest should preserve its exact live CCD
+// path, target mode, refresh rate, and scanline ordering (i.e. independent non-snapshot
+// displays and snapshot displays already matching their snapshot layout and refresh rate).
+inline bool ShouldPreserveTargetOnApply(const ApplyRequest& request, size_t idx) noexcept {
+  if (idx >= request.desired_targets.size()) return false;
+  const auto& desired = request.desired_targets[idx];
+  const bool has_restored_mask = request.restored_targets.size() == request.desired_targets.size();
+  const bool is_restored =
+      has_restored_mask ? request.restored_targets[idx] : IsPhysicalDisplay(desired);
+  return !desired.is_virtual_vdd && (!IsPhysicalDisplay(desired) || !is_restored);
+}
+
 // Win32 SetDisplayConfig requires scanLineOrdering == DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED
-// whenever refreshRate is 0/0. Only clear non-preserved (restored) paths so unaffected
-// independent displays retain their exact live refresh rate and scanline ordering.
+// whenever refreshRate is 0/0. Only clear non-preserved (actively restored) paths so unaffected
+// independent and already-unchanged snapshot displays retain their exact live refresh rate and
+// scanline ordering.
 template <typename PathT, typename ScanLineOrderingT>
 inline bool ClearRefreshForFallback(std::vector<PathT>& apply_paths,
                                     const std::vector<bool>& preserve_paths,
@@ -1237,7 +1252,7 @@ inline bool SameRefreshRate(const DisplayTarget& before, const DisplayTarget& af
 }
 
 inline bool SameLayout(const DisplayTarget& before, const DisplayTarget& after,
-                       RefreshMatchMode refresh_mode,
+                       RefreshMatchMode refresh_mode = RefreshMatchMode::kExact,
                        bool allow_position_normalization = false) noexcept {
   if (before.active != after.active) return false;
   if (!before.active) return true;
@@ -1249,14 +1264,6 @@ inline bool SameLayout(const DisplayTarget& before, const DisplayTarget& after,
     if (before.pos_x != after.pos_x || before.pos_y != after.pos_y) return false;
   }
   return SameRefreshRate(before, after, refresh_mode);
-}
-
-inline bool SameLayout(const DisplayTarget& before, const DisplayTarget& after,
-                       bool strict_refresh = true,
-                       bool allow_position_normalization = false) noexcept {
-  return SameLayout(before, after,
-                    strict_refresh ? RefreshMatchMode::kExact : RefreshMatchMode::kAnyValid,
-                    allow_position_normalization);
 }
 
 inline VerificationReport verify_restored(ITopologyBackend& backend,
@@ -1407,7 +1414,6 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     const auto idx = detail::FindMatchingTargetIndex(saved_target, req.desired_targets, claimed, true);
     if (idx) {
       claimed[*idx] = true;
-      restored_mask[*idx] = true;
       matches.emplace_back(*idx, &saved_target);
     }
   }
@@ -1439,22 +1445,43 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     }
   }
 
+  auto make_desired_from_saved = [](const DisplayTarget& live_target,
+                                    const DisplayTarget& saved_target) {
+    DisplayTarget dst = live_target;
+    dst.active = true;
+    dst.primary = saved_target.primary;
+    dst.pos_x = saved_target.pos_x;
+    dst.pos_y = saved_target.pos_y;
+    dst.width = saved_target.width > 0 ? saved_target.width : (dst.width > 0 ? dst.width : 1920);
+    dst.height = saved_target.height > 0 ? saved_target.height : (dst.height > 0 ? dst.height : 1080);
+    dst.refresh_num = saved_target.refresh_num > 0 ? saved_target.refresh_num : 60000;
+    dst.refresh_den = saved_target.refresh_den > 0 ? saved_target.refresh_den : 1000;
+    dst.rotation = saved_target.rotation;
+    dst.clone_group_id = saved_target.clone_group_id;
+    return dst;
+  };
+
+  std::vector<bool> preserve_matched(req.desired_targets.size(), false);
   for (const auto& [idx, saved_ptr] : matches) {
-    auto& dst = req.desired_targets[idx];
-    dst.active = false;
+    const DisplayTarget expected_target = make_desired_from_saved(live.targets[idx], *saved_ptr);
+    if (IsActivePhysicalDisplay(live.targets[idx]) &&
+        SameLayout(live.targets[idx], expected_target, RefreshMatchMode::kExact,
+                   /*allow_position_normalization=*/false) &&
+        live.targets[idx].clone_group_id == expected_target.clone_group_id &&
+        (expected_target.clone_group_id == 0 ||
+         live.targets[idx].source_id == saved_ptr->source_id)) {
+      // Snapshot monitor already matches live state exactly; keep its live path/source_id intact.
+      preserve_matched[idx] = true;
+    } else {
+      req.desired_targets[idx].active = false;
+    }
   }
 
   for (const auto& [idx, saved_ptr] : matches) {
+    if (preserve_matched[idx]) continue;
     auto& dst = req.desired_targets[idx];
-    dst.primary = saved_ptr->primary;
-    dst.pos_x = saved_ptr->pos_x;
-    dst.pos_y = saved_ptr->pos_y;
-    dst.width = saved_ptr->width > 0 ? saved_ptr->width : (dst.width > 0 ? dst.width : 1920);
-    dst.height = saved_ptr->height > 0 ? saved_ptr->height : (dst.height > 0 ? dst.height : 1080);
-    dst.refresh_num = saved_ptr->refresh_num > 0 ? saved_ptr->refresh_num : 60000;
-    dst.refresh_den = saved_ptr->refresh_den > 0 ? saved_ptr->refresh_den : 1000;
-    dst.rotation = saved_ptr->rotation;
-    dst.clone_group_id = saved_ptr->clone_group_id;
+    dst = make_desired_from_saved(live.targets[idx], *saved_ptr);
+    dst.active = false;
     // Preserve saved source_id if unoccupied on this adapter; otherwise assign a clean non-colliding ID.
     bool src_collision = false;
     if (dst.clone_group_id == 0) {
@@ -1481,6 +1508,17 @@ inline RecoveryResult RestoreTopology(ITopologyBackend& backend, const TopologyS
     first.primary = true;
     first.pos_x = 0;
     first.pos_y = 0;
+  }
+
+  for (const auto& [idx, saved_ptr] : matches) {
+    (void)saved_ptr;
+    const bool unchanged =
+        IsActivePhysicalDisplay(live.targets[idx]) &&
+        SameLayout(live.targets[idx], desired[idx], RefreshMatchMode::kExact,
+                   /*allow_position_normalization=*/false) &&
+        live.targets[idx].source_id == desired[idx].source_id &&
+        live.targets[idx].clone_group_id == desired[idx].clone_group_id;
+    restored_mask[idx] = !unchanged;
   }
 
   for (size_t i = 0; i < desired.size(); ++i) {
@@ -1952,7 +1990,6 @@ class Win32TopologyBackend final : public ITopologyBackend {
     std::vector<DISPLAYCONFIG_MODE_INFO> apply_modes;
     std::vector<bool> preserve_paths;
 
-    const bool has_restored_mask = request.restored_targets.size() == request.desired_targets.size();
     for (size_t idx = 0; idx < request.desired_targets.size(); ++idx) {
       const auto& desired = request.desired_targets[idx];
       if (!desired.active) continue;
@@ -1966,14 +2003,36 @@ class Win32TopologyBackend final : public ITopologyBackend {
 
       const DISPLAYCONFIG_PATH_INFO* matched = nullptr;
       size_t source_index = apply_modes.size();
-      const bool is_restored =
-          has_restored_mask ? request.restored_targets[idx] : IsPhysicalDisplay(desired);
-      const bool preserve = !desired.is_virtual_vdd && (!IsPhysicalDisplay(desired) || !is_restored);
+      const bool preserve = detail::ShouldPreserveTargetOnApply(request, idx);
       for (const auto& path : paths) {
         if (!matches_target(path, desired) || !path.targetInfo.targetAvailable) continue;
         const auto& source = path.sourceInfo;
         if (preserve && (source.id != desired.source_id || !(path.flags & DISPLAYCONFIG_PATH_ACTIVE)))
           continue;
+        if (!preserve) {
+          bool reserved_by_preserved = false;
+          for (size_t other_idx = 0; other_idx < request.desired_targets.size(); ++other_idx) {
+            if (other_idx == idx) continue;
+            const auto& other = request.desired_targets[other_idx];
+            if (!other.active || !detail::ShouldPreserveTargetOnApply(request, other_idx)) continue;
+            if (other.adapter_luid.low == source.adapterId.LowPart &&
+                other.adapter_luid.high == source.adapterId.HighPart &&
+                other.source_id == source.id) {
+              const int32_t other_x = other.primary ? 0 : other.pos_x;
+              const int32_t other_y = other.primary ? 0 : other.pos_y;
+              const uint32_t other_w = other.width > 0 ? other.width : 1920;
+              const uint32_t other_h = other.height > 0 ? other.height : 1080;
+              if (other_x != src_mode.sourceMode.position.x ||
+                  other_y != src_mode.sourceMode.position.y ||
+                  other_w != src_mode.sourceMode.width ||
+                  other_h != src_mode.sourceMode.height) {
+                reserved_by_preserved = true;
+                break;
+              }
+            }
+          }
+          if (reserved_by_preserved) continue;
+        }
         const auto used = std::find_if(apply_modes.begin(), apply_modes.end(), [&](const auto& m) {
           return m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && m.id == source.id &&
                  m.adapterId.LowPart == source.adapterId.LowPart && m.adapterId.HighPart == source.adapterId.HighPart;

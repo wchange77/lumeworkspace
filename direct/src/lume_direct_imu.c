@@ -970,6 +970,9 @@ LumeImuStatus lume_direct_imu_encode_report(const LumeDirectImuProfile* profile,
     if (profile == NULL || accel_sensor == NULL || gyro_sensor == NULL || out_buf == NULL) {
         return LUME_IMU_ERR_INVALID_ARG;
     }
+    if (profile->report_format != LUME_IMU_FORMAT_ACCEL_GYRO) {
+        return LUME_IMU_ERR_INVALID_PROFILE;
+    }
     LumeImuStatus vst = lume_direct_imu_profile_validate(profile);
     if (vst != LUME_IMU_OK) {
         return vst;
@@ -1322,6 +1325,7 @@ struct LumeDirectImu {
     bool connected;
 
     QuatF raw_orientation;
+    QuatF filtered_orientation;
     float integral_fb[3];
 
     /* Stationary zero-bias calibration (aligned with box/crates/pose DriftConfig) */
@@ -1347,6 +1351,8 @@ struct LumeDirectImu {
 
     /* Stalled-stream watchdog (monotonic ns of last received packet or connect). */
     uint64_t last_activity_ns;
+    bool last_activity_is_monotonic;
+    bool stream_restarted;
 
     /* Pre-fused quaternion stream differential angular velocity & optional yaw-drift absorber. */
     bool has_prev_quat;
@@ -1398,6 +1404,7 @@ LumeImuStatus lume_direct_imu_create(const LumeDirectImuProfile* profile,
         imu->ops = *ops;
     }
     imu->raw_orientation = quat_identity();
+    imu->filtered_orientation = quat_identity();
     imu->recenter_offset = quat_identity();
     imu->recenter_start = quat_identity();
     imu->recenter_target = quat_identity();
@@ -1432,7 +1439,18 @@ LumeImuStatus lume_direct_imu_connect(LumeDirectImu* imu)
     imu->connected = true;
     imu->stats.connected = true;
     imu->has_raw_ts = false;
-    imu->last_activity_ns = 0u;
+    imu->has_prev_quat = false;
+    imu->drift_has_anchor = false;
+    imu->one_euro_init = false;
+    imu->one_euro_dx[0] = 0.0f;
+    imu->one_euro_dx[1] = 0.0f;
+    imu->one_euro_dx[2] = 0.0f;
+    imu->has_mean_gyro = false;
+    imu->stationary_accum_ns = 0u;
+    imu->is_stationary = false;
+    imu->stream_restarted = imu->has_pose;
+    imu->last_activity_ns = monotonic_now_ns();
+    imu->last_activity_is_monotonic = (imu->last_activity_ns > 0u);
     return LUME_IMU_OK;
 }
 
@@ -1476,9 +1494,9 @@ LumeImuStatus lume_direct_imu_request_recenter(LumeDirectImu* imu,
         now_ns = imu->latest.sensor_ts_ns;
     }
 
-    /* Target offset aligns current raw orientation smoothly to identity (forward -Z). */
+    /* Target offset aligns current filtered orientation smoothly to identity (forward -Z). */
     imu->recenter_start = imu->recenter_offset;
-    imu->recenter_target = quat_conjugate(imu->raw_orientation);
+    imu->recenter_target = quat_conjugate(imu->filtered_orientation);
     imu->recenter_start_ns = now_ns;
     imu->recenter_duration_ns = duration_ns;
     imu->recenter_active = true;
@@ -1552,8 +1570,10 @@ static void publish_pose(LumeDirectImu* imu,
         imu->recenter_ack_pending = false;
     }
 
-    QuatF out_q = quat_normalize(quat_mul(imu->recenter_offset, imu->raw_orientation));
-    out_q = apply_one_euro_quat(imu, out_q, dt_s);
+    /* Filter raw orientation first so recenter completes within <= 15 ms without filter lag. */
+    QuatF filtered_q = apply_one_euro_quat(imu, imu->raw_orientation, dt_s);
+    imu->filtered_orientation = filtered_q;
+    QuatF out_q = quat_normalize(quat_mul(imu->recenter_offset, filtered_q));
 
     LumePoseSample pose;
     memset(&pose, 0, sizeof(pose));
@@ -1619,7 +1639,8 @@ LumeImuStatus lume_direct_imu_push_quat(LumeDirectImu* imu,
 
     float dt_s = 0.0f;
     float omega[3] = {0.0f, 0.0f, 0.0f};
-    if (imu->has_pose) {
+    bool restarted = imu->stream_restarted;
+    if (imu->has_pose && !restarted) {
         uint64_t dt_ns = sensor_ts_ns - imu->latest.sensor_ts_ns;
         uint64_t clamped_ns = (dt_ns > LUME_IMU_MAX_PREDICT_NS) ? LUME_IMU_MAX_PREDICT_NS : dt_ns;
         dt_s = (float)clamped_ns * 1e-9f;
@@ -1637,6 +1658,7 @@ LumeImuStatus lume_direct_imu_push_quat(LumeDirectImu* imu,
     }
     imu->prev_raw_quat = q;
     imu->has_prev_quat = true;
+    imu->stream_restarted = false;
 
     QuatF corrected_q = q;
     bool stationary = false;
@@ -1701,13 +1723,15 @@ LumeImuStatus lume_direct_imu_push_sample(LumeDirectImu* imu,
 
     uint64_t dt_ns = 0u;
     float dt_s = 0.0f;
-    if (imu->has_pose) {
+    bool restarted = imu->stream_restarted;
+    if (imu->has_pose && !restarted) {
         dt_ns = sensor_ts_ns - imu->latest.sensor_ts_ns;
         if (dt_ns > LUME_IMU_MAX_PREDICT_NS) {
             dt_ns = LUME_IMU_MAX_PREDICT_NS;
         }
         dt_s = (float)dt_ns * 1e-9f;
     }
+    imu->stream_restarted = false;
 
     /* 1. Stationary detection & zero-bias calibration (aligned with box/crates/pose).
      * Strictly requires BOTH low residual speed AND low jitter (no delta-only bypass),
@@ -1970,10 +1994,29 @@ LumeImuStatus lume_direct_imu_poll(LumeDirectImu* imu, int timeout_ms, LumePoseS
         return LUME_IMU_ERR_DISCONNECTED;
     }
 
+    int read_timeout_ms = timeout_ms;
+    if (imu->profile.stall_reopen_ns > 0u) {
+        uint64_t rem_ns = imu->profile.stall_reopen_ns;
+        if (imu->last_activity_is_monotonic && imu->last_activity_ns > 0u) {
+            uint64_t before_ns = monotonic_now_ns();
+            if (before_ns > imu->last_activity_ns) {
+                uint64_t elapsed_ns = before_ns - imu->last_activity_ns;
+                rem_ns = (elapsed_ns >= imu->profile.stall_reopen_ns)
+                             ? 0u
+                             : (imu->profile.stall_reopen_ns - elapsed_ns);
+            }
+        }
+        uint64_t rem_ms_u64 = (rem_ns == 0u) ? 0u : ((rem_ns + 999999ull) / 1000000ull);
+        int rem_ms = (rem_ms_u64 > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms_u64;
+        if (read_timeout_ms < 0 || read_timeout_ms > rem_ms) {
+            read_timeout_ms = rem_ms;
+        }
+    }
+
     uint8_t buf[LUME_IMU_MAX_PACKET_BYTES];
     size_t n = 0u;
     uint64_t recv_ns = 0u;
-    int rc = imu->ops.read_report(imu->ops.ctx, buf, sizeof(buf), timeout_ms, &n, &recv_ns);
+    int rc = imu->ops.read_report(imu->ops.ctx, buf, sizeof(buf), read_timeout_ms, &n, &recv_ns);
     if (rc < 0) {
         if (imu->ops.close_device != NULL) {
             imu->ops.close_device(imu->ops.ctx);
@@ -1986,17 +2029,27 @@ LumeImuStatus lume_direct_imu_poll(LumeDirectImu* imu, int timeout_ms, LumePoseS
         }
         return LUME_IMU_ERR_DISCONNECTED;
     }
-    uint64_t now_ns = (recv_ns > 0u) ? recv_ns : monotonic_now_ns();
+    uint64_t mono_after_ns = monotonic_now_ns();
+    uint64_t now_ns = (recv_ns > 0u) ? recv_ns : mono_after_ns;
+    bool now_is_monotonic = (recv_ns == 0u) ||
+                            (mono_after_ns > 0u &&
+                             ((recv_ns >= mono_after_ns) ? (recv_ns - mono_after_ns <= 1000000000ull)
+                                                         : (mono_after_ns - recv_ns <= 1000000000ull)));
     if (n == 0u) {
         if (imu->profile.stall_reopen_ns > 0u && now_ns > 0u) {
-            if (imu->last_activity_ns == 0u) {
+            if (imu->last_activity_ns == 0u ||
+                (!now_is_monotonic && imu->last_activity_is_monotonic && now_ns < imu->last_activity_ns)) {
                 imu->last_activity_ns = now_ns;
-            } else if (now_ns > imu->last_activity_ns &&
+                imu->last_activity_is_monotonic = now_is_monotonic;
+            } else if (now_ns >= imu->last_activity_ns &&
                        (now_ns - imu->last_activity_ns) >= imu->profile.stall_reopen_ns) {
                 LumeImuStatus rst = lume_direct_imu_reconnect(imu);
                 if (rst == LUME_IMU_OK) {
                     imu->stats.stall_reopen_count += 1u;
-                    imu->last_activity_ns = now_ns;
+                    if (!now_is_monotonic) {
+                        imu->last_activity_ns = now_ns;
+                        imu->last_activity_is_monotonic = false;
+                    }
                     return LUME_IMU_NO_DATA;
                 }
                 imu->stats.disconnect_count += 1u;
@@ -2011,6 +2064,7 @@ LumeImuStatus lume_direct_imu_poll(LumeDirectImu* imu, int timeout_ms, LumePoseS
     LumeImuStatus st = lume_direct_imu_push_report(imu, buf, n, recv_ns, out_pose);
     if (st == LUME_IMU_OK && now_ns > 0u) {
         imu->last_activity_ns = now_ns;
+        imu->last_activity_is_monotonic = now_is_monotonic;
     }
     return st;
 }

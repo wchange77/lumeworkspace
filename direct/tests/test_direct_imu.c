@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "lume_direct_imu.h"
 
@@ -6,6 +9,14 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #define TEST_PI_F 3.14159265358979323846f
 
@@ -656,8 +667,222 @@ static void test_stall_reopen_q30_drift_and_one_euro(void)
     }
     float y_step = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]), 1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
     assert(fabsf(y_step - target_yaw) < 0.05f);
+
+    /* 4. Filter-before-recenter: recenter with 1-Euro enabled must publish identity within 15 ms. */
+    uint64_t recenter_t0 = 600000000ull;
+    assert(lume_direct_imu_push_quat(oe_imu, q_target, recenter_t0, &p1) == LUME_IMU_OK);
+    assert(lume_direct_imu_request_recenter(oe_imu, recenter_t0, 12000000ull) == LUME_IMU_OK);
+    for (int i = 1; i <= 6; ++i) {
+        assert(lume_direct_imu_push_quat(oe_imu, q_target, recenter_t0 + (uint64_t)i * 2000000ull, &p2) == LUME_IMU_OK);
+    }
+    assert((p2.flags & LUME_POSE_FLAG_RECENTER_ACK) != 0u);
+    float recentered_yaw = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]),
+                                  1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
+    assert(fabsf(recentered_yaw) < 0.005f);
+    assert(fabsf(p2.quat_xyzw[0]) < 0.005f && fabsf(p2.quat_xyzw[2]) < 0.005f && fabsf(p2.quat_xyzw[3]) > 0.999f);
     lume_direct_imu_destroy(oe_imu);
+
+    /* 5. Legacy accel/gyro encode_report must reject QUAT_Q30 profiles even with bogus accel/gyro offsets. */
+    LumeDirectImuProfile bad_legacy_qprof = qprof;
+    bad_legacy_qprof.accel_offset = 250u;
+    bad_legacy_qprof.gyro_offset = 250u;
+    const float dummy_a[3] = {0.0f, 9.81f, 0.0f};
+    const float dummy_g[3] = {0.0f, 0.0f, 0.0f};
+    assert(lume_direct_imu_encode_report(&bad_legacy_qprof, dummy_a, dummy_g, 0u, pkt, sizeof(pkt), &pkt_len)
+           == LUME_IMU_ERR_INVALID_PROFILE);
+
     printf("  [PASS] 6s stalled-stream HID reopen, Q30 quat decoding, yaw-drift absorber, and 1-Euro filter\n");
+}
+
+typedef struct {
+    int open_calls;
+    int close_calls;
+    int read_calls;
+    int last_timeouts[8];
+    int sleep_ms_per_read;
+} NeverFirstPacketHid;
+
+static int never_open(void* ctx, const LumeDirectImuProfile* profile)
+{
+    (void)profile;
+    ((NeverFirstPacketHid*)ctx)->open_calls += 1;
+    return 0;
+}
+
+static void never_close(void* ctx)
+{
+    ((NeverFirstPacketHid*)ctx)->close_calls += 1;
+}
+
+static int never_read(void* ctx, uint8_t* out_buf, size_t buf_cap, int timeout_ms,
+                      size_t* out_len, uint64_t* out_recv_ns)
+{
+    (void)out_buf;
+    (void)buf_cap;
+    NeverFirstPacketHid* h = (NeverFirstPacketHid*)ctx;
+    if (h->read_calls < 8) {
+        h->last_timeouts[h->read_calls] = timeout_ms;
+    }
+    h->read_calls += 1;
+    int ms = h->sleep_ms_per_read;
+    if (timeout_ms >= 0 && ms > timeout_ms) {
+        ms = timeout_ms;
+    }
+    if (ms > 0) {
+#ifdef _WIN32
+        Sleep((DWORD)ms);
+#else
+        struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+        nanosleep(&ts, NULL);
+#endif
+    }
+    *out_len = 0u;
+    *out_recv_ns = 0u;
+    return 0;
+}
+
+typedef struct {
+    LumeDirectImuProfile profile;
+    int open_calls;
+    int close_calls;
+    int step;
+} Q30GapHid;
+
+static int q30_gap_open(void* ctx, const LumeDirectImuProfile* profile)
+{
+    (void)profile;
+    ((Q30GapHid*)ctx)->open_calls += 1;
+    return 0;
+}
+
+static void q30_gap_close(void* ctx)
+{
+    ((Q30GapHid*)ctx)->close_calls += 1;
+}
+
+static int q30_gap_read(void* ctx, uint8_t* out_buf, size_t buf_cap, int timeout_ms,
+                        size_t* out_len, uint64_t* out_recv_ns)
+{
+    (void)timeout_ms;
+    Q30GapHid* h = (Q30GapHid*)ctx;
+    h->step += 1;
+    if (h->step == 1) {
+        const float q0[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        assert(lume_direct_imu_encode_quat_q30_report(&h->profile, q0, 1000u, out_buf, buf_cap, out_len) == LUME_IMU_OK);
+        *out_recv_ns = 1000000000ull;
+        return (int)*out_len;
+    }
+    if (h->step == 2) {
+        /* 6.2 s stall triggers reopen. */
+        *out_len = 0u;
+        *out_recv_ns = 7200000000ull;
+        return 0;
+    }
+    /* Head rotated 45 deg during outage; first recovered packet must NOT compute a velocity spike. */
+    float yaw = 45.0f * (3.14159265f / 180.0f);
+    if (h->step == 3) {
+        float q45[4] = {0.0f, sinf(0.5f * yaw), 0.0f, cosf(0.5f * yaw)};
+        assert(lume_direct_imu_encode_quat_q30_report(&h->profile, q45, 5000u, out_buf, buf_cap, out_len) == LUME_IMU_OK);
+        *out_recv_ns = 7300000000ull;
+        return (int)*out_len;
+    }
+    /* Second recovered packet 2 ms later turned +0.5 deg -> normal differential ang_vel resumes. */
+    float yaw2 = 45.5f * (3.14159265f / 180.0f);
+    float q455[4] = {0.0f, sinf(0.5f * yaw2), 0.0f, cosf(0.5f * yaw2)};
+    assert(lume_direct_imu_encode_quat_q30_report(&h->profile, q455, 7000u, out_buf, buf_cap, out_len) == LUME_IMU_OK);
+    *out_recv_ns = 7302000000ull;
+    return (int)*out_len;
+}
+
+static void test_watchdog_without_first_packet_and_reopen_rebaseline(void)
+{
+    /* 1. Watchdog starts at connect() and bounds infinite-timeout reads by remaining deadline. */
+    LumeDirectImuProfile prof;
+    lume_direct_imu_profile_default(&prof);
+    prof.stall_reopen_ns = 60000000ull; /* 60 ms watchdog */
+
+    NeverFirstPacketHid nh;
+    memset(&nh, 0, sizeof(nh));
+    nh.sleep_ms_per_read = 25;
+    LumeDirectHidOps nops;
+    memset(&nops, 0, sizeof(nops));
+    nops.ctx = &nh;
+    nops.open_device = never_open;
+    nops.read_report = never_read;
+    nops.close_device = never_close;
+
+    LumeDirectImu* imu = NULL;
+    assert(lume_direct_imu_create(&prof, &nops, &imu) == LUME_IMU_OK);
+    assert(lume_direct_imu_connect(imu) == LUME_IMU_OK);
+    assert(nh.open_calls == 1);
+
+    LumePoseSample p;
+    for (int i = 0; i < 6 && nh.open_calls == 1; ++i) {
+        assert(lume_direct_imu_poll(imu, -1, &p) == LUME_IMU_NO_DATA);
+    }
+    assert(nh.open_calls == 2);
+    assert(nh.close_calls == 1);
+    assert(nh.read_calls >= 2);
+    /* Every infinite-timeout poll was bounded by remaining watchdog deadline (<= 60 ms) and shrank. */
+    assert(nh.last_timeouts[0] > 0 && nh.last_timeouts[0] <= 60);
+    assert(nh.last_timeouts[1] >= 0 && nh.last_timeouts[1] < nh.last_timeouts[0]);
+    LumeDirectImuStats st;
+    assert(lume_direct_imu_get_stats(imu, &st) == LUME_IMU_OK);
+    assert(st.stall_reopen_count == 1u);
+    lume_direct_imu_destroy(imu);
+
+    /* 2. Reopen after head turn keeps monotonic seq/ts but re-baselines diff ang_vel and 1-Euro filter. */
+    const char* q30_json =
+        "{"
+        "\"report_id\": 3,"
+        "\"packet_bytes\": 24,"
+        "\"sample_rate_hz\": 500,"
+        "\"byte_order\": \"big\","
+        "\"report_format\": \"quat_q30\","
+        "\"quat_offset\": 4,"
+        "\"quat_order\": \"wxyz\","
+        "\"timestamp_offset\": 20,"
+        "\"timestamp_tick_ns\": 1000,"
+        "\"axis_map\": [0, 1, 2],"
+        "\"axis_sign\": [1, 1, 1],"
+        "\"checksum_mode\": \"none\","
+        "\"enable_one_euro_filter\": true"
+        "}";
+    Q30GapHid gh;
+    memset(&gh, 0, sizeof(gh));
+    assert(lume_direct_imu_profile_parse(q30_json, strlen(q30_json), &gh.profile) == LUME_IMU_OK);
+    LumeDirectHidOps gops;
+    memset(&gops, 0, sizeof(gops));
+    gops.ctx = &gh;
+    gops.open_device = q30_gap_open;
+    gops.read_report = q30_gap_read;
+    gops.close_device = q30_gap_close;
+
+    LumeDirectImu* qimu = NULL;
+    assert(lume_direct_imu_create(&gh.profile, &gops, &qimu) == LUME_IMU_OK);
+    assert(lume_direct_imu_connect(qimu) == LUME_IMU_OK);
+
+    LumePoseSample p1, p2, p3;
+    assert(lume_direct_imu_poll(qimu, 10, &p1) == LUME_IMU_OK);
+    assert(p1.seq == 1u);
+    assert(lume_direct_imu_poll(qimu, 10, &p2) == LUME_IMU_NO_DATA);
+    assert(gh.open_calls == 2);
+
+    /* First recovered sample: seq monotonic, ang_vel == 0 (no spike), orientation re-baselined to 45 deg. */
+    assert(lume_direct_imu_poll(qimu, 10, &p2) == LUME_IMU_OK);
+    assert(p2.seq == 2u);
+    assert(p2.sensor_ts_ns > p1.sensor_ts_ns);
+    assert(fabsf(p2.ang_vel_rad_s[0]) < 1e-5f && fabsf(p2.ang_vel_rad_s[1]) < 1e-5f && fabsf(p2.ang_vel_rad_s[2]) < 1e-5f);
+    float yaw_rec = atan2f(2.0f * (p2.quat_xyzw[3] * p2.quat_xyzw[1]),
+                           1.0f - 2.0f * (p2.quat_xyzw[1] * p2.quat_xyzw[1]));
+    assert(fabsf(yaw_rec - (45.0f * 3.14159265f / 180.0f)) < 0.005f);
+
+    /* Subsequent sample resumes normal differential ang_vel (~0.5 deg / 0.002 s = ~4.36 rad/s). */
+    assert(lume_direct_imu_poll(qimu, 10, &p3) == LUME_IMU_OK);
+    assert(p3.seq == 3u);
+    assert(p3.ang_vel_rad_s[1] > 3.5f && p3.ang_vel_rad_s[1] < 5.5f);
+    lume_direct_imu_destroy(qimu);
+    printf("  [PASS] Watchdog without first packet and reopen diff/filter re-baseline\n");
 }
 
 int main(void)
@@ -669,6 +894,7 @@ int main(void)
     test_slow_smooth_turn_does_not_corrupt_bias();
     test_bad_sample_preserves_timestamp_unwrap_and_overflow_guard();
     test_stall_reopen_q30_drift_and_one_euro();
+    test_watchdog_without_first_packet_and_reopen_rebaseline();
     printf("[direct] ALL Direct-Plug 3DoF HID IMU tests passed.\n");
     return 0;
 }

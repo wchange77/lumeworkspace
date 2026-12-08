@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -214,6 +215,57 @@ int lume_scrcpy_read_exact(int fd, uint8_t *buf, size_t len) {
     return 0;
 }
 
+int lume_scrcpy_read_exact_deadline(int fd, uint8_t *buf, size_t len, uint64_t deadline_ms) {
+    if (fd < 0 || (!buf && len > 0u)) {
+        return -EINVAL;
+    }
+    size_t got = 0u;
+    while (got < len) {
+        uint64_t now = lume_scrcpy_monotonic_ms();
+        if (now >= deadline_ms) {
+            return -ETIMEDOUT;
+        }
+        ssize_t n = recv(fd, buf + got, len - got, MSG_DONTWAIT);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            return -ECONNRESET;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -errno;
+        }
+        now = lume_scrcpy_monotonic_ms();
+        if (now >= deadline_ms) {
+            return -ETIMEDOUT;
+        }
+        uint64_t remain = deadline_ms - now;
+        int wait_ms = (remain > (uint64_t)INT_MAX) ? INT_MAX : (int)remain;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc == 0) {
+            return -ETIMEDOUT;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if ((pfd.revents & POLLNVAL) != 0) {
+            return -EBADF;
+        }
+    }
+    return 0;
+}
+
 int lume_scrcpy_write_exact(int fd, const uint8_t *buf, size_t len) {
     if (fd < 0 || (!buf && len > 0u)) {
         return -EINVAL;
@@ -414,4 +466,27 @@ int lume_scrcpy_read_packet(int fd,
         return -ENOBUFS;
     }
     return lume_scrcpy_read_exact(fd, payload_buf, (size_t)hdr_out->packet_size);
+}
+
+int lume_scrcpy_read_packet_deadline(int fd,
+                                     LumeScrcpyPacketHeader *hdr_out,
+                                     uint8_t *payload_buf,
+                                     size_t payload_cap,
+                                     uint64_t deadline_ms) {
+    if (!hdr_out || !payload_buf) {
+        return -EINVAL;
+    }
+    uint8_t raw_hdr[LUME_SCRCPY_PACKET_HEADER_SIZE];
+    int rc = lume_scrcpy_read_exact_deadline(fd, raw_hdr, sizeof(raw_hdr), deadline_ms);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = lume_scrcpy_parse_packet_header(raw_hdr, hdr_out);
+    if (rc != 0) {
+        return rc;
+    }
+    if ((size_t)hdr_out->packet_size > payload_cap) {
+        return -ENOBUFS;
+    }
+    return lume_scrcpy_read_exact_deadline(fd, payload_buf, (size_t)hdr_out->packet_size, deadline_ms);
 }

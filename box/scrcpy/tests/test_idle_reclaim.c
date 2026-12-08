@@ -510,6 +510,54 @@ static void test_tls_loopback(void) {
     puts("scrcpy TLS loopback: key down, release, UHID_DESTROY");
 }
 
+static void wait_for_ack_after(Session *s, size_t out_before) {
+    uint64_t ack_deadline = lume_scrcpy_monotonic_ms() + STEP_TIMEOUT_MS;
+    while (strstr(s->out + out_before, "\"type\":\"ack\",\"ok\":true") == NULL) {
+        CHECK(lume_scrcpy_monotonic_ms() < ack_deadline);
+        pump_stdout(s, 20);
+    }
+}
+
+/* Starts a --hub-pipe --uhid session through consent approval, source.attach,
+ * focus QoS, and one held keyboard key (HID usage 4). */
+static void start_attached_hub_pipe_session(Session *s, const char *req_id) {
+    start_session(s, STDIN_HUB_PIPE, req_id);
+    lume_scrcpy_socket_configure(s->ctrl_fd, STEP_TIMEOUT_MS);
+    lume_scrcpy_socket_configure(s->video_fd, STEP_TIMEOUT_MS);
+    CHECK(wait_for_output(s, "\"type\":\"source.request\"", STEP_TIMEOUT_MS));
+
+    char decision[256];
+    int n = snprintf(decision, sizeof(decision),
+                     "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"%s\",\"action\":\"allow\"}\n",
+                     req_id);
+    CHECK(n > 0 && (size_t)n < sizeof(decision));
+    write_pipe_str(s->bus_wr, decision);
+
+    const uint8_t reset[] = { LUME_SCRCPY_CTRL_RESET_VIDEO };
+    expect_ctrl(s->ctrl_fd, reset, sizeof(reset));
+    uint8_t msg[256];
+    size_t len = 0u;
+    CHECK(lume_scrcpy_ctrl_encode_start_app("com.android.settings", msg, sizeof(msg), &len) == 0);
+    expect_ctrl(s->ctrl_fd, msg, len);
+    CHECK(lume_scrcpy_ctrl_encode_uhid_create_keyboard(NULL, msg, sizeof(msg), &len) == 0);
+    expect_ctrl(s->ctrl_fd, msg, len);
+    CHECK(lume_scrcpy_ctrl_encode_uhid_create_mouse(NULL, msg, sizeof(msg), &len) == 0);
+    expect_ctrl(s->ctrl_fd, msg, len);
+    CHECK(wait_for_output(s, "\"type\":\"source.attach\"", STEP_TIMEOUT_MS));
+
+    write_pipe_str(s->bus_wr,
+                   "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n"
+                   "{\"v\":1,\"type\":\"tile.qos\",\"tile_id\":2,\"visibility\":\"focus\"}\n");
+    expect_ctrl(s->ctrl_fd, reset, sizeof(reset));
+    CHECK(wait_for_output(s, "\"type\":\"ack\",\"ok\":true", STEP_TIMEOUT_MS));
+
+    size_t out_before = s->out_len;
+    write_pipe_str(s->bus_wr, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":2,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":true}\n");
+    const uint8_t pressed[] = { LUME_SCRCPY_CTRL_UHID_INPUT, 0, 1, 0, 8, 0, 0, 4, 0, 0, 0, 0, 0 };
+    expect_ctrl(s->ctrl_fd, pressed, sizeof(pressed));
+    wait_for_ack_after(s, out_before);
+}
+
 /* Silent half-open TCP disconnect in --hub-pipe mode: stdin stays open (no EOF),
  * video keeps arriving, but Hub stops sending source.ping. The adapter must release
  * held UHID keys, destroy UHID, and exit within LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS
@@ -517,40 +565,9 @@ static void test_tls_loopback(void) {
  * frames do not spuriously disconnect hub_pipe. */
 static void test_hub_pipe_silent_idle_releases_uhid_and_exits(void) {
     Session s;
-    start_session(&s, STDIN_HUB_PIPE, "req-hub-silent");
-    lume_scrcpy_socket_configure(s.ctrl_fd, STEP_TIMEOUT_MS);
-    CHECK(wait_for_output(&s, "\"type\":\"source.request\"", STEP_TIMEOUT_MS));
+    start_attached_hub_pipe_session(&s, "req-hub-silent");
 
-    write_pipe_str(s.bus_wr, "{\"v\":1,\"type\":\"source.decision\",\"req_id\":\"req-hub-silent\",\"action\":\"allow\"}\n");
-    const uint8_t reset[] = { LUME_SCRCPY_CTRL_RESET_VIDEO };
-    expect_ctrl(s.ctrl_fd, reset, sizeof(reset));
-    uint8_t msg[256];
-    size_t len = 0u;
-    CHECK(lume_scrcpy_ctrl_encode_start_app("com.android.settings", msg, sizeof(msg), &len) == 0);
-    expect_ctrl(s.ctrl_fd, msg, len);
-    CHECK(lume_scrcpy_ctrl_encode_uhid_create_keyboard(NULL, msg, sizeof(msg), &len) == 0);
-    expect_ctrl(s.ctrl_fd, msg, len);
-    CHECK(lume_scrcpy_ctrl_encode_uhid_create_mouse(NULL, msg, sizeof(msg), &len) == 0);
-    expect_ctrl(s.ctrl_fd, msg, len);
-    CHECK(wait_for_output(&s, "\"type\":\"source.attach\"", STEP_TIMEOUT_MS));
-
-    write_pipe_str(s.bus_wr,
-                   "{\"v\":1,\"type\":\"ack\",\"ok\":true}\n"
-                   "{\"v\":1,\"type\":\"tile.qos\",\"tile_id\":2,\"visibility\":\"focus\"}\n");
-    expect_ctrl(s.ctrl_fd, reset, sizeof(reset));
-    CHECK(wait_for_output(&s, "\"type\":\"ack\",\"ok\":true", STEP_TIMEOUT_MS));
-
-    /* Hold a keyboard key and verify a >4 KiB JSON-escaped text frame is accepted. */
-    size_t out_before = s.out_len;
-    write_pipe_str(s.bus_wr, "{\"v\":1,\"type\":\"input.event\",\"tile_id\":2,\"kind\":\"key\",\"nx\":0,\"ny\":0,\"code\":4,\"down\":true}\n");
-    const uint8_t pressed[] = { LUME_SCRCPY_CTRL_UHID_INPUT, 0, 1, 0, 8, 0, 0, 4, 0, 0, 0, 0, 0 };
-    expect_ctrl(s.ctrl_fd, pressed, sizeof(pressed));
-    uint64_t ack_deadline = lume_scrcpy_monotonic_ms() + STEP_TIMEOUT_MS;
-    while (strstr(s.out + out_before, "\"type\":\"ack\",\"ok\":true") == NULL) {
-        CHECK(lume_scrcpy_monotonic_ms() < ack_deadline);
-        pump_stdout(&s, 20);
-    }
-
+    /* Verify a >4 KiB JSON-escaped text frame is accepted. */
     char big_text[LUME_SCRCPY_BUS_LINE_MAX];
     const char *prefix = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":2,\"kind\":\"text\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false,\"text\":\"";
     const char *suffix = "\"}\n";
@@ -562,13 +579,9 @@ static void test_hub_pipe_silent_idle_releases_uhid_and_exits(void) {
     }
     memcpy(big_text + pos, suffix, strlen(suffix) + 1u);
     CHECK(strlen(big_text) > 4096u && strlen(big_text) < LUME_SCRCPY_BUS_LINE_MAX);
-    out_before = s.out_len;
+    size_t out_before = s.out_len;
     write_pipe_str(s.bus_wr, big_text);
-    ack_deadline = lume_scrcpy_monotonic_ms() + STEP_TIMEOUT_MS;
-    while (strstr(s.out + out_before, "\"type\":\"ack\",\"ok\":true") == NULL) {
-        CHECK(lume_scrcpy_monotonic_ms() < ack_deadline);
-        pump_stdout(&s, 20);
-    }
+    wait_for_ack_after(&s, out_before);
 
     /* Go silent on bus_wr (keep pipe open, no EOF) while video frames keep arriving. */
     uint64_t t_silent = lume_scrcpy_monotonic_ms();
@@ -587,6 +600,96 @@ static void test_hub_pipe_silent_idle_releases_uhid_and_exits(void) {
     CHECK(rc == 1);
     CHECK(elapsed >= LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS / 2u);
     CHECK(elapsed < 8000u); /* well below 10 s --idle-timeout-ms */
+    end_session(&s);
+}
+
+/* Regression test: Hub stays silent (pipe open, no pings) while the scrcpy server
+ * trickles a multi-kilobyte video packet in small chunks every ~150 ms. Because
+ * the entire packet read is bounded by one monotonic deadline (never reset per
+ * recv()), the adapter must still release UHID, destroy UHID, and exit within ~2.5 s. */
+static void test_hub_pipe_trickle_media_releases_uhid_and_exits(void) {
+    Session s;
+    start_attached_hub_pipe_session(&s, "req-hub-trickle");
+
+    enum { TRICKLE_PAYLOAD = 8192u, TRICKLE_CHUNK = 128u };
+    uint8_t trickle_pkt[LUME_SCRCPY_PACKET_HEADER_SIZE + TRICKLE_PAYLOAD];
+    LumeScrcpyPacketHeader hdr = {
+        .pts_us = 200000u,
+        .packet_size = TRICKLE_PAYLOAD,
+        .is_config = false,
+        .is_key_frame = true
+    };
+    CHECK(lume_scrcpy_encode_packet_header(&hdr, trickle_pkt) == 0);
+    memset(trickle_pkt + LUME_SCRCPY_PACKET_HEADER_SIZE, 0xAA, TRICKLE_PAYLOAD);
+    trickle_pkt[LUME_SCRCPY_PACKET_HEADER_SIZE + 0] = 0x00u;
+    trickle_pkt[LUME_SCRCPY_PACKET_HEADER_SIZE + 1] = 0x00u;
+    trickle_pkt[LUME_SCRCPY_PACKET_HEADER_SIZE + 2] = 0x00u;
+    trickle_pkt[LUME_SCRCPY_PACKET_HEADER_SIZE + 3] = 0x01u;
+    trickle_pkt[LUME_SCRCPY_PACKET_HEADER_SIZE + 4] = 0x65u;
+
+    const uint8_t released[] = { LUME_SCRCPY_CTRL_UHID_INPUT, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t destroyed[] = { LUME_SCRCPY_CTRL_UHID_DESTROY, 0, 1, LUME_SCRCPY_CTRL_UHID_DESTROY, 0, 2 };
+
+    uint64_t t_silent = lume_scrcpy_monotonic_ms();
+    size_t sent = 0u;
+    size_t first = LUME_SCRCPY_PACKET_HEADER_SIZE + TRICKLE_CHUNK;
+    if (lume_scrcpy_write_exact(s.video_fd, trickle_pkt, first) == 0) {
+        sent = first;
+    }
+    while (!readable_within(s.ctrl_fd, 150)) {
+        CHECK(lume_scrcpy_monotonic_ms() - t_silent < LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS + 500u);
+        if (sent < sizeof(trickle_pkt)) {
+            size_t n = sizeof(trickle_pkt) - sent;
+            if (n > TRICKLE_CHUNK) {
+                n = TRICKLE_CHUNK;
+            }
+            if (lume_scrcpy_write_exact(s.video_fd, trickle_pkt + sent, n) == 0) {
+                sent += n;
+            }
+        }
+    }
+    expect_ctrl(s.ctrl_fd, released, sizeof(released));
+    expect_ctrl(s.ctrl_fd, destroyed, sizeof(destroyed));
+    int rc = wait_exit(&s, 2500u);
+    uint64_t elapsed = lume_scrcpy_monotonic_ms() - t_silent;
+    CHECK(rc == 1);
+    CHECK(elapsed <= LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS + 500u);
+    end_session(&s);
+}
+
+/* Positive keepalive test: Hub sends source.ping every 250 ms for > 2.5 s while
+ * the session is active and a key is held. The session must stay alive (no early
+ * exit or UHID release), and only after pings stop must it release UHID and exit
+ * within the Hub idle deadline. */
+static void test_hub_pipe_source_ping_keeps_alive_until_stopped(void) {
+    Session s;
+    start_attached_hub_pipe_session(&s, "req-hub-ping");
+
+    uint64_t t_keepalive = lume_scrcpy_monotonic_ms();
+    uint64_t pts_us = 200000u;
+    while (lume_scrcpy_monotonic_ms() - t_keepalive < 2600u) {
+        CHECK(wait_exit(&s, 250u) == -1);
+        CHECK(!readable_within(s.ctrl_fd, 0));
+        send_moving_frame(s.video_fd, pts_us);
+        pts_us += 250000u;
+        size_t out_before = s.out_len;
+        write_pipe_str(s.bus_wr, "{\"v\":1,\"type\":\"source.ping\"}\n");
+        wait_for_ack_after(&s, out_before);
+    }
+    CHECK(wait_exit(&s, 0u) == -1);
+    CHECK(!readable_within(s.ctrl_fd, 0));
+
+    /* Stop sending pings (keep pipe open): UHID must release/destroy and exit within ~2.5 s. */
+    uint64_t t_stopped = lume_scrcpy_monotonic_ms();
+    const uint8_t released[] = { LUME_SCRCPY_CTRL_UHID_INPUT, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t destroyed[] = { LUME_SCRCPY_CTRL_UHID_DESTROY, 0, 1, LUME_SCRCPY_CTRL_UHID_DESTROY, 0, 2 };
+    expect_ctrl(s.ctrl_fd, released, sizeof(released));
+    expect_ctrl(s.ctrl_fd, destroyed, sizeof(destroyed));
+    int rc = wait_exit(&s, 2500u);
+    uint64_t elapsed = lume_scrcpy_monotonic_ms() - t_stopped;
+    CHECK(rc == 1);
+    CHECK(elapsed >= LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS / 2u);
+    CHECK(elapsed <= LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS + 1000u);
     end_session(&s);
 }
 
@@ -634,6 +737,8 @@ int main(int argc, char **argv) {
     test_unanswered_consent_request_is_reclaimed();
     test_hub_pipe_silent_idle_releases_uhid_and_exits();
     test_hub_pipe_silent_before_attach_ack_exits();
+    test_hub_pipe_trickle_media_releases_uhid_and_exits();
+    test_hub_pipe_source_ping_keeps_alive_until_stopped();
     printf("test_idle_reclaim OK\n");
     return 0;
 }

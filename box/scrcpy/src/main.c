@@ -383,6 +383,30 @@ static bool has_non_whitespace(const char *s) {
     return false;
 }
 
+#define LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS 500u
+
+/* Computes one absolute monotonic deadline for a complete media packet read in
+ * hub_pipe mode: at most LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS and never past the
+ * active Hub idle deadline. Returns false if the Hub idle deadline has expired. */
+static bool hub_packet_deadline_ms(bool upsert_emitted,
+                                   uint64_t last_hub_rx_ms,
+                                   uint64_t *deadline_out) {
+    uint64_t now = lume_scrcpy_monotonic_ms();
+    uint64_t deadline = now + (uint64_t)LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS;
+    if (upsert_emitted) {
+        uint64_t hub_idle = (now >= last_hub_rx_ms) ? (now - last_hub_rx_ms) : 0u;
+        if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+            return false;
+        }
+        uint64_t hub_deadline = now + ((uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS - hub_idle);
+        if (hub_deadline < deadline) {
+            deadline = hub_deadline;
+        }
+    }
+    *deadline_out = deadline;
+    return true;
+}
+
 static int run_session(const SessionParams *sp) {
     char server_cmd[LUME_SCRCPY_CMD_MAX];
     int rc = lume_scrcpy_build_server_cmd(sp->launch_cfg, server_cmd, sizeof(server_cmd), NULL);
@@ -494,8 +518,9 @@ static int run_session(const SessionParams *sp) {
     /* Clear short handshake SO_RCVTIMEO/SO_SNDTIMEO so idle screens or cold app starts
      * never abort with spurious -EAGAIN; poll() governs all event-loop timing. */
     if (sp->hub_pipe) {
-        /* An incomplete ADB packet must not indefinitely block Hub commands. */
-        lume_scrcpy_socket_configure(video_fd, 500u);
+        /* Media packet reads enforce one total deadline via lume_scrcpy_read_packet_deadline();
+         * keep socket timeouts as defense-in-depth so ADB I/O never stalls Hub commands. */
+        lume_scrcpy_socket_configure(video_fd, LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS);
         lume_scrcpy_socket_configure(ctrl_fd, 300u);
     } else {
         lume_scrcpy_socket_clear_timeouts(video_fd);
@@ -504,7 +529,7 @@ static int run_session(const SessionParams *sp) {
     lume_scrcpy_socket_clear_timeouts(shell_fd);
     if (audio_fd >= 0) {
         if (sp->hub_pipe) {
-            lume_scrcpy_socket_configure(audio_fd, 500u);
+            lume_scrcpy_socket_configure(audio_fd, LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS);
         } else {
             lume_scrcpy_socket_clear_timeouts(audio_fd);
         }
@@ -754,22 +779,9 @@ static int run_session(const SessionParams *sp) {
             }
         }
 
-        /* 4. Audio socket: drain audio packets so server never back-pressures */
-        if (idx_audio >= 0) {
-            if ((pfds[idx_audio].revents & (POLLERR | POLLNVAL | POLLHUP)) != 0 &&
-                (pfds[idx_audio].revents & POLLIN) == 0) {
-                close(audio_fd);
-                audio_fd = -1;
-            } else if ((pfds[idx_audio].revents & POLLIN) != 0) {
-                LumeScrcpyPacketHeader ahdr;
-                if (lume_scrcpy_read_packet(audio_fd, &ahdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE) != 0) {
-                    close(audio_fd);
-                    audio_fd = -1;
-                }
-            }
-        }
-
-        /* 5. Contract 3 bus on the local supervisor pipe or standalone stdin. */
+        /* 4. Contract 3 bus on the local supervisor pipe or standalone stdin.
+         * Process before blocking media packet reads so Hub pings/commands refresh
+         * last_hub_rx_ms and evictions/disconnects take effect immediately. */
         if (idx_stdin >= 0) {
             if ((pfds[idx_stdin].revents & (POLLERR | POLLNVAL)) != 0) {
                 stdin_open = false;
@@ -881,14 +893,62 @@ static int run_session(const SessionParams *sp) {
             break;
         }
 
+        /* 5. Audio socket: drain audio packets so server never back-pressures */
+        if (idx_audio >= 0) {
+            if ((pfds[idx_audio].revents & (POLLERR | POLLNVAL | POLLHUP)) != 0 &&
+                (pfds[idx_audio].revents & POLLIN) == 0) {
+                close(audio_fd);
+                audio_fd = -1;
+            } else if ((pfds[idx_audio].revents & POLLIN) != 0) {
+                LumeScrcpyPacketHeader ahdr;
+                int arc;
+                if (sp->hub_pipe) {
+                    uint64_t pkt_deadline = 0u;
+                    if (!hub_packet_deadline_ms(upsert_emitted, last_hub_rx_ms, &pkt_deadline)) {
+                        goto cleanup;
+                    }
+                    arc = lume_scrcpy_read_packet_deadline(
+                        audio_fd, &ahdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE, pkt_deadline);
+                } else {
+                    arc = lume_scrcpy_read_packet(
+                        audio_fd, &ahdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE);
+                }
+                if (arc != 0) {
+                    close(audio_fd);
+                    audio_fd = -1;
+                    if (sp->hub_pipe && upsert_emitted) {
+                        uint64_t now = lume_scrcpy_monotonic_ms();
+                        uint64_t hub_idle = (now >= last_hub_rx_ms) ? (now - last_hub_rx_ms) : 0u;
+                        if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+                            goto cleanup;
+                        }
+                    }
+                }
+            }
+        }
+
         /* 6. Video socket: read scrcpy packet -> enqueue into latest-GOP queue -> flush non-blocking */
         if ((pfds[idx_video].revents & (POLLERR | POLLNVAL)) != 0) {
             break;
         }
         if ((pfds[idx_video].revents & POLLIN) != 0) {
             LumeScrcpyPacketHeader phdr;
-            int vrc = lume_scrcpy_read_packet(video_fd, &phdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE);
+            int vrc;
+            if (sp->hub_pipe) {
+                uint64_t pkt_deadline = 0u;
+                if (!hub_packet_deadline_ms(upsert_emitted, last_hub_rx_ms, &pkt_deadline)) {
+                    goto cleanup;
+                }
+                vrc = lume_scrcpy_read_packet_deadline(
+                    video_fd, &phdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE, pkt_deadline);
+            } else {
+                vrc = lume_scrcpy_read_packet(
+                    video_fd, &phdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE);
+            }
             if (vrc != 0) {
+                if (sp->hub_pipe && vrc == -ETIMEDOUT) {
+                    goto cleanup;
+                }
                 break;
             }
             /* A moving phone screen is activity only while a hub can still evict this tile.

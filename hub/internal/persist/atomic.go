@@ -67,7 +67,10 @@ type WriteOptions struct {
 	RestrictPrivateDir bool
 	// TempPrefix overrides the sibling temp-file prefix (defaults to ".tmp-<base>-").
 	TempPrefix string
-	// Exclusive publishes via hard-link without overwriting an existing file (returns os.ErrExist).
+	// Exclusive publishes without overwriting an existing file (returns os.ErrExist):
+	// renameat2(RENAME_NOREPLACE) on Linux/Android (where SELinux denies link(2) on
+	// app_data_file) with hard-link fallback on filesystems without RENAME_NOREPLACE,
+	// and hard-link on other platforms.
 	Exclusive bool
 }
 
@@ -359,11 +362,10 @@ func WriteFileAtomic(path string, data []byte, opts WriteOptions) error {
 	}
 
 	if opts.Exclusive {
-		if err := os.Link(tmpPath, clean); err != nil {
+		if err := publishExclusive(tmpPath, clean); err != nil {
 			return fmt.Errorf("persist: publish exclusive %s: %w", clean, err)
 		}
 		cleanup = false
-		_ = os.Remove(tmpPath)
 		return SyncDir(dir)
 	}
 

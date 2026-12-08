@@ -95,6 +95,7 @@ if(ANDROID)
     target_include_directories(lume_rtc_android PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
     target_link_libraries(lume_rtc_android PRIVATE lume_decode_ingress lume_tile_fence lume_au_receiver lume_annexb)
     target_link_options(lume_rtc_android PRIVATE -Wl,--no-undefined
+        -Wl,-z,max-page-size=16384
         -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
     set_property(TARGET lume_rtc_android APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/android/liblume_rtc.map)
     target_compile_options(lume_rtc_android PRIVATE ${LUME_RTC_WARNINGS})
@@ -102,6 +103,7 @@ if(ANDROID)
     # On-device bench: push_au from files, consume on one thread (rtc/tools/lume_rtc_devbench.c).
     add_executable(lume-rtc-devbench tools/lume_rtc_devbench.c)
     target_link_libraries(lume-rtc-devbench PRIVATE lume_rtc_android Threads::Threads)
+    target_link_options(lume-rtc-devbench PRIVATE -Wl,-z,max-page-size=16384)
     target_compile_options(lume-rtc-devbench PRIVATE ${LUME_RTC_WARNINGS})
 endif()
 

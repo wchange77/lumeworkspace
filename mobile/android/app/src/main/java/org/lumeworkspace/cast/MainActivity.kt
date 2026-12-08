@@ -907,39 +907,26 @@ class MainActivity : Activity() {
 
     private fun startPairing() {
         if (pairingInFlight) return
-        val target = try {
+        val plan = try {
             val label = currentLabel()
             val tileId = currentTileId()
             val mediaPort = currentMediaPort()
             val mediaTransport = currentMediaTransport(mediaPort)
-            val activeUriTarget = parsedUriTarget
-            val rawUri = uriInput.text.toString().trim()
-            when {
-                activeUriTarget != null -> activeUriTarget.copy(
-                    label = label,
-                    tileId = tileId,
-                    mediaPort = mediaPort,
-                    mediaTransport = mediaTransport,
-                )
-                rawUri.isNotEmpty() && !manualEdited -> PairingTarget.parseUri(
-                    rawUri = rawUri,
-                    label = label,
-                    tileId = tileId,
-                    mediaPort = mediaPort,
-                    mediaTransport = mediaTransport,
-                )
-                else -> PairingTarget.fromManual(
-                    host = hostInput.text.toString(),
-                    port = portInput.text.toString().trim().toIntOrNull()
-                        ?: throw IllegalArgumentException(getString(R.string.invalid_port)),
-                    hubPin = pinInput.text.toString(),
-                    code = codeInput.text.toString(),
-                    label = label,
-                    tileId = tileId,
-                    mediaPort = mediaPort,
-                    mediaTransport = mediaTransport,
-                )
-            }
+            resolveManualPairingPlan(
+                activeUriTarget = parsedUriTarget,
+                rawUri = uriInput.text.toString(),
+                manualEdited = manualEdited,
+                rawHost = hostInput.text.toString(),
+                rawPort = portInput.text.toString(),
+                rawPin = pinInput.text.toString(),
+                rawCode = codeInput.text.toString(),
+                label = label,
+                tileId = tileId,
+                mediaPort = mediaPort,
+                mediaTransport = mediaTransport,
+                invalidPortMessage = getString(R.string.invalid_port),
+                invalidCodeMessage = getString(R.string.quick_code_invalid),
+            )
         } catch (e: Exception) {
             setPairingFeedback(withDetail(getString(R.string.details_invalid), e), isError = true)
             return
@@ -953,7 +940,17 @@ class MainActivity : Activity() {
             try {
                 val prepared = store.prepareEnrollmentIdentity()
                 failureMessage = R.string.pair_failed
-                val record = PairingClient().enroll(target, prepared.identity)
+                val record = when (plan) {
+                    is ManualPairingPlan.PinnedTarget -> PairingClient().enroll(plan.target, prepared.identity)
+                    is ManualPairingPlan.ManualPake -> PairingClient().enrollWithCode(
+                        host = plan.host,
+                        port = plan.port,
+                        code = plan.code,
+                        label = plan.label,
+                        identity = prepared.identity,
+                        tileId = plan.tileId,
+                    )
+                }
                 // The code is spent now; a failure from here on is this phone's storage.
                 failureMessage = R.string.pair_save_failed
                 store.commitPairedEnrollment(prepared, record)

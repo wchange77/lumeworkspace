@@ -36,7 +36,8 @@ typedef enum LumeEhidBridgeStatus {
     LUME_EHID_BRIDGE_ERR_INVALID_ARG = -1,
     LUME_EHID_BRIDGE_ERR_OUT_OF_RANGE = -2,
     LUME_EHID_BRIDGE_ERR_KEY_ROLLOVER = -3,
-    LUME_EHID_BRIDGE_ERR_BUFFER_SMALL = -4
+    LUME_EHID_BRIDGE_ERR_BUFFER_SMALL = -4,
+    LUME_EHID_BRIDGE_ERR_WRONG_TILE = -5
 } LumeEhidBridgeStatus;
 
 typedef struct LumeEhidBridge {
@@ -46,14 +47,15 @@ typedef struct LumeEhidBridge {
     uint16_t abs_x;
     uint16_t abs_y;
     bool abs_valid;
+    uint32_t tile_id;
 } LumeEhidBridge;
 
 void lume_ehid_bridge_init(LumeEhidBridge* bridge);
 
 /*
- * Translates one Contract 3 input event into a complete ESP-HID wire frame.
- * Validates all boundary inputs (rejecting NaN, Inf, out-of-range coordinates,
- * and unknown button/key codes).
+ * Translates one Contract 3 input.event into a complete ESP-HID wire frame.
+ * The first successful event binds the bridge to its tile until release.
+ * Failed translations preserve state and set *out_len to zero when supplied.
  */
 LumeEhidBridgeStatus lume_ehid_bridge_translate(LumeEhidBridge* bridge,
                                                 const LumeBusInputEvent* ev,
@@ -62,9 +64,16 @@ LumeEhidBridgeStatus lume_ehid_bridge_translate(LumeEhidBridge* bridge,
                                                 size_t* out_len);
 
 /*
- * Resets tracked host input state and emits LUME_EHID_CMD_RELEASE_ALL so no
- * modifier key or mouse button can stick when focus leaves the mobile tile.
+ * Encode Contract 3 input.release_all for this tile (0 selects the bound tile).
+ * State is reset only after a complete release frame has been built.
  */
+LumeEhidBridgeStatus lume_ehid_bridge_release_all(LumeEhidBridge* bridge,
+                                                  uint32_t tile_id,
+                                                  uint8_t* out_frame,
+                                                  size_t out_cap,
+                                                  size_t* out_len);
+
+/* Call and send the release before focus loss, eviction, or reusing the bridge. */
 LumeEhidBridgeStatus lume_ehid_bridge_focus_lost(LumeEhidBridge* bridge,
                                                  uint8_t* out_frame,
                                                  size_t out_cap,

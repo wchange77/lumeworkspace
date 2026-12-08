@@ -6,7 +6,9 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
 > **中文简介**：LumeWorkspace 是一款**全开源（GPL-3.0-only）**、面向 AR 眼镜硬件的多源空间显示与控制中枢。平台定位统一为三轨协同：
 > - **旗舰主力**：Linux 盒（RK3588 / NUC，`DRM/KMS` + `Vulkan` + `RKMPP`/`VA-API` `DMA-BUF` 零拷贝）；
 > - **轻量兼容**：RK3566 Android ARM64 盒（`MediaCodec` + `AHardwareBuffer` + `Vulkan`）；
-> - **并行形态**：Windows / macOS 直插模式（WGC / ScreenCaptureKit 零拷贝），可同时汇聚并操控多台电脑（支持单窗口与虚拟多屏）及手机（Android / iPhone / Miracast）。
+> - **并行形态**：Windows / macOS 直插模式（WGC / ScreenCaptureKit 零拷贝），可同时汇聚并操控多台电脑（支持单窗口与虚拟多屏）及手机（Android / iPhone）。
+
+> **Status of v0.6.0**: AirPlay video-URL handoff, DLNA casting, Miracast (`Win+K`), Moonlight, real display output on the Linux box and automatic display-layout restore on Windows are **not enabled** in this release. Their protocol code and host tests are in the tree, but the product path is not wired, so they are not offered to users and not part of hardware acceptance. Details, upgrade and rollback notes: [`docs/RELEASE_NOTES_v0.6.0.md`](./docs/RELEASE_NOTES_v0.6.0.md).
 
 ---
 
@@ -19,8 +21,8 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
 - **High-Performance Desktop Remote Core**: Built on [CrossDesk](https://github.com/kunkundi/crossdesk) (`GPL-3.0-only`) and [MiniRTC](https://github.com/kunkundi/minirtc) (`LGPL-3.0-only`) for H.265/AV1 hardware codecs, high refresh rates, audio, clipboard, file transfer, LAN direct connections, and self-hosted relay traversal.
 - **Spatial Bandwidth & Thermal Optimization**: Focus-tile full-resolution streaming with peripheral downscaling and automatic out-of-FOV stream pause.
 - **True Multi-Device Sources (PC + Mobile)**:
-  - Computers (Windows / macOS / Linux): full screen, single-window capture, virtual displays, input coexistence, and multi-NIC failover.
-  - Phones: Android screen cast + input control, iPhone broadcast cast + BLE/USB hardware HID control, and zero-install Miracast fallback.
+  - Computers (Windows / macOS / Linux): full screen, three-platform single-window capture (Windows `WGC`, macOS `ScreenCaptureKit`, Linux `xdg-desktop-portal` + `PipeWire` `DMA-BUF`), MIT `Virtual-Display-Driver` virtual displays, unified `hidapi` Direct-Plug 3DoF IMU, input coexistence, and multi-NIC failover.
+  - Phones: zero-install `box/airplay` (iOS Mirroring/Audio), `box/scrcpy` (Android single-app virtual display + UHID), plus the lightweight **Lume Companion App** (`mobile/android`, `ios/LumeCast`) for QR pairing, wireless touchpad/keyboard remote, URL/Wi-Fi push, and fallback casting.
 
 ---
 
@@ -55,7 +57,7 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
                    ┌─────────────────────────┐ ┌─────────────────────────┐
                    │ LumeWorkspace Desktop   │ │ Mobile & Hardware Cast  │
                    │ (CrossDesk GPL-3.0 base)│ │ (Android / iOS /        │
-                   │ Win / macOS / Linux     │ │  Miracast / ESP-HID)    │
+                   │ Win / macOS / Linux     │ │  ESP-HID)               │
                    └─────────────────────────┘ └─────────────────────────┘
 ```
 
@@ -67,9 +69,10 @@ Bring your Windows, macOS, Linux, Android, and iPhone displays into a single 3Do
 | :--- | :--- | :--- |
 | `box/` | Rust spatial workspace core: `glasses` (3DoF), `scene` (layout/pacer), `render` (Vulkan/DRM), `miracast`, `localinput` | `GPL-3.0-only` |
 | `rtc/` | MiniRTC transport engine fork + Linux ARM64 hardware decode (`RKMPP`) bridge | `LGPL-3.0-only` / `GPL-3.0-only` |
-| `desktop/` | Rebranded LumeWorkspace Desktop host/client (based on CrossDesk `mcp`), single-window capture & multi-NIC resilience | `GPL-3.0-only` |
+| `direct/` | Direct-Plug zero-copy capture (`WGC`/`ScreenCaptureKit`/`xdg-desktop-portal`+`PipeWire`), cross-platform single-window catalog, and unified `hidapi` 3DoF IMU | `GPL-3.0-only` |
+| `desktop/` | Rebranded LumeWorkspace Desktop host/client (based on CrossDesk `mcp`), MIT `Virtual-Display-Driver` integration, single-window capture & multi-NIC resilience | `GPL-3.0-only` |
 | `hub/` | Unified pairing, trusted-device registry, self-hosted signaling wrapper, and `TileControlBus` gateway | `GPL-3.0-only` |
-| `mobile/` | Mobile cast-source clients (Android cast/control, iOS broadcast extension) | `GPL-3.0-only` |
+| `mobile/` | Lightweight **Lume Companion App** (QR pairing, wireless touchpad/keyboard remote, URL/Wi-Fi push, and fallback cast bridges when `scrcpy`/`AirPlay` are unavailable) | `GPL-3.0-only` |
 | `hw/` | Physical hardware HID bridges (ESP32 BLE/USB HID firmware) | `GPL-3.0-only` |
 | `docs/` | [Architecture](./docs/ARCHITECTURE.md) · [Frozen Contracts](./docs/CONTRACTS.md) · [Branding Spec](./docs/BRANDING_SPEC.md) | `GPL-3.0-only` |
 | `tools/` | Public hygiene scanner (`audit-public.sh`), branding verification, and CI build scripts | `GPL-3.0-only` |

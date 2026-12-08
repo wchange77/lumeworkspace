@@ -9,21 +9,23 @@ ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 work=${LUME_AUDIO_WORK:-"$script_dir/build-android-arm64"}
 out=${LUME_AUDIO_OUT:-""}
 api=${LUME_AUDIO_ANDROID_API:-28}
+target=${LUME_AUDIO_ANDROID_TARGET:-aarch64-linux-android}
 
 usage() {
-    echo 'Usage: build_android_arm64.sh [--ndk DIR] [--work DIR] [--out FILE] [--api LEVEL]'
+    echo 'Usage: build_android_arm64.sh [--ndk DIR] [--work DIR] [--out FILE] [--api LEVEL] [--target TRIPLE]'
 }
 die() { echo "build_android_arm64: $*" >&2; exit 1; }
 
 while (( $# )); do
     case $1 in
-        --ndk|--work|--out|--api)
+        --ndk|--work|--out|--api|--target)
             [[ ${2:-} != -* && -n ${2:-} ]] || die "missing value for $1"
             case $1 in
                 --ndk) ndk=$2 ;;
                 --work) work=$2 ;;
                 --out) out=$2 ;;
                 --api) api=$2 ;;
+                --target) target=$2 ;;
             esac
             shift 2 ;;
         --help|-h) usage; exit 0 ;;
@@ -35,6 +37,7 @@ done
 [[ -d $ndk ]] || die "NDK directory does not exist: $ndk"
 ndk=$(cd -- "$ndk" && pwd)
 [[ $api =~ ^[0-9]+$ && $api -ge 28 ]] || die "--api must be an integer >= 28 (got: $api)"
+[[ $target == "aarch64-linux-android" || $target == "x86_64-linux-android" ]] || die "unsupported --target: $target"
 
 detect_host_prebuilt() {
     local prebuilt_root="$1/toolchains/llvm/prebuilt"
@@ -74,11 +77,11 @@ detect_host_prebuilt() {
 }
 
 toolchain=$(detect_host_prebuilt "$ndk") || die "no llvm prebuilt toolchain found under $ndk/toolchains/llvm/prebuilt"
-cc="$toolchain/bin/aarch64-linux-android${api}-clang"
+cc="$toolchain/bin/${target}${api}-clang"
 ar="$toolchain/bin/llvm-ar"
 ranlib="$toolchain/bin/llvm-ranlib"
 
-[[ -x $cc ]] || die "Android ARM64 API ${api} clang not found at $cc"
+[[ -x $cc ]] || die "Android ${target} API ${api} clang not found at $cc"
 [[ -x $ar ]] || die "llvm-ar not found at $ar"
 [[ -x $ranlib ]] || die "llvm-ranlib not found at $ranlib"
 
@@ -92,6 +95,7 @@ sources=(
     src/ring_buffer.c
     src/audio_bus.c
     src/audio_route_json.c
+    src/laf1_ingress.c
     src/backend_aaudio.c
     src/backend_pipewire.c
     src/backend_alsa.c
@@ -125,10 +129,14 @@ rm -f -- "$out"
 "$ar" rcs "$out" "${objs[@]}"
 "$ranlib" "$out"
 
-# Smoke-link a shared probe against NDK libaaudio.so with --no-undefined to prove
-# every AAudio API 28 symbol resolves cleanly in the real Android ARM64 sysroot.
+# Smoke-link a shared probe against NDK libaaudio.so with --no-undefined and 16 KB
+# page alignment to prove every AAudio API 28 symbol resolves cleanly and PT_LOAD is aligned.
 probe_so="$work/liblumeaudio_link_probe.so"
-"$cc" -shared -Wl,--no-undefined -Wl,--whole-archive "$out" -Wl,--no-whole-archive \
+"$cc" -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    -Wl,--whole-archive "$out" -Wl,--no-whole-archive \
     -laaudio -lm -o "$probe_so"
+verifier="$script_dir/../android/scripts/verify_16kb_alignment.py"
+[[ -f $verifier ]] || die "missing 16 KB alignment verifier: $verifier"
+python3 "$verifier" --elf "$probe_so"
 
 echo "build_android_arm64: built $out (API ${api}, $(du -h "$out" | awk '{print $1}')) and verified libaaudio link"

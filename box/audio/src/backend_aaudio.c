@@ -116,6 +116,8 @@ static int map_aaudio_result(aaudio_result_t rc) {
         return LUME_AUDIO_ERR_UNAVAILABLE;
     case AAUDIO_ERROR_NO_MEMORY:
         return LUME_AUDIO_ERR_NOMEM;
+    case AAUDIO_ERROR_TIMEOUT:
+        return -ETIMEDOUT;
     case AAUDIO_ERROR_ILLEGAL_ARGUMENT:
     case AAUDIO_ERROR_NULL:
     case AAUDIO_ERROR_INVALID_FORMAT:
@@ -301,14 +303,42 @@ static int aaudio_start_stream_locked(AAudioBackendImpl *impl) {
         return mapped;
     }
     aaudio_stream_state_t next = AAUDIO_STREAM_STATE_STARTING;
-    (void)AAudioStream_waitForStateChange(impl->stream, AAUDIO_STREAM_STATE_STARTING,
-                                          &next, LUME_AAUDIO_STATE_TIMEOUT_NS);
+    aaudio_result_t wait_rc = AAudioStream_waitForStateChange(
+        impl->stream, AAUDIO_STREAM_STATE_STARTING, &next, LUME_AAUDIO_STATE_TIMEOUT_NS);
+    if (wait_rc != AAUDIO_OK || next != AAUDIO_STREAM_STATE_STARTED) {
+        aaudio_stream_state_t final_state =
+            (wait_rc == AAUDIO_OK) ? next : AAudioStream_getState(impl->stream);
+        bool disconnected = (wait_rc == AAUDIO_ERROR_DISCONNECTED ||
+                             final_state == AAUDIO_STREAM_STATE_DISCONNECTED ||
+                             final_state == AAUDIO_STREAM_STATE_CLOSING ||
+                             final_state == AAUDIO_STREAM_STATE_CLOSED);
+        int mapped = disconnected
+                         ? LUME_AUDIO_ERR_DISCONNECTED
+                         : ((wait_rc != AAUDIO_OK) ? map_aaudio_result(wait_rc) : LUME_AUDIO_ERR_IO);
+        if (!disconnected) {
+            aaudio_stop_stream_locked(impl);
+        }
+        atomic_store_explicit(&impl->last_error, mapped, memory_order_relaxed);
+        atomic_store_explicit(&impl->needs_restart, true, memory_order_release);
+        int cur_st = atomic_load_explicit(&impl->state, memory_order_acquire);
+        if (cur_st != (int)LUME_AUDIO_BACKEND_DISCONNECTED &&
+            cur_st != (int)LUME_AUDIO_BACKEND_ERROR) {
+            atomic_store_explicit(&impl->state,
+                                  (int)(disconnected ? LUME_AUDIO_BACKEND_DISCONNECTED
+                                                     : LUME_AUDIO_BACKEND_ERROR),
+                                  memory_order_release);
+        }
+        return mapped;
+    }
 
     /* Only transition STOPPED -> RUNNING so an async DISCONNECTED error is never clobbered. */
     int expected = (int)LUME_AUDIO_BACKEND_STOPPED;
-    (void)atomic_compare_exchange_strong_explicit(
-        &impl->state, &expected, (int)LUME_AUDIO_BACKEND_RUNNING,
-        memory_order_acq_rel, memory_order_acquire);
+    if (!atomic_compare_exchange_strong_explicit(
+            &impl->state, &expected, (int)LUME_AUDIO_BACKEND_RUNNING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        int err = atomic_load_explicit(&impl->last_error, memory_order_acquire);
+        return (err < 0) ? err : LUME_AUDIO_ERR_DISCONNECTED;
+    }
     return LUME_AUDIO_OK;
 }
 

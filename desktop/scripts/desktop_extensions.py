@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Apply checked desktop seams to an isolated upstream build checkout."""
 
 from pathlib import Path
@@ -281,18 +282,15 @@ def virtual_displays(p: Seams) -> None:
     options = "apps/desktop/xmake/options.lua"
     p.after(options, "function setup_options_and_dependencies(enable_dependencies)\n", '''
     option("LUME_ENABLE_MIT_VDD")
-        set_default(false)
+        set_default(true)
         set_showmenu(true)
-        set_description("Compile the opt-in MIT virtual display provider on Windows")
+        set_description("MIT Virtual-Display-Driver (MttVDD) is the sole Windows virtual display provider")
     option_end()
 ''')
     p.after("apps/desktop/xmake/targets.lua",
             '            add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")\n',
-            '''            if is_config("LUME_ENABLE_MIT_VDD", true) then
-                add_defines("LUME_ENABLE_MIT_VDD")
-                add_syslinks("Cfgmgr32", "Uuid")
-            end
-''')
+            '            add_defines("LUME_ENABLE_MIT_VDD", "LUME_MIT_VDD_HELPER")\n'
+            '            add_syslinks("Cfgmgr32", "Uuid", "Shell32", "Ole32")\n')
     app = SRC + "app/main.cpp"
     p.after(app, '#include "lume_ext/window_capture_win.h"\n#endif\n',
             '#ifdef _WIN32\n#include "lume_ext/vdisplay_win.h"\n#endif\n')
@@ -312,19 +310,38 @@ def virtual_displays(p: Seams) -> None:
 #endif
 ''' + anchor)
     helper = WIN + "service/session_helper_main.cpp"
+    # A prepared checkout can still contain the previous release's VDD snippets.
+    # Drop only those known generated paths before installing the new ones.
+    generated = p.load(SRC + helper)
+    legacy_destructor = (
+        "    std::string error;\n"
+        "    if (manual_monitors && !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
+        '      LOG_WARN("Could not release manual virtual displays: {}", error);\n'
+    )
+    generated = generated.replace(legacy_destructor, "", 1)
+    legacy_call = "lume::SetOwnedDisplayCount(target, owned, error, /*clear_orphans=*/target == 0);"
+    if legacy_call in generated:
+        call = generated.index(legacy_call)
+        start = generated.rindex("\n  if (set_count) {\n", 0, call)
+        end = generated.index("\n  }\n", call) + len("\n  }\n")
+        generated = generated[:start] + generated[end:]
+    p.files[SRC + helper] = generated
     p.header(helper, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_win.h")
     driver = WIN + "virtual_display/usbmmidd_virtual_display.cpp"
-    p.header(driver, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/usbmmidd_package_win.h")
+    p.header(driver, '#include "usbmmidd_virtual_display.h"\n', "lume_ext/vdisplay_count.h")
     p.replace(SRC + driver, "  std::wstring command_line =\n",
-              "  if (!lume::IsProtectedUsbmmiddPackage(package)) {\n"
-              '    SetError(error, "usbmmidd_package_untrusted");\n'
+              "  if (lume::IsMitVddSoleProvider()) {\n"
+              '    SetError(error, "mit_vdd_sole_provider_required");\n'
               "    return false;\n"
               "  }\n"
               "  std::wstring command_line =\n")
-    p.after(SRC + helper, "  int plugged_by_helper = 0;\n", "  int manual_monitors = 0;\n")
+    p.after(SRC + helper, "  int plugged_by_helper = 0;\n",
+            "  int manual_monitors = 0;\n"
+            "  lume::mit_vdd::RecoveryRetryState recovery_retry;\n")
     p.after(SRC + helper, "  ~VirtualDisplayJobState() {\n    if (worker.joinable()) worker.join();\n",
             "    std::string error;\n"
-            "    if (manual_monitors && !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
+            "    if ((manual_monitors || lume::VirtualDisplayRecoveryPending()) &&\n"
+            "        !lume::SetOwnedDisplayCount(0, manual_monitors, &error))\n"
             "      LOG_WARN(\"Could not release manual virtual displays: {}\", error);\n")
     p.replace(SRC + helper, '''  const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();
   Json json;
@@ -352,6 +369,89 @@ def virtual_displays(p: Seams) -> None:
             '  if (ignored) return false;\n')
     p.after(SRC + helper, '      std::filesystem::path(own).parent_path(), ignored);\n',
             '  if (ignored) return false;\n')
+    p.replace(SRC + helper, "std::string HandleVirtualDisplayCommand(", r"""bool UpdateManagedVirtualDisplays(VirtualDisplayJobState* job, int target,
+                                  bool explicit_request, std::string* error) {
+  int owned = 0;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->plugged_by_helper != 0) {
+      *error = "automatic_virtual_display_active";
+      return false;
+    }
+    owned = job->manual_monitors;
+  }
+  if (!explicit_request && !lume::VirtualDisplayNeedsRecovery(owned)) {
+    if (!lume::VirtualDisplayRecoveryPending()) {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->recovery_retry.Reset();
+    }
+    return true;
+  }
+  const bool ok = lume::SetOwnedDisplayCount(target, owned, error, explicit_request && target == 0);
+  std::lock_guard<std::mutex> lock(job->mutex);
+  job->manual_monitors = owned;
+  if (ok) {
+    job->recovery_retry.Reset();
+  } else if (!explicit_request) {
+    const uint64_t backoff_ms = job->recovery_retry.RecordFailure(GetTickCount64());
+    if (job->recovery_retry.Exhausted()) {
+      LOG_WARN("Automatic virtual display recovery halted after {} failed attempts: {}",
+               job->recovery_retry.consecutive_failures, error ? *error : "");
+    } else {
+      LOG_WARN("Automatic virtual display recovery attempt {} failed ({}); next retry in {} ms",
+               job->recovery_retry.consecutive_failures, error ? *error : "", backoff_ms);
+    }
+  }
+  return ok;
+}
+
+bool ShouldRecoverVirtualDisplays(VirtualDisplayJobState* job, ULONGLONG now) {
+  int owned = 0;
+  bool blocked_by_backoff = false;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->busy || job->plugged_by_helper != 0) return false;
+    blocked_by_backoff = !job->recovery_retry.CanAttempt(now);
+    owned = job->manual_monitors;
+  }
+  if (blocked_by_backoff) {
+    if (!lume::VirtualDisplayRecoveryPending()) {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->recovery_retry.Reset();
+    }
+    return false;
+  }
+  if (lume::VirtualDisplayNeedsRecovery(owned)) return true;
+  if (!lume::VirtualDisplayRecoveryPending()) {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job->recovery_retry.Reset();
+  }
+  return false;
+}
+
+std::string HandleVirtualDisplayCommand(""")
+    p.after(SRC + helper, "  std::string last_stage;\n",
+            "  ULONGLONG next_vdd_probe = 0;\n"
+            "  bool vdd_recovery_seen = false;\n")
+    p.replace(SRC + helper,
+              "    DWORD wait_result =\n        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);", r"""    const ULONGLONG now = GetTickCount64();
+    if (input_desktop_available && !session_locked && !secure_desktop_active &&
+        !credential_ui_visible && now >= next_vdd_probe) {
+      next_vdd_probe = now + 5000;
+      const bool pending = ShouldRecoverVirtualDisplays(&virtual_display_job, now);
+      // Two probes keep normal driver restart/hotplug transients out of the recovery job.
+      if (pending && vdd_recovery_seen) {
+        (void)StartVirtualDisplayJob(&virtual_display_job, "recover", [&](std::string* error) {
+          return UpdateManagedVirtualDisplays(&virtual_display_job, 0, false, error);
+        });
+        vdd_recovery_seen = false;
+      } else {
+        vdd_recovery_seen = pending;
+      }
+    }
+
+    DWORD wait_result =
+        WaitForSessionHelperStateChange(stop_event, desktop_switch_event);""")
     p.replace(SRC + helper, "  const bool mutating =\n",
               '  const bool set_count = command.rfind(lume::kSetDisplayCount, 0) == 0;\n'
               '  const bool mutating = set_count ||\n')
@@ -365,24 +465,16 @@ def virtual_displays(p: Seams) -> None:
     if (target < 0) return BuildErrorJson("invalid_virtual_display_count");
     if (const char* invalid = lume::VirtualDisplayBindingError()) return BuildErrorJson(invalid);
     return StartVirtualDisplayJob(job, "set-count", [job, target](std::string* error) {
-      int owned = 0;
-      {
-        std::lock_guard<std::mutex> lock(job->mutex);
-        if (job->plugged_by_helper != 0) {
-          *error = "automatic_virtual_display_active";
-          return false;
-        }
-        owned = job->manual_monitors;
-      }
-      const bool ok = lume::SetOwnedDisplayCount(target, owned, error, /*clear_orphans=*/target == 0);
-      std::lock_guard<std::mutex> lock(job->mutex);
-      job->manual_monitors = owned;
-      return ok;
+      return UpdateManagedVirtualDisplays(job, target, true, error);
     });
   }
 ''')
+    p.replace(SRC + helper,
+              'if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {',
+              'if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand || '
+              'command == lume::kVirtualDisplayStatusCommand) {')
     unplug = "  if (command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand) {\n"
-    p.replace(SRC + helper, unplug, '''  if (mutating && !lume::UsesLegacyVirtualDisplays()) {
+    p.replace(SRC + helper, unplug, '''  if (mutating) {
     return BuildErrorJson("virtual_display_provider_manual_only");
   }
 ''' + unplug)
@@ -875,12 +967,127 @@ def hub_pair_bridge(p: Seams) -> None:
     p.replace(app, anchor, pair_dispatch + anchor)
 
 
+WINDOWS_DIAGNOSTICS_CLI_HEADER = r'''// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#ifdef _WIN32
+
+#include "lume_ext/display_topology_win.h"
+#include "lume_ext/host_doctor_win.h"
+#include "lume_ext/window_rescue_win.h"
+
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <string_view>
+
+namespace lume {
+
+inline int RunDoctorCli(int argc, char* argv[]) {
+  bool json_output = false;
+  std::optional<std::filesystem::path> journal;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view flag(argv[i]);
+    if (flag == "--json" && !json_output) {
+      json_output = true;
+    } else if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+      journal = std::filesystem::path(argv[++i]);
+    } else {
+      std::cerr << "Usage: --doctor [--json] [--journal <path>]\n";
+      return 2;
+    }
+  }
+  const auto journal_path =
+      journal ? *journal : lume::display_topology::PreferredJournalPath();
+  const auto probe = lume::host_doctor::CollectWin32HostProbe(journal_path);
+  const auto report = lume::host_doctor::EvaluateHostDoctor(probe);
+  std::cout << (json_output ? lume::host_doctor::FormatDoctorJson(report)
+                            : lume::host_doctor::FormatDoctorText(report));
+  return report.overall_ok ? 0 : 1;
+}
+
+inline int RunRestoreDisplaysCli(int argc, char* argv[]) {
+  std::optional<std::filesystem::path> journal;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view flag(argv[i]);
+    if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+      journal = std::filesystem::path(argv[++i]);
+    } else {
+      std::cerr << "Usage: --restore-displays [--journal <path>]\n";
+      return 2;
+    }
+  }
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  const auto journal_path =
+      journal ? *journal : lume::display_topology::PreferredJournalPath();
+  const auto owner = lume::mit_vdd::RecoveryJournalBinding(journal_path.filename().wstring());
+  lume::display_topology::Win32TopologyBackend topology_backend(owner);
+  lume::display_topology::VerificationReport verify{};
+  const auto res = lume::display_topology::RestoreFromJournalFile(
+      topology_backend, journal_path, &verify, /*remove_journal_on_success=*/owner.empty());
+  if (res.action == "no_journal") {
+    std::cout << "restore_displays=noop action=no_journal journal=\""
+              << lume::display_topology::detail::WideToUtf8(journal_path.wstring()) << "\"\n";
+    return 0;
+  }
+  if (!res.ok) {
+    std::cerr << "restore_displays=failed action=" << res.action
+              << " error=" << res.error << '\n';
+    return 1;
+  }
+  lume::window_rescue::Win32WindowBackend window_backend(owner);
+  const auto rescue = lume::window_rescue::RescueStrandedWindows(window_backend);
+  std::cout << "restore_displays=ok action=" << res.action
+            << " restored_active=" << verify.restored_active
+            << " missing_targets=" << verify.missing_targets
+            << " windows_rescued=" << rescue.moved
+            << " windows_settled=" << rescue.settled_reapplied
+            << " windows_failed=" << rescue.failed << '\n';
+  return 0;
+}
+
+}  // namespace lume
+
+#endif  // _WIN32
+'''
+
+
+def windows_diagnostics(p: Seams) -> None:
+    """Expose read-only --doctor and --restore-displays CLI hooks on lumeworkspace.exe."""
+    p.generated["win_diagnostics_cli.h"] = WINDOWS_DIAGNOSTICS_CLI_HEADER
+    app = SRC + "app/main.cpp"
+    p.after(app, '#include "lume_ext/hub_pair_bridge.h"\n',
+            '#ifdef _WIN32\n#include "lume_ext/win_diagnostics_cli.h"\n#endif\n')
+    anchor = '  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {\n'
+    dispatch = r'''#ifdef _WIN32
+  if (argc > 1 && std::strcmp(argv[1], "--doctor") == 0) {
+    EnsureConsoleForCli();
+    return lume::RunDoctorCli(argc, argv);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--restore-displays") == 0) {
+    EnsureConsoleForCli();
+    return lume::RunRestoreDisplaysCli(argc, argv);
+  }
+#endif
+'''
+    p.replace(app, anchor, dispatch + anchor)
+    targets = "apps/desktop/xmake/targets.lua"
+    desktop_links_anchor = (
+        '            add_links("Advapi32", "Wtsapi32", "Ole32", "Userenv")\n'
+        '            add_deps("wgc_plugin", "crossdesk_service", "crossdesk_session_helper")\n'
+        '            add_syslinks("Dwmapi")\n'
+    )
+    p.after(targets, desktop_links_anchor,
+            '            add_syslinks("Cfgmgr32", "Setupapi", "Dxgi", "Shell32", "Uuid")\n')
+
+
 def apply_extensions(root: Path) -> None:
     provider = Seams(root)
     window_capture(provider)
     input_coexistence(provider)
     virtual_displays(provider)
     hub_pair_bridge(provider)
+    windows_diagnostics(provider)
     windows_service_startup(provider)
     upstream_sponsors(provider)
     provider.replace("deps/thirdparty/slint/xmake.lua",

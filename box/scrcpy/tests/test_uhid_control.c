@@ -93,6 +93,13 @@ static void test_uhid_encoders(void) {
     CHECK(lume_scrcpy_ctrl_encode_back_or_screen_on(false, buf, sizeof(buf), &len) == 0);
     CHECK(len == 2u && buf[0] == LUME_SCRCPY_CTRL_BACK_OR_SCREEN_ON && buf[1] == 1u);
 
+    /* START_APP (type 16, u8 len + UTF-8 package name) */
+    CHECK(lume_scrcpy_ctrl_encode_start_app("com.android.settings", buf, sizeof(buf), &len) == 0);
+    CHECK(len == 22u && buf[0] == LUME_SCRCPY_CTRL_START_APP && buf[1] == 20u);
+    CHECK(memcmp(buf + 2, "com.android.settings", 20u) == 0);
+    CHECK(lume_scrcpy_ctrl_encode_start_app("", buf, sizeof(buf), &len) == -EINVAL);
+    CHECK(lume_scrcpy_ctrl_encode_start_app("com.android.settings", buf, 10u, &len) == -ENOBUFS);
+
     /* RESET_VIDEO (type 17, 1 byte) */
     CHECK(lume_scrcpy_ctrl_encode_reset_video(buf, sizeof(buf), &len) == 0);
     CHECK(len == 1u && buf[0] == LUME_SCRCPY_CTRL_RESET_VIDEO);
@@ -173,7 +180,7 @@ static void test_contract3_builders_and_fifo_eviction(void) {
     CHECK(lume_scrcpy_bus_build_source_request("req-42", "pixel-usb-1", "Notes \"App\"", json, sizeof(json), &jlen) == 0);
     CHECK(strcmp(json,
                  "{\"v\":1,\"type\":\"source.request\",\"req_id\":\"req-42\",\"protocol\":\"scrcpy\","
-                 "\"peer_id\":\"pixel-usb-1\",\"label\":\"Notes \\\"App\\\"\"}") == 0);
+                 "\"peer_id\":\"pixel-usb-1\",\"label\":\"Notes \\\"App\\\"\",\"auth_strength\":\"none\"}") == 0);
 
     CHECK(lume_scrcpy_bus_build_tile_upsert(1u, "Notes App", 1920u, 1080u, true, true, json, sizeof(json), &jlen) == 0);
     CHECK(strcmp(json,
@@ -201,6 +208,22 @@ static void test_contract3_builders_and_fifo_eviction(void) {
               "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false,\"text\":\"A\\u0026B\"}",
               &parsed) == 0);
     CHECK(parsed.type == LUME_SCRCPY_BUS_MSG_INPUT_EVENT && parsed.data.input_event.kind == LUME_SCRCPY_INPUT_TEXT);
+    /* 1024 JSON-escaped bytes (~6.2 KiB wire frame) must fit within LUME_SCRCPY_BUS_LINE_MAX (8192). */
+    {
+        char big_text[LUME_SCRCPY_BUS_LINE_MAX];
+        const char *prefix = "{\"v\":1,\"type\":\"input.event\",\"tile_id\":1,\"kind\":\"text\",\"nx\":0,\"ny\":0,\"code\":0,\"down\":false,\"text\":\"";
+        const char *suffix = "\"}";
+        size_t pos = strlen(prefix);
+        memcpy(big_text, prefix, pos);
+        for (size_t i = 0u; i < 1024u; i++) {
+            memcpy(big_text + pos, "\\u0026", 6u);
+            pos += 6u;
+        }
+        memcpy(big_text + pos, suffix, strlen(suffix) + 1u);
+        CHECK(strlen(big_text) > 4096u && strlen(big_text) < LUME_SCRCPY_BUS_LINE_MAX);
+        CHECK(lume_scrcpy_bus_parse_line(big_text, &parsed) == 0);
+        CHECK(parsed.type == LUME_SCRCPY_BUS_MSG_INPUT_EVENT && parsed.data.input_event.kind == LUME_SCRCPY_INPUT_TEXT);
+    }
     /* P1-4: truncated JSON objects ending in comma or missing '}' must fail */
     CHECK(lume_scrcpy_bus_parse_line("{\"v\":1,\"type\":\"input.release_all\",\"tile_id\":1,", &parsed) == -EBADMSG);
     CHECK(lume_scrcpy_bus_parse_line("{\"v\":1,\"type\":\"source.evict\",\"tile_id\":1,\"reason\":\"fifo_capacity\",", &parsed) == -EBADMSG);

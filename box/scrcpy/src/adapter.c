@@ -1,14 +1,29 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if !defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "lume_scrcpy_adapter.h"
 #include "scrcpy_internal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 size_t lume_scrcpy_json_escape(char *dst, size_t dst_cap, const char *src, size_t src_len) {
     if (!dst || dst_cap == 0u) {
@@ -123,18 +138,186 @@ static bool validate_text_field(const char *val, size_t max_len) {
     return has_non_space;
 }
 
-int lume_scrcpy_bus_build_source_request(const char *req_id,
-                                         const char *peer_id,
-                                         const char *label,
-                                         char *out,
-                                         size_t out_cap,
-                                         size_t *out_len) {
+bool lume_scrcpy_validate_auth_strength(const char *auth_strength) {
+    if (!auth_strength) {
+        return false;
+    }
+    return strcmp(auth_strength, "cryptographic") == 0 ||
+           strcmp(auth_strength, "token") == 0 ||
+           strcmp(auth_strength, "none") == 0;
+}
+
+bool lume_scrcpy_validate_idle_timeout_ms(uint32_t idle_timeout_ms) {
+    return idle_timeout_ms >= LUME_SCRCPY_MIN_IDLE_TIMEOUT_MS &&
+           idle_timeout_ms <= LUME_SCRCPY_MAX_IDLE_TIMEOUT_MS;
+}
+
+bool lume_scrcpy_validate_heartbeat_interval_ms(uint32_t heartbeat_interval_ms) {
+    return heartbeat_interval_ms >= LUME_SCRCPY_MIN_HEARTBEAT_MS &&
+           heartbeat_interval_ms <= LUME_SCRCPY_MAX_HEARTBEAT_MS;
+}
+
+const char *lume_scrcpy_lifecycle_state_str(LumeScrcpyLifecycleState state) {
+    switch (state) {
+    case LUME_SCRCPY_LIFECYCLE_STARTING:
+        return "starting";
+    case LUME_SCRCPY_LIFECYCLE_ACTIVE:
+        return "active";
+    case LUME_SCRCPY_LIFECYCLE_IDLE:
+        return "idle";
+    case LUME_SCRCPY_LIFECYCLE_DRAINING:
+        return "draining";
+    case LUME_SCRCPY_LIFECYCLE_STOPPED:
+        return "stopped";
+    default:
+        return NULL;
+    }
+}
+
+LumeScrcpyLifecycleState lume_scrcpy_adapter_lifecycle_state(const LumeScrcpyAdapter *adapter) {
+    if (!adapter) {
+        return LUME_SCRCPY_LIFECYCLE_STOPPED;
+    }
+    switch (adapter->state) {
+    case LUME_SCRCPY_ADAPTER_IDLE:
+        return LUME_SCRCPY_LIFECYCLE_IDLE;
+    case LUME_SCRCPY_ADAPTER_CONSENT_PENDING:
+        return LUME_SCRCPY_LIFECYCLE_STARTING;
+    case LUME_SCRCPY_ADAPTER_ACTIVE:
+        return LUME_SCRCPY_LIFECYCLE_ACTIVE;
+    case LUME_SCRCPY_ADAPTER_DENIED:
+    case LUME_SCRCPY_ADAPTER_EVICTED:
+        return LUME_SCRCPY_LIFECYCLE_DRAINING;
+    case LUME_SCRCPY_ADAPTER_STOPPED:
+    default:
+        return LUME_SCRCPY_LIFECYCLE_STOPPED;
+    }
+}
+
+static uint32_t count_open_fds_dir(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] != '.') {
+            count++;
+        }
+    }
+    closedir(d);
+    return count > 0u ? count - 1u : 0u;
+}
+
+void lume_scrcpy_probe_process_resources(uint32_t *out_rss_mb, uint32_t *out_open_fds) {
+    uint32_t rss_mb = 0u;
+    uint32_t open_fds = 0u;
+
+#if defined(__linux__)
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        unsigned long size_pages = 0ul;
+        unsigned long rss_pages = 0ul;
+        if (fscanf(f, "%lu %lu", &size_pages, &rss_pages) == 2) {
+            long page_sz = sysconf(_SC_PAGESIZE);
+            if (page_sz > 0) {
+                uint64_t bytes = (uint64_t)rss_pages * (uint64_t)page_sz;
+                rss_mb = (uint32_t)(bytes / (1024u * 1024u));
+            }
+        }
+        fclose(f);
+    }
+    open_fds = count_open_fds_dir("/proc/self/fd");
+#elif defined(__APPLE__)
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        rss_mb = (uint32_t)(info.resident_size / (1024u * 1024u));
+    } else {
+        struct rusage ru;
+        if (getrusage(RUSAGE_SELF, &ru) == 0) {
+            rss_mb = (uint32_t)((uint64_t)ru.ru_maxrss / (1024u * 1024u));
+        }
+    }
+    open_fds = count_open_fds_dir("/dev/fd");
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        rss_mb = (uint32_t)((uint64_t)ru.ru_maxrss / 1024u);
+    }
+#endif
+
+    if (out_rss_mb) {
+        *out_rss_mb = rss_mb;
+    }
+    if (out_open_fds) {
+        *out_open_fds = open_fds;
+    }
+}
+
+int lume_scrcpy_bus_build_adapter_heartbeat(LumeScrcpyLifecycleState state,
+                                            const char *auth_strength,
+                                            uint64_t idle_ms,
+                                            uint32_t rss_mb,
+                                            uint32_t open_fds,
+                                            uint32_t active_tiles,
+                                            char *out,
+                                            size_t out_cap,
+                                            size_t *out_len) {
+    if (!out || out_cap == 0u || active_tiles > LUME_SCRCPY_MAX_ACTIVE_TILES) {
+        return -EINVAL;
+    }
+    const char *state_str = lume_scrcpy_lifecycle_state_str(state);
+    if (!state_str) {
+        return -EINVAL;
+    }
+    const char *auth = auth_strength ? auth_strength : LUME_SCRCPY_DEFAULT_AUTH_STRENGTH;
+    if (!lume_scrcpy_validate_auth_strength(auth)) {
+        return -EINVAL;
+    }
+
+    int n = snprintf(
+        out,
+        out_cap,
+        "{\"v\":%u,\"type\":\"adapter.heartbeat\",\"adapter\":\"%s\",\"state\":\"%s\","
+        "\"auth_strength\":\"%s\",\"idle_ms\":%llu,\"rss_mb\":%u,\"open_fds\":%u,"
+        "\"active_tiles\":%u}",
+        LUME_SCRCPY_BUS_VERSION,
+        LUME_SCRCPY_ADAPTER_NAME,
+        state_str,
+        auth,
+        (unsigned long long)idle_ms,
+        (unsigned int)rss_mb,
+        (unsigned int)open_fds,
+        (unsigned int)active_tiles);
+    if (n < 0 || (size_t)n >= out_cap) {
+        out[0] = '\0';
+        return -ENOBUFS;
+    }
+    if (out_len) {
+        *out_len = (size_t)n;
+    }
+    return 0;
+}
+
+int lume_scrcpy_bus_build_source_request_ex(const char *req_id,
+                                            const char *peer_id,
+                                            const char *label,
+                                            const char *auth_strength,
+                                            char *out,
+                                            size_t out_cap,
+                                            size_t *out_len) {
     if (!out || out_cap == 0u) {
         return -EINVAL;
     }
     if (!validate_req_id(req_id) ||
         !validate_text_field(peer_id, LUME_SCRCPY_PEER_ID_MAX) ||
         !validate_text_field(label, LUME_SCRCPY_LABEL_MAX)) {
+        return -EINVAL;
+    }
+    const char *auth = auth_strength ? auth_strength : LUME_SCRCPY_DEFAULT_AUTH_STRENGTH;
+    if (!lume_scrcpy_validate_auth_strength(auth)) {
         return -EINVAL;
     }
 
@@ -149,11 +332,12 @@ int lume_scrcpy_bus_build_source_request(const char *req_id,
         out,
         out_cap,
         "{\"v\":%u,\"type\":\"source.request\",\"req_id\":\"%s\",\"protocol\":\"scrcpy\","
-        "\"peer_id\":\"%s\",\"label\":\"%s\"}",
+        "\"peer_id\":\"%s\",\"label\":\"%s\",\"auth_strength\":\"%s\"}",
         LUME_SCRCPY_BUS_VERSION,
         esc_req,
         esc_peer,
-        esc_label);
+        esc_label,
+        auth);
     if (n < 0 || (size_t)n >= out_cap) {
         out[0] = '\0';
         return -ENOBUFS;
@@ -164,7 +348,18 @@ int lume_scrcpy_bus_build_source_request(const char *req_id,
     return 0;
 }
 
-int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
+int lume_scrcpy_bus_build_source_request(const char *req_id,
+                                         const char *peer_id,
+                                         const char *label,
+                                         char *out,
+                                         size_t out_cap,
+                                         size_t *out_len) {
+    return lume_scrcpy_bus_build_source_request_ex(
+        req_id, peer_id, label, LUME_SCRCPY_DEFAULT_AUTH_STRENGTH, out, out_cap, out_len);
+}
+
+static int build_tile(const char *type,
+                                      uint32_t tile_id,
                                       const char *label,
                                       uint32_t width,
                                       uint32_t height,
@@ -189,10 +384,11 @@ int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
     int n = snprintf(
         out,
         out_cap,
-        "{\"v\":%u,\"type\":\"tile.upsert\",\"tile_id\":%u,\"kind\":\"scrcpy\","
+        "{\"v\":%u,\"type\":\"%s\",\"tile_id\":%u,\"kind\":\"scrcpy\","
         "\"label\":\"%s\",\"width\":%u,\"height\":%u,\"online\":%s,"
         "\"audio_active\":%s,\"single_window\":true}",
         LUME_SCRCPY_BUS_VERSION,
+        type,
         tile_id,
         esc_label,
         width,
@@ -207,6 +403,30 @@ int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
         *out_len = (size_t)n;
     }
     return 0;
+}
+
+int lume_scrcpy_bus_build_tile_upsert(uint32_t tile_id,
+                                      const char *label,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      bool online,
+                                      bool audio_active,
+                                      char *out,
+                                      size_t out_cap,
+                                      size_t *out_len) {
+    return build_tile("tile.upsert", tile_id, label, width, height, online, audio_active,
+                      out, out_cap, out_len);
+}
+
+int lume_scrcpy_bus_build_source_attach(uint32_t tile_id,
+                                       const char *label,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       bool audio_active,
+                                       char *out,
+                                       size_t out_cap) {
+    return build_tile("source.attach", tile_id, label, width, height, true, audio_active,
+                      out, out_cap, NULL);
 }
 
 /* ---- Minimal strict JSON object reader for Contract 3 NDJSON frames ---- */
@@ -510,6 +730,9 @@ int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out) {
     double ny = 0.0;
     uint32_t code = 0u;
     bool down = false;
+    bool has_ok = false;
+    bool ok = false;
+    char visibility[16] = {0};
 
     bool has_text = false;
     char text_buf[1025];
@@ -568,6 +791,11 @@ int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out) {
             rc = parse_json_u32(&p, &code);
         } else if (strcmp(key, "down") == 0) {
             rc = parse_json_bool(&p, &down);
+        } else if (strcmp(key, "ok") == 0) {
+            rc = parse_json_bool(&p, &ok);
+            has_ok = true;
+        } else if (strcmp(key, "visibility") == 0) {
+            rc = parse_json_string(&p, visibility, sizeof(visibility));
         } else if (strcmp(key, "text") == 0) {
             rc = parse_json_string(&p, text_buf, sizeof(text_buf));
             has_text = true;
@@ -680,9 +908,28 @@ int lume_scrcpy_bus_parse_line(const char *line, LumeScrcpyBusMsg *out) {
         return 0;
     }
 
-    if (strcmp(type_str, "input.release_all") == 0) {
+    if (strcmp(type_str, "input.release_all") == 0 || strcmp(type_str, "source.reset") == 0) {
         out->type = LUME_SCRCPY_BUS_MSG_INPUT_RELEASE_ALL;
         out->data.input_release_all.tile_id = tile_id;
+        return 0;
+    }
+    if (strcmp(type_str, "ack") == 0 && has_ok) {
+        out->type = LUME_SCRCPY_BUS_MSG_ACK;
+        out->data.ack_ok = ok;
+        return 0;
+    }
+    if (strcmp(type_str, "source.ping") == 0) {
+        out->type = LUME_SCRCPY_BUS_MSG_SOURCE_PING;
+        return 0;
+    }
+    if (strcmp(type_str, "tile.qos") == 0 && tile_id != 0u) {
+        bool hidden = strcmp(visibility, "hidden") == 0;
+        if (!hidden && strcmp(visibility, "focus") != 0 && strcmp(visibility, "peripheral") != 0) {
+            return -EBADMSG;
+        }
+        out->type = LUME_SCRCPY_BUS_MSG_TILE_QOS;
+        out->data.tile_qos.tile_id = tile_id;
+        out->data.tile_qos.hidden = hidden;
         return 0;
     }
 
@@ -785,6 +1032,19 @@ int lume_scrcpy_adapter_set_display_power(LumeScrcpyAdapter *adapter, bool on) {
     uint8_t msg[8];
     size_t len = 0u;
     int rc = lume_scrcpy_ctrl_encode_set_display_power(on, msg, sizeof(msg), &len);
+    if (rc != 0) {
+        return rc;
+    }
+    return emit_ctrl_bytes(adapter, msg, len);
+}
+
+int lume_scrcpy_adapter_start_app(LumeScrcpyAdapter *adapter, const char *package_name) {
+    if (!adapter || !package_name || package_name[0] == '\0') {
+        return -EINVAL;
+    }
+    uint8_t msg[260];
+    size_t len = 0u;
+    int rc = lume_scrcpy_ctrl_encode_start_app(package_name, msg, sizeof(msg), &len);
     if (rc != 0) {
         return rc;
     }

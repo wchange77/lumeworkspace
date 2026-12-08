@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Only stage_native.sh --emulator-x86_64 uses this: keep ARM64 release outputs separate.
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.layout.buildDirectory.set(
+            project.rootProject.layout.projectDirectory.dir('build/native/emulator-x86_64/app'))
+        project.pluginManager.withPlugin('com.android.application') {
+            project.extensions.getByName('androidComponents').finalizeDsl({ android ->
+                android.defaultConfig.ndk.abiFilters.clear()
+                android.defaultConfig.ndk.abiFilters.add('x86_64')
+            } as org.gradle.api.Action)
+        }
+    }
+}

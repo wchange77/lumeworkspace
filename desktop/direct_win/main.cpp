@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "capture_validation.h"
+#include "display_topology_win.h"
+#include "host_doctor_win.h"
+#include "window_rescue_win.h"
+
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <climits>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -70,6 +76,31 @@ void SelfTest() {
   const auto producer = MakeDevice(nullptr);
   const auto consumer = MakeDevice(nullptr).as<ID3D11Device1>();
   TestFrameIngress(producer.get(), consumer.get());
+
+  // Headless in-memory topology, window-rescue, and host-doctor smoke check.
+  lume::display_topology::MockTopologyBackend mock;
+  lume::display_topology::DisplayTarget phys{};
+  phys.stable_key = "selftest:phys:0";
+  phys.device_path = "selftest-panel";
+  phys.adapter_name = "PCI\\selftest";
+  phys.target_id = 1;
+  phys.target_available = true;
+  phys.active = false;
+  phys.width = 1920;
+  phys.height = 1080;
+  mock.state.targets = {phys};
+  const auto recovered = lume::display_topology::ensure_primary_physical_active(mock);
+  Require(recovered.ok && recovered.changed, "display topology black-screen self-test failed");
+
+  const auto plan = lume::window_rescue::PlanWindowRescue(
+      {{1, {0, 0, 1920, 1080}, {0, 0, 1920, 1040}, 96, true, false, true}},
+      {{10, {3000, 100, 3800, 700}, 0, 96, true, false, false, false, false, true, true}});
+  Require(plan.has_target_work_area && plan.moves.size() == 1 &&
+              lume::window_rescue::ContainsRect(plan.target_work_area, plan.moves[0].to_rect),
+          "window rescue planner self-test failed");
+
+  const auto doctor = lume::host_doctor::EvaluateHostDoctor(lume::host_doctor::HostProbeData{});
+  Require(!lume::host_doctor::FormatDoctorJson(doctor).empty(), "host doctor formatter self-test failed");
   std::cout << "SELF-TEST PASSED (headless D3D11 WARP, DXGI_SHARED=2)\n";
 }
 
@@ -157,10 +188,131 @@ unsigned ParseUnsigned(std::string_view text, unsigned min, unsigned max, const 
   return value;
 }
 
+void ListWindows() {
+  struct WindowItem {
+    HWND hwnd;
+    DWORD pid;
+    UINT dpi;
+    RECT bounds;
+    std::string title;
+  };
+  std::vector<WindowItem> windows;
+  const auto collect = [](HWND hwnd, LPARAM data) -> BOOL {
+    if (!hwnd || GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+    wchar_t title[512]{};
+    const int length = GetWindowTextW(hwnd, title, 512);
+    if (length <= 0) return TRUE;
+    RECT bounds{};
+    if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds)) != S_OK &&
+        !GetWindowRect(hwnd, &bounds)) return TRUE;
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return TRUE;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(hwnd, &pid)) return TRUE;
+    auto* out = reinterpret_cast<std::vector<WindowItem>*>(data);
+    out->push_back({hwnd, pid, GetDpiForWindow(hwnd), bounds,
+                    winrt::to_string(std::wstring_view(title, static_cast<size_t>(length)))});
+    return TRUE;
+  };
+  EnumWindows(collect, reinterpret_cast<LPARAM>(&windows));
+  std::cout << "Windows (" << windows.size() << "):\n";
+  for (const auto& w : windows) {
+    std::cout << "  hwnd=0x" << std::hex << reinterpret_cast<uintptr_t>(w.hwnd) << std::dec
+              << " pid=" << w.pid << " dpi=" << w.dpi
+              << ' ' << (w.bounds.right - w.bounds.left) << 'x' << (w.bounds.bottom - w.bounds.top)
+              << " \"" << w.title << "\"\n";
+  }
+}
+
+void CaptureWindow(HWND window, unsigned fps, unsigned duration) {
+  Require(winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported(),
+          "Windows Graphics Capture is unavailable in this session");
+  Require(window != nullptr && IsWindow(window), "window handle is not valid");
+  const auto adapter = SelectHardware();
+  const auto producer = MakeDevice(adapter.get());
+  const auto consumer = MakeDevice(adapter.get()).as<ID3D11Device1>();
+  using TimeSpan = winrt::Windows::Foundation::TimeSpan;
+  WgcSource source(producer.get(), 1, TimeSpan{10'000'000 / fps});
+  source.SelectWindow(window);
+  source.SetVisibility(LUME_DIRECT_VIS_FOCUS);
+
+  const auto started = steady_clock::now();
+  const auto deadline = started + seconds(duration);
+  bool closed = false;
+  do {
+    const HRESULT result = source.Poll();
+    if (result == DXGI_ERROR_ACCESS_LOST) {
+      closed = true;
+      break;
+    }
+    winrt::check_hresult(result);
+    if (result == S_OK) {
+      LumeFrameDescriptor frame{};
+      LumeFrameToken token{};
+      Require(source.tile().ConsumeLatest(&frame, &token) == LUME_POOL_OK,
+              "could not read the published window frame");
+      Require(static_cast<bool>(OpenFrame(consumer.get(), frame)), "could not open the published window frame");
+      VerifyRelease(source.tile(), frame, token);
+    }
+    const auto remaining = ceil<milliseconds>(deadline - steady_clock::now()).count();
+    if (remaining > 0) source.WaitForFrame(static_cast<DWORD>((std::min)(remaining, int64_t{100})));
+  } while (steady_clock::now() < deadline);
+  source.SetVisibility(LUME_DIRECT_VIS_HIDDEN);
+  const auto pool = source.tile().Stats();
+  const auto handles = source.tile().Handles();
+  const auto capture = source.Stats();
+  Require(pool.in_flight == 0 && pool.submitted_total == pool.released_total &&
+          handles.opened == handles.closed && capture.exports.opened == capture.exports.closed,
+          "DXGI single-window capture leaked a frame or an NT handle");
+  std::cout << "DXGI_SHARED=2 single_window=true frames=" << pool.consumed_total
+            << " closed=" << (closed ? "true" : "false") << " nt_handles_leaked=0\n";
+}
+
+int RestoreDisplays(const std::filesystem::path& journal_path) {
+  const auto owner = lume::mit_vdd::RecoveryJournalBinding(journal_path.filename().wstring());
+  lume::display_topology::Win32TopologyBackend topology_backend(owner);
+  lume::display_topology::VerificationReport verify{};
+  const auto res = lume::display_topology::RestoreFromJournalFile(
+      topology_backend, journal_path, &verify, /*remove_journal_on_success=*/owner.empty());
+  if (res.action == "no_journal") {
+    std::cout << "restore_displays=noop action=no_journal journal=\""
+              << lume::display_topology::detail::WideToUtf8(journal_path.wstring()) << "\"\n";
+    return 0;
+  }
+  if (!res.ok) {
+    std::cerr << "restore_displays=failed action=" << res.action
+              << " error=" << res.error << '\n';
+    return 1;
+  }
+  lume::window_rescue::Win32WindowBackend window_backend(owner);
+  const auto rescue = lume::window_rescue::RescueStrandedWindows(window_backend);
+  std::cout << "restore_displays=ok action=" << res.action
+            << " restored_active=" << verify.restored_active
+            << " missing_targets=" << verify.missing_targets
+            << " windows_rescued=" << rescue.moved
+            << " windows_settled=" << rescue.settled_reapplied
+            << " windows_failed=" << rescue.failed << '\n';
+  return 0;
+}
+
+int RunDoctor(bool json_output, const std::filesystem::path& journal_path) {
+  const auto probe = lume::host_doctor::CollectWin32HostProbe(journal_path);
+  const auto report = lume::host_doctor::EvaluateHostDoctor(probe);
+  std::cout << (json_output ? lume::host_doctor::FormatDoctorJson(report)
+                            : lume::host_doctor::FormatDoctorText(report));
+  return report.overall_ok ? 0 : 1;
+}
+
 void Usage(std::ostream& out) {
   out << "Usage: lume-direct-win.exe --self-test\n"
       << "       lume-direct-win.exe --list-displays\n"
-      << "       lume-direct-win.exe --capture-display <index> [--fps 60] [--seconds 3]\n";
+      << "       lume-direct-win.exe --list-windows\n"
+      << "       lume-direct-win.exe --restore-displays [--journal <path>]\n"
+      << "       lume-direct-win.exe --doctor [--json] [--journal <path>]\n"
+      << "       lume-direct-win.exe --capture-display <index> [--fps 60] [--seconds 3]\n"
+      << "       lume-direct-win.exe --capture-window <hwnd> [--fps 60] [--seconds 3]\n";
 }
 
 }  // namespace
@@ -184,8 +336,39 @@ int main(int argc, char* argv[]) {
       ListDisplays(Displays());
       return 0;
     }
-    if (argc < 3 || mode != "--capture-display") throw std::invalid_argument("invalid capture command");
-    const unsigned index = ParseUnsigned(argv[2], 0, UINT_MAX, "display index must be nonnegative");
+    if (argc == 2 && mode == "--list-windows") {
+      ListWindows();
+      return 0;
+    }
+    if (mode == "--restore-displays") {
+      std::optional<std::filesystem::path> journal;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view flag{argv[i]};
+        if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+          journal = std::filesystem::path(argv[++i]);
+        } else {
+          throw std::invalid_argument("invalid --restore-displays option");
+        }
+      }
+      return RestoreDisplays(journal ? *journal : lume::display_topology::DefaultJournalPath());
+    }
+    if (mode == "--doctor") {
+      bool json_output = false;
+      std::optional<std::filesystem::path> journal;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view flag{argv[i]};
+        if (flag == "--json" && !json_output) {
+          json_output = true;
+        } else if (flag == "--journal" && !journal && i + 1 < argc && argv[i + 1][0] != '\0') {
+          journal = std::filesystem::path(argv[++i]);
+        } else {
+          throw std::invalid_argument("invalid --doctor option");
+        }
+      }
+      return RunDoctor(json_output, journal ? *journal : lume::display_topology::DefaultJournalPath());
+    }
+    if (argc < 3 || (mode != "--capture-display" && mode != "--capture-window"))
+      throw std::invalid_argument("invalid capture command");
     unsigned fps = 0;
     unsigned seconds = 0;
     for (int i = 3; i < argc; i += 2) {
@@ -196,6 +379,23 @@ int main(int argc, char* argv[]) {
         seconds = ParseUnsigned(argv[i + 1], 1, 3600, "--seconds must be 1..3600");
       else throw std::invalid_argument("unknown or repeated capture option");
     }
+    if (mode == "--capture-window") {
+      std::string_view raw{argv[2]};
+      int base = 10;
+      if (raw.substr(0, 2) == "0x" || raw.substr(0, 2) == "0X") {
+        raw.remove_prefix(2);
+        base = 16;
+      }
+      uintptr_t parsed = 0;
+      const auto res = std::from_chars(raw.data(), raw.data() + raw.size(), parsed, base);
+      if (raw.empty() || res.ec != std::errc{} || res.ptr != raw.data() + raw.size() || parsed == 0) {
+        throw std::invalid_argument("invalid window handle; use --list-windows");
+      }
+      apartment.emplace();
+      CaptureWindow(reinterpret_cast<HWND>(parsed), fps ? fps : 60, seconds ? seconds : 3);
+      return 0;
+    }
+    const unsigned index = ParseUnsigned(argv[2], 0, UINT_MAX, "display index must be nonnegative");
     const auto displays = Displays();
     if (index >= displays.size()) throw std::invalid_argument("display index is out of range; use --list-displays");
     apartment.emplace();

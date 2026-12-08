@@ -43,9 +43,11 @@ extern "C" {
 #define LUME_EHID_NAK_BAD_LENGTH    2u
 #define LUME_EHID_NAK_BAD_REPORT_ID 3u
 #define LUME_EHID_NAK_BAD_VALUE     4u
+#define LUME_EHID_NAK_NOT_READY     5u /* Release required or HID endpoint unavailable */
 
 #define LUME_EHID_FRAME_OVERHEAD 6u
 #define LUME_EHID_MAX_PAYLOAD    255u
+#define LUME_EHID_MAX_ECHO       64u
 #define LUME_EHID_MAX_FRAME      (LUME_EHID_FRAME_OVERHEAD + LUME_EHID_MAX_PAYLOAD)
 
 /*
@@ -68,6 +70,24 @@ size_t lume_ehid_frame_build(uint8_t cmd,
  */
 int lume_ehid_frame_parse(const uint8_t* buf,
                           size_t n,
+                          uint8_t* out_cmd,
+                          const uint8_t** out_data,
+                          size_t* out_len);
+
+typedef struct LumeEhidStream {
+    size_t used;
+    uint8_t bytes[LUME_EHID_MAX_FRAME];
+} LumeEhidStream;
+
+/*
+ * Feed one serial byte into a zero-initialized decoder. Returns >0 for a
+ * valid frame, 0 while incomplete, and -1 for discarded malformed input.
+ * A bad candidate consumes its declared length; payload bytes never become
+ * a second frame. The decoded payload is valid until the next byte is fed.
+ * Set used to zero at a transport boundary or receive timeout.
+ */
+int lume_ehid_stream_byte(LumeEhidStream* stream,
+                          uint8_t byte,
                           uint8_t* out_cmd,
                           const uint8_t** out_data,
                           size_t* out_len);

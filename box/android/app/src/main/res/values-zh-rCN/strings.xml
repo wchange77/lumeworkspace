@@ -24,8 +24,11 @@
     <string name="pairing_opening">正在开启…</string>
     <string name="pairing_close">停止配对</string>
     <string name="pairing_closing">正在停止…</string>
-    <string name="pairing_off_hint">在这里显示配对码，再用手机扫码。</string>
-    <string name="pairing_scan_hint">用手机相机或 LumeCast 扫码，再核对手机上显示的是这 6 位数字。</string>
+    <string name="pairing_off_hint">在这里开启配对后，在手机 LumeCast 或电脑端输入 6 位配对码。</string>
+    <string name="pairing_scan_hint">在手机 LumeCast 或电脑端输入 6 位配对码</string>
+    <string name="pairing_overlay_title">配对 LumeBox</string>
+    <string name="pairing_show_fullscreen">全屏显示配对码</string>
+    <string name="pairing_overlay_hide">隐藏</string>
     <string name="pairing_no_lan">盒子连上 Wi-Fi 或有线网络后才能显示二维码。</string>
     <string name="pairing_qr_too_long">配对链接太长，放不进二维码。请在「高级选项」里复制链接。</string>
     <string name="pairing_expires_in">%1$s 后失效</string>
@@ -123,11 +126,17 @@
     <string name="airplay_ready">已就绪 · 在「屏幕镜像」中选择“%1$s”。</string>
     <string name="airplay_ready_pin">已就绪 · 选择“%1$s”（需输入 PIN 码）。</string>
     <string name="airplay_pin_code">AirPlay PIN 码：%1$s</string>
+    <string name="airplay_pin_overlay_title">AirPlay 配对码</string>
+    <string name="airplay_pin_overlay_hint">请在 iPhone / iPad 的 AirPlay 弹窗中输入此 4 位验证码。</string>
+    <string name="airplay_pin_overlay_countdown">剩余 %1$s · 按返回键隐藏</string>
+    <string name="airplay_pin_overlay_hide">隐藏</string>
+    <string name="airplay_pin_code_description">AirPlay 配对码 %1$s</string>
     <string name="airplay_connecting">正在连接 · %1$s</string>
     <string name="airplay_connected">镜像中 · %1$s</string>
     <string name="airplay_streaming">镜像中 · %1$s · %2$d×%3$d</string>
     <string name="airplay_failed_start">AirPlay 没能启动。</string>
     <string name="airplay_stopped">AirPlay 已停止。</string>
+    <string name="airplay_video_url_not_enabled_toast">v0.6.0 未启用 AirPlay 视频链接播放，请改用「屏幕镜像」。</string>
 
     <string name="section_remembered_devices">已记住的免安装设备</string>
     <string name="remembered_devices_empty">暂无已记住的设备。</string>
@@ -160,7 +169,7 @@
     <string name="streams_empty">还没有收藏的视频流。可用内置方向键软键盘添加 RTSP / RTMP / SRT / HTTP 地址。</string>
     <string name="stream_favorite_delete">删除</string>
     <string name="stream_favorite_saved_toast">已收藏视频流：%1$s</string>
-    <string name="stream_favorite_launched_toast">正在打开视频流：%1$s</string>
+    <string name="stream_favorite_not_enabled_toast">v0.6.0 未启用网络视频流播放，%1$s 仍保留在收藏里。</string>
     <string name="stream_favorite_removed_toast">已移除收藏：%1$s</string>
     <string name="stream_favorite_limit_toast">收藏已达上限（32 条），请先删除一条。</string>
     <string name="stream_url_invalid">请输入有效的 rtsp://、rtmp://、srt://、http:// 或 https:// 地址。</string>

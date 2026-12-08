@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,7 +79,8 @@ static void print_usage(FILE *out) {
             "              --tile-id N (--lau1-host HOST --lau1-port PORT | --lau1-unix PATH)\n"
             "              [--uhid] [--screen-off] [--codec h264|h265] [--audio]\n"
             "              [--scid 8HEX] [--forward-port PORT] [--adb-host HOST] [--adb-port PORT]\n"
-            "              [--server-version VER] [--req-id ID] [--idle-timeout-ms MS]\n"
+            "              [--server-version VER] [--req-id ID] [--idle-timeout-ms 30000]\n"
+            "              [--heartbeat-interval-ms 2000]\n"
             "  lume-scrcpy --help\n");
 }
 
@@ -271,9 +273,74 @@ typedef struct SessionParams {
     uint16_t forward_port;
     const char *req_id;
     uint32_t idle_timeout_ms;
+    uint32_t heartbeat_interval_ms;
     bool uhid_enabled;
     bool screen_off;
+    bool hub_pipe;
 } SessionParams;
+
+static void emit_adapter_heartbeat(const SessionParams *sp, LumeScrcpyLifecycleState state,
+                                   uint64_t idle_ms,
+                                   uint32_t active_tiles) {
+    uint32_t rss_mb = 0u;
+    uint32_t open_fds = 0u;
+    lume_scrcpy_probe_process_resources(&rss_mb, &open_fds);
+    char hb_json[320];
+    if (lume_scrcpy_bus_build_adapter_heartbeat(
+            state,
+            LUME_SCRCPY_DEFAULT_AUTH_STRENGTH,
+            idle_ms,
+            rss_mb,
+            open_fds,
+            active_tiles,
+            hb_json,
+            sizeof(hb_json),
+            NULL) == 0) {
+        /* The Hub may have closed the pipe after the eviction ack. */
+        FILE *out = sp->hub_pipe && (state == LUME_SCRCPY_LIFECYCLE_DRAINING ||
+                                    state == LUME_SCRCPY_LIFECYCLE_STOPPED) ? stderr : stdout;
+        fprintf(out, "%s\n", hb_json);
+        fflush(out);
+    }
+}
+
+static int emit_tile(const SessionParams *sp, const char *label, const LumeScrcpyVideoMeta *meta,
+                     bool audio_active) {
+    char json[512];
+    int rc = sp->hub_pipe
+        ? lume_scrcpy_bus_build_source_attach(sp->tile_id, label, meta->width, meta->height,
+                                              audio_active, json, sizeof(json))
+        : lume_scrcpy_bus_build_tile_upsert(sp->tile_id, label, meta->width, meta->height, true,
+                                            audio_active, json, sizeof(json), NULL);
+    if (rc != 0) {
+        return rc;
+    }
+    return puts(json) == EOF || fflush(stdout) == EOF ? -EPIPE : 0;
+}
+
+static int apply_hub_command(LumeScrcpyAdapter *adapter, const LumeScrcpyBusMsg *msg,
+                             LumeLau1GopQueue *queue, bool *video_paused) {
+    int rc = 0;
+    if (msg->type == LUME_SCRCPY_BUS_MSG_TILE_QOS) {
+        if (msg->data.tile_qos.tile_id != adapter->tile_id) {
+            return -EINVAL;
+        }
+        if (msg->data.tile_qos.hidden) {
+            lume_lau1_gop_queue_pause(queue);
+        } else if (*video_paused) {
+            queue->awaiting_irap = true;
+            rc = lume_scrcpy_adapter_reset_video(adapter);
+        }
+        *video_paused = msg->data.tile_qos.hidden;
+    } else if (msg->type != LUME_SCRCPY_BUS_MSG_SOURCE_PING) {
+        rc = lume_scrcpy_adapter_handle_msg(adapter, msg);
+    }
+    if (puts(rc == 0 ? "{\"v\":1,\"type\":\"ack\",\"ok\":true}"
+                     : "{\"v\":1,\"type\":\"ack\",\"ok\":false}") == EOF || fflush(stdout) == EOF) {
+        return -EPIPE;
+    }
+    return rc;
+}
 
 static int open_lau1_channel(const SessionParams *sp, int *out_fd, LumeLau1SocketKind *out_kind) {
     *out_fd = -1;
@@ -316,6 +383,30 @@ static bool has_non_whitespace(const char *s) {
     return false;
 }
 
+#define LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS 500u
+
+/* Computes one absolute monotonic deadline for a complete media packet read in
+ * hub_pipe mode: at most LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS and never past the
+ * active Hub idle deadline. Returns false if the Hub idle deadline has expired. */
+static bool hub_packet_deadline_ms(bool upsert_emitted,
+                                   uint64_t last_hub_rx_ms,
+                                   uint64_t *deadline_out) {
+    uint64_t now = lume_scrcpy_monotonic_ms();
+    uint64_t deadline = now + (uint64_t)LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS;
+    if (upsert_emitted) {
+        uint64_t hub_idle = (now >= last_hub_rx_ms) ? (now - last_hub_rx_ms) : 0u;
+        if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+            return false;
+        }
+        uint64_t hub_deadline = now + ((uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS - hub_idle);
+        if (hub_deadline < deadline) {
+            deadline = hub_deadline;
+        }
+    }
+    *deadline_out = deadline;
+    return true;
+}
+
 static int run_session(const SessionParams *sp) {
     char server_cmd[LUME_SCRCPY_CMD_MAX];
     int rc = lume_scrcpy_build_server_cmd(sp->launch_cfg, server_cmd, sizeof(server_cmd), NULL);
@@ -350,6 +441,8 @@ static int run_session(const SessionParams *sp) {
     uint8_t *pkt_buf = NULL;
     LumeLau1GopQueue gop_q;
     bool gop_q_init = false;
+    bool video_paused = sp->hub_pipe;
+    bool hub_attached = false;
     LumeScrcpyAdapter adapter;
     bool adapter_init = false;
     bool display_powered_off = false;
@@ -424,11 +517,22 @@ static int run_session(const SessionParams *sp) {
 
     /* Clear short handshake SO_RCVTIMEO/SO_SNDTIMEO so idle screens or cold app starts
      * never abort with spurious -EAGAIN; poll() governs all event-loop timing. */
-    lume_scrcpy_socket_clear_timeouts(video_fd);
-    lume_scrcpy_socket_clear_timeouts(ctrl_fd);
+    if (sp->hub_pipe) {
+        /* Media packet reads enforce one total deadline via lume_scrcpy_read_packet_deadline();
+         * keep socket timeouts as defense-in-depth so ADB I/O never stalls Hub commands. */
+        lume_scrcpy_socket_configure(video_fd, LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS);
+        lume_scrcpy_socket_configure(ctrl_fd, 300u);
+    } else {
+        lume_scrcpy_socket_clear_timeouts(video_fd);
+        lume_scrcpy_socket_clear_timeouts(ctrl_fd);
+    }
     lume_scrcpy_socket_clear_timeouts(shell_fd);
     if (audio_fd >= 0) {
-        lume_scrcpy_socket_clear_timeouts(audio_fd);
+        if (sp->hub_pipe) {
+            lume_scrcpy_socket_configure(audio_fd, LUME_SCRCPY_HUB_PACKET_TIMEOUT_MS);
+        } else {
+            lume_scrcpy_socket_clear_timeouts(audio_fd);
+        }
     }
 
     rc = open_lau1_channel(sp, &lau1_fd, &lau1_kind);
@@ -459,18 +563,26 @@ static int run_session(const SessionParams *sp) {
     }
     adapter_init = true;
     lume_scrcpy_adapter_set_reclaim_cb(&adapter, reclaim_gop_queue_cb, &gop_q);
+    emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_STARTING, 0u, 0u);
 
     const char *label = has_non_whitespace(device_name) ? device_name : sp->launch_cfg->start_app;
     if (sp->req_id && sp->req_id[0] != '\0') {
         char req_json[512];
         if (lume_scrcpy_bus_build_source_request(
-                sp->req_id, sp->launch_cfg->serial, label, req_json, sizeof(req_json), NULL) == 0) {
-            printf("%s\n", req_json);
-            fflush(stdout);
+                sp->req_id, sp->launch_cfg->serial, label, req_json, sizeof(req_json), NULL) != 0 ||
+            puts(req_json) == EOF || fflush(stdout) == EOF) {
+            goto cleanup;
         }
     }
 
     if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+        if (sp->launch_cfg->start_app && sp->launch_cfg->start_app[0] != '\0') {
+            rc = lume_scrcpy_adapter_start_app(&adapter, sp->launch_cfg->start_app);
+            if (rc != 0) {
+                fprintf(stderr, "lume-scrcpy: START_APP failed (%d)\n", rc);
+                goto cleanup;
+            }
+        }
         if (sp->uhid_enabled) {
             rc = lume_scrcpy_adapter_open_uhid(&adapter);
             if (rc != 0) {
@@ -483,14 +595,10 @@ static int run_session(const SessionParams *sp) {
                 display_powered_off = true;
             }
         }
-        char upsert_json[512];
-        if (lume_scrcpy_bus_build_tile_upsert(
-                sp->tile_id, label, vmeta.width, vmeta.height, true, audio_active,
-                upsert_json, sizeof(upsert_json), NULL) == 0) {
-            printf("%s\n", upsert_json);
-            fflush(stdout);
-            upsert_emitted = true;
+        if (emit_tile(sp, label, &vmeta, audio_active) != 0) {
+            goto cleanup;
         }
+        upsert_emitted = true;
     }
 
     pkt_buf = (uint8_t *)malloc(LUME_SCRCPY_MAX_PACKET_SIZE);
@@ -502,16 +610,43 @@ static int run_session(const SessionParams *sp) {
     size_t stdin_used = 0u;
     bool stdin_discard_until_nl = false;
     bool stdin_open = !isatty(STDIN_FILENO);
+    bool bus_lost = false; /* a hub bus was attached on stdin and has gone away */
     uint64_t last_activity_ms = lume_scrcpy_monotonic_ms();
+    uint64_t last_heartbeat_ms = last_activity_ms;
+    uint64_t last_hub_rx_ms = last_activity_ms;
+    if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+        emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_ACTIVE, 0u, 1u);
+    }
 
     while (!g_stop_requested &&
            (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE ||
             adapter.state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING)) {
-        if (sp->idle_timeout_ms > 0u) {
-            uint64_t now = lume_scrcpy_monotonic_ms();
-            if (now >= last_activity_ms && (now - last_activity_ms) >= (uint64_t)sp->idle_timeout_ms) {
-                break;
+        uint64_t loop_now = lume_scrcpy_monotonic_ms();
+        if (sp->hub_pipe && upsert_emitted) {
+            uint64_t hub_idle = (loop_now >= last_hub_rx_ms) ? (loop_now - last_hub_rx_ms) : 0u;
+            if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+                goto cleanup;
             }
+        }
+        /* Contract 6 reclaims an idle adapter, i.e. one with no active tile. A tile
+         * that is on screen is not idle just because the phone shows a static picture
+         * (no video packets) and nobody sends input. Once the hub bus is lost nobody
+         * can evict the tile any more, so from then on it is reclaimed like an idle
+         * adapter. A launch from a terminal never had a bus to lose. */
+        if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE && !bus_lost) {
+            last_activity_ms = loop_now;
+        }
+        uint64_t idle_elapsed = (loop_now >= last_activity_ms) ? (loop_now - last_activity_ms) : 0u;
+        if (sp->idle_timeout_ms > 0u && idle_elapsed >= (uint64_t)sp->idle_timeout_ms) {
+            emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_IDLE, idle_elapsed, 0u);
+            break;
+        }
+        if (loop_now >= last_heartbeat_ms &&
+            (loop_now - last_heartbeat_ms) >= (uint64_t)sp->heartbeat_interval_ms) {
+            LumeScrcpyLifecycleState hb_state = lume_scrcpy_adapter_lifecycle_state(&adapter);
+            uint32_t active_tiles = (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) ? 1u : 0u;
+            emit_adapter_heartbeat(sp, hb_state, idle_elapsed, active_tiles);
+            last_heartbeat_ms = loop_now;
         }
 
         struct pollfd pfds[6];
@@ -563,10 +698,22 @@ static int run_session(const SessionParams *sp) {
         }
 
         int poll_timeout_ms = 250;
+        if (sp->hub_pipe && upsert_emitted) {
+            uint64_t now = lume_scrcpy_monotonic_ms();
+            uint64_t hub_idle = (now >= last_hub_rx_ms) ? (now - last_hub_rx_ms) : 0u;
+            if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+                goto cleanup;
+            }
+            uint64_t remain = (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS - hub_idle;
+            if (remain < (uint64_t)poll_timeout_ms) {
+                poll_timeout_ms = remain > 0u ? (int)remain : 1;
+            }
+        }
         if (sp->idle_timeout_ms > 0u) {
             uint64_t now = lume_scrcpy_monotonic_ms();
             uint64_t elapsed = (now >= last_activity_ms) ? (now - last_activity_ms) : 0u;
             if (elapsed >= (uint64_t)sp->idle_timeout_ms) {
+                emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_IDLE, elapsed, 0u);
                 break;
             }
             uint64_t remain = (uint64_t)sp->idle_timeout_ms - elapsed;
@@ -632,25 +779,13 @@ static int run_session(const SessionParams *sp) {
             }
         }
 
-        /* 4. Audio socket: drain audio packets so server never back-pressures */
-        if (idx_audio >= 0) {
-            if ((pfds[idx_audio].revents & (POLLERR | POLLNVAL | POLLHUP)) != 0 &&
-                (pfds[idx_audio].revents & POLLIN) == 0) {
-                close(audio_fd);
-                audio_fd = -1;
-            } else if ((pfds[idx_audio].revents & POLLIN) != 0) {
-                LumeScrcpyPacketHeader ahdr;
-                if (lume_scrcpy_read_packet(audio_fd, &ahdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE) != 0) {
-                    close(audio_fd);
-                    audio_fd = -1;
-                }
-            }
-        }
-
-        /* 5. Contract 3 stdin bus: EINTR-safe, memchr-safe, oversized-line discard */
+        /* 4. Contract 3 bus on the local supervisor pipe or standalone stdin.
+         * Process before blocking media packet reads so Hub pings/commands refresh
+         * last_hub_rx_ms and evictions/disconnects take effect immediately. */
         if (idx_stdin >= 0) {
             if ((pfds[idx_stdin].revents & (POLLERR | POLLNVAL)) != 0) {
                 stdin_open = false;
+                bus_lost = true;
             } else if ((pfds[idx_stdin].revents & (POLLIN | POLLHUP)) != 0) {
                 ssize_t got;
                 do {
@@ -662,6 +797,7 @@ static int run_session(const SessionParams *sp) {
                 if (got <= 0) {
                     if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
                         stdin_open = false;
+                        bus_lost = true;
                     }
                 } else {
                     last_activity_ms = lume_scrcpy_monotonic_ms();
@@ -671,6 +807,7 @@ static int run_session(const SessionParams *sp) {
                         char *nl = (char *)memchr(stdin_line, '\n', stdin_used);
                         if (!nl) {
                             if (stdin_used >= sizeof(stdin_line) - 1u) {
+                                if (sp->hub_pipe) goto cleanup;
                                 /* Line exceeds buffer limit: discard remainder until '\n'. */
                                 stdin_discard_until_nl = true;
                                 stdin_used = 0u;
@@ -683,15 +820,41 @@ static int run_session(const SessionParams *sp) {
                             if (memchr(stdin_line, '\0', line_len) == NULL) {
                                 *nl = '\0';
                                 LumeScrcpyAdapterState prev_state = adapter.state;
-                                (void)lume_scrcpy_adapter_handle_line(&adapter, stdin_line);
+                                LumeScrcpyBusMsg msg;
+                                rc = lume_scrcpy_bus_parse_line(stdin_line, &msg);
+                                if (rc == 0 && sp->hub_pipe && msg.type == LUME_SCRCPY_BUS_MSG_ACK) {
+                                    if (!upsert_emitted || hub_attached || !msg.data.ack_ok) {
+                                        goto cleanup;
+                                    }
+                                    hub_attached = true;
+                                } else if (rc == 0 && sp->hub_pipe &&
+                                           msg.type != LUME_SCRCPY_BUS_MSG_SOURCE_DECISION) {
+                                    if (!hub_attached) {
+                                        goto cleanup;
+                                    }
+                                    rc = apply_hub_command(&adapter, &msg, &gop_q, &video_paused);
+                                } else if (rc == 0) {
+                                    rc = lume_scrcpy_adapter_handle_msg(&adapter, &msg);
+                                }
+                                if (sp->hub_pipe && rc != 0) {
+                                    goto cleanup;
+                                }
+                                if (sp->hub_pipe) {
+                                    last_hub_rx_ms = lume_scrcpy_monotonic_ms();
+                                }
                                 if (prev_state == LUME_SCRCPY_ADAPTER_CONSENT_PENDING &&
                                     adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
                                     /* Gate forwarder to a fresh IDR and request encoder reset so no
                                      * orphan P-frames leak after consent approval. */
                                     gop_q.awaiting_irap = true;
                                     (void)lume_scrcpy_adapter_reset_video(&adapter);
+                                    if (sp->launch_cfg->start_app && sp->launch_cfg->start_app[0] != '\0') {
+                                        rc = lume_scrcpy_adapter_start_app(&adapter, sp->launch_cfg->start_app);
+                                        if (sp->hub_pipe && rc != 0) goto cleanup;
+                                    }
                                     if (sp->uhid_enabled) {
-                                        (void)lume_scrcpy_adapter_open_uhid(&adapter);
+                                        rc = lume_scrcpy_adapter_open_uhid(&adapter);
+                                        if (sp->hub_pipe && rc != 0) goto cleanup;
                                     }
                                     if (sp->screen_off && !display_powered_off) {
                                         if (lume_scrcpy_adapter_set_display_power(&adapter, false) == 0) {
@@ -699,17 +862,15 @@ static int run_session(const SessionParams *sp) {
                                         }
                                     }
                                     if (!upsert_emitted) {
-                                        char upsert_json[512];
-                                        if (lume_scrcpy_bus_build_tile_upsert(
-                                                sp->tile_id, label, vmeta.width, vmeta.height,
-                                                true, audio_active, upsert_json, sizeof(upsert_json),
-                                                NULL) == 0) {
-                                            printf("%s\n", upsert_json);
-                                            fflush(stdout);
-                                            upsert_emitted = true;
-                                        }
+                                        if (emit_tile(sp, label, &vmeta, audio_active) != 0) goto cleanup;
+                                        upsert_emitted = true;
+                                        last_hub_rx_ms = lume_scrcpy_monotonic_ms();
                                     }
+                                    emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_ACTIVE, 0u, 1u);
+                                    last_heartbeat_ms = lume_scrcpy_monotonic_ms();
                                 }
+                            } else if (sp->hub_pipe) {
+                                goto cleanup;
                             }
                         } else {
                             stdin_discard_until_nl = false;
@@ -723,10 +884,47 @@ static int run_session(const SessionParams *sp) {
                 }
             }
         }
+        if (sp->hub_pipe && bus_lost) {
+            goto cleanup;
+        }
 
         if (adapter.state != LUME_SCRCPY_ADAPTER_ACTIVE &&
             adapter.state != LUME_SCRCPY_ADAPTER_CONSENT_PENDING) {
             break;
+        }
+
+        /* 5. Audio socket: drain audio packets so server never back-pressures */
+        if (idx_audio >= 0) {
+            if ((pfds[idx_audio].revents & (POLLERR | POLLNVAL | POLLHUP)) != 0 &&
+                (pfds[idx_audio].revents & POLLIN) == 0) {
+                close(audio_fd);
+                audio_fd = -1;
+            } else if ((pfds[idx_audio].revents & POLLIN) != 0) {
+                LumeScrcpyPacketHeader ahdr;
+                int arc;
+                if (sp->hub_pipe) {
+                    uint64_t pkt_deadline = 0u;
+                    if (!hub_packet_deadline_ms(upsert_emitted, last_hub_rx_ms, &pkt_deadline)) {
+                        goto cleanup;
+                    }
+                    arc = lume_scrcpy_read_packet_deadline(
+                        audio_fd, &ahdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE, pkt_deadline);
+                } else {
+                    arc = lume_scrcpy_read_packet(
+                        audio_fd, &ahdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE);
+                }
+                if (arc != 0) {
+                    close(audio_fd);
+                    audio_fd = -1;
+                    if (sp->hub_pipe && upsert_emitted) {
+                        uint64_t now = lume_scrcpy_monotonic_ms();
+                        uint64_t hub_idle = (now >= last_hub_rx_ms) ? (now - last_hub_rx_ms) : 0u;
+                        if (hub_idle >= (uint64_t)LUME_SCRCPY_HUB_IDLE_TIMEOUT_MS) {
+                            goto cleanup;
+                        }
+                    }
+                }
+            }
         }
 
         /* 6. Video socket: read scrcpy packet -> enqueue into latest-GOP queue -> flush non-blocking */
@@ -735,12 +933,31 @@ static int run_session(const SessionParams *sp) {
         }
         if ((pfds[idx_video].revents & POLLIN) != 0) {
             LumeScrcpyPacketHeader phdr;
-            int vrc = lume_scrcpy_read_packet(video_fd, &phdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE);
+            int vrc;
+            if (sp->hub_pipe) {
+                uint64_t pkt_deadline = 0u;
+                if (!hub_packet_deadline_ms(upsert_emitted, last_hub_rx_ms, &pkt_deadline)) {
+                    goto cleanup;
+                }
+                vrc = lume_scrcpy_read_packet_deadline(
+                    video_fd, &phdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE, pkt_deadline);
+            } else {
+                vrc = lume_scrcpy_read_packet(
+                    video_fd, &phdr, pkt_buf, LUME_SCRCPY_MAX_PACKET_SIZE);
+            }
             if (vrc != 0) {
+                if (sp->hub_pipe && vrc == -ETIMEDOUT) {
+                    goto cleanup;
+                }
                 break;
             }
-            last_activity_ms = lume_scrcpy_monotonic_ms();
-            if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE) {
+            /* A moving phone screen is activity only while a hub can still evict this tile.
+             * Once the bus is gone nothing may hold the idle clock, or the adapter would
+             * outlive its hub for as long as the picture keeps changing. */
+            if (!bus_lost) {
+                last_activity_ms = lume_scrcpy_monotonic_ms();
+            }
+            if (adapter.state == LUME_SCRCPY_ADAPTER_ACTIVE && !video_paused) {
                 int qrc = lume_scrcpy_lau1_bridge_enqueue(&bridge, &gop_q, &phdr, pkt_buf);
                 if (qrc < 0 && qrc != -EMSGSIZE) {
                     break;
@@ -762,6 +979,9 @@ static int run_session(const SessionParams *sp) {
     exit_code = 0;
 
 cleanup:
+    if (adapter_init) {
+        emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_DRAINING, 0u, 0u);
+    }
     if (adapter_init && ctrl_fd >= 0) {
         (void)lume_scrcpy_adapter_close_uhid(&adapter);
         if (display_powered_off) {
@@ -775,6 +995,7 @@ cleanup:
         lume_scrcpy_adapter_mark_bus_evicted(&adapter);
         lume_scrcpy_adapter_mark_render_frames_released(&adapter);
         (void)lume_scrcpy_adapter_try_reclaim(&adapter);
+        emit_adapter_heartbeat(sp, LUME_SCRCPY_LIFECYCLE_STOPPED, 0u, 0u);
     }
     if (gop_q_init) {
         lume_lau1_gop_queue_destroy(&gop_q);
@@ -804,10 +1025,12 @@ int main(int argc, char **argv) {
     uint16_t forward_port = 27183u;
     uint32_t scid = 0x12345678u;
     const char *req_id = NULL;
-    uint32_t idle_timeout_ms = 0u;
+    uint32_t idle_timeout_ms = LUME_SCRCPY_DEFAULT_IDLE_TIMEOUT_MS;
+    uint32_t heartbeat_interval_ms = LUME_SCRCPY_DEFAULT_HEARTBEAT_MS;
     bool uhid = false;
     bool screen_off = false;
     bool audio = false;
+    bool hub_pipe = false;
     LumeScrcpyVideoCodecArg vcodec = LUME_SCRCPY_VCODEC_H264;
 
     if (argc <= 1) {
@@ -829,6 +1052,8 @@ int main(int argc, char **argv) {
             screen_off = true;
         } else if (strcmp(argv[i], "--audio") == 0) {
             audio = true;
+        } else if (strcmp(argv[i], "--hub-pipe") == 0) {
+            hub_pipe = true;
         } else if (strcmp(argv[i], "--adb-host") == 0 && i + 1 < argc) {
             adb_host = argv[++i];
         } else if (strcmp(argv[i], "--adb-port") == 0 && i + 1 < argc) {
@@ -871,8 +1096,21 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--req-id") == 0 && i + 1 < argc) {
             req_id = argv[++i];
         } else if (strcmp(argv[i], "--idle-timeout-ms") == 0 && i + 1 < argc) {
-            if (parse_u32(argv[++i], &idle_timeout_ms, 10) != 0) {
-                fprintf(stderr, "lume-scrcpy: invalid --idle-timeout-ms\n");
+            if (parse_u32(argv[++i], &idle_timeout_ms, 10) != 0 ||
+                !lume_scrcpy_validate_idle_timeout_ms(idle_timeout_ms)) {
+                fprintf(stderr,
+                        "lume-scrcpy: --idle-timeout-ms out of Contract 6 bounds (%u..%u)\n",
+                        LUME_SCRCPY_MIN_IDLE_TIMEOUT_MS,
+                        LUME_SCRCPY_MAX_IDLE_TIMEOUT_MS);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--heartbeat-interval-ms") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &heartbeat_interval_ms, 10) != 0 ||
+                !lume_scrcpy_validate_heartbeat_interval_ms(heartbeat_interval_ms)) {
+                fprintf(stderr,
+                        "lume-scrcpy: --heartbeat-interval-ms out of Contract 6 bounds (%u..%u)\n",
+                        LUME_SCRCPY_MIN_HEARTBEAT_MS,
+                        LUME_SCRCPY_MAX_HEARTBEAT_MS);
                 return 2;
             }
         } else if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
@@ -902,6 +1140,17 @@ int main(int argc, char **argv) {
     ep.host = adb_host;
     ep.port = adb_port;
     ep.timeout_ms = LUME_SCRCPY_ADB_DEFAULT_TIMEOUT_MS;
+
+    if (hub_pipe) {
+        struct stat input, output;
+        if (do_list_devices || do_list_apps || !req_id || req_id[0] == '\0' ||
+            fstat(STDIN_FILENO, &input) != 0 || !S_ISFIFO(input.st_mode) ||
+            fstat(STDOUT_FILENO, &output) != 0 || !S_ISFIFO(output.st_mode) ||
+            (lau1_port != 0u && strcmp(lau1_host, "127.0.0.1") != 0)) {
+            fprintf(stderr, "lume-scrcpy: Hub mode requires supervisor pipes, consent and local LAU1\n");
+            return 2;
+        }
+    }
 
     if (do_list_devices) {
         return cmd_list_devices(&ep);
@@ -939,8 +1188,10 @@ int main(int argc, char **argv) {
     sp.forward_port = forward_port;
     sp.req_id = req_id;
     sp.idle_timeout_ms = idle_timeout_ms;
+    sp.heartbeat_interval_ms = heartbeat_interval_ms;
     sp.uhid_enabled = uhid;
     sp.screen_off = screen_off;
+    sp.hub_pipe = hub_pipe;
 
     return run_session(&sp);
 }

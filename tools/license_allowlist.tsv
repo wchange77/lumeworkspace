@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Offline license decisions. Review upstream evidence before changing an identity.
+# kind    name/component/path    version/commit    source/Go notice    digest    SPDX
+# Rust: license from that version's published .crate Cargo.toml, archive SHA-256 matched to Cargo.lock.
+# Go: versioned LICENSE files at github.com/microsoft/go-winio and github.com/golang/sys;
+#      h1 identifies the module zip or the /go.mod. Source column names the matching notice row.
+# Pins: SHA-256 of sorted compact JSON of parsed KEY=VALUE pairs (comments/order do not matter).
+# AirPlay: listed commits are also backed by their matching notice. Notice digests are normally
+# '-', except Deskflow: reviewed only as an external process; its usage text is part of the key.
+airplay	LIBPLIST_REPO	2117b8fdb6b4096455bd2041a63e59a028120136	https://github.com/libimobiledevice/libplist.git	-	LGPL-2.1-or-later
+airplay	OPENSSL_REPO	938b2b47eb2a7c2d12fd0f23aa14b560249883ca	https://github.com/openssl/openssl.git	-	Apache-2.0
+airplay	UXPLAY_REPO	dcbeb072d537521037d9a3f99e9ce00cf0a93b71	https://github.com/FDH2/UxPlay.git	-	GPL-3.0-or-later
+cargo	ash	0.38.0+1.3.281	registry+https://github.com/rust-lang/crates.io-index	0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f	MIT OR Apache-2.0
+cargo	block-buffer	0.10.4	registry+https://github.com/rust-lang/crates.io-index	3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71	MIT OR Apache-2.0
+cargo	cfg-if	1.0.5	registry+https://github.com/rust-lang/crates.io-index	4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600	MIT OR Apache-2.0
+cargo	cpufeatures	0.2.17	registry+https://github.com/rust-lang/crates.io-index	59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280	MIT OR Apache-2.0
+cargo	crypto-common	0.1.7	registry+https://github.com/rust-lang/crates.io-index	78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a	MIT OR Apache-2.0
+cargo	curve25519-dalek	4.1.3	registry+https://github.com/rust-lang/crates.io-index	97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be	BSD-3-Clause
+cargo	curve25519-dalek-derive	0.1.1	registry+https://github.com/rust-lang/crates.io-index	f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3	MIT/Apache-2.0
+cargo	digest	0.10.7	registry+https://github.com/rust-lang/crates.io-index	9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292	MIT OR Apache-2.0
+cargo	ed25519	2.2.3	registry+https://github.com/rust-lang/crates.io-index	115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53	Apache-2.0 OR MIT
+cargo	ed25519-dalek	2.2.0	registry+https://github.com/rust-lang/crates.io-index	70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9	BSD-3-Clause
+cargo	fiat-crypto	0.2.9	registry+https://github.com/rust-lang/crates.io-index	28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d	MIT OR Apache-2.0 OR BSD-1-Clause
+cargo	generic-array	0.14.7	registry+https://github.com/rust-lang/crates.io-index	85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a	MIT
+cargo	itoa	1.0.19	registry+https://github.com/rust-lang/crates.io-index	3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4	MIT OR Apache-2.0
+cargo	libc	0.2.191	registry+https://github.com/rust-lang/crates.io-index	65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a	MIT OR Apache-2.0
+cargo	libloading	0.8.9	registry+https://github.com/rust-lang/crates.io-index	d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55	ISC
+cargo	memchr	2.8.3	registry+https://github.com/rust-lang/crates.io-index	cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98	Unlicense OR MIT
+cargo	proc-macro2	1.0.107	registry+https://github.com/rust-lang/crates.io-index	985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9	MIT OR Apache-2.0
+cargo	quote	1.0.47	registry+https://github.com/rust-lang/crates.io-index	1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001	MIT OR Apache-2.0
+cargo	rustc_version	0.4.1	registry+https://github.com/rust-lang/crates.io-index	cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92	MIT OR Apache-2.0
+cargo	ryu	1.0.23	registry+https://github.com/rust-lang/crates.io-index	9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f	Apache-2.0 OR BSL-1.0
+cargo	semver	1.0.28	registry+https://github.com/rust-lang/crates.io-index	8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd	MIT OR Apache-2.0
+cargo	serde	1.0.229	registry+https://github.com/rust-lang/crates.io-index	4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba	MIT OR Apache-2.0
+cargo	serde_core	1.0.229	registry+https://github.com/rust-lang/crates.io-index	67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48	MIT OR Apache-2.0
+cargo	serde_derive	1.0.229	registry+https://github.com/rust-lang/crates.io-index	e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348	MIT OR Apache-2.0
+cargo	serde_json	1.0.154	registry+https://github.com/rust-lang/crates.io-index	e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6	MIT OR Apache-2.0
+cargo	sha2	0.10.9	registry+https://github.com/rust-lang/crates.io-index	a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283	MIT OR Apache-2.0
+cargo	signature	2.2.0	registry+https://github.com/rust-lang/crates.io-index	77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de	Apache-2.0 OR MIT
+cargo	subtle	2.6.1	registry+https://github.com/rust-lang/crates.io-index	13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292	BSD-3-Clause
+cargo	syn	2.0.119	registry+https://github.com/rust-lang/crates.io-index	872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297	MIT OR Apache-2.0
+cargo	syn	3.0.10	registry+https://github.com/rust-lang/crates.io-index	4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79	MIT OR Apache-2.0
+cargo	typenum	1.20.1	registry+https://github.com/rust-lang/crates.io-index	b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20	MIT OR Apache-2.0
+cargo	unicode-ident	1.0.27	registry+https://github.com/rust-lang/crates.io-index	a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563	(MIT OR Apache-2.0) AND Unicode-3.0
+cargo	version_check	0.9.5	registry+https://github.com/rust-lang/crates.io-index	0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a	MIT/Apache-2.0
+cargo	windows-link	0.2.1	registry+https://github.com/rust-lang/crates.io-index	f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5	MIT OR Apache-2.0
+cargo	zeroize	1.9.2	registry+https://github.com/rust-lang/crates.io-index	85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa	Apache-2.0 OR MIT
+cargo	zmij	1.0.23	registry+https://github.com/rust-lang/crates.io-index	29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b	MIT
+go	github.com/Microsoft/go-winio	v0.6.2	**go-winio**	h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=	MIT
+go	github.com/Microsoft/go-winio	v0.6.2/go.mod	**go-winio**	h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=	MIT
+go	golang.org/x/sys	v0.10.0	**golang.org/x/sys**	h1:SqMFp9UcQJZa+pmYuAKjd9xq1f0j5rLcDIk0mj4qAsA=	BSD-3-Clause
+go	golang.org/x/sys	v0.10.0/go.mod	**golang.org/x/sys**	h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=	BSD-3-Clause
+notice	**ALSA (`libasound`)**	-	https://www.alsa-project.org/	-	LGPL-2.1-or-later
+notice	**Android AAudio (`libaaudio`)**	-	https://developer.android.com/ndk/guides/audio/aaudio/aaudio	-	Apache-2.0
+notice	**Avahi (`avahi-daemon`)**	-	https://avahi.org/	-	LGPL-2.1-or-later
+notice	**CrossDesk Server**	-	https://github.com/kunkundi/crossdesk-server	-	LGPL-3.0-only
+notice	**CrossDesk**	-	https://github.com/kunkundi/crossdesk	-	GPL-3.0-only
+notice	**Deskflow (`deskflow-core`, `deskflow-client`)**	-	https://github.com/deskflow/deskflow	76be3c39b77c6f539a2ac061ec1641755f94877eb0bdc48c5db2c4903c4db0fb	GPL-2.0-only
+notice	**ENet (cgutman fork)**	-	https://github.com/cgutman/enet	-	MIT
+notice	**FFmpeg**	-	https://ffmpeg.org/	-	LGPL-2.1-or-later / GPL-3.0-or-later
+notice	**FreeRDP (`xfreerdp`, `wlfreerdp`)**	-	https://github.com/FreeRDP/FreeRDP	-	Apache-2.0
+notice	**MediaMTX**	-	https://github.com/bluenviron/mediamtx	-	MIT
+notice	**MiniRTC**	-	https://github.com/kunkundi/minirtc	-	LGPL-3.0-only
+notice	**MiracleCast (`miracle-wifid`, `miracle-sinkctl`)**	-	https://github.com/albfan/miraclecast	-	LGPL-2.1-or-later
+notice	**OpenSSL (`libcrypto`, `libssl`)**	-	https://github.com/openssl/openssl	-	Apache-2.0
+notice	**Opus (`libopus`)**	-	https://opus-codec.org/	-	BSD-3-Clause
+notice	**PipeWire (`libpipewire-0.3`)**	-	https://gitlab.freedesktop.org/pipewire/pipewire	-	MIT
+notice	**QR Code generator library**	-	https://www.nayuki.io/page/qr-code-generator-library	-	MIT
+notice	**Rockchip MPP (`librockchip_mpp`)**	-	https://github.com/rockchip-linux/mpp	-	Apache-2.0
+notice	**Slint**	-	https://github.com/slint-ui/slint	-	GPL-3.0-only
+notice	**TinyUSB / `espressif/esp_tinyusb`**	-	https://github.com/hathach/tinyusb & https://github.com/espressif/esp-usb	-	MIT AND Apache-2.0
+notice	**UPnP / DLNA DMR (`lume-dlna-dmr`)**	-	https://openconnectivity.org/ (spec); references https://github.com/xfangfang/Macast and https://github.com/hzeller/gmrender-resurrect	-	GPL-3.0-only
+notice	**UxPlay**	-	https://github.com/FDH2/UxPlay	-	GPL-3.0-or-later
+notice	**Virtual-Display-Driver (`MttVDD`)**	-	https://github.com/VirtualDrivers/Virtual-Display-Driver	-	MIT
+notice	**`ash`**	-	https://github.com/ash-rs/ash	-	MIT OR Apache-2.0
+notice	**`ed25519-dalek` & `curve25519-dalek`**	-	https://github.com/dalek-cryptography/curve25519-dalek	-	BSD-3-Clause
+notice	**`ryu`**	-	https://github.com/dtolnay/ryu	-	Apache-2.0 OR BSL-1.0
+notice	**`serde` & `serde_json`**	-	https://github.com/serde-rs/serde & https://github.com/serde-rs/json	-	MIT OR Apache-2.0
+notice	**dnsmasq**	-	https://thekelleys.org.uk/dnsmasq/doc.html	-	GPL-2.0-only / GPL-3.0-only
+notice	**go-winio**	-	https://github.com/Microsoft/go-winio	-	MIT
+notice	**golang.org/x/sys**	-	https://cs.opensource.google/go/x/sys	-	BSD-3-Clause
+notice	**hidapi (`hidapi.dll` / `libhidapi.dylib` / `libhidapi-hidraw` / `libhidapi-libusb`)**	-	https://github.com/libusb/hidapi	-	GPL-3.0-only / BSD-3-Clause
+notice	**hostapd**	-	https://w1.fi/hostapd/	-	BSD-3-Clause
+notice	**iw**	-	https://wireless.wiki.kernel.org/en/users/documentation/iw	-	ISC
+notice	**libplist**	-	https://github.com/libimobiledevice/libplist	-	LGPL-2.1-or-later
+notice	**libva (`libva.so.2`, `libva-drm.so.2`)**	-	https://github.com/intel/libva	-	MIT
+notice	**libvncserver**	-	https://github.com/LibVNC/libvncserver	-	GPL-2.0-or-later
+notice	**moonlight-common-c**	-	https://github.com/moonlight-stream/moonlight-common-c	-	GPL-3.0-or-later
+notice	**nanors**	-	https://github.com/sleepybishop/nanors	-	MIT
+notice	**scrcpy (`scrcpy-server`)**	-	https://github.com/Genymobile/scrcpy	-	Apache-2.0
+notice	**usbmuxd**	-	https://github.com/libimobiledevice/usbmuxd	-	GPL-2.0-or-later / GPL-3.0-or-later
+notice	**xdg-desktop-portal**	-	https://github.com/flatpak/xdg-desktop-portal	-	LGPL-2.1-or-later
+pin	box/moonlight/MOONLIGHT_COMMON_C_PIN.txt	-	https://github.com/moonlight-stream/moonlight-common-c	b3cf8073cec74dca4881b964e9cc2c6d0aa9690217d45af8c2534135af7caee9	GPL-3.0-or-later
+pin	box/scrcpy/SCRCPY_SERVER_PIN.txt	-	https://github.com/Genymobile/scrcpy	df1d7e47f280c91a75188093b49172e46efbf8fd7fa3cf3ab42f50c5610407b1	Apache-2.0
+pin	box/stream/MEDIAMTX_PIN.txt	-	https://github.com/bluenviron/mediamtx	e7cbd216ec1d9e56bf66f1969df4651615bddbdcf60aed23385473ae3af313b9	MIT
+pin	desktop/extensions/VDD_MIT_PIN.txt	-	https://github.com/VirtualDrivers/Virtual-Display-Driver	abac3ba9b39f2b862259d52ff7e2b749bf6c53169ec444b989174d992766d414	MIT

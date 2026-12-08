@@ -326,10 +326,12 @@ void lume_rtc_tile_stop(LumeRtcTile* t) {
     if (t == NULL || atomic_exchange(&t->stopped, true)) {
         return;
     }
+    LumeDecodeIngress* in = atomic_load_explicit(&t->in, memory_order_acquire);
+    lume_decode_ingress_request_stop(in);
     if (t->transport.stop != NULL && atomic_load(&t->started)) {
         t->transport.stop(t->transport.ctx);
     }
-    lume_decode_ingress_stop(atomic_load_explicit(&t->in, memory_order_acquire));
+    lume_decode_ingress_stop(in);
     if (t->scheduler != NULL) {
         (void)lume_tile_scheduler_admit(t->scheduler, t, t->cfg.tile_id, t->cfg.width, t->cfg.height,
                                         LUME_TILE_HIDDEN);

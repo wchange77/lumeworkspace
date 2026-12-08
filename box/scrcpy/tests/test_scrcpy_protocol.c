@@ -5,9 +5,14 @@
 #include "scrcpy_internal.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 #define CHECK(cond)                                                                         \
     do {                                                                                    \
@@ -254,11 +259,93 @@ static void test_lau1_key_request_parse(void) {
     CHECK(lume_scrcpy_lau1_parse_key_request(req_raw, sizeof(req_raw), &parsed) == -EBADMSG);
 }
 
+typedef struct TrickleArgs {
+    int fd;
+    const uint8_t *data;
+    size_t len;
+    size_t chunk;
+    unsigned int delay_ms;
+} TrickleArgs;
+
+static void *trickle_writer_thread(void *arg) {
+    const TrickleArgs *a = (const TrickleArgs *)arg;
+    size_t off = 0u;
+    while (off < a->len) {
+        size_t n = a->len - off;
+        if (n > a->chunk) {
+            n = a->chunk;
+        }
+        if (lume_scrcpy_write_exact(a->fd, a->data + off, n) != 0) {
+            break;
+        }
+        off += n;
+        if (off < a->len) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(a->delay_ms / 1000u);
+            ts.tv_nsec = (long)((a->delay_ms % 1000u) * 1000000u);
+            (void)nanosleep(&ts, NULL);
+        }
+    }
+    return NULL;
+}
+
+static void test_read_packet_deadline(void) {
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    /* 1. Complete packet arrives before deadline -> succeeds. */
+    uint8_t wire[LUME_SCRCPY_PACKET_HEADER_SIZE + 256u];
+    LumeScrcpyPacketHeader hdr = {
+        .pts_us = 4242u,
+        .packet_size = 256u,
+        .is_config = false,
+        .is_key_frame = true
+    };
+    CHECK(lume_scrcpy_encode_packet_header(&hdr, wire) == 0);
+    for (size_t i = 0u; i < 256u; i++) {
+        wire[LUME_SCRCPY_PACKET_HEADER_SIZE + i] = (uint8_t)(i & 0xffu);
+    }
+    CHECK(lume_scrcpy_write_exact(sv[1], wire, sizeof(wire)) == 0);
+
+    LumeScrcpyPacketHeader got_hdr;
+    uint8_t got_payload[256u];
+    CHECK(lume_scrcpy_read_packet_deadline(
+              sv[0], &got_hdr, got_payload, sizeof(got_payload), lume_scrcpy_monotonic_ms() + 500u) == 0);
+    CHECK(got_hdr.pts_us == 4242u && got_hdr.packet_size == 256u && got_hdr.is_key_frame);
+    CHECK(memcmp(got_payload, wire + LUME_SCRCPY_PACKET_HEADER_SIZE, 256u) == 0);
+
+    /* 2. Already-expired deadline -> immediate -ETIMEDOUT. */
+    CHECK(lume_scrcpy_read_packet_deadline(
+              sv[0], &got_hdr, got_payload, sizeof(got_payload), lume_scrcpy_monotonic_ms()) == -ETIMEDOUT);
+
+    /* 3. Trickling chunks every 40 ms across a 256-byte packet (~640 ms total) must
+     *    still abort with -ETIMEDOUT at the single 150 ms absolute deadline. */
+    TrickleArgs ta = {
+        .fd = sv[1],
+        .data = wire,
+        .len = sizeof(wire),
+        .chunk = 16u,
+        .delay_ms = 40u
+    };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, trickle_writer_thread, &ta) == 0);
+    uint64_t t0 = lume_scrcpy_monotonic_ms();
+    int rc = lume_scrcpy_read_packet_deadline(sv[0], &got_hdr, got_payload, sizeof(got_payload), t0 + 150u);
+    uint64_t elapsed = lume_scrcpy_monotonic_ms() - t0;
+    close(sv[0]);
+    CHECK(pthread_join(th, NULL) == 0);
+    close(sv[1]);
+    CHECK(rc == -ETIMEDOUT);
+    CHECK(elapsed >= 100u && elapsed < 450u);
+}
+
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     test_device_and_codec_meta();
     test_packet_header_bounds();
     test_lau1_bridge_h264_h265_and_overflow();
     test_lau1_key_request_parse();
-    printf("[PASS] test_scrcpy_protocol (4 test suites)\n");
+    test_read_packet_deadline();
+    printf("[PASS] test_scrcpy_protocol (5 test suites)\n");
     return 0;
 }

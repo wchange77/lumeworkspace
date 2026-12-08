@@ -33,7 +33,7 @@ func Listen(path string) (net.Listener, error) {
 	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return nil, fmt.Errorf("bus: socket directory must be owner-only: %q", dir)
 	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -43,6 +43,9 @@ func Listen(path string) (net.Listener, error) {
 			lock.Close()
 		}
 	}()
+	if lockInfo, err := lock.Stat(); err != nil || !lockInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("bus: socket lock must be a regular file: %q", path+".lock")
+	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, fmt.Errorf("bus: acquire socket lock: %w", err)
 	}

@@ -76,6 +76,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return identityCommand(args[1:], stdout, stderr)
 		case "netmode":
 			return netmodeCommand(ctx, args[1:], stdout, stderr)
+		case "scrcpy":
+			return scrcpyCommand(ctx, args[1:], stderr)
 		case "relay":
 			return relayCommand(ctx, args[1:], stderr)
 		}
@@ -87,7 +89,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		fmt.Fprintln(stderr, "Manage the running Hub: lumehub pair|status|devices|revoke|device-config|rotate|backup|restore|watch [--help]")
 		fmt.Fprintln(stderr, "Pair from a client with 6-digit code: lumehub scan-pair|enroll-code [--help]")
 		fmt.Fprintln(stderr, "Check local deployment without starting Hub: lumehub doctor [--help]")
-		fmt.Fprintln(stderr, "Other commands: admin, identity, netmode, relay")
+		fmt.Fprintln(stderr, "Other commands: admin, identity, netmode, scrcpy, relay")
 		fs.PrintDefaults()
 	}
 	socket := fs.String("socket", defaultSocketPath(), "path to the local TileControlBus socket or named pipe")
@@ -121,17 +123,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 	if *maxSlots < 1 || *maxSlots > bus.MaxSurroundSlots {
 		return fmt.Errorf("-max-slots must be between 1 and %d", bus.MaxSurroundSlots)
 	}
-	store, err := pairing.OpenTrustStore(*trust)
-	if err != nil {
-		return err
-	}
-	pairs, err := pairing.NewManager(store)
-	if err != nil {
-		return err
-	}
 	if *identityPath == "" {
 		*identityPath = filepath.Join(filepath.Dir(*trust), "hub.key")
 	}
+	// Acquire the single-instance socket locks BEFORE opening or recovering mutable
+	// trust/identity files so a second lumehub process can never race a live daemon.
 	busLn, err := bus.Listen(*socket)
 	if err != nil {
 		return err
@@ -142,14 +138,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 		return err
 	}
 	defer adminLn.Close()
+	store, err := pairing.OpenTrustStore(*trust)
+	if err != nil {
+		return err
+	}
+	if rep := store.RecoveryReport(); rep.RecoveredFromBackup || rep.BackupStale || rep.CleanedTempFiles > 0 {
+		fmt.Fprintf(stderr, "lumehub: trust store recovery (recovered_from_backup=%t primary_reason=%q backup_stale=%t cleaned_temp_files=%d)\n",
+			rep.RecoveredFromBackup, rep.PrimaryReason, rep.BackupStale, rep.CleanedTempFiles)
+	}
+	pairs, err := pairing.NewManager(store)
+	if err != nil {
+		return err
+	}
 	id, err := pairing.LoadIdentity(*identityPath)
 	if err != nil {
 		return err
 	}
 	events := &control.Events{}
+	scrcpyConsent := &bus.ScrcpyConsent{}
 	b, err := bus.NewServer(store.LocalAuthorizer(), bus.Hooks{
 		RequireSource: true, MaxActiveSlots: *maxSlots, SourceProfile: store.SourceProfile,
 		CanResolveConsent: func(id string) bool { return id == "scene" },
+		OnSourceDecision:  scrcpyConsent.Resolve,
 		OnTileUpsert:      events.Tile, OnQoSDispatch: events.QoS, OnFocusChange: events.Focus,
 		OnViewport: events.Viewport, OnSourceEvict: events.Evict,
 	})
@@ -166,7 +176,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, onReady f
 			return err
 		}
 	}
-	g := control.NewGateway(store, pairs, id, b, signaler, events)
+	g := control.NewGateway(store, pairs, id, b, signaler, events).WithScrcpyConsent(scrcpyConsent)
 	web := g.Server()
 	var network net.Listener
 	var listenAddr *net.TCPAddr

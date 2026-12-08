@@ -1,0 +1,1134 @@
+diff --git a/lib/crypto.c b/lib/crypto.c
+index 8a9052b..c8e626e 100644
+--- a/lib/crypto.c
++++ b/lib/crypto.c
+@@ -242,7 +242,7 @@ void x25519_key_destroy(x25519_key_t *key) {
+     }
+ }
+ 
+-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
++int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
+     EVP_PKEY_CTX *pctx;
+ 
+     assert(ours);
+@@ -255,13 +255,11 @@ void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_ke
+     if (!EVP_PKEY_derive_init(pctx)) {
+         handle_error(__func__);
+     }
+-    if (!EVP_PKEY_derive_set_peer(pctx, theirs->pkey)) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE})) {
+-        handle_error(__func__);
+-    }
++    /* the peer chooses its key: a key OpenSSL refuses (small-order point) is the peer's error, not ours */
++    int ok = EVP_PKEY_derive_set_peer(pctx, theirs->pkey) > 0 &&
++             EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE}) > 0;
+     EVP_PKEY_CTX_free(pctx);
++    return ok ? 0 : -1;
+ }
+ 
+ // GCM AES 128
+diff --git a/lib/crypto.h b/lib/crypto.h
+index a22d3c8..061c0d6 100644
+--- a/lib/crypto.h
++++ b/lib/crypto.h
+@@ -69,7 +69,8 @@ void x25519_key_destroy(x25519_key_t *key);
+ int get_random_bytes(unsigned char *buf, int num);
+ void pk_to_base64(const unsigned char *pk, int pk_len, char *pk_base64, int len);
+   
+-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs);
++/* returns 0, or -1 when the peer key is rejected (e.g. a small-order point) */
++int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs);
+ 
+ // GCM AES 128
+ 
+diff --git a/lib/fcup_request.h b/lib/fcup_request.h
+index b91e78d..104c7ff 100644
+--- a/lib/fcup_request.h
++++ b/lib/fcup_request.h
+@@ -92,12 +92,14 @@ int fcup_request(void *conn_opaque, const char *media_url, const char *client_se
+ 
+     const char *http_request = http_response_get_data(request, &requestlen); 
+     int send_len = send(socket_fd, http_request, requestlen, 0);
+-    if (send_len < 0) {
++    if (send_len != requestlen) {
+         int sock_err = SOCKET_GET_ERROR();
+ 	logger_log(raop->logger, LOGGER_ERR, "fcup_request: send  error %d:%s\n",
+ 		 sock_err, SOCKET_ERROR_STRING(sock_err));
+ 	http_response_destroy(request);
+-        /* shut down connection? */
++        /* the send failed or ran into the time-out of the socket (see httpd_accept_connection), possibly
++         * with part of the request sent: the event connection cannot be used again */
++        httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_EVENT);
+         return -1;
+     }
+ 
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index a19d2ad..e8c7a22 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -48,7 +48,12 @@ http_handler_server_info(raop_conn_t *conn, http_request_t *request, http_respon
+                          char **response_data, int *response_datalen)  {
+ 
+     raop_t *raop = conn->raop;
+-    assert(raop->dnssd);
++    if (!raop->dnssd) {
++        /* a request that arrives while the application is still starting up */
++        http_response_init(response, "HTTP/1.1", 503, "Service Unavailable");
++        http_response_set_disconnect(response, 1);
++        return;
++    }
+     int hw_addr_raw_len = 0;
+     const char *hw_addr_raw = dnssd_get_hw_addr(raop->dnssd, &hw_addr_raw_len);
+ 
+diff --git a/lib/httpd.c b/lib/httpd.c
+index 9e94b01..0201f29 100644
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -59,6 +59,7 @@ struct httpd_s {
+     /* These variables only edited mutex locked */
+     int running;
+     int joined;
++    int remove_known;   /* another thread asked for the known connections to be removed */
+     thread_handle_t thread;
+     mutex_handle_t run_mutex;
+ 
+@@ -153,6 +154,7 @@ httpd_get_connection_by_type (httpd_t *httpd, connection_type_t type, int instan
+ }
+ 
+ #define MAX_CONNECTIONS 12  /* value used in AppleTV 3*/
++#define SEND_TIMEOUT 1      /* seconds the server thread waits for a client to take a response */
+ httpd_t *
+ httpd_init(logger_t *logger, httpd_callbacks_t *callbacks, int nohold)
+ {
+@@ -297,15 +299,47 @@ httpd_accept_connection(httpd_t *httpd, int server_fd, int is_ipv6)
+     remote_saddrlen = sizeof(remote_saddr);
+     fd = accept(server_fd, (struct sockaddr *)&remote_saddr, &remote_saddrlen);
+     if (fd == -1) {
+-        /* FIXME: Error happened */
+         int sock_err = SOCKET_GET_ERROR();
+         logger_log(httpd->logger, LOGGER_ERR, "httpd: error in accept: %d %s",
+                    sock_err, SOCKET_ERROR_STRING(sock_err));
+-        return -1;
++        /* the connection went away before it was accepted, or an error that was pending on it is
++         * reported here (see accept(2)): the listening socket is fine, keep serving */
++        switch (sock_err) {
++        case EINTR:
++        case EAGAIN:
++#if EWOULDBLOCK != EAGAIN
++        case EWOULDBLOCK:
++#endif
++        case ECONNABORTED:
++        case EPROTO:
++        case ENOPROTOOPT:
++        case ENETDOWN:
++        case ENETUNREACH:
++        case EHOSTDOWN:
++        case EHOSTUNREACH:
++        case EOPNOTSUPP:
++#ifdef ENONET
++        case ENONET:
++#endif
++            return 0;
++        default:
++            return -1;
++        }
+     }
+ 
++    /* The server has one thread, which also sends the responses with a blocking send(): a client that
++     * does not read them (its buffers fill up) would stop it, and with it every other client, for as long
++     * as it stays connected. No response waits longer than this. */
++#ifdef _WIN32
++    DWORD send_timeout = 1000 * SEND_TIMEOUT;
++#else
++    struct timeval send_timeout = { .tv_sec = SEND_TIMEOUT };
++#endif
+     local_saddrlen = sizeof(local_saddr);
+-    ret = getsockname(fd, (struct sockaddr *)&local_saddr, &local_saddrlen);
++    ret = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *) &send_timeout, sizeof(send_timeout));
++    if (ret != -1) {
++        ret = getsockname(fd, (struct sockaddr *)&local_saddr, &local_saddrlen);
++    }
+     if (ret == -1) {
+         shutdown(fd, SHUT_RDWR);
+         CLOSESOCKET(fd);
+@@ -321,8 +355,11 @@ httpd_accept_connection(httpd_t *httpd, int server_fd, int is_ipv6)
+     if (local_zone_id != remote_zone_id) {
+         logger_log(httpd->logger, LOGGER_INFO, "ipv6 zone_id mismatch: local_zone_id = %u, remote_zone_id = %u",
+ 		   local_zone_id, remote_zone_id);
+-    }      
+-    assert (local_zone_id == remote_zone_id);
++        /* a peer can cause this (link-local source, global destination): refuse it, do not abort */
++        shutdown(fd, SHUT_RDWR);
++        CLOSESOCKET(fd);
++        return 0;
++    }
+ 
+     ret = httpd_add_connection(httpd, fd, local, local_len, remote, remote_len, local_zone_id);
+     if (ret == -1) {
+@@ -349,6 +386,14 @@ httpd_remove_known_connections(httpd_t *httpd) {
+     }
+ }
+ 
++/* for other threads than the httpd thread, which removes the connections on its next pass (within a second) */
++void
++httpd_request_remove_known_connections(httpd_t *httpd) {
++    MUTEX_LOCK(httpd->run_mutex);
++    httpd->remove_known = 1;
++    MUTEX_UNLOCK(httpd->run_mutex);
++}
++
+ void
+ httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type) {
+     for (int i = 0; i < httpd->max_connections; i++) {
+@@ -382,7 +427,12 @@ httpd_thread(void *arg)
+             MUTEX_UNLOCK(httpd->run_mutex);
+             break;
+         }
++        int remove_known = httpd->remove_known;
++        httpd->remove_known = 0;
+         MUTEX_UNLOCK(httpd->run_mutex);
++        if (remove_known) {
++            httpd_remove_known_connections(httpd);
++        }
+ 
+         /* Set timeout value to 5ms */
+         tv.tv_sec = 1;
+@@ -434,6 +484,9 @@ httpd_thread(void *arg)
+             continue;
+         } else if (nfds_set == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++            if (sock_err == EINTR) {
++                continue;
++            }
+             logger_log(httpd->logger, LOGGER_ERR,
+                        "httpd error in select: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+             break;
+@@ -585,17 +638,25 @@ httpd_thread(void *arg)
+                         is_upgrade_response = true;
+                     }
+ 
++                    /* The socket has a send time-out (httpd_accept_connection), and a blocking send() that
++                     * does not take everything it was given has failed or run into it: this client does not
++                     * read. Part of the response may have gone out, so the connection is closed, not reused. */
+                     int written = 0;
+                     while (written < datalen) {
+                         int ret = send(connection->socket_fd, data + written, datalen - written, 0);
+-                        if (ret == -1) {
+-                            logger_log(httpd->logger, LOGGER_ERR, "httpd error in sending data");
++                        if (ret == -1 && SOCKET_GET_ERROR() == SOCKET_ERRORNAME(EINTR)) {
++                            continue;
++                        }
++                        if (ret != datalen - written) {
++                            logger_log(httpd->logger, LOGGER_ERR, "httpd error in sending data: closing socket %d",
++                                       connection->socket_fd);
+                             break;
+                         }
+                         written += ret;
+                     }
++                    bool send_failed = (written < datalen);
+ 
+-                    if (is_upgrade_response){
++                    if (is_upgrade_response && !send_failed) {
+                         if (http_request_upgrade_data(connection->request) == 0) {
+                             http_request_set_reverse(connection->request);
+                             connection->type = CONNECTION_TYPE_EVENT;
+@@ -606,7 +667,9 @@ httpd_thread(void *arg)
+                         }
+                     }
+ 
+-                    if (http_response_get_disconnect(response)) {
++                    if (send_failed) {
++                        httpd_remove_connection(httpd, connection, 0);
++                    } else if (http_response_get_disconnect(response)) {
+                         logger_log(httpd->logger, LOGGER_INFO, "Disconnecting on software request");
+                         httpd_remove_connection(httpd, connection, 0);
+                     }
+@@ -719,8 +782,10 @@ httpd_is_running(httpd_t *httpd)
+ 
+     assert(httpd);
+ 
++    /* a thread that ended on its own (fatal accept or select error) is not running: the caller has
++     * to see that, a server that accepts nothing must not look alive */
+     MUTEX_LOCK(httpd->run_mutex);
+-    running = httpd->running || !httpd->joined;
++    running = httpd->running;
+     MUTEX_UNLOCK(httpd->run_mutex);
+ 
+     return running;
+@@ -731,8 +796,9 @@ httpd_stop(httpd_t *httpd)
+ {
+     assert(httpd);
+ 
++    /* also join a thread that ended on its own */
+     MUTEX_LOCK(httpd->run_mutex);
+-    if (!httpd->running || httpd->joined) {
++    if (httpd->joined) {
+         MUTEX_UNLOCK(httpd->run_mutex);
+         return;
+     }
+diff --git a/lib/httpd.h b/lib/httpd.h
+index 3c0363c..6b81134 100644
+--- a/lib/httpd.h
++++ b/lib/httpd.h
+@@ -39,6 +39,7 @@ struct httpd_callbacks_s {
+ typedef struct httpd_callbacks_s httpd_callbacks_t;
+ bool httpd_nohold(httpd_t *httpd);
+ void httpd_remove_known_connections(httpd_t *httpd);
++void httpd_request_remove_known_connections(httpd_t *httpd);
+ void httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type);
+ 
+ int httpd_set_connection_type (httpd_t *http, void *user_data, connection_type_t type);
+diff --git a/lib/pairing.c b/lib/pairing.c
+index 29a1263..0939dec 100644
+--- a/lib/pairing.c
++++ b/lib/pairing.c
+@@ -34,6 +34,7 @@ typedef struct srp_s {
+     unsigned char verifier[SRP_VERIFIER_SIZE];
+     unsigned char session_key[SRP_SESSION_KEY_SIZE];
+     unsigned char private_key[SRP_PRIVATE_KEY_SIZE];
++    bool proof_validated;   /* step 2 (client proof) succeeded: session_key is valid */
+ } srp_t;
+ 
+ struct pairing_s {
+@@ -172,6 +173,12 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
+         return -1;
+     }
+ 
++    /* a client can get here more than once on a connection (/pair-setup again, or a remembered client
++     * repeating /pair-verify): the keys of the previous round must not be overwritten without being freed */
++    x25519_key_destroy(session->ecdh_theirs);
++    ed25519_key_destroy(session->ed_theirs);
++    x25519_key_destroy(session->ecdh_ours);
++
+     session->ecdh_theirs = x25519_key_from_raw(ecdh_key);
+     session->ed_theirs = ed25519_key_from_raw(ed_key);
+     memcpy(session->handshake_pk, ed_key, ED25519_KEY_SIZE);
+@@ -179,7 +186,9 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
+ 
+     session->ecdh_ours = x25519_key_generate();
+ 
+-    x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs);
++    if (x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs)) {
++        return -1;
++    }
+ 
+     session->status = STATUS_HANDSHAKE;
+     return 0;
+@@ -587,6 +596,10 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
+                    int len_A, unsigned char *proof, int proof_len) {
+     int authenticated  = 0;
+     const unsigned char *B =  NULL;
++    if (!session->srp) {
++        /* proof sent without (or after a failed) first pair-setup-pin step */
++        return SRP_PROOF_NOT_CHECKED;
++    }
+     const unsigned char *b = session->srp->private_key;
+     int len_b = SRP_PRIVATE_KEY_SIZE;
+     int len_B = 0;
+@@ -600,7 +613,14 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
+                                                     A, len_A,
+                                                     b, len_b,
+                                                     &B, &len_B, NULL, NULL, 1);
++    if (!verifier) {
++        /* client public key A was rejected (A mod N == 0, or longer than N) */
++        free (session->srp);
++        session->srp = NULL;
++        return SRP_PROOF_NOT_CHECKED;
++    }
+ 
++    /* B belongs to the verifier, and is freed with it */
+     srp_verifier_verify_session(verifier, proof, &M2);
+     authenticated = srp_verifier_is_authenticated(verifier);
+     if (authenticated == 0) {
+@@ -608,13 +628,15 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
+         srp_verifier_delete(verifier);
+         free (session->srp);
+         session->srp = NULL;
+-        return -1;
++        return SRP_PROOF_WRONG;
+     }
+     session_key = srp_verifier_get_session_key(verifier, &len_K);
+     if (len_K != SRP_SESSION_KEY_SIZE) {
++        srp_verifier_delete(verifier);
+         return -2;
+     }
+     memcpy(session->srp->session_key, session_key, len_K);
++    session->srp->proof_validated = true;
+     memcpy(proof, M2, proof_len);
+     srp_verifier_delete(verifier);
+     return 0;
+@@ -625,6 +647,14 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+     unsigned char aesKey[16] = {0}, aesIV[16] = {0};
+     unsigned char hash[SHA512_DIGEST_LENGTH] = {0};
+     unsigned char pk[ED25519_KEY_SIZE] = {0};
++
++    if (!session->srp || !session->srp->proof_validated) {
++        /* only valid after the client's SRP proof was accepted: before that session_key is all zeros,
++         * which anybody can use to forge the authTag below */
++        free(session->srp);
++        session->srp = NULL;
++        return -1;
++    }
+     /* decrypt client epk to get client pk, authenticate with auth_tag*/ 
+ 
+     const char *salt = "Pair-Setup-AES-Key";
+diff --git a/lib/pairing.h b/lib/pairing.h
+index 4425fd1..05f812a 100644
+--- a/lib/pairing.h
++++ b/lib/pairing.h
+@@ -57,6 +57,11 @@ int pairing_get_ecdh_secret_key(pairing_session_t *session, unsigned char ecdh_s
+ 
+ int srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_id, const char *pin,
+                  const char **salt, int *len_salt, char **pk, int *len_pk);
++/* srp_validate_proof returns 0 when the proof is accepted, SRP_PROOF_WRONG when it was checked against
++ * the PIN and is wrong, SRP_PROOF_NOT_CHECKED when there was nothing to check it against (no first
++ * pair-setup-pin step, or a client key that cannot be used) */
++#define SRP_PROOF_WRONG       (-1)
++#define SRP_PROOF_NOT_CHECKED (-3)
+ int srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
+                        int len_A, unsigned char *proof, int proof_len);
+ int srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing, unsigned char *epk,
+diff --git a/lib/raop.c b/lib/raop.c
+index d7055f7..2e84dea 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -18,6 +18,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <assert.h>
++#include <time.h>
+ 
+ #include "raop.h"
+ #include "raop_rtp.h"
+@@ -77,6 +78,45 @@ struct raop_s {
+      /* for temporary storage of pin during pair-pin start */
+     unsigned short pin;
+     bool use_pin;
++    /* a PIN shown by /pair-pin-start is waiting for /pair-setup-pin (one-shot): it is good for
++     * PIN_LIFETIME seconds, and only for the address that asked for it */
++    bool pin_issued;
++    time_t pin_issued_at;
++    unsigned char pin_remote[16];
++    int pin_remotelen;
++    unsigned int pin_zone_id;
++    /* per-peer back-off after wrong PIN proofs (IPv4 exact, native IPv6 /64; 2, 4, ... 3600 s)
++     * plus receiver-wide exponential back-off (1, 2, 4, 8, 16, ... 3600 s) so rotating addresses
++     * cannot brute-force a 4-digit PIN */
++    struct {
++        bool in_use;
++        unsigned char remote[16];
++        int remotelen;
++        unsigned int zone_id;
++        unsigned char failures;
++        time_t last_failure;
++    } pin_backoff[16]; /* shortcut: fixed 16-peer table; enlarge if >16 LAN hosts guess PINs at once */
++    unsigned char pin_global_failures;
++    time_t pin_global_last_failure;
++    /* pairing hold (PIN mode): for PAIRING_HOLD seconds after a PIN was shown to an address, a connection
++     * from that address cannot be replaced as the RAOP connection from another address. hold_failures
++     * counts the holds in a row that ended without a pairing: see raop_hold_start() */
++    bool hold_running;
++    bool hold_paired;
++    time_t hold_started;
++    unsigned char hold_remote[16];
++    int hold_remotelen;
++    unsigned int hold_zone_id;
++    unsigned char hold_failures;
++    /* short non-renewable hold after registered /pair-verify step 1 in PIN mode, with exponential
++     * cool-down if step 2 fails or never arrives */
++    bool verify_hold_running;
++    bool verify_hold_finished;
++    time_t verify_hold_started;
++    unsigned char verify_hold_remote[16];
++    int verify_hold_remotelen;
++    unsigned int verify_hold_zone_id;
++    unsigned char verify_hold_failures;
+   
+      /* public key as string */
+     char pk_str[2*ED25519_KEY_SIZE + 1];
+@@ -121,10 +161,327 @@ struct raop_conn_s {
+     char *client_session_id;
+     bool authenticated;
+     bool have_active_remote;
++    /* conn_init callback was delivered, so conn_destroy must be delivered too */
++    bool app_notified;
++    /* monotonic timestamp when PIN-mode /pair-verify step 2 succeeded (0 if unverified) */
++    time_t verified_at;
++    /* true only on the exact connection currently owning raop->verify_hold_* */
++    bool holds_verify_step1;
+     sdp_t *sdp;
+ };
+ typedef struct raop_conn_s raop_conn_t;
+ 
++#define PIN_LIFETIME 120         /* seconds a PIN shown by /pair-pin-start can be used */
++#define PIN_BACKOFF_SLOTS 16     /* fixed per-peer PIN failure table size */
++#define PIN_BACKOFF_MAX 3600     /* seconds: one-hour ceiling for per-peer and global PIN back-off */
++#define PAIRING_HOLD 60          /* seconds the address a PIN was shown to keeps the RAOP connection slot */
++#define VERIFY_STEP1_HOLD 5      /* seconds: non-renewable hold from registered /pair-verify step 1 to step 2 */
++#define VERIFIED_SETUP_GRACE 30  /* seconds: bounded handoff window from verified step 2 until SETUP */
++
++/* the PIN timers must not move when the wall clock is set */
++static time_t
++raop_monotonic_seconds(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec;
++}
++
++static bool
++conn_has_address(const raop_conn_t *conn, const unsigned char *address, int addresslen, unsigned int zone_id) {
++    return conn->remotelen == addresslen && conn->zone_id == zone_id && !memcmp(conn->remote, address, addresslen);
++}
++
++static bool
++is_ipv4_mapped_v6(const unsigned char *address, int addresslen) {
++    static const unsigned char v4mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
++    return addresslen == 16 && !memcmp(address, v4mapped_prefix, sizeof(v4mapped_prefix));
++}
++
++/* Bucket native IPv6 peers by /64 prefix in the PIN back-off table so SLAAC/privacy address rotation
++ * cannot evade lockout or evict other peers. Keep IPv4 and IPv4-mapped IPv6 addresses exact. */
++static int
++pin_backoff_prefix_len(const unsigned char *address, int addresslen) {
++    if (addresslen == 16 && !is_ipv4_mapped_v6(address, addresslen)) {
++        return 8;
++    }
++    return addresslen;
++}
++
++static bool
++conn_matches_pin_backoff(const raop_conn_t *conn, const unsigned char *address, int addresslen,
++                         unsigned int zone_id) {
++    if (conn->remotelen != addresslen || conn->zone_id != zone_id) {
++        return false;
++    }
++    int cmp_len = pin_backoff_prefix_len(conn->remote, conn->remotelen);
++    return cmp_len > 0 && !memcmp(conn->remote, address, (size_t) cmp_len);
++}
++
++/* a PIN was shown for the address of this connection and can still be used */
++static bool
++raop_pin_waits_for(raop_t *raop, const raop_conn_t *conn) {
++    if (raop->pin_issued && raop_monotonic_seconds() - raop->pin_issued_at >= PIN_LIFETIME) {
++        raop->pin_issued = false;
++    }
++    return raop->pin_issued && conn_has_address(conn, raop->pin_remote, raop->pin_remotelen, raop->pin_zone_id);
++}
++
++/* The pairing hold. A host that cannot pair must not be able to keep the others out with it, however
++ * many addresses it uses, so all of this is one state for the whole receiver:
++ * - a hold starts when a PIN is shown and lasts PAIRING_HOLD seconds. Nothing restarts, extends or moves
++ *   it: not a new connection, not another /pair-pin-start, from any address;
++ * - after a hold that ended without a pairing nobody gets a hold for a cool-down of 60 s, twice as long
++ *   after each further such hold, at most one hour. Pairing works meanwhile, it is just not protected;
++ * - a correct PIN ends the counting: the next hold can start as soon as the running one is over. */
++static void
++raop_hold_settle(raop_t *raop) {
++    if (raop->hold_running && raop_monotonic_seconds() - raop->hold_started >= PAIRING_HOLD) {
++        raop->hold_running = false;
++        if (!raop->hold_paired && raop->hold_failures < 255) {
++            raop->hold_failures++;
++        }
++    }
++}
++
++/* a PIN was shown to the address of this connection */
++static void
++raop_hold_start(raop_t *raop, const raop_conn_t *conn) {
++    time_t now = raop_monotonic_seconds();
++    raop_hold_settle(raop);
++    if (raop->hold_running) {
++        return;
++    }
++    if (raop->hold_failures) {
++        time_t cooldown = raop->hold_failures < 7 ? (time_t) 30 << raop->hold_failures : 3600;
++        if (now - (raop->hold_started + PAIRING_HOLD) < cooldown) {
++            return;
++        }
++    }
++    raop->hold_running = true;
++    raop->hold_paired = false;
++    raop->hold_started = now;
++    raop->hold_remotelen = conn->remotelen;
++    raop->hold_zone_id = conn->zone_id;
++    memcpy(raop->hold_remote, conn->remote, conn->remotelen);
++}
++
++static time_t
++raop_pin_wait_for(unsigned char failures, time_t cap) {
++    if (!failures) {
++        return 0;
++    }
++    time_t wait = failures < 12 ? (time_t) 1 << failures : PIN_BACKOFF_MAX;
++    return wait > cap ? cap : wait;
++}
++
++static time_t
++raop_pin_global_wait_for(unsigned char failures) {
++    if (!failures) {
++        return 0;
++    }
++    /* 1, 2, 4, 8, 16, 32, ..., 3600 s: doubles without an 8 s ceiling so rotating source
++     * addresses cannot brute-force a 4-digit PIN, while staying one step under a single bad
++     * peer's lockout so another host can pair after the global wait without clearing that peer. */
++    time_t wait = failures < 13 ? (time_t) 1 << (failures - 1) : PIN_BACKOFF_MAX;
++    return wait > PIN_BACKOFF_MAX ? PIN_BACKOFF_MAX : wait;
++}
++
++/* per-peer back-off (IPv4 exact, IPv6 /64; 2, 4, ... 3600 s) plus receiver-wide exponential
++ * back-off (1, 2, 4, 8, 16, ... 3600 s). Kept in memory only: restarting resets it. */
++static bool
++raop_pin_locked_out(raop_t *raop, const raop_conn_t *conn) {
++    time_t now = raop_monotonic_seconds();
++    if (raop->pin_global_failures) {
++        time_t gwait = raop_pin_global_wait_for(raop->pin_global_failures);
++        if (now - raop->pin_global_last_failure < gwait) {
++            return true;
++        }
++    }
++    for (int i = 0; i < PIN_BACKOFF_SLOTS; i++) {
++        if (raop->pin_backoff[i].in_use &&
++            conn_matches_pin_backoff(conn, raop->pin_backoff[i].remote,
++                                     raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
++            time_t wait = raop_pin_wait_for(raop->pin_backoff[i].failures, PIN_BACKOFF_MAX);
++            return raop->pin_backoff[i].failures && (now - raop->pin_backoff[i].last_failure < wait);
++        }
++    }
++    return false;
++}
++
++static void
++raop_pin_record_failure(raop_t *raop, const raop_conn_t *conn) {
++    time_t now = raop_monotonic_seconds();
++    if (raop->pin_global_failures < 255) {
++        raop->pin_global_failures++;
++    }
++    raop->pin_global_last_failure = now;
++
++    if (conn->remotelen <= 0 || conn->remotelen > (int) sizeof(raop->pin_backoff[0].remote)) {
++        return;
++    }
++    int slot = -1;
++    int free_slot = -1;
++    int expired_slot = -1;
++    int oldest_slot = 0;
++    for (int i = 0; i < PIN_BACKOFF_SLOTS; i++) {
++        if (raop->pin_backoff[i].in_use) {
++            if (conn_matches_pin_backoff(conn, raop->pin_backoff[i].remote,
++                                         raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
++                slot = i;
++                break;
++            }
++            time_t wait = raop_pin_wait_for(raop->pin_backoff[i].failures, PIN_BACKOFF_MAX);
++            if (now - raop->pin_backoff[i].last_failure >= wait) {
++                if (expired_slot < 0 ||
++                    raop->pin_backoff[i].last_failure < raop->pin_backoff[expired_slot].last_failure) {
++                    expired_slot = i;
++                }
++            }
++            if (raop->pin_backoff[i].last_failure < raop->pin_backoff[oldest_slot].last_failure) {
++                oldest_slot = i;
++            }
++        } else if (free_slot < 0) {
++            free_slot = i;
++        }
++    }
++    if (slot < 0) {
++        slot = free_slot >= 0 ? free_slot : (expired_slot >= 0 ? expired_slot : oldest_slot);
++        raop->pin_backoff[slot].in_use = true;
++        raop->pin_backoff[slot].remotelen = conn->remotelen;
++        raop->pin_backoff[slot].zone_id = conn->zone_id;
++        memset(raop->pin_backoff[slot].remote, 0, sizeof(raop->pin_backoff[slot].remote));
++        int prefix_len = pin_backoff_prefix_len(conn->remote, conn->remotelen);
++        memcpy(raop->pin_backoff[slot].remote, conn->remote, (size_t) prefix_len);
++        raop->pin_backoff[slot].failures = 0;
++    }
++    if (raop->pin_backoff[slot].failures < 255) {
++        raop->pin_backoff[slot].failures++;
++    }
++    raop->pin_backoff[slot].last_failure = now;
++}
++
++static void
++raop_pin_clear_backoff(raop_t *raop, const raop_conn_t *conn) {
++    raop->pin_global_failures = 0;
++    raop->pin_global_last_failure = 0;
++    for (int i = 0; i < PIN_BACKOFF_SLOTS; i++) {
++        if (raop->pin_backoff[i].in_use &&
++            conn_matches_pin_backoff(conn, raop->pin_backoff[i].remote,
++                                     raop->pin_backoff[i].remotelen, raop->pin_backoff[i].zone_id)) {
++            raop->pin_backoff[i].in_use = false;
++            raop->pin_backoff[i].failures = 0;
++            raop->pin_backoff[i].last_failure = 0;
++            break;
++        }
++    }
++}
++
++/* a client proved that it knows the PIN: only clear hold tracking if this connection owns the active hold */
++static void
++raop_hold_paired(raop_t *raop, const raop_conn_t *conn) {
++    raop_hold_settle(raop);
++    if (raop->hold_running && conn_has_address(conn, raop->hold_remote, raop->hold_remotelen, raop->hold_zone_id)) {
++        raop->hold_paired = true;
++        raop->hold_failures = 0;
++    }
++}
++
++/* this connection is from the address that is being paired: another address cannot take its place */
++static bool
++raop_hold_protects(raop_t *raop, const raop_conn_t *conn) {
++    raop_hold_settle(raop);
++    return raop->hold_running && conn_has_address(conn, raop->hold_remote, raop->hold_remotelen, raop->hold_zone_id);
++}
++
++static void
++raop_verify_hold_settle(raop_t *raop) {
++    if (raop->verify_hold_running && raop_monotonic_seconds() - raop->verify_hold_started >= VERIFY_STEP1_HOLD) {
++        raop->verify_hold_running = false;
++        if (!raop->verify_hold_finished && raop->verify_hold_failures < 255) {
++            raop->verify_hold_failures++;
++        }
++    }
++}
++
++static void
++raop_verify_hold_start(raop_t *raop, raop_conn_t *conn) {
++    if (!raop->use_pin || conn->remotelen <= 0 ||
++        conn->remotelen > (int) sizeof(raop->verify_hold_remote)) {
++        return;
++    }
++    time_t now = raop_monotonic_seconds();
++    raop_verify_hold_settle(raop);
++    if (raop->verify_hold_running) {
++        return;
++    }
++    if (raop->verify_hold_failures) {
++        time_t cooldown = raop->verify_hold_failures < 7
++            ? (time_t) 15 << (raop->verify_hold_failures - 1)
++            : 600;
++        if (now - (raop->verify_hold_started + VERIFY_STEP1_HOLD) < cooldown) {
++            return;
++        }
++    }
++    raop->verify_hold_running = true;
++    raop->verify_hold_finished = false;
++    raop->verify_hold_started = now;
++    raop->verify_hold_remotelen = conn->remotelen;
++    raop->verify_hold_zone_id = conn->zone_id;
++    memcpy(raop->verify_hold_remote, conn->remote, conn->remotelen);
++    conn->holds_verify_step1 = true;
++}
++
++static void
++raop_verify_hold_fail(raop_t *raop, raop_conn_t *conn) {
++    if (!conn->holds_verify_step1) {
++        return;
++    }
++    conn->holds_verify_step1 = false;
++    raop_verify_hold_settle(raop);
++    if (raop->verify_hold_running &&
++        conn_has_address(conn, raop->verify_hold_remote, raop->verify_hold_remotelen, raop->verify_hold_zone_id)) {
++        raop->verify_hold_running = false;
++        raop->verify_hold_finished = false;
++        raop->verify_hold_started = raop_monotonic_seconds() - VERIFY_STEP1_HOLD;
++        if (raop->verify_hold_failures < 255) {
++            raop->verify_hold_failures++;
++        }
++    }
++}
++
++static void
++raop_verify_hold_finish(raop_t *raop, raop_conn_t *conn) {
++    if (!raop->use_pin) {
++        return;
++    }
++    time_t now = raop_monotonic_seconds();
++    conn->verified_at = now;
++    bool owned = conn->holds_verify_step1;
++    conn->holds_verify_step1 = false;
++    raop_verify_hold_settle(raop);
++    if (owned && raop->verify_hold_running &&
++        conn_has_address(conn, raop->verify_hold_remote, raop->verify_hold_remotelen, raop->verify_hold_zone_id)) {
++        raop->verify_hold_running = false;
++        raop->verify_hold_finished = true;
++        raop->verify_hold_failures = 0;
++    }
++}
++
++/* protects a remembered or just-paired client in PIN mode between /pair-verify step 1 -> step 2 -> SETUP */
++static bool
++raop_verified_protects(raop_t *raop, const raop_conn_t *conn) {
++    if (!raop->use_pin) {
++        return false;
++    }
++    time_t now = raop_monotonic_seconds();
++    raop_verify_hold_settle(raop);
++    if (conn->verified_at > 0 && now - conn->verified_at < VERIFIED_SETUP_GRACE) {
++        return true;
++    }
++    return raop->verify_hold_running && conn->holds_verify_step1 &&
++        conn_has_address(conn, raop->verify_hold_remote, raop->verify_hold_remotelen, raop->verify_hold_zone_id);
++}
++
+ #include "raop_handlers.h"
+ #include "http_handlers.h"
+ 
+@@ -182,10 +539,11 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+     conn->authenticated = false;
+ 
+     conn->have_active_remote = false;
+-    
+-    if (raop->callbacks.conn_init) {
+-        raop->callbacks.conn_init(raop->callbacks.cls);
+-    }
++
++    /* callbacks.conn_init is delivered in conn_request(), once the connection has identified itself */
++    conn->app_notified = false;
++    conn->verified_at = 0;
++    conn->holds_verify_step1 = false;
+ 
+     return conn;
+ }
+@@ -220,7 +578,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     const char *url = http_request_get_url(request);
+     const char *protocol = http_request_get_protocol(request);
+ 
+-    if (!method  || !url || !protocol) {
++    /* a request line without a protocol ("GET /info", HTTP/0.9 style) arrives here with protocol "":
++     * the reply line is built from the protocol string, which must not be empty */
++    if (!method  || !url || !protocol || !*protocol) {
+         return;
+     }
+ 
+@@ -236,7 +596,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                    "max field_name length %d, max field value length %d",
+                    num_fields, (int) max_field_len, (int) max_value_len);
+         *response = http_response_create();
+-        http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
++        http_response_init(*response, strcmp(protocol, "RTSP/1.0") ? "HTTP/1.1" : "RTSP/1.0",
++                           431, "Request Header Fields Too Large");
++        http_response_set_disconnect(*response, 1);
++        http_response_finish(*response, NULL, 0);
+         return;
+     }
+ 
+@@ -261,6 +624,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+         ble = true;
+     }
+ 
++    /* with HLS support off no HTTP/1.1 (video streaming) request is legitimate: a CSeq header must not
++     * open a way to the http_handler_* functions */
++    if (!raop->hls_support && strcmp(protocol, "RTSP/1.0")) {
++        logger_log(raop->logger, LOGGER_INFO, "rejecting %s request: AirPlay video streaming is not enabled", protocol);
++        *response = http_response_create();
++        http_response_init(*response, "HTTP/1.1", 403, "Forbidden");
++        http_response_set_disconnect(*response, 1);
++        http_response_finish(*response, NULL, 0);
++        return;
++    }
++
+  /* this rejects messages from _airplay._tcp for video streaming protocol unless bool raop->hls_support is true*/   
+     if (!cseq && !raop->hls_support && !ble) {
+         logger_log(raop->logger, LOGGER_INFO, "ignoring AirPlay video streaming request (use option -hls to activate HLS support)");
+@@ -269,14 +643,25 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+ 
+     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
+     const char *host = http_request_get_header(request, "Host");
+-    hls_request =  (host && !cseq && !client_session_id);
++    /* without HLS support nothing is routed to http_handler_hls: not the Bluetooth LE discovery
++     * request either, which is the one request without CSeq that gets this far */
++    hls_request =  (raop->hls_support && host && !cseq && !client_session_id);
+ 
+     if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
+         if (cseq || ble) {
+             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
+                 char ipaddr[40] = { '\0' };
+                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
+-                if (httpd_nohold(raop->httpd)) {
++                /* without "nohold" a connection that holds a session (it has sent SETUP) can be replaced only
++                 * from its own address (a client that lost its connection and comes back): any other host gets
++                 * 409 and cannot end the session. So does a client in the middle of PIN pairing (its user may
++                 * be typing the PIN), while the pairing hold runs. Any other holder keeps nobody out. */
++                raop_conn_t *holder = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
++                bool holds_session = holder && (holder->raop_ntp || holder->raop_rtp || holder->raop_rtp_mirror);
++                bool pairing = holder && raop_hold_protects(raop, holder);
++                bool verified_handoff = holder && raop_verified_protects(raop, holder);
++                bool same_peer = holder && conn_has_address(holder, conn->remote, conn->remotelen, conn->zone_id);
++                if (httpd_nohold(raop->httpd) || !(holds_session || pairing || verified_handoff) || same_peer) {
+                     logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
+                     httpd_remove_known_connections(raop->httpd);
+                     if (raop->callbacks.video_reset) {
+@@ -330,6 +715,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+         } else {
+             logger_log(raop->logger, LOGGER_WARNING, "connection from unknown connection type");
+         }	  
++        /* tell the application about a connection only once it is a known client connection: a bare
++         * TCP accept, or a request that was turned away above, must not look like a new session */
++        if (conn->connection_type != CONNECTION_TYPE_UNKNOWN && !conn->app_notified) {
++            conn->app_notified = true;
++            if (raop->callbacks.conn_init) {
++                raop->callbacks.conn_init(raop->callbacks.cls);
++            }
++        }
+     }
+ 
+     /* this response code and message  will be modified by the handler if necessary */
+@@ -399,8 +792,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+         free(header_str);
+     }
+     
+-    if (client_session_id) {
+-        assert(!strcmp(client_session_id, conn->client_session_id));
++    if (client_session_id && (!conn->client_session_id || strcmp(client_session_id, conn->client_session_id))) {
++        logger_log(raop->logger, LOGGER_WARNING, "rejecting request with unexpected X-Apple-Session-ID");
++        http_response_init(*response, protocol, 400, "Bad Request");
++        http_response_set_disconnect(*response, 1);
++        goto finish;
+     }
+ 
+     logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
+@@ -555,7 +951,10 @@ conn_destroy(void *ptr) {
+     raop_t *raop = conn->raop;
+     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
+ 
+-    if (raop->callbacks.conn_destroy) {
++    if (conn->holds_verify_step1) {
++        raop_verify_hold_fail(raop, conn);
++    }
++    if (conn->app_notified && raop->callbacks.conn_destroy) {
+         raop->callbacks.conn_destroy(raop->callbacks.cls);
+     }
+ 
+@@ -633,6 +1032,21 @@ raop_init(raop_callbacks_t *callbacks) {
+     /* initialise stored pin */
+     raop->pin = 0;
+     raop->use_pin = false;
++    raop->pin_issued = false;
++    raop->pin_issued_at = 0;
++    raop->pin_remotelen = 0;
++    raop->pin_zone_id = 0;
++    memset(raop->pin_backoff, 0, sizeof(raop->pin_backoff));
++    raop->pin_global_failures = 0;
++    raop->pin_global_last_failure = 0;
++    raop->hold_running = false;
++    raop->hold_failures = 0;
++    raop->verify_hold_running = false;
++    raop->verify_hold_finished = false;
++    raop->verify_hold_started = 0;
++    raop->verify_hold_remotelen = 0;
++    raop->verify_hold_zone_id = 0;
++    raop->verify_hold_failures = 0;
+ 
+     /* initialize switch for display of client's streaming data records */    
+     raop->clientFPSdata = 0;
+@@ -850,8 +1264,9 @@ raop_stop_httpd(raop_t *raop) {
+     httpd_stop(raop->httpd);
+ }
+ 
++/* called by the application, from any thread */
+ void raop_remove_known_connections(raop_t * raop) {
+-    httpd_remove_known_connections(raop->httpd);
++    httpd_request_remove_known_connections(raop->httpd);
+ }
+ 
+ void raop_remove_hls_connections(raop_t * raop) {
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index da729d7..34b0441 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -39,7 +39,12 @@ raop_handler_info(raop_conn_t *conn,
+                   char **response_data, int *response_datalen)
+ {
+     raop_t *raop = conn->raop;
+-    assert(raop->dnssd);
++    if (!raop->dnssd) {
++        /* a request that arrives while the application is still starting up */
++        http_response_init(response, "RTSP/1.0", 503, "Service Unavailable");
++        http_response_set_disconnect(response, 1);
++        return;
++    }
+ 
+     /* There are three possible RTSP/1.0  GET/info requests
+        (1) with a CSeq number and with a plist
+@@ -254,6 +259,20 @@ raop_handler_pairpinstart(raop_conn_t *conn,
+                           char **response_data, int *response_datalen) {
+     raop_t *raop = conn->raop;
+     logger_log(raop->logger, LOGGER_INFO, "client sent PAIR-PIN-START request");
++    if (!raop->use_pin || conn->remotelen > (int) sizeof(raop->pin_remote)) {
++        /* PIN pairing is not switched on (or the address is of a kind that cannot be remembered below):
++         * nothing may make the application display a PIN */
++        logger_log(raop->logger, LOGGER_WARNING, "Rejecting /pair-pin-start: PIN pairing is not enabled");
++        http_response_init(response, "RTSP/1.0", 403, "Forbidden");
++        http_response_set_disconnect(response, 1);
++        return;
++    }
++    if (raop_pin_locked_out(raop, conn)) {
++        logger_log(raop->logger, LOGGER_WARNING, "Rejecting /pair-pin-start: too many failed PIN attempts");
++        http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
++        http_response_set_disconnect(response, 1);
++        return;
++    }
+     int pin_4 = 0;
+     if (raop->pin > 9999) {
+         pin_4 = raop->pin % 10000;
+@@ -261,10 +280,18 @@ raop_handler_pairpinstart(raop_conn_t *conn,
+         pin_4 = random_pin();
+         if (pin_4 < 0) {
+             logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
+-        } else {
+-            raop->pin = (unsigned short) pin_4 % 10000;
++            http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
++            http_response_set_disconnect(response, 1);
++            return;
+         }
++        raop->pin = (unsigned short) pin_4 % 10000;
+     }
++    raop->pin_issued = true;
++    raop->pin_issued_at = raop_monotonic_seconds();
++    raop->pin_remotelen = conn->remotelen;
++    raop->pin_zone_id = conn->zone_id;
++    memcpy(raop->pin_remote, conn->remote, conn->remotelen);
++    raop_hold_start(raop, conn);
+     char pin[6] = { '\0' };
+     snprintf(pin, 5, "%04u", pin_4);
+     if (raop->callbacks.display_pin) {
+@@ -324,6 +351,15 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         }
+         plist_mem_free(method);
+         method = NULL;
++        if (!raop_pin_waits_for(raop, conn) || raop_pin_locked_out(raop, conn)) {
++            /* without a PIN issued by /pair-pin-start the expected PIN would be the constant "0000"; a PIN
++             * that was shown for another address, or too long ago, is not for this client either */
++            logger_log(raop->logger, LOGGER_WARNING, "Rejecting /pair-setup-pin: no PIN was issued for it");
++            plist_free(req_root_node);
++            http_response_set_disconnect(response, 1);
++            goto authentication_failed;
++        }
++        raop->pin_issued = false;
+         plist_get_string_val(req_user_node, &user);
+         logger_log(raop->logger, LOGGER_INFO, "pair-setup-pin:  device_id = %s", user);
+         snprintf(pin, 6, "%04u", raop->pin % 10000);
+@@ -363,7 +399,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+             logger_log(raop->logger, LOGGER_DEBUG, "client SRP6a proof <M> :\n%s", str);	    
+             free (str);
+         }
+-        int ret = -1;
++        int ret = SRP_PROOF_NOT_CHECKED;
+         if (client_proof_len == SRP_PROOF_SIZE) {
+             memcpy(proof, client_proof, sizeof(proof));
+             ret = srp_validate_proof(conn->session, raop->pairing, (const unsigned char *) client_pk,
+@@ -374,8 +410,15 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         plist_free(req_root_node);
+         if (ret < 0) {
+             logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client proof not validated)");
++            /* only a proof that was checked against an issued PIN is a wrong guess: a request that had
++             * nothing to be checked against must not be able to lock PIN pairing for everybody */
++            if (ret == SRP_PROOF_WRONG) {
++                raop_pin_record_failure(raop, conn);
++            }
+             goto authentication_failed;
+         }
++        raop_pin_clear_backoff(raop, conn);
++        raop_hold_paired(raop, conn);
+         if (logger_debug) {
+             char *str = utils_data_to_string((const unsigned char *) proof, sizeof(proof), SRP_PROOF_SIZE);
+             logger_log(raop->logger, LOGGER_DEBUG, "server SRP6a proof <M1> :\n%s", str);
+@@ -433,6 +476,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
+         return;
+     }
++    plist_free(req_root_node);   /* a plist that is none of the three steps */
+  authentication_failed:;
+     http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+ }
+@@ -525,6 +569,9 @@ raop_handler_pairverify(raop_conn_t *conn,
+             http_response_set_disconnect(response, 1);
+             return;
+         }
++        if (raop->use_pin) {
++            raop_verify_hold_start(raop, conn);
++        }
+         if (pairing_session_get_public_key(conn->session, public_key)) {
+             logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
+         }
+@@ -548,9 +595,16 @@ raop_handler_pairverify(raop_conn_t *conn,
+ 
+         if (pairing_session_finish(conn->session, data + 4)) {
+             logger_log(raop->logger, LOGGER_ERR, "Incorrect pair-verify signature");
++            if (raop->use_pin) {
++                raop_verify_hold_fail(raop, conn);
++                http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
++            }
+             http_response_set_disconnect(response, 1);
+             return;
+         }
++        if (raop->use_pin) {
++            raop_verify_hold_finish(raop, conn);
++        }
+         logger_log(raop->logger, LOGGER_DEBUG, "pair-verify: signature is verified");	    
+         http_response_add_header(response, "Content-Type", "application/octet-stream");
+         break;
+@@ -775,6 +829,17 @@ raop_handler_setup(raop_conn_t *conn,
+ 
+         logger_log(raop->logger, LOGGER_DEBUG, "SETUP 1");
+ 
++        if (conn->raop_rtp || conn->raop_rtp_mirror) {
++            /* a second "first SETUP" would replace the running rtp/mirror objects without stopping them
++             * (after a TEARDOWN of the whole session there are none, and a new first SETUP is in order) */
++            logger_log(raop->logger, LOGGER_WARNING, "Rejecting a repeated first SETUP on one connection");
++            plist_free(req_root_node);
++            plist_free(res_root_node);
++            http_response_init(response, "RTSP/1.0", 400, "Bad Request");
++            http_response_set_disconnect(response, 1);
++            return;
++        }
++
+         // First setup
+ 
+         char *deviceID = NULL;
+@@ -865,7 +930,10 @@ raop_handler_setup(raop_conn_t *conn,
+         free(eiv);	
+         free(ekey);
+         if (ret < 0) {
+-            logger_log(raop->logger, LOGGER_ERR, "SETUP 1: invalid EIV and/or EKEY: sizes (&d,%d) != (16,72)", eiv, ekey);
++            logger_log(raop->logger, LOGGER_ERR, "SETUP 1: invalid EIV and/or EKEY: sizes (%d,%d) != (16,72)",
++                       (int) eiv_len, (int) ekey_len);
++            plist_free(req_root_node);
++            plist_free(res_root_node);
+             http_response_init(response, "RTSP/1.0", 400, "Bad Request");
+             return;
+         }
+@@ -973,6 +1041,10 @@ raop_handler_setup(raop_conn_t *conn,
+         }
+         unsigned short timing_lport = raop->timing_lport;
+ 
++        if (conn->raop_ntp) {
++            /* a TEARDOWN of the whole session leaves the timing thread running: end it, as conn_destroy does */
++            raop_ntp_destroy(conn->raop_ntp);
++        }
+         conn->raop_ntp = NULL;
+         conn->raop_rtp = NULL;
+         conn->raop_rtp_mirror = NULL;
+diff --git a/lib/srp.c b/lib/srp.c
+index 41048dc..eeb8533 100644
+--- a/lib/srp.c
++++ b/lib/srp.c
+@@ -883,11 +883,15 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
+ 
+        ver->bytes_B = *bytes_B;
+     } else {
++       /* A mod N == 0: the caller gets no verifier */
++       free( (void*) ver->username );
+        free(ver);
+        ver = 0;
+     }
+ 
+  cleanup_and_exit:
++    if (!ver)
++       delete_ng( ng );   /* otherwise it belongs to the verifier */
+     BN_free(s);
+     BN_free(v);
+     BN_free(A);

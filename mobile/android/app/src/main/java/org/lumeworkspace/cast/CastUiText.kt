@@ -3,7 +3,21 @@ package org.lumeworkspace.cast
 
 import org.lumeworkspace.cast.capture.CastPhase
 import org.lumeworkspace.cast.net.DiscoveredHub
+import org.lumeworkspace.cast.net.MediaTransportKind
 import org.lumeworkspace.cast.net.PairingTarget
+
+internal const val DEFAULT_MANUAL_HUB_PORT = 8443
+
+internal sealed interface ManualPairingPlan {
+    data class PinnedTarget(val target: PairingTarget) : ManualPairingPlan
+    data class ManualPake(
+        val host: String,
+        val port: Int,
+        val code: String,
+        val label: String,
+        val tileId: Long,
+    ) : ManualPairingPlan
+}
 
 /** How a status line should be colored. */
 internal enum class Tone { NEUTRAL, SUCCESS, WARNING, ERROR }
@@ -59,4 +73,97 @@ internal fun resolveAutoSelectedHub(
     else -> currentSelection?.let { sel ->
         hubs.firstOrNull { it.endpointKey == sel.endpointKey && it.pinPrefix == sel.pinPrefix }
     }
+}
+
+internal fun parseManualPortOrDefault(
+    rawPort: String,
+    defaultPort: Int = DEFAULT_MANUAL_HUB_PORT,
+    invalidPortMessage: String = "Enter a box port from 1 to 65535.",
+): Int {
+    val trimmed = rawPort.trim()
+    if (trimmed.isEmpty()) return defaultPort
+    require(trimmed.length in 1..5 && trimmed.all { it in '0'..'9' }) { invalidPortMessage }
+    val port = trimmed.toIntOrNull() ?: throw IllegalArgumentException(invalidPortMessage)
+    require(port in 1..65535) { invalidPortMessage }
+    return port
+}
+
+/**
+ * Routes the advanced pairing form:
+ * - Active parsed URI or unedited URI text -> pinned `lume://pair` enrollment.
+ * - Both URI and 64-hex pin blank -> zero-QR SPAKE2-P256 enrollment (`enrollWithCode`) against
+ *   validated manual `host` + `port` (defaulting blank port to 8443) + strict 6-digit code.
+ * - Non-empty pin -> preserves pinned `PairingTarget.fromManual` enrollment.
+ */
+internal fun resolveManualPairingPlan(
+    activeUriTarget: PairingTarget?,
+    rawUri: String,
+    manualEdited: Boolean,
+    rawHost: String,
+    rawPort: String,
+    rawPin: String,
+    rawCode: String,
+    label: String,
+    tileId: Long,
+    mediaPort: Int?,
+    mediaTransport: MediaTransportKind,
+    invalidPortMessage: String = "Enter a box port from 1 to 65535.",
+    invalidCodeMessage: String = "Enter the 6-digit pairing code shown on the box.",
+): ManualPairingPlan {
+    if (activeUriTarget != null) {
+        return ManualPairingPlan.PinnedTarget(
+            activeUriTarget.copy(
+                label = label,
+                tileId = tileId,
+                mediaPort = mediaPort,
+                mediaTransport = mediaTransport,
+            ),
+        )
+    }
+    val trimmedUri = rawUri.trim()
+    if (trimmedUri.isNotEmpty() && !manualEdited) {
+        return ManualPairingPlan.PinnedTarget(
+            PairingTarget.parseUri(
+                rawUri = trimmedUri,
+                label = label,
+                tileId = tileId,
+                mediaPort = mediaPort,
+                mediaTransport = mediaTransport,
+            ),
+        )
+    }
+    val port = parseManualPortOrDefault(rawPort, invalidPortMessage = invalidPortMessage)
+    val trimmedPin = rawPin.trim()
+    if (trimmedUri.isEmpty() && trimmedPin.isEmpty()) {
+        val cleanCode = normalizeQuickPairingCode(rawCode)
+            ?: throw IllegalArgumentException(invalidCodeMessage)
+        val cleanHost = rawHost.trim()
+        require(cleanHost.isNotEmpty() && cleanHost.none { it == '/' || it == '?' || it == '#' || it == '@' }) {
+            "Invalid Hub host"
+        }
+        val endpoint = PairingTarget.parseAndValidateAddress(PairingTarget.formatHostPort(cleanHost, port))
+        val cleanLabel = label.trim().ifEmpty { PairingTarget.DEFAULT_LABEL }
+        PairingTarget.validateLabel(cleanLabel)
+        require(tileId in 1L..0xFFFF_FFFFL) { "Tile ID must be a nonzero uint32" }
+        return ManualPairingPlan.ManualPake(
+            host = endpoint.host,
+            port = endpoint.port,
+            code = cleanCode,
+            label = cleanLabel,
+            tileId = tileId,
+        )
+    }
+    val cleanCode = normalizeQuickPairingCode(rawCode) ?: rawCode.trim()
+    return ManualPairingPlan.PinnedTarget(
+        PairingTarget.fromManual(
+            host = rawHost,
+            port = port,
+            hubPin = rawPin,
+            code = cleanCode,
+            label = label,
+            tileId = tileId,
+            mediaPort = mediaPort,
+            mediaTransport = mediaTransport,
+        ),
+    )
 }

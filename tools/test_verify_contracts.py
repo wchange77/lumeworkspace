@@ -13,7 +13,33 @@ from pathlib import Path
 import verify_contracts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONTRACT_FILES = (
+# Inputs that used to be checked only "if the file exists": both sides of each wire/ABI
+# parity pair and the Kotlin Contract 3 enums.
+PARITY_AND_KOTLIN_FILES = (
+    "hw/esp-hid/include/lume_ehid_frame.h",
+    "hub/internal/esphid/frame.go",
+    "mobile/bridge/include/lume_mobile_touch.h",
+    "hub/internal/mobile/event.go",
+    "hub/internal/mobile/touch.go",
+    "box/include/lume_box_android.h",
+    "box/crates/runtime/src/ffi.rs",
+    "rtc/include/lume_rtc_android.h",
+    "rtc/android/liblume_rtc.map",
+    "box/android/app/src/main/java/org/lumeworkspace/box/BoxInputStateMachine.kt",
+    "box/android/app/src/main/java/org/lumeworkspace/box/BoxStatus.kt",
+    "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt",
+)
+CORE_BUILD_FILES = (
+    "box/Cargo.toml",
+    "box/linux/Cargo.toml",
+    "box/audio/CMakeLists.txt",
+    "box/android/scripts/stage_native.sh",
+    "rtc/CMakeLists.txt",
+    "direct/CMakeLists.txt",
+    "hub/go.mod",
+    "desktop/hubbridge/go.mod",
+)
+CONTRACT_FILES = PARITY_AND_KOTLIN_FILES + (
     "docs/CONTRACTS.md",
     "docs/contracts/frame-ingress.schema.json",
     "docs/contracts/tile-control-bus.schema.json",
@@ -33,6 +59,7 @@ CONTRACT_FILES = (
     "box/Cargo.toml",
     "box/linux/Cargo.toml",
     "box/audio/CMakeLists.txt",
+    "box/android/scripts/stage_native.sh",
     "box/crates/runtime/build.rs",
     "box/crates/glasses/Cargo.toml",
     "box/crates/pose/Cargo.toml",
@@ -40,7 +67,18 @@ CONTRACT_FILES = (
     "box/crates/runtime/Cargo.toml",
     "box/crates/scene/Cargo.toml",
     "rtc/CMakeLists.txt",
+    "direct/CMakeLists.txt",
     "hub/go.mod",
+    "desktop/hubbridge/go.mod",
+    "box/airplay/adapter-manifest.json",
+    "box/capture/adapter-manifest.json",
+    "box/miracast/adapter-manifest.json",
+    "box/moonlight/adapter-manifest.json",
+    "box/scrcpy/adapter-manifest.json",
+    "box/stream/adapter-manifest.json",
+    "box/remote/manifests/freerdp-manifest.json",
+    "box/remote/manifests/vnc-manifest.json",
+    "box/remote/manifests/deskflow-manifest.json",
 )
 
 
@@ -66,6 +104,38 @@ class VerifyContractsTest(unittest.TestCase):
                 any("missing required contract file: rtc/include/lume_frame_ingress.h" in e for e in errors),
                 errors,
             )
+
+    def test_copied_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            self.assertEqual(verify_contracts.verify_contracts(root), [])
+
+    def test_detects_missing_parity_kotlin_and_events_inputs(self) -> None:
+        """A renamed or deleted side of a parity check must fail, not skip the check."""
+        for rel in PARITY_AND_KOTLIN_FILES + ("hub/internal/control/events.go",):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                root = _copy_contract_fixture(Path(td))
+                (root / rel).unlink()
+                errors = verify_contracts.verify_contracts(root)
+                self.assertIn(f"missing required contract file: {rel}", errors)
+
+    def test_detects_missing_core_build_file_for_isolation_scan(self) -> None:
+        for rel in CORE_BUILD_FILES:
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                root = _copy_contract_fixture(Path(td))
+                (root / rel).unlink()
+                errors = verify_contracts.verify_contracts(root)
+                self.assertIn(
+                    f"Contract 6: missing core build file for the GPL/APSL isolation scan: {rel}", errors
+                )
+
+    def test_detects_emptied_required_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            rel = "hub/internal/mobile/touch.go"
+            (root / rel).write_text("\n", encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertIn(f"required contract file is empty: {rel}", errors)
 
     def test_detects_contract1_c_abi_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -222,6 +292,10 @@ class VerifyContractsTest(unittest.TestCase):
             ("rtc/CMakeLists.txt", "\nfind_library(MNL moonlight-common-c)\n", "moonlight-common-c"),
             ("hub/go.mod", "\nrequire github.com/example/mediamtx v1.0.0\n", "mediamtx"),
             ("box/Cargo.toml", "\n# comment ok\nmembers = [\"mDNSResponder\"]\n", "mDNSResponder"),
+            ("direct/CMakeLists.txt", "\ntarget_link_libraries(lume_direct_capture PRIVATE libdeskflow.a)\n", "deskflow"),
+            ("desktop/hubbridge/go.mod", "\nrequire github.com/example/libvncserver v0.9.14\n", "libvncserver"),
+            ("box/android/scripts/stage_native.sh", "\n-lvncclient\n", "vncclient"),
+            ("rtc/CMakeLists.txt", "\ntarget_link_libraries(lume_frame_ingress PRIVATE -lvncserver)\n", "vncserver"),
         )
         for rel, addition, lib in cases:
             with self.subTest(rel=rel, lib=lib):
@@ -489,6 +563,76 @@ class VerifyContractsTest(unittest.TestCase):
             errors = verify_contracts.verify_contracts(root)
             self.assertTrue(any("LumeFrameDescriptor drift" in e for e in errors), errors)
             self.assertTrue(any("audio.route keys drift" in e for e in errors), errors)
+
+    def test_detects_contract6_forbidden_static_links_schema_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/adapter-lifecycle.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["isolation_policy"]["forbidden_core_static_links"].remove("deskflow")
+            sch.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("forbidden_core_static_links drift" in e for e in errors), errors)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            sch = root / "docs/contracts/adapter-lifecycle.schema.json"
+            data = json.loads(sch.read_text(encoding="utf-8"))
+            data["isolation_policy"]["forbidden_core_static_links"].append("unexpected-extra-lib")
+            sch.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("forbidden_core_static_links drift" in e for e in errors), errors)
+
+    def test_detects_missing_or_invalid_adapter_manifests(self) -> None:
+        # 1. Missing required core adapter manifest (box/scrcpy)
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            (root / "box/scrcpy/adapter-manifest.json").unlink()
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("missing required adapter manifest: box/scrcpy/adapter-manifest.json" in e for e in errors),
+                errors,
+            )
+
+        # 2. Missing required remote manifest (deskflow)
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            (root / "box/remote/manifests/deskflow-manifest.json").unlink()
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(
+                any("missing required adapter manifest: box/remote/manifests/deskflow-manifest.json" in e for e in errors),
+                errors,
+            )
+
+        # 3. Disallowed additionalProperties, invalid enum, bool-as-int, out-of-bounds, bad pattern
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            mpath = root / "box/scrcpy/adapter-manifest.json"
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            data["adapter"] = "Bad Adapter!"
+            data["isolation"] = "in_process"
+            data["auth_strength"] = "psk"
+            data["idle_timeout_ms"] = 50
+            data["max_fds"] = True
+            data["extra_field"] = "nope"
+            mpath.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("disallowed additionalProperties" in e for e in errors), errors)
+            self.assertTrue(any("invalid adapter name" in e for e in errors), errors)
+            self.assertTrue(any("invalid isolation" in e for e in errors), errors)
+            self.assertTrue(any("invalid auth_strength" in e for e in errors), errors)
+            self.assertTrue(any("idle_timeout_ms=50 out of bounds" in e for e in errors), errors)
+            self.assertTrue(any("field max_fds must be an integer" in e for e in errors), errors)
+
+        # 4. Missing required field in manifest
+        with tempfile.TemporaryDirectory() as td:
+            root = _copy_contract_fixture(Path(td))
+            mpath = root / "box/capture/adapter-manifest.json"
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            del data["auth_strength"]
+            mpath.write_text(json.dumps(data), encoding="utf-8")
+            errors = verify_contracts.verify_contracts(root)
+            self.assertTrue(any("missing required fields: ['auth_strength']" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

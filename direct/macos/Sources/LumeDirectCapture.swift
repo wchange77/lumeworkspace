@@ -139,6 +139,249 @@ public enum LumeDirectTileVisibility: Sendable {
     }
 }
 
+public struct LumeMacWindowInfo: Codable, Equatable, Sendable {
+    public let window_id: UInt32
+    public let pid: Int32
+    public let title: String
+    public let app_name: String
+    public let x: Int32
+    public let y: Int32
+    public let width: UInt32
+    public let height: UInt32
+    public let dpi: UInt32
+    public let visible: Bool
+    public let minimized: Bool
+    public let cloaked: Bool
+    public let window_layer: Int32
+    public let platform: String
+
+    public init(
+        window_id: UInt32,
+        pid: Int32,
+        title: String,
+        app_name: String,
+        x: Int32,
+        y: Int32,
+        width: UInt32,
+        height: UInt32,
+        dpi: UInt32 = 144,
+        visible: Bool = true,
+        minimized: Bool = false,
+        cloaked: Bool = false,
+        window_layer: Int32 = 0,
+        platform: String = "macos"
+    ) {
+        self.window_id = window_id
+        self.pid = pid
+        self.title = title
+        self.app_name = app_name
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.dpi = dpi
+        self.visible = visible
+        self.minimized = minimized
+        self.cloaked = cloaked
+        self.window_layer = window_layer
+        self.platform = platform
+    }
+}
+
+public enum LumeMacWindowCatalog {
+    private static let excludedSystemApps: Set<String> = [
+        "window server",
+        "systemuiserver",
+        "control center",
+        "dock",
+        "notification center",
+        "spotlight",
+    ]
+
+    public static func isCapturable(_ window: LumeMacWindowInfo) -> Bool {
+        guard window.window_id != 0,
+              window.visible,
+              !window.minimized,
+              !window.cloaked,
+              window.width > 0,
+              window.height > 0,
+              window.window_layer == 0 else {
+            return false
+        }
+        let trimmedTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else {
+            return false
+        }
+        let normalizedApp = window.app_name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if excludedSystemApps.contains(normalizedApp) {
+            return false
+        }
+        return true
+    }
+
+    public static func filterCapturable(_ windows: [LumeMacWindowInfo]) -> [LumeMacWindowInfo] {
+        windows.filter(isCapturable)
+    }
+
+    public static func select(
+        from windows: [LumeMacWindowInfo],
+        windowId: UInt32? = nil,
+        titleQuery: String? = nil
+    ) -> LumeMacWindowInfo? {
+        let capturable = filterCapturable(windows)
+        if let windowId {
+            return capturable.first { $0.window_id == windowId }
+        }
+        guard let rawQuery = titleQuery else {
+            return nil
+        }
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return nil
+        }
+        if let exactTitle = capturable.first(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame }) {
+            return exactTitle
+        }
+        if let subTitle = capturable.first(where: { $0.title.localizedCaseInsensitiveContains(query) }) {
+            return subTitle
+        }
+        return capturable.first(where: { $0.app_name.localizedCaseInsensitiveContains(query) })
+    }
+
+    public static func encodeJSON(_ windows: [LumeMacWindowInfo]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(filterCapturable(windows))
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw LumeDirectMacError.invalidArgument("failed to encode window catalog JSON as UTF-8")
+        }
+        return text
+    }
+
+    public static func truncateUTF8Label(_ raw: String, maxBytes: Int = Int(LUME_DIRECT_MAX_LABEL)) -> String {
+        guard maxBytes > 0 else { return "" }
+        if raw.utf8.count <= maxBytes {
+            return raw
+        }
+        var out = ""
+        out.reserveCapacity(maxBytes)
+        var usedBytes = 0
+        for scalar in raw.unicodeScalars {
+            let scalarLen = scalar.utf8.count
+            if usedBytes + scalarLen > maxBytes {
+                break
+            }
+            out.unicodeScalars.append(scalar)
+            usedBytes += scalarLen
+        }
+        return out
+    }
+
+    public static func tileLabel(for window: LumeMacWindowInfo) -> String {
+        let combined = window.app_name.isEmpty ? window.title : "\(window.app_name): \(window.title)"
+        let truncated = truncateUTF8Label(combined, maxBytes: Int(LUME_DIRECT_MAX_LABEL))
+        if !truncated.isEmpty {
+            return truncated
+        }
+        return "Window \(window.window_id)"
+    }
+
+    public static func makeWindowInfo(
+        windowId: UInt32,
+        pid: Int32,
+        title: String,
+        appName: String,
+        frame: CGRect,
+        isOnScreen: Bool,
+        minimized: Bool = false,
+        windowLayer: Int32,
+        scaleFactor: CGFloat = 1.0
+    ) -> LumeMacWindowInfo {
+        let safeScale: CGFloat = (scaleFactor.isFinite && scaleFactor > 0) ? min(scaleFactor, 8.0) : 1.0
+        let dpi = UInt32((72.0 * safeScale).rounded())
+        let validRect = !frame.isNull && !frame.isInfinite &&
+            frame.origin.x.isFinite && frame.origin.y.isFinite &&
+            frame.size.width.isFinite && frame.size.height.isFinite &&
+            frame.size.width > 0 && frame.size.height > 0
+        guard validRect else {
+            return LumeMacWindowInfo(
+                window_id: windowId,
+                pid: pid,
+                title: title,
+                app_name: appName,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                dpi: dpi,
+                visible: false,
+                minimized: minimized,
+                cloaked: false,
+                window_layer: windowLayer,
+                platform: "macos"
+            )
+        }
+        let scaledW = (frame.size.width * safeScale).rounded()
+        let scaledH = (frame.size.height * safeScale).rounded()
+        let minInt32 = Double(Int32.min)
+        let maxInt32 = Double(Int32.max)
+        let maxUInt32 = Double(UInt32.max)
+        guard scaledW.isFinite && scaledH.isFinite &&
+              scaledW >= 1.0 && scaledH >= 1.0 &&
+              scaledW <= maxUInt32 && scaledH <= maxUInt32 &&
+              Double(frame.origin.x).rounded() >= minInt32 && Double(frame.origin.x).rounded() <= maxInt32 &&
+              Double(frame.origin.y).rounded() >= minInt32 && Double(frame.origin.y).rounded() <= maxInt32 else {
+            return LumeMacWindowInfo(
+                window_id: windowId,
+                pid: pid,
+                title: title,
+                app_name: appName,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                dpi: dpi,
+                visible: false,
+                minimized: minimized,
+                cloaked: false,
+                window_layer: windowLayer,
+                platform: "macos"
+            )
+        }
+        return LumeMacWindowInfo(
+            window_id: windowId,
+            pid: pid,
+            title: title,
+            app_name: appName,
+            x: Int32(Double(frame.origin.x).rounded()),
+            y: Int32(Double(frame.origin.y).rounded()),
+            width: UInt32(scaledW),
+            height: UInt32(scaledH),
+            dpi: dpi,
+            visible: isOnScreen,
+            minimized: minimized,
+            cloaked: false,
+            window_layer: windowLayer,
+            platform: "macos"
+        )
+    }
+
+    @available(macOS 13.0, *)
+    public static func fromSCWindow(_ window: SCWindow, scaleFactor: CGFloat = 1.0) -> LumeMacWindowInfo {
+        makeWindowInfo(
+            windowId: UInt32(window.windowID),
+            pid: window.owningApplication?.processID ?? 0,
+            title: window.title ?? "",
+            appName: window.owningApplication?.applicationName ?? "",
+            frame: window.frame,
+            isOnScreen: window.isOnScreen,
+            minimized: false,
+            windowLayer: Int32(window.windowLayer),
+            scaleFactor: scaleFactor
+        )
+    }
+}
+
 public struct LumeConsumedSurface: @unchecked Sendable {
     public let descriptor: LumeFrameDescriptor
     public let token: LumeFrameToken
@@ -154,7 +397,10 @@ public final class LumeDirectTileBridge: @unchecked Sendable {
     private var height: UInt32
     private var singleWindow: Bool
     private var format: LumePixelFormat
+    private var paused = false
     private var closed = false
+    private var resizeCount: UInt64 = 0
+    private var onResize: (@Sendable (UInt32, UInt32, String) -> Void)?
 
     public init(
         tileId: UInt32,
@@ -209,6 +455,51 @@ public final class LumeDirectTileBridge: @unchecked Sendable {
         close()
     }
 
+    public func setResizeHandler(_ handler: (@Sendable (UInt32, UInt32, String) -> Void)?) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.onResize = handler
+    }
+
+    public func currentDimensions() -> (width: UInt32, height: UInt32, resizeCount: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (width, height, resizeCount)
+    }
+
+    public func reconfigure(width newWidth: UInt32, height newHeight: UInt32) throws -> String {
+        guard newWidth > 0, newHeight > 0 else {
+            throw LumeDirectMacError.invalidArgument("reconfigure width and height must be > 0")
+        }
+        let (upsert, callback): (String, (@Sendable (UInt32, UInt32, String) -> Void)?) = try lock.withLock {
+            guard !closed, let s = session else {
+                throw LumeDirectMacError.closed
+            }
+            let rc = lume_direct_tile_reconfigure(s, tileId, newWidth, newHeight, singleWindow)
+            guard rc == LUME_DIRECT_OK else {
+                throw LumeDirectMacError.cStatus(rc.rawValue, "lume_direct_tile_reconfigure")
+            }
+            width = newWidth
+            height = newHeight
+            resizeCount += 1
+            let json = try formatTileUpsertLocked(session: s, online: true)
+            return (json, onResize)
+        }
+        callback?(newWidth, newHeight, upsert)
+        return upsert
+    }
+
+    public func emitOfflineUpsertAndClose() throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let s = session else { throw LumeDirectMacError.closed }
+        let offlineUpsert = try formatTileUpsertLocked(session: s, online: false)
+        lume_direct_session_destroy(s)
+        session = nil
+        closed = true
+        return offlineUpsert
+    }
+
     public func close() {
         lock.lock()
         defer { lock.unlock() }
@@ -220,52 +511,69 @@ public final class LumeDirectTileBridge: @unchecked Sendable {
     }
 
     public func setVisibility(_ visibility: LumeDirectTileVisibility) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed, let s = session else { throw LumeDirectMacError.closed }
-        let rc = lume_direct_tile_set_visibility(s, tileId, visibility.cValue)
-        guard rc == LUME_DIRECT_OK else {
-            throw LumeDirectMacError.cStatus(rc.rawValue, "lume_direct_tile_set_visibility")
+        try lock.withLock {
+            guard !closed, let s = session else { throw LumeDirectMacError.closed }
+            let rc = lume_direct_tile_set_visibility(s, tileId, visibility.cValue)
+            guard rc == LUME_DIRECT_OK else {
+                throw LumeDirectMacError.cStatus(rc.rawValue, "lume_direct_tile_set_visibility")
+            }
+            paused = (visibility == .hidden)
         }
     }
 
     /// Submits a raw IOSurfaceRef zero-copy into the tile's bounded LumeFramePool.
     /// Automatically reconfigures the tile (draining stale-resolution pending frames)
-    /// when the display or window resizes.
+    /// when the display or window resizes while visible (non-paused).
     public func submitIOSurface(
         _ surface: IOSurfaceRef,
         captureTsUs: UInt64 = LumeDirectTileBridge.monotonicMicros()
     ) throws -> LumeSubmitOutcome {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed, let s = session else { throw LumeDirectMacError.closed }
+        let (outcome, resizedEvent): (
+            LumeSubmitOutcome,
+            (UInt32, UInt32, String, (@Sendable (UInt32, UInt32, String) -> Void))?
+        ) = try lock.withLock {
+            guard !closed, let s = session else { throw LumeDirectMacError.closed }
 
-        let surfW = IOSurfaceGetWidth(surface)
-        let surfH = IOSurfaceGetHeight(surface)
-        guard surfW > 0, surfH > 0, surfW <= Int(UInt32.max), surfH <= Int(UInt32.max) else {
-            throw LumeDirectMacError.invalidArgument("IOSurface has zero or out-of-range dimensions")
-        }
-        let uW = UInt32(surfW)
-        let uH = UInt32(surfH)
-        if uW != width || uH != height {
-            let reconfRc = lume_direct_tile_reconfigure(s, tileId, uW, uH, singleWindow)
-            guard reconfRc == LUME_DIRECT_OK else {
-                throw LumeDirectMacError.cStatus(reconfRc.rawValue, "lume_direct_tile_reconfigure")
+            let surfW = IOSurfaceGetWidth(surface)
+            let surfH = IOSurfaceGetHeight(surface)
+            guard surfW > 0, surfH > 0, surfW <= Int(UInt32.max), surfH <= Int(UInt32.max) else {
+                throw LumeDirectMacError.invalidArgument("IOSurface has zero or out-of-range dimensions")
             }
-            width = uW
-            height = uH
-        }
+            if paused {
+                return (.paused, nil)
+            }
+            let uW = UInt32(surfW)
+            let uH = UInt32(surfH)
+            var event: (UInt32, UInt32, String, (@Sendable (UInt32, UInt32, String) -> Void))?
+            if uW != width || uH != height {
+                let reconfRc = lume_direct_tile_reconfigure(s, tileId, uW, uH, singleWindow)
+                guard reconfRc == LUME_DIRECT_OK else {
+                    throw LumeDirectMacError.cStatus(reconfRc.rawValue, "lume_direct_tile_reconfigure")
+                }
+                width = uW
+                height = uH
+                resizeCount += 1
+                if let handler = onResize {
+                    let upsert = try formatTileUpsertLocked(session: s, online: true)
+                    event = (uW, uH, upsert, handler)
+                }
+            }
 
-        var seq: UInt64 = 0
-        let rawPtr = Unmanaged.passUnretained(surface).toOpaque()
-        let rc = lume_direct_iosurface_submit(s, tileId, rawPtr, captureTsUs, &seq)
-        if rc == LUME_DIRECT_ERR_PAUSED {
-            return .paused
+            var seq: UInt64 = 0
+            let rawPtr = Unmanaged.passUnretained(surface).toOpaque()
+            let rc = lume_direct_iosurface_submit(s, tileId, rawPtr, captureTsUs, &seq)
+            if rc == LUME_DIRECT_ERR_PAUSED {
+                return (.paused, nil)
+            }
+            guard rc == LUME_DIRECT_OK else {
+                throw LumeDirectMacError.cStatus(rc.rawValue, "lume_direct_iosurface_submit")
+            }
+            return (.submitted(seq: seq), event)
         }
-        guard rc == LUME_DIRECT_OK else {
-            throw LumeDirectMacError.cStatus(rc.rawValue, "lume_direct_iosurface_submit")
+        if let event = resizedEvent {
+            event.3(event.0, event.1, event.2)
         }
-        return .submitted(seq: seq)
+        return outcome
     }
 
     /// Hot path for ScreenCaptureKit `SCStreamOutput`: validates frame status, extracts
@@ -346,11 +654,8 @@ public final class LumeDirectTileBridge: @unchecked Sendable {
         return st
     }
 
-    public func formatTileUpsertNDJSON(online: Bool) throws -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed, let s = session else { throw LumeDirectMacError.closed }
-        var buf = [CChar](repeating: 0, count: 512)
+    private func formatTileUpsertLocked(session s: OpaquePointer, online: Bool) throws -> String {
+        var buf = [CChar](repeating: 0, count: 1024)
         var outLen: Int = 0
         let rc = buf.withUnsafeMutableBufferPointer { ptr in
             lume_direct_format_tile_upsert_ndjson(s, tileId, online, ptr.baseAddress, ptr.count, &outLen)
@@ -360,6 +665,13 @@ public final class LumeDirectTileBridge: @unchecked Sendable {
         }
         let bytes = buf.prefix(outLen).map { UInt8(bitPattern: $0) }
         return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public func formatTileUpsertNDJSON(online: Bool) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let s = session else { throw LumeDirectMacError.closed }
+        return try formatTileUpsertLocked(session: s, online: online)
     }
 
     public static func monotonicMicros() -> UInt64 {
@@ -383,10 +695,17 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
     private var sampleErrorCount: UInt64 = 0
     private var lastSampleError: String?
     private var terminalError: String?
+    private var offlineUpsertEmitted: String?
+    private var onWindowClosed: (@Sendable (String) -> Void)?
 
-    public init(bridge: LumeDirectTileBridge) {
+    public init(bridge: LumeDirectTileBridge, onWindowClosed: (@Sendable (String) -> Void)? = nil) {
         self.bridge = bridge
+        self.onWindowClosed = onWindowClosed
         super.init()
+    }
+
+    public func lastOfflineUpsert() -> String? {
+        stateLock.withLock { offlineUpsertEmitted }
     }
 
     public func start(filter: SCContentFilter, width: Int, height: Int, fps: Int32 = 60) async throws {
@@ -494,10 +813,19 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
     /// Records a terminal stream-stop error without allowing subsequent sample
     /// errors to overwrite the root stream failure.
     public func handleStreamStop(error: Error) {
-        stateLock.withLock {
+        let offline = try? bridge.formatTileUpsertNDJSON(online: false)
+        let callback = stateLock.withLock { () -> (@Sendable (String) -> Void)? in
             if terminalError == nil {
                 terminalError = "\(error)"
             }
+            if offlineUpsertEmitted == nil, let offline {
+                offlineUpsertEmitted = offline
+                return onWindowClosed
+            }
+            return nil
+        }
+        if let offline, let callback {
+            callback(offline)
         }
     }
 
@@ -507,13 +835,22 @@ public final class LumeScreenCaptureStream: NSObject, SCStreamOutput, SCStreamDe
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        stateLock.withLock {
+        let offline = try? bridge.formatTileUpsertNDJSON(online: false)
+        let callback = stateLock.withLock { () -> (@Sendable (String) -> Void)? in
             if self.stream === stream {
                 self.stream = nil
             }
             if terminalError == nil {
                 terminalError = "\(error)"
             }
+            if offlineUpsertEmitted == nil, let offline {
+                offlineUpsertEmitted = offline
+                return onWindowClosed
+            }
+            return nil
+        }
+        if let offline, let callback {
+            callback(offline)
         }
     }
 }

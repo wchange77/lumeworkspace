@@ -16,24 +16,49 @@ Pure portable C11 + POSIX sockets thin client for upstream **`Genymobile/scrcpy`
 - `include/lume_scrcpy_gop_queue.h`, `src/lau1_gop_queue.c` — bounded non-blocking latest-GOP `LAU1` delivery queue (anti-HOL congestion drop + jump to next IDR/IRAP) and Linux Unix-domain `SOCK_SEQPACKET` / non-blocking TCP transport helpers.
 - `include/lume_scrcpy_uhid.h`, `src/uhid_control.c` — UHID keyboard/mouse state trackers and big-endian `scrcpy` v3.x control message encoders (`UHID_CREATE`, `UHID_INPUT`, `UHID_DESTROY`, `SET_DISPLAY_POWER`, `BACK_OR_SCREEN_ON`, `RESET_VIDEO`).
 - `include/lume_scrcpy_adapter.h`, `src/adapter.c` — Contract 3 v0.2 NDJSON `source.request` / `tile.upsert` builders, `source.decision` / `source.evict` / `input.event` / `input.release_all` parser, adapter state machine, and dual-condition (`BUS_EVICTED && RENDER_FRAMES_RELEASED`) reclamation fence.
-- `src/main.c` — `lume-scrcpy` CLI entrypoint with on-demand `--idle-timeout-ms`, `--req-id`, and `--lau1-unix` support.
+- `src/main.c` — `lume-scrcpy` CLI entrypoint with on-demand `--idle-timeout-ms` (reclaims the adapter while it has no active tile, e.g. an unanswered consent request, or after its hub bus on stdin has closed, even if the phone screen keeps moving; a tile showing a static screen with the bus attached, or launched from a terminal, is never idle; a stdin that is not a terminal and is already at end-of-file at launch, such as `</dev/null`, counts as a closed bus), `--req-id`, and `--lau1-unix` support.
 
 ## Host Build & Sanitizer Tests (Linux / macOS)
 ```bash
-cmake -S box/scrcpy -B /tmp/lume-scrcpy-asan -DLUME_SCRCPY_ENABLE_SANITIZERS=ON
-cmake --build /tmp/lume-scrcpy-asan
-ctest --test-dir /tmp/lume-scrcpy-asan --output-on-failure -V
+cmake -S box/scrcpy -B box/scrcpy/build -DLUME_SCRCPY_ENABLE_SANITIZERS=ON
+cmake --build box/scrcpy/build
+ctest --test-dir box/scrcpy/build --output-on-failure -V
 ```
 
 ## Android ARM64 PIE Cross-Compile
 ```bash
-bash box/scrcpy/build_android_arm64.sh --ndk "$ANDROID_NDK_HOME" --out /tmp/lume-scrcpy-android/liblumescrcpy.so
+bash box/scrcpy/build_android_arm64.sh --ndk "$ANDROID_NDK_HOME"
 ```
 
-## CLI Usage
+The [Box staging script](../android/scripts/stage_native.sh) builds and checks the ARM64 PIE and stages it next to `liblumehub.so`. Gradle copies the pin into `assets/SCRCPY_SERVER_PIN.txt`. Verify the separately downloaded phone server against the pinned SHA-256 before deploying it.
+
+## Hub session
+
+Open the Hub pairing window and enroll a dedicated adapter key. Use the Hub pin printed by enrollment when starting the session.
+
+```bash
+lumehub enroll-code --addr "$HUB_ADDRESS" --code "$PAIR_CODE" \
+  --identity "$SCRCPY_IDENTITY" --kind scrcpy --label "Box scrcpy"
+lumehub scrcpy --address "$HUB_ADDRESS" --pin "$HUB_PIN" --identity "$SCRCPY_IDENTITY" \
+  --adapter /path/to/lume-scrcpy -- --new-display 1920x1080/320 --start-app com.example.app \
+  --serial "$PHONE_SERIAL" --tile-id 1 --lau1-host 127.0.0.1 --lau1-port 5001 --uhid
+```
+
+Omit `--adapter` to use the packaged Hub's sibling `liblumescrcpy.so`. The Hub executable authenticates both sides over TLS 1.3 before starting the C adapter on private pipes. The owner approves each phone session once. Hidden tiles stop sending new frames and request a fresh IDR on resume. Loss of TLS closes the control pipe and releases input. Start a fresh session to reconnect. LAU1 stays on a local Unix socket or IPv4 loopback in this mode.
+
+## Native TLS loopback
+
+Build the host adapter and sanitizer tests first. The loopback runs the Hub, the real C child and mock ADB, scrcpy and LAU1 endpoints.
+
+```bash
+(cd hub && go build -o ../box/scrcpy/build/lumehub ./cmd/lumehub)
+export LUME_SCRCPY_HUB_BIN="$PWD/box/scrcpy/build/lumehub"
+export LUME_SCRCPY_LOOPBACK="$PWD/box/scrcpy/build/test_idle_reclaim"
+(cd hub && go test ./cmd/lumehub -run '^TestScrcpy' -v)
+```
+
+## Standalone diagnostics
 ```bash
 lume-scrcpy --list-devices
 lume-scrcpy --list-apps --serial <SERIAL>
-lume-scrcpy --new-display 1920x1080/320 --start-app com.example.app \
-  --serial <SERIAL> --tile-id 1 --lau1-host 127.0.0.1 --lau1-port 5001 --uhid --screen-off
 ```

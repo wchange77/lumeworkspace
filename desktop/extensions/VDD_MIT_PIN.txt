@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pinned upstream VirtualDrivers/Virtual-Display-Driver (MIT) metadata.
+# No prebuilt driver binaries (.sys/.dll/.inf/.cat) are committed to git or
+# bundled inside standard LumeWorkspace desktop installers.
+
+UPSTREAM_PROJECT=VirtualDrivers/Virtual-Display-Driver
+UPSTREAM_REPO=https://github.com/VirtualDrivers/Virtual-Display-Driver
+UPSTREAM_LICENSE=MIT
+UPSTREAM_LICENSE_URL=https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/master/LICENSE
+UPSTREAM_COPYRIGHT="Copyright (c) VirtualDrivers Contributors (MikeTheTech / Virtual-Display-Driver)"
+
+# Audited upstream commit referenced by desktop/extensions/vdd_mit_win.h
+# (named-pipe protocol PING / SETDISPLAYCOUNT 1..4, MttVDD Hardware ID).
+VDD_MIT_COMMIT=d2ad2d565a740b47db2f890fdd31b3e65e6952e7
+VDD_MIT_DRIVER_SOURCE=https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp
+
+# Hardware & control contract verified by lume::mit_vdd::WindowsDevice
+VDD_MIT_HARDWARE_ID=Root\MttVDD
+VDD_MIT_PIPE_NAME=\\.\pipe\MTTVirtualDisplayPipe
+VDD_MIT_BINDING_FILE=vdd-mit-device.txt
+VDD_MIT_PIPE_POLICY_REQUIRED=require-pipe-dacl
+VDD_MIT_MAX_DISPLAYS=4
+
+# Administrator provisioning steps on Windows (run in elevated PowerShell):
+#   1. Install a signed MttVDD driver build whose pipe DACL restricts access to
+#      SYSTEM, LocalService, and Administrators (with PIPE_REJECT_REMOTE_CLIENTS).
+#   2. Find the owned PnP device instance ID:
+#        Get-PnpDevice -PresentOnly -Class Display
+#   3. Generate and protect %ProgramFiles%\LumeWorkspace\vdd-mit-device.txt:
+#        python desktop/scripts/vdd_mit_config.py --generate-binding "<INSTANCE_ID>" \
+#          --output "$env:ProgramFiles\LumeWorkspace\vdd-mit-device.txt"
+#        icacls "$env:ProgramFiles\LumeWorkspace\vdd-mit-device.txt" /setowner '*S-1-5-32-544'

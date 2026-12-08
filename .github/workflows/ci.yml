@@ -6,12 +6,26 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: Also run the fault-injection soak for this many seconds (0 = do not run it).
+        type: number
+        default: 0
+  # Called by release-packages.yml as its gate: every job runs, none may be skipped.
+  workflow_call:
+    inputs:
+      run_all:
+        description: Run every job regardless of changed paths.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# The "ci-" prefix keeps this group apart from the caller's own group when this
+# workflow runs as a reusable workflow (github.workflow is then the caller's name).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -20,12 +34,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Run public hygiene audit
+      - name: Run public hygiene and offline license allowlist audit
         run: bash ./tools/audit-public.sh
 
-      - name: Run contract verifier negative-control unit tests
+      - name: Run tools unit tests (including offline licenses and packaged Hub)
         run: python3 -m unittest discover -s tools -p 'test_*.py' -v
 
   desktop-branding:
@@ -33,22 +47,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Run desktop branding unittest suite
         run: python3 -m unittest discover -s desktop/scripts -v
 
+      - name: Verify MIT Virtual-Display-Driver pin and commercial clearance
+        run: python3 desktop/scripts/vdd_mit_config.py --verify-pin --audit-tree
+
+  desktop-extensions-cpp:
+    name: Desktop MIT VDD Extensions (C++17 ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Compile and run MIT VDD provider host tests with ASan/UBSan
+        run: |
+          set -euo pipefail
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Idesktop/extensions desktop/extensions/vdd_mit_test.cpp -o "$RUNNER_TEMP/lume_vdd_mit_test"
+          "$RUNNER_TEMP/lume_vdd_mit_test"
+
   rtc-c11-abi:
     name: RTC C11 ABI Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and run C11 ABI tests
         working-directory: rtc
@@ -78,13 +109,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -95,6 +126,13 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Install native Linux KMS/FFmpeg build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libavcodec-dev libavutil-dev \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev
 
       - name: Run cargo test (all features)
         working-directory: box
@@ -108,10 +146,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache-dependency-path: hub/go.mod
@@ -125,10 +163,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache-dependency-path: desktop/hubbridge/go.mod
@@ -142,7 +180,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test hw/esp-hid with ASan/UBSan
         working-directory: hw/esp-hid
@@ -156,7 +194,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test direct/ with ASan/UBSan
         working-directory: direct
@@ -170,7 +208,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test mobile/bridge with ASan/UBSan
         working-directory: mobile/bridge
@@ -184,7 +222,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test box/scrcpy with ASan/UBSan
         working-directory: box/scrcpy
@@ -193,15 +231,33 @@ jobs:
           cmake --build build
           ctest --test-dir build --output-on-failure -V
 
-      - name: Syntax-check Android ARM64 PIE build script
-        run: bash -n box/scrcpy/build_android_arm64.sh
+      - name: Verify Contract 6 manifest and Android ARM64 PIE build script
+        run: |
+          set -euo pipefail
+          bash -n box/scrcpy/build_android_arm64.sh
+          python3 -c 'import json; m=json.load(open("box/scrcpy/adapter-manifest.json")); assert m=={"adapter":"scrcpy","activation":"on_demand","isolation":"separate_process","idle_timeout_ms":30000,"heartbeat_interval_ms":2000,"max_rss_mb":128,"max_fds":128,"auth_strength":"none"}'
+
+      - name: Set up Go for the scrcpy loopback
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.sum
+
+      - name: Run the native scrcpy adapter through the Hub TLS loopback
+        working-directory: hub
+        run: |
+          set -euo pipefail
+          go build -mod=readonly -o "$RUNNER_TEMP/lumehub-scrcpy" ./cmd/lumehub
+          LUME_SCRCPY_HUB_BIN="$RUNNER_TEMP/lumehub-scrcpy" \
+          LUME_SCRCPY_LOOPBACK="$GITHUB_WORKSPACE/box/scrcpy/build/test_idle_reclaim" \
+            go test -mod=readonly ./cmd/lumehub -run '^TestScrcpy' -v
 
   box-audio:
     name: Box Audio Mixer (C11 ASan/UBSan)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test box/audio with ASan/UBSan
         working-directory: box/audio
@@ -213,12 +269,157 @@ jobs:
       - name: Syntax-check Android ARM64 build script
         run: bash -n box/audio/build_android_arm64.sh
 
+  box-stream:
+    name: Box Stream & DLNA Adapter (C11 ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build and test box/stream with ASan/UBSan
+        working-directory: box/stream
+        run: |
+          cmake -S . -B build -DLUME_STREAM_ENABLE_SANITIZERS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure -V
+
+      - name: Syntax-check MediaMTX fetch and Android ARM64 PIE scripts
+        run: |
+          bash -n box/stream/fetch_mediamtx.sh box/stream/build_android_arm64.sh
+          bash box/stream/fetch_mediamtx.sh --dry-run --arch amd64
+          bash box/stream/fetch_mediamtx.sh --dry-run --arch arm64
+
+  box-capture:
+    name: Box Capture & Offline Net Adapter (C11 ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install FFmpeg for the sandboxed capture test
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
+
+      - name: Build and test box/capture with ASan/UBSan
+        working-directory: box/capture
+        env:
+          # The sandbox e2e test falls back to synthetic H.264 when ffmpeg is missing.
+          # With this set the test itself fails instead, so the real stage cannot be skipped.
+          LUME_SANDBOX_REQUIRE_FFMPEG: "1"
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DLUME_CAPTURE_ENABLE_SANITIZERS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          ./build/lume-capture --self-test >/dev/null
+          ./build/lume-offline-net --guide rk3588 --json >/dev/null
+          ./build/lume-offline-net --guide rk3566_android_nonroot --json >/dev/null
+
+  box-miracast:
+    name: Box Miracast Tier 2 Plugin (C11 Gate OFF + ASan/UBSan ON)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify Tier 2 feature gate default OFF builds zero targets
+        working-directory: box/miracast
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-off
+          cmake --build build-off
+          test ! -e build-off/lume-miracast
+          test ! -e build-off/liblume_miracast.a
+
+      - name: Build and test box/miracast with ASan/UBSan (LUME_ENABLE_MIRACAST=ON)
+        working-directory: box/miracast
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-on -DLUME_ENABLE_MIRACAST=ON -DLUME_MIRACAST_ENABLE_SANITIZERS=ON
+          cmake --build build-on
+          ctest --test-dir build-on --output-on-failure -V
+          ./build-on/lume-miracast --self-test
+
+  box-moonlight:
+    name: Box Moonlight Adapter (C11 ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install OpenSSL headers (GameStream pairing and HTTPS)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl-dev
+
+      - name: Build and test box/moonlight with ASan/UBSan
+        working-directory: box/moonlight
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DLUME_MOONLIGHT_ENABLE_SANITIZERS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure -V
+          ./build/lume-moonlight --self-test
+          ./build/lume-moonlight --manifest adapter-manifest.json
+
+      - name: Build and test the live adapter (pinned moonlight-common-c + libopus) with ASan/UBSan
+        working-directory: box/moonlight
+        run: |
+          set -euo pipefail
+          tp="$RUNNER_TEMP/moonlight-third-party"
+          bash fetch_moonlight_common_c.sh --out "$tp"
+          cmake -S . -B build-live -DLUME_MOONLIGHT_ENABLE_SANITIZERS=ON \
+            -DLUME_MOONLIGHT_COMMON_C_DIR="$tp/moonlight-common-c" -DLUME_MOONLIGHT_OPUS_DIR="$tp/opus"
+          cmake --build build-live
+          ctest --test-dir build-live --output-on-failure -V
+          ./build-live/lume-moonlight --self-test
+          ./build-live/lume-moonlight --manifest adapter-manifest.json | grep -F '"auth_strength":"cryptographic"'
+
+      - name: Verify moonlight-common-c pin, scripts, and Contract 6 manifest
+        run: |
+          set -euo pipefail
+          bash -n box/moonlight/fetch_moonlight_common_c.sh box/moonlight/build_android_arm64.sh
+          bash box/moonlight/fetch_moonlight_common_c.sh --dry-run
+          python3 -c 'import json; m=json.load(open("box/moonlight/adapter-manifest.json")); assert m=={"adapter":"moonlight","activation":"on_demand","isolation":"separate_process","idle_timeout_ms":30000,"heartbeat_interval_ms":2000,"max_rss_mb":128,"max_fds":128,"auth_strength":"cryptographic"}'
+
+  box-remote-experimental:
+    name: Box Remote Tier 2 Plugins (C11 Gate OFF + ASan/UBSan ON)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify Tier 2 feature gate default OFF builds zero targets
+        working-directory: box/remote
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-off
+          cmake --build build-off
+          test ! -e build-off/lume-remote-experimental
+          test ! -e build-off/liblume_remote_experimental.a
+
+      - name: Build and test box/remote with ASan/UBSan (LUME_ENABLE_EXPERIMENTAL_REMOTE=ON)
+        working-directory: box/remote
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-on -DLUME_ENABLE_EXPERIMENTAL_REMOTE=ON -DLUME_REMOTE_ENABLE_SANITIZERS=ON
+          cmake --build build-on
+          ctest --test-dir build-on --output-on-failure -V
+          ./build-on/lume-remote-experimental --self-test
+
+      - name: Verify Tier 2 remote Contract 6 manifests
+        run: |
+          set -euo pipefail
+          python3 -c 'import json; m1=json.load(open("box/remote/manifests/freerdp-manifest.json")); m2=json.load(open("box/remote/manifests/vnc-manifest.json")); m3=json.load(open("box/remote/manifests/deskflow-manifest.json")); assert m1["adapter"]=="rdp" and m1["isolation"]=="separate_process" and m1["activation"]=="on_demand" and m1["auth_strength"]=="cryptographic"; assert m2["adapter"]=="vnc" and m2["isolation"]=="separate_process" and m2["activation"]=="on_demand" and m2["auth_strength"]=="token"; assert m3["adapter"]=="deskflow" and m3["isolation"]=="separate_process" and m3["activation"]=="on_demand" and m3["auth_strength"]=="cryptographic"'
+
   cross-abi-interop:
     name: Cross-Subsystem C11/C++17 ABI Interop
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build and test tools/interop with ASan/UBSan
         working-directory: tools/interop
@@ -233,21 +434,21 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache-dependency-path: hub/go.mod
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry for E2E Rust build
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -259,7 +460,7 @@ jobs:
             ${{ runner.os }}-e2e-cargo-
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -271,19 +472,37 @@ jobs:
       - name: Run real-process cross-language headless E2E suite (6 loops)
         run: python3 tools/e2e/run_e2e.py --ci
 
-      - name: Lint and verify HIL scripts (tools/hil/)
+      - name: Lint and verify HIL, virt, and fuzz scripts (tools/{hil,virt,fuzz}/)
         run: |
           set -euo pipefail
           bash -n tools/hil/rk3566_persist_adb.sh
           bash -n tools/hil/board_smoke.sh
-          shellcheck tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh
+          bash -n tools/hil/emu_smoke.sh
+          bash -n tools/hil/emu_scrcpy_gate.sh
+          bash -n tools/virt/run_linux_virt_suite.sh
+          bash -n tools/virt/virt_vulkan_hud.sh
+          bash -n tools/virt/virt_netmode_offline.sh
+          bash -n tools/virt/virt_capture_pipeline.sh
+          bash -n tools/fuzz/build.sh
+          bash -n tools/fuzz/run.sh
+          shellcheck \
+            tools/hil/rk3566_persist_adb.sh tools/hil/board_smoke.sh \
+            tools/hil/emu_smoke.sh tools/hil/emu_scrcpy_gate.sh \
+            tools/virt/run_linux_virt_suite.sh tools/virt/virt_vulkan_hud.sh \
+            tools/virt/virt_netmode_offline.sh tools/virt/virt_capture_pipeline.sh \
+            tools/fuzz/build.sh tools/fuzz/run.sh
           TMP_HIL="$(mktemp -d)"
           trap 'rm -rf "$TMP_HIL"' EXIT
           printf 'QAAAALumeCiTestKey0123456789abcdefghijklmnopqrstuvwxyz= ci@runner\n' > "$TMP_HIL/adbkey.pub"
           printf 'PK\x03\x04ci-dry-run-apk' > "$TMP_HIL/box.apk"
+          printf '#!/bin/sh\nexit 0\n' > "$TMP_HIL/lume-scrcpy" && chmod +x "$TMP_HIL/lume-scrcpy"
+          printf 'ci-dry-run-jar' > "$TMP_HIL/scrcpy-server"
           tools/hil/rk3566_persist_adb.sh --dry-run --serial CI-TEST-SERIAL --pubkey "$TMP_HIL/adbkey.pub"
           tools/hil/board_smoke.sh --dry-run --serial CI-TEST-SERIAL --apk "$TMP_HIL/box.apk"
           tools/hil/board_smoke.sh --self-test
+          tools/hil/emu_smoke.sh --dry-run --apk "$TMP_HIL/box.apk" --create-avd --require-native-hub
+          tools/hil/emu_scrcpy_gate.sh --self-test
+          tools/hil/emu_scrcpy_gate.sh --dry-run --scrcpy-bin "$TMP_HIL/lume-scrcpy" --scrcpy-server "$TMP_HIL/scrcpy-server"
           python3 -m unittest discover -s tools/hil -p 'test_*.py' -v
 
   changes:
@@ -295,9 +514,13 @@ jobs:
       mobile_android: ${{ steps.filter.outputs.mobile_android }}
       ios_cast: ${{ steps.filter.outputs.ios_cast }}
       direct_macos: ${{ steps.filter.outputs.direct_macos }}
+      android_emu_hil: ${{ steps.filter.outputs.android_emu_hil }}
+      linux_virt_hw: ${{ steps.filter.outputs.linux_virt_hw }}
+      fuzz_parsers: ${{ steps.filter.outputs.fuzz_parsers }}
+      run_all: ${{ steps.filter.outputs.run_all }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -306,6 +529,7 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORCE_ALL: ${{ inputs.run_all }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -343,7 +567,7 @@ jobs:
           run_all = False
           changed: list[str] = []
 
-          if event == "workflow_dispatch":
+          if event == "workflow_dispatch" or os.environ.get("FORCE_ALL", "").strip().lower() == "true":
               run_all = True
           elif event == "pull_request":
               if rev_exists(pr_base) and rev_exists(pr_head):
@@ -368,6 +592,9 @@ jobs:
               mobile_android = True
               ios_cast = True
               direct_macos = True
+              android_emu_hil = True
+              linux_virt_hw = True
+              fuzz_parsers = True
           else:
               box_android = any_match(
                   changed,
@@ -389,12 +616,40 @@ jobs:
                   prefixes=("direct/",),
                   exact=("rtc/include/lume_frame_ingress.h", "rtc/src/frame_pool.c", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
               )
+              android_emu_hil = any_match(
+                  changed,
+                  prefixes=("box/", "rtc/", "hub/", "tools/hil/", "tools/interop/"),
+                  exact=("docs/CONTRACTS.md", "tools/verify_hub_version.py", ".github/workflows/ci.yml"),
+              )
+              linux_virt_hw = any_match(
+                  changed,
+                  prefixes=("tools/virt/", "box/linux/", "box/crates/", "box/capture/", "hub/netmode/", "rtc/", "hw/esp-hid/"),
+                  exact=("box/Cargo.toml", "box/Cargo.lock", "hub/go.mod", "hub/go.sum", "docs/CONTRACTS.md", ".github/workflows/ci.yml"),
+              )
+              fuzz_parsers = any_match(
+                  changed,
+                  prefixes=(
+                      "tools/fuzz/",
+                      "rtc/",
+                      "box/miracast/",
+                      "box/stream/",
+                      "box/airplay/",
+                      "box/audio/",
+                      "box/capture/",
+                      "box/moonlight/",
+                  ),
+                  exact=(".github/workflows/ci.yml",),
+              )
 
           results = {
               "box_android": "true" if box_android else "false",
               "mobile_android": "true" if mobile_android else "false",
               "ios_cast": "true" if ios_cast else "false",
               "direct_macos": "true" if direct_macos else "false",
+              "android_emu_hil": "true" if android_emu_hil else "false",
+              "linux_virt_hw": "true" if linux_virt_hw else "false",
+              "fuzz_parsers": "true" if fuzz_parsers else "false",
+              "run_all": "true" if run_all else "false",
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as out:
               for key, val in results.items():
@@ -416,26 +671,26 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           gradle-version: "8.7"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
 
       - name: Cache Cargo registry and host JNI build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -469,13 +724,53 @@ jobs:
       - name: Run Android Box host JNI C11 ASan/UBSan tests
         run: bash box/android/jni/tests/run.sh
 
-      - name: Run Android Box AirPlay framing C11 ASan/UBSan tests
+      - name: Run Android Box AirPlay C11 ASan/UBSan tests & manifest checks
         run: |
           set -euo pipefail
           cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Ibox/airplay box/airplay/test_lau1_frame.c -o "$RUNNER_TEMP/test_lau1_frame"
           "$RUNNER_TEMP/test_lau1_frame"
 
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay box/airplay/test_airplay_trusted_clients.c box/airplay/airplay_trusted_clients.c \
+            -o "$RUNNER_TEMP/test_airplay_trusted_clients"
+          "$RUNNER_TEMP/test_airplay_trusted_clients"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay box/airplay/test_airplay_video_url.c box/airplay/airplay_video_url.c \
+            -lm -o "$RUNNER_TEMP/test_airplay_video_url"
+          "$RUNNER_TEMP/test_airplay_video_url"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay -Ibox/audio/include \
+            box/airplay/test_airplay_audio.c box/airplay/airplay_audio.c \
+            box/audio/src/audio_bus.c box/audio/src/ring_buffer.c box/audio/src/audio_route_json.c \
+            box/audio/src/laf1_ingress.c \
+            -lm -ldl -lpthread -o "$RUNNER_TEMP/test_airplay_audio"
+          "$RUNNER_TEMP/test_airplay_audio"
+
+          cc -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Ibox/airplay -Irtc/include \
+            box/airplay/test_airplay_local_transport.c box/airplay/airplay_local_transport.c \
+            rtc/src/local_media_transport.c rtc/src/annexb.c \
+            -lpthread -o "$RUNNER_TEMP/test_airplay_local_transport"
+          "$RUNNER_TEMP/test_airplay_local_transport"
+
+          bash -n box/airplay/build_android_arm64.sh
+          python3 -c 'import json; m=json.load(open("box/airplay/adapter-manifest.json")); assert m["adapter"]=="airplay" and m["isolation"]=="separate_process" and m["auth_strength"]=="cryptographic"'
+
+
+      - name: Run AirPlay receiver pre-auth regression tests (host build of the pinned receiver, ASan/UBSan)
+        run: |
+          set -euo pipefail
+          # Builds the same pinned UxPlay + patches the APK ships and attacks it over loopback
+          # before pairing: crash requests, a bystander resetting a session, PIN shortcuts,
+          # and the video-URL handlers that must stay unreachable.
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl-dev
+          bash -n box/airplay/build_host.sh
+          bash box/airplay/build_host.sh --work "$RUNNER_TEMP/airplay-host"
+          "$RUNNER_TEMP/airplay-host/test_airplay_preauth" "$RUNNER_TEMP/airplay-host/lume_airplay"
       - name: Run Android Box host JVM unit tests
         run: gradle -p box/android --no-daemon :app:testDebugUnitTest
 
@@ -487,18 +782,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           gradle-version: "8.7"
 
@@ -563,7 +858,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -599,7 +894,7 @@ jobs:
           swiftc --version
 
       - name: Set up Go for X.509 cross-check
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: stable
           cache: false
@@ -616,7 +911,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -654,3 +949,779 @@ jobs:
       - name: Build and self-test lume-direct-macos
         shell: bash
         run: bash direct/macos/build_and_test.sh "$RUNNER_TEMP/direct-macos-build"
+
+  android-emulator-hil:
+    name: Headless Android Emulator HIL (Box APK + native Hub + Phase 2 scrcpy)
+    needs: changes
+    if: needs.changes.outputs.android_emu_hil == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Prove KVM hardware virtualization is present and accessible
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo "ERROR: /dev/kvm is absent — KVM hardware virtualization is required on this runner" >&2
+            exit 1
+          fi
+          KVM_GROUP="$(stat -c '%G' /dev/kvm)"
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            KVM_GROUP="$(id -gn)"
+          else
+            [[ -n "$KVM_GROUP" && "$KVM_GROUP" != "root" ]] && getent group "$KVM_GROUP" >/dev/null 2>&1 || {
+              echo "ERROR: unexpected /dev/kvm group '${KVM_GROUP}' (cannot grant least-privilege group access)" >&2
+              exit 1
+            }
+            sudo usermod -aG "$KVM_GROUP" "$(id -un)"
+          fi
+          echo "KVM_GROUP=$KVM_GROUP" >> "$GITHUB_ENV"
+          cat <<'EOF' > "$RUNNER_TEMP/prove-kvm.sh"
+          ls -l /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          python3 - <<'PY'
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          fd = os.open("/dev/kvm", os.O_RDWR)
+          try:
+              ver = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+          finally:
+              os.close(fd)
+          print(f"[kvm] KVM_GET_API_VERSION={ver}")
+          assert ver == 12, f"unexpected KVM API version: {ver}"
+          PY
+          EOF
+          PROVE_KVM_SCRIPT="$RUNNER_TEMP/prove-kvm.sh" \
+            /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$PROVE_KVM_SCRIPT" </dev/null'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Rust stable toolchain (x86_64-linux-android)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache Cargo registry and Android x86_64 build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            box/android/build/native/emulator-x86_64/cargo-target/
+          key: ${{ runner.os }}-emu-hil-x86_64-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-emu-hil-x86_64-cargo-
+
+      - name: Install CMake, Ninja, and ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build ffmpeg
+
+      - name: Install Android SDK components (NDK 26.3, platform 35, API 32 x86_64 emulator)
+        run: |
+          set -euo pipefail
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || { echo "ERROR: sdkmanager not found under $ANDROID_ROOT" >&2; exit 1; }
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          PKGS=()
+          [[ -x "$ANDROID_ROOT/platform-tools/adb" ]] || PKGS+=('platform-tools')
+          [[ -x "$ANDROID_ROOT/emulator/emulator" ]] || PKGS+=('emulator')
+          [[ -d "$ANDROID_ROOT/platforms/android-35" ]] || PKGS+=('platforms;android-35')
+          [[ -d "$ANDROID_ROOT/build-tools/34.0.0" ]] || PKGS+=('build-tools;34.0.0')
+          [[ -d "$ANDROID_ROOT/ndk/26.3.11579264" ]] || PKGS+=('ndk;26.3.11579264')
+          [[ -d "$ANDROID_ROOT/system-images/android-32/google_apis/x86_64" ]] || PKGS+=('system-images;android-32;google_apis;x86_64')
+          if [[ ${#PKGS[@]} -gt 0 ]]; then
+            "$SDKMANAGER" "${PKGS[@]}"
+          fi
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+
+      - name: Build Box x86_64 APK and host lume-scrcpy
+        run: |
+          set -euo pipefail
+          # The release variant (throwaway signature here): the emulator installs and starts
+          # the same kind of package that a release publishes, not the debug build.
+          bash box/android/scripts/stage_native.sh --ndk "$ANDROID_HOME/ndk/26.3.11579264" --emulator-x86_64 --apk --release
+          cmake -S box/scrcpy -B "$RUNNER_TEMP/build-scrcpy" -G Ninja
+          cmake --build "$RUNNER_TEMP/build-scrcpy"
+
+      - name: Fetch and verify pinned scrcpy-server
+        run: |
+          set -euo pipefail
+          source box/scrcpy/SCRCPY_SERVER_PIN.txt
+          curl -fsSL \
+            --retry 3 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 15 --max-time 120 \
+            -o "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" "$SCRCPY_SERVER_URL"
+          printf '%s  %s\n' "$SCRCPY_SERVER_SHA256" "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" | sha256sum -c -
+
+      - name: Run emulator Box smoke, native Hub liveness and Phase 2 scrcpy gates
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/run-emu-hil.sh"
+          tools/hil/emu_smoke.sh \
+            --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
+            --avd ci-box-api32 --create-avd \
+            --apk box/android/build/lumebox-android-x86_64.apk --require-native-hub \
+            --port 5560 --cores 2
+          source box/scrcpy/SCRCPY_SERVER_PIN.txt
+          tools/hil/emu_scrcpy_gate.sh \
+            --sdk "$ANDROID_HOME" --avd-home "$ANDROID_AVD_HOME" \
+            --phone-avd ci-phone-api32 --create-avd \
+            --scrcpy-bin "$RUNNER_TEMP/build-scrcpy/lume-scrcpy" \
+            --scrcpy-server "$RUNNER_TEMP/$SCRCPY_SERVER_ASSET" \
+            --start-app com.android.settings --new-display 1280x720/240 \
+            --lock-mode sleep --cores 2
+          EOF
+          EMU_HIL_SCRIPT="$RUNNER_TEMP/run-emu-hil.sh" \
+            /usr/bin/sg "$KVM_GROUP" -c 'bash -euo pipefail "$EMU_HIL_SCRIPT" </dev/null'
+
+  linux-virt-hw:
+    name: Linux Virtual Hardware Suite (lavapipe + netns/hwsim + V4L2/ffmpeg)
+    needs: changes
+    if: needs.changes.outputs.linux_virt_hw == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
+
+      - name: Cache Cargo registry and lavapipe-box build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/virt-cargo-target/
+          key: ${{ runner.os }}-virt-hw-cargo-${{ hashFiles('box/**/Cargo.toml', 'box/**/Cargo.lock', 'tools/virt/lavapipe-box/Cargo.toml', 'tools/virt/lavapipe-box/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-virt-hw-cargo-
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Mesa lavapipe, shader tools, networking and capture dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            mesa-vulkan-drivers vulkan-tools glslang-tools spirv-tools \
+            dnsmasq avahi-utils hostapd iw iproute2 ffmpeg wireless-regdb \
+            cmake pkg-config libv4l-dev
+          for svc in dnsmasq hostapd; do
+            if systemctl is-active --quiet "$svc"; then
+              sudo systemctl stop "$svc"
+            fi
+          done
+
+      - name: Enable unprivileged userns and probe/load virtual-hardware kernel modules
+        id: virt_caps
+        run: |
+          set -euo pipefail
+          KVER="$(uname -r)"
+          echo "[virt-ci] kernel: $KVER"
+          echo "### Linux Virtual Hardware Kernel Capabilities (\`${KVER}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+          grant_dev_access() {
+            local dev="$1" mode="$2"
+            if [[ "$mode" == "r" && -r "$dev" ]]; then
+              return 0
+            fi
+            if [[ "$mode" == "rw" && -r "$dev" && -w "$dev" ]]; then
+              return 0
+            fi
+            if command -v setfacl >/dev/null 2>&1; then
+              sudo setfacl -m "u:$(id -un):${mode}" "$dev"
+            else
+              sudo chown "root:$(id -gn)" "$dev"
+              if [[ "$mode" == "r" ]]; then
+                sudo chmod 0640 "$dev"
+              else
+                sudo chmod 0660 "$dev"
+              fi
+            fi
+          }
+
+          record_skip() {
+            local msg="$1"
+            echo "::warning::[SKIP] $msg"
+            echo "- [SKIP] $msg" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          # 1. Unprivileged network/user namespaces are required for dual-netns veth IPv4LL/mDNS + live dnsmasq.
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+          echo "[OK] unshare -rn enabled and verified"
+
+          # 2. Install extra kernel modules / v4l2loopback DKMS only when apt packages exist for this kernel.
+          if apt-cache show "linux-modules-extra-${KVER}" >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "linux-modules-extra-${KVER}"
+          else
+            echo "[SKIP] linux-modules-extra-${KVER} not available in apt for hosted kernel"
+          fi
+          if apt-cache show "linux-headers-${KVER}" >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "linux-headers-${KVER}" v4l2loopback-dkms
+          else
+            record_skip "linux-headers-${KVER} not available in apt — skipping v4l2loopback-dkms"
+          fi
+
+          # 3. Load each optional virtual-hardware module cleanly when present, or emit an explicit warning + summary [SKIP].
+          VKMS_OK=0
+          UINPUT_OK=0
+          V4L2_OK=0
+          HWSIM_OK=0
+
+          if modinfo vkms >/dev/null 2>&1; then
+            if modinfo -p vkms 2>/dev/null | grep -q '^create_default_dev:'; then
+              sudo modprobe vkms create_default_dev=1
+            else
+              sudo modprobe vkms
+            fi
+            if ! sudo udevadm settle --timeout=5; then
+              echo "::warning::udevadm settle timed out after modprobe vkms; continuing with sysfs check"
+            fi
+            VKMS_DEV="$(bash tools/virt/virt_vulkan_hud.sh --detect-vkms || true)"
+            if [[ -n "$VKMS_DEV" ]]; then
+              grant_dev_access "$VKMS_DEV" r
+              test -r "$VKMS_DEV"
+              echo "[OK] loaded kernel module vkms on ${VKMS_DEV}"
+              echo "- [OK] \`vkms\` on \`${VKMS_DEV}\`" >> "$GITHUB_STEP_SUMMARY"
+              VKMS_OK=1
+            else
+              record_skip "vkms loaded on ${KVER} but created no DRM card (sysfs: $(ls -1 /sys/class/drm 2>/dev/null | tr '\n' ' '))"
+            fi
+          else
+            record_skip "kernel module vkms unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo uinput >/dev/null 2>&1 || [[ -c /dev/uinput ]]; then
+            if [[ ! -c /dev/uinput ]]; then
+              sudo modprobe uinput
+            fi
+            grant_dev_access /dev/uinput rw
+            test -r /dev/uinput -a -w /dev/uinput
+            echo "[OK] /dev/uinput ready"
+            echo "- [OK] \`/dev/uinput\` ready" >> "$GITHUB_STEP_SUMMARY"
+            UINPUT_OK=1
+          else
+            record_skip "kernel module uinput unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo v4l2loopback >/dev/null 2>&1; then
+            if grep -q '^v4l2loopback ' /proc/modules && [[ ! -c /dev/video42 ]]; then
+              sudo modprobe -r v4l2loopback
+            fi
+            sudo modprobe v4l2loopback video_nr=42 exclusive_caps=1 max_buffers=4 card_label="lume-virt"
+            grant_dev_access /dev/video42 rw
+            test -r /dev/video42 -a -w /dev/video42
+            echo "[OK] loaded kernel module v4l2loopback on /dev/video42 (exclusive_caps=1)"
+            echo "- [OK] \`v4l2loopback\` on \`/dev/video42\` (\`exclusive_caps=1\`)" >> "$GITHUB_STEP_SUMMARY"
+            V4L2_OK=1
+          else
+            record_skip "kernel module v4l2loopback unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if modinfo mac80211_hwsim >/dev/null 2>&1; then
+            if grep -q '^mac80211_hwsim ' /proc/modules; then
+              CUR_REGTEST="$(cat /sys/module/mac80211_hwsim/parameters/regtest 2>/dev/null || echo 0)"
+              if [[ "$CUR_REGTEST" != "5" ]]; then
+                sudo modprobe -r mac80211_hwsim
+              fi
+            fi
+            if ! grep -q '^cfg80211 ' /proc/modules; then
+              sudo modprobe cfg80211 ieee80211_regdom=US
+            fi
+            # regtest=5 (HWSIM_REGTEST_CUSTOM_WORLD) applies hwsim_world_regdom_custom_01
+            # so 5 GHz UNII-1 ch 36 (5180 MHz) is allowed for AP mode even if hosted VM
+            # kernels keep global country 00 NO-IR without signed regulatory.db.
+            sudo modprobe mac80211_hwsim radios=2 regtest=5
+            grep -q '^mac80211_hwsim ' /proc/modules
+            echo "[OK] loaded kernel module mac80211_hwsim (radios=2 regtest=5)"
+            echo "- [OK] \`mac80211_hwsim\` (\`radios=2 regtest=5\`)" >> "$GITHUB_STEP_SUMMARY"
+            HWSIM_OK=1
+          else
+            record_skip "kernel module mac80211_hwsim unavailable on ${KVER} (hosted kernel)"
+          fi
+
+          if [[ "$VKMS_OK" -eq 1 && "$UINPUT_OK" -eq 1 && "$V4L2_OK" -eq 1 && "$HWSIM_OK" -eq 1 ]]; then
+            echo "all_priv_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "all_priv_ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run all 3 Linux virtual-hardware tracks (Vulkan lavapipe, netmode/netns, V4L2/ffmpeg capture)
+        env:
+          CARGO_BUILD_JOBS: "4"
+          LUME_BUILD_JOBS: "4"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/virt-cargo-target
+          ALL_PRIV_READY: ${{ steps.virt_caps.outputs.all_priv_ready }}
+        run: |
+          set -euo pipefail
+          # Hosted runners load every virtual-hardware module today. Stay strict
+          # unconditionally: if an image change drops one, this job turns red instead of
+          # quietly running a smaller suite and staying green.
+          if [[ "$ALL_PRIV_READY" != "true" ]]; then
+            echo "::error::virtual-hardware prerequisites are incomplete on this runner; see the [SKIP] lines of the capability step"
+          fi
+          bash tools/virt/run_linux_virt_suite.sh --suite all --work-dir "$RUNNER_TEMP/virt-work" --strict-priv
+
+      - name: Verify live hostapd AP-ENABLED on mac80211_hwsim (when module is loaded)
+        run: |
+          set -euo pipefail
+          if grep -q '^mac80211_hwsim ' /proc/modules; then
+            HWSIM_PHY="$(python3 - <<'PY'
+          import os
+          from pathlib import Path
+          for name in sorted(os.listdir("/sys/class/net")):
+              drv = Path(f"/sys/class/net/{name}/device/driver")
+              if drv.is_symlink() and drv.resolve().name == "mac80211_hwsim":
+                  phy = Path(f"/sys/class/net/{name}/phy80211/name")
+                  if phy.is_file():
+                      print(phy.read_text(encoding="utf-8").strip())
+                      break
+          PY
+          )"
+            [[ -n "$HWSIM_PHY" ]] || { echo "ERROR: mac80211_hwsim loaded but no hwsim phy found in /sys/class/net" >&2; exit 1; }
+            iw phy "$HWSIM_PHY" channels | grep -A3 "5180 MHz"
+            sudo bash tools/virt/virt_netmode_offline.sh \
+              --hostapd-only \
+              --hostapd-conf "$RUNNER_TEMP/virt-work/net/softap/hostapd.conf"
+          else
+            MSG="live hostapd AP-ENABLED — mac80211_hwsim not loaded on $(uname -r)"
+            echo "::warning::[SKIP] $MSG"
+            echo "- [SKIP] $MSG" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  fuzz-network-parsers:
+    name: Network C Parsers Fuzz Smoke (libFuzzer + ASan/UBSan)
+    needs: changes
+    if: needs.changes.outputs.fuzz_parsers == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Ensure clang with libFuzzer + ASan/UBSan runtime
+        run: |
+          set -euo pipefail
+          probe_fuzzer() {
+            local probe_bin="$RUNNER_TEMP/.probe_fuzzer"
+            if command -v clang >/dev/null 2>&1 && clang -x c -fsanitize=fuzzer,address,undefined - -o "$probe_bin" >/dev/null 2>&1 <<'EOF'
+          #include <stddef.h>
+          #include <stdint.h>
+          int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) { (void)d; (void)s; return 0; }
+          EOF
+            then
+              rm -f "$probe_bin"
+              return 0
+            fi
+            rm -f "$probe_bin"
+            return 1
+          }
+          if ! probe_fuzzer; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y clang
+            probe_fuzzer || { echo "ERROR: clang still cannot link -fsanitize=fuzzer,address,undefined" >&2; exit 1; }
+          fi
+          clang --version
+
+      - name: Build all 8 ASan+UBSan libFuzzer harnesses
+        run: bash tools/fuzz/build.sh --out "$RUNNER_TEMP/fuzz"
+
+      - name: Run bounded libFuzzer smoke pass
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          secs=30
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            secs=120
+          fi
+          bash tools/fuzz/run.sh --bin-dir "$RUNNER_TEMP/fuzz" --work "$RUNNER_TEMP/fuzz-work" --seconds "$secs" --parallel 4
+
+      - name: Upload fuzz failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-network-parsers-failures
+          path: |
+            ${{ runner.temp }}/fuzz-work/*/artifacts
+            ${{ runner.temp }}/fuzz-work/*/fuzz.log
+          retention-days: 14
+
+  e2e-real-adapters:
+    name: Real Protocol Adapter E2E (MediaMTX + FFmpeg, rootless netns)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CMake, Ninja, GCC, FFmpeg and iproute2
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build gcc g++ ffmpeg iproute2 curl libssl-dev
+
+      - name: Allow unprivileged user namespaces for the rootless netns
+        run: |
+          set -euo pipefail
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+
+      - name: Fetch the pinned MediaMTX binary (SHA-256 verified)
+        run: bash box/stream/fetch_mediamtx.sh --out "$RUNNER_TEMP/mediamtx"
+
+      - name: Fetch build dependencies before the network is isolated
+        run: |
+          set -euo pipefail
+          # The suite builds its Go and Rust binaries inside the network namespace,
+          # where nothing can be downloaded.
+          (cd hub && go mod download)
+          (cd tools/e2e/adapter && go mod download)
+          cargo fetch --locked --manifest-path tools/e2e/box-runtime/Cargo.toml
+
+      - name: Run the real-protocol adapter E2E suite
+        env:
+          CARGO_NET_OFFLINE: "true"
+          GOPROXY: "off"
+        run: |
+          set -euo pipefail
+          python3 tools/e2e_real/run_real_adapters_e2e.py \
+            --mediamtx-bin "$RUNNER_TEMP/mediamtx/mediamtx" \
+            --build-dir "$RUNNER_TEMP/e2e-real-build" \
+            --report "$RUNNER_TEMP/e2e-real-report.json" 2>&1 | tee "$RUNNER_TEMP/e2e-real.log"
+          # Without a user namespace the suite quietly runs in the host network namespace.
+          if grep -F '[SKIP] rootless netns' "$RUNNER_TEMP/e2e-real.log"; then
+            echo "::error::the suite fell back to the host network namespace"
+            exit 1
+          fi
+          python3 - "$RUNNER_TEMP/e2e-real-report.json" <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          want = {
+              "stream_rtsp_srt_dlna",
+              "airplay_alac_aac_handoff_trust",
+              "miracast_mice_rtsp_mpegts_lpcm",
+              "moonlight_sunshine_anti_stuck_key",
+              "surround_3slot_and_fifo_eviction",
+          }
+          missing = want - set(report.get("scenarios", {}))
+          if missing:
+              sys.exit(f"scenarios missing from the report: {sorted(missing)}")
+          if report.get("ok") is not True or report.get("in_netns") is not True:
+              sys.exit(f"report says ok={report.get('ok')!r}, in_netns={report.get('in_netns')!r}")
+          print(f"all {len(want)} scenarios reported, ok, inside the network namespace")
+          PY
+
+      - name: Upload E2E report and log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-real-adapters
+          path: |
+            ${{ runner.temp }}/e2e-real-report.json
+            ${{ runner.temp }}/e2e-real.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  tla-model-check:
+    name: Hub Slots TLA+ Model Check (TLC, pinned tla2tools)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Fetch the pinned tla2tools.jar (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          # Version and digest come from run.sh so there is one pin, not two.
+          eval "$(grep -E '^PINNED_(VERSION|SHA256)="[0-9a-zA-Z.]+"$' tools/tla/hub_slots/run.sh)"
+          test -n "$PINNED_VERSION" && test "${#PINNED_SHA256}" -eq 64
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/${PINNED_VERSION}/tla2tools.jar"
+          echo "${PINNED_SHA256}  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+
+      - name: Run TLC (negative configs must find their counterexample, exhaustive configs must pass)
+        env:
+          TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
+          TLA_METADIR: ${{ runner.temp }}/tlc-states
+        run: bash tools/tla/hub_slots/run.sh
+
+  direct-win-msvc:
+    name: Windows Direct-Plug & Display Topology (MSVC x64, real Win32 backends)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Not covered here: desktop/extensions/vdd_mit_test.cpp. test_msvc.cmd builds it only
+      # when given a prepared upstream desktop source tree as its second argument, and this
+      # job does not prepare one.
+      - name: Build and run desktop/direct_win/test_msvc.cmd (C++17 and C++20, /W4 /WX)
+        shell: pwsh
+        run: |
+          $kitsInclude = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $sdkVersions = @()
+          if (Test-Path -LiteralPath $kitsInclude) {
+            $sdkVersions = Get-ChildItem -LiteralPath $kitsInclude -Directory |
+              Where-Object { $_.Name -match '^10\.0\.(\d+)\.0$' -and [int]$Matches[1] -ge 26100 } |
+              Sort-Object { [version]$_.Name } -Descending
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = $null
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
+          }
+          $vcvars = if ($vsPath) { Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat' } else { $null }
+          if (-not $sdkVersions -or -not $vcvars -or -not (Test-Path -LiteralPath $vcvars)) {
+            throw 'This job requires x64 MSVC and Windows SDK 10.0.26100.0 or newer, and this image lacks them.'
+          }
+          $sdk = $sdkVersions[0].Name
+          $scratch = Join-Path $env:RUNNER_TEMP 'direct-win-test'
+          $batPath = Join-Path $env:RUNNER_TEMP 'test-direct-win.cmd'
+          @(
+            '@echo off'
+            "call `"$vcvars`" $sdk || exit /b 1"
+            "call desktop\direct_win\test_msvc.cmd `"$scratch`" 2>&1 || exit /b 1"
+          ) | Set-Content -LiteralPath $batPath -Encoding Ascii
+          $log = Join-Path $env:RUNNER_TEMP 'direct-win-test.log'
+          cmd.exe /d /c $batPath | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The live-capture test returns 0 with a SKIP line when it finds no interactive
+          # desktop. On this runner it has one, so a skip means the test did not run.
+          if (Select-String -LiteralPath $log -Pattern ': SKIP' -SimpleMatch -Quiet) {
+            throw 'a Windows direct test was skipped'
+          }
+
+  hub-windows:
+    name: Hub Trust Store & Atomic Writes (Go tests on Windows)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      # The Windows half of the atomic-write and ACL code is otherwise only cross-compiled.
+      - name: Run the persistence and pairing tests on Windows
+        working-directory: hub
+        run: go test ./internal/persist/... ./internal/pairing/... ./internal/localperm/...
+
+  soak:
+    name: Fault-Injection Soak (manual; ASan/LSan + Go race)
+    if: github.event_name == 'workflow_dispatch' && inputs.soak_seconds > 0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: stable
+          cache-dependency-path: hub/go.mod
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (installs current stable Rust)
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CMake, Ninja, GCC, FFmpeg and iproute2
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build gcc g++ ffmpeg iproute2
+
+      - name: Allow unprivileged user namespaces for the rootless netns
+        run: |
+          set -euo pipefail
+          if ! unshare -rn true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rn true
+
+      - name: Fetch build dependencies before the network is isolated
+        run: |
+          set -euo pipefail
+          # The suite builds its Go and Rust binaries inside the network namespace,
+          # where nothing can be downloaded.
+          (cd hub && go mod download)
+          (cd tools/e2e/adapter && go mod download)
+          cargo fetch --locked --manifest-path tools/e2e/box-runtime/Cargo.toml
+
+      - name: Run the soak
+        env:
+          SOAK_SECONDS: ${{ inputs.soak_seconds }}
+          CARGO_NET_OFFLINE: "true"
+          GOPROXY: "off"
+        run: |
+          set -euo pipefail
+          python3 tools/soak/run_soak.py \
+            --duration-sec "$SOAK_SECONDS" \
+            --build-dir "$RUNNER_TEMP/soak-build" \
+            --csv-out "$RUNNER_TEMP/soak-resources.csv" \
+            --summary-out "$RUNNER_TEMP/soak-summary.json"
+
+      - name: Upload soak telemetry
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soak
+          path: |
+            ${{ runner.temp }}/soak-resources.csv
+            ${{ runner.temp }}/soak-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  ci-gate:
+    name: CI Gate (every job green; nothing skipped on a full run)
+    if: always()
+    needs:
+      - public-audit
+      - desktop-branding
+      - desktop-extensions-cpp
+      - rtc-c11-abi
+      - box-rust
+      - hub-go
+      - desktop-hubbridge-go
+      - hw-esp-hid
+      - direct-plug-bridge
+      - mobile-bridge
+      - box-scrcpy
+      - box-audio
+      - box-stream
+      - box-capture
+      - box-miracast
+      - box-moonlight
+      - box-remote-experimental
+      - cross-abi-interop
+      - e2e-integration
+      - changes
+      - box-android-host-tests
+      - mobile-android-host-tests
+      - ios-cast-core-host-tests
+      - direct-macos-host-tests
+      - android-emulator-hil
+      - linux-virt-hw
+      - fuzz-network-parsers
+      - e2e-real-adapters
+      - tla-model-check
+      - direct-win-msvc
+      - hub-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate job results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RUN_ALL: ${{ needs.changes.outputs.run_all }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          run_all = os.environ.get("RUN_ALL", "") == "true"
+          bad = {}
+          for job, info in sorted(needs.items()):
+              result = info["result"]
+              print(f"{job}: {result}")
+              if result == "success":
+                  continue
+              # A path-filtered job may be skipped on an ordinary pull request. On a full
+              # run (manual dispatch, release gate) a skipped job is an untested job.
+              if result == "skipped" and not run_all:
+                  continue
+              bad[job] = result
+          if bad:
+              print(f"::error::CI gate failed (run_all={run_all}): {bad}")
+              sys.exit(1)
+          PY

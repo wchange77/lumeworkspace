@@ -27,8 +27,11 @@
     <string name="pairing_opening">Opening…</string>
     <string name="pairing_close">Stop pairing</string>
     <string name="pairing_closing">Stopping…</string>
-    <string name="pairing_off_hint">Show a code here, then scan it with your phone.</string>
-    <string name="pairing_scan_hint">Scan with your phone camera or LumeCast, then check that the phone shows these 6 digits.</string>
+    <string name="pairing_off_hint">Show a 6-digit code here, then enter it in LumeCast on your phone or computer.</string>
+    <string name="pairing_scan_hint">Enter this 6-digit code in LumeCast on your phone or computer.</string>
+    <string name="pairing_overlay_title">Pair with LumeBox</string>
+    <string name="pairing_show_fullscreen">Show pairing code full screen</string>
+    <string name="pairing_overlay_hide">Hide</string>
     <string name="pairing_no_lan">Connect this box to Wi-Fi or Ethernet to show a QR code.</string>
     <string name="pairing_qr_too_long">The pairing link is too long for a QR code. Copy it under Advanced options.</string>
     <string name="pairing_expires_in">Expires in %1$s</string>
@@ -126,11 +129,17 @@
     <string name="airplay_ready">Ready · Select “%1$s” in Screen Mirroring.</string>
     <string name="airplay_ready_pin">Ready · Select “%1$s” (PIN required).</string>
     <string name="airplay_pin_code">AirPlay PIN: %1$s</string>
+    <string name="airplay_pin_overlay_title">AirPlay PIN</string>
+    <string name="airplay_pin_overlay_hint">Enter this 4-digit code on your iPhone or iPad to pair.</string>
+    <string name="airplay_pin_overlay_countdown">Expires in %1$s · Press Back to hide</string>
+    <string name="airplay_pin_overlay_hide">Hide</string>
+    <string name="airplay_pin_code_description">AirPlay PIN %1$s</string>
     <string name="airplay_connecting">Connecting · %1$s</string>
     <string name="airplay_connected">Mirroring · %1$s</string>
     <string name="airplay_streaming">Mirroring · %1$s · %2$d×%3$d</string>
     <string name="airplay_failed_start">AirPlay could not start.</string>
     <string name="airplay_stopped">AirPlay stopped.</string>
+    <string name="airplay_video_url_not_enabled_toast">AirPlay video links are not enabled in v0.6.0. Use Screen Mirroring instead.</string>
 
     <string name="section_remembered_devices">Remembered casting devices</string>
     <string name="remembered_devices_empty">No remembered devices yet.</string>
@@ -164,7 +173,7 @@
     <string name="streams_empty">No saved streams yet. Use the on-screen keyboard to add RTSP, RTMP, SRT, or HTTP streams.</string>
     <string name="stream_favorite_delete">Delete</string>
     <string name="stream_favorite_saved_toast">Saved stream: %1$s</string>
-    <string name="stream_favorite_launched_toast">Opening stream: %1$s</string>
+    <string name="stream_favorite_not_enabled_toast">Playing network streams is not enabled in v0.6.0. %1$s stays saved.</string>
     <string name="stream_favorite_removed_toast">Removed stream: %1$s</string>
     <string name="stream_favorite_limit_toast">Favorite limit reached (32). Delete one first.</string>
     <string name="stream_url_invalid">Enter a valid rtsp://, rtmp://, srt://, http://, or https:// URL.</string>

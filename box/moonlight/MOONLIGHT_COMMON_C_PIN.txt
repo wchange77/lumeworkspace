@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Pinned upstream sources for the live box/moonlight build
+# (no upstream source archive or compiled binary is committed to git).
+
+UPSTREAM_PROJECT=moonlight-stream/moonlight-common-c
+UPSTREAM_REPO=https://github.com/moonlight-stream/moonlight-common-c
+UPSTREAM_LICENSE=GPL-3.0-or-later
+UPSTREAM_COPYRIGHT="Copyright (c) 2015-2026 Cameron Gutman & Moonlight Contributors"
+
+MOONLIGHT_COMMON_C_COMMIT=f007641bd148a0d2f3b611178f4f606facb9156b
+MOONLIGHT_COMMON_C_COMMIT_DATE=2026-12-04
+MOONLIGHT_COMMON_C_ASSET=moonlight-common-c-f007641bd148a0d2f3b611178f4f606facb9156b.tar.gz
+MOONLIGHT_COMMON_C_URL=https://github.com/moonlight-stream/moonlight-common-c/archive/f007641bd148a0d2f3b611178f4f606facb9156b.tar.gz
+MOONLIGHT_COMMON_C_SHA256=aab82565657ef5efbb7da8108c01af3a38ca4bdb8c9de2d32dae0a88d268397f
+
+# GitHub commit archives leave git submodules empty. These are the gitlinks recorded in
+# moonlight-common-c at the commit above (enet -> cgutman/enet, nanors -> sleepybishop/nanors).
+ENET_COMMIT=dc2b340ad5014bdda041b331a118410569475e04
+ENET_LICENSE=MIT
+ENET_URL=https://github.com/cgutman/enet/archive/dc2b340ad5014bdda041b331a118410569475e04.tar.gz
+ENET_SHA256=17b1fef4fd1f0d391fc44a4b88bedcf029fb0278e0f98cb8223d13f5b6f31a85
+
+NANORS_COMMIT=5438d0e7a3740edd3986b3d844a0988113bfa228
+NANORS_LICENSE=MIT
+NANORS_URL=https://github.com/sleepybishop/nanors/archive/5438d0e7a3740edd3986b3d844a0988113bfa228.tar.gz
+NANORS_SHA256=401a2d9b4547608cf4bf627077ee954d05cc1dade593c1b673845413309e4a00
+
+# Opus decoder for the host's audio (Sunshine and Apollo send Opus; box/audio takes PCM only).
+# The release asset is byte-identical to downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz:
+# the SHA-256 is the one published in https://downloads.xiph.org/releases/opus/SHA256SUMS.txt.
+OPUS_VERSION=1.5.2
+OPUS_LICENSE=BSD-3-Clause
+OPUS_URL=https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz
+OPUS_SHA256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+
+# Reproducible fetch and SHA-256 verification:
+#   bash box/moonlight/fetch_moonlight_common_c.sh --dry-run
+#   bash box/moonlight/fetch_moonlight_common_c.sh --out DIR
+# DIR then holds moonlight-common-c/ (enet/ and nanors/ filled in) and opus/. Build the live
+# adapter with -DLUME_MOONLIGHT_COMMON_C_DIR=DIR/moonlight-common-c -DLUME_MOONLIGHT_OPUS_DIR=DIR/opus.

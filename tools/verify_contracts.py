@@ -24,8 +24,27 @@ FORBIDDEN_CORE_STATIC_LIBS = (
     "miraclecast",
     "moonlight-common-c",
     "freerdp",
+    "deskflow",
+    "libvncserver",
+    "vncserver",
+    "vncclient",
     "mDNSResponder",
     "dns_sd",
+)
+
+REQUIRED_CORE_ADAPTER_MANIFESTS = (
+    "box/airplay/adapter-manifest.json",
+    "box/capture/adapter-manifest.json",
+    "box/miracast/adapter-manifest.json",
+    "box/moonlight/adapter-manifest.json",
+    "box/scrcpy/adapter-manifest.json",
+    "box/stream/adapter-manifest.json",
+)
+
+REQUIRED_REMOTE_ADAPTER_MANIFESTS = (
+    "box/remote/manifests/freerdp-manifest.json",
+    "box/remote/manifests/vnc-manifest.json",
+    "box/remote/manifests/deskflow-manifest.json",
 )
 
 
@@ -34,7 +53,10 @@ def _read_required(root: Path, rel: str, errors: List[str]) -> str:
     if not p.is_file():
         errors.append(f"missing required contract file: {rel}")
         return ""
-    return p.read_text(encoding="utf-8")
+    text = p.read_text(encoding="utf-8")
+    if not text.strip():
+        errors.append(f"required contract file is empty: {rel}")
+    return text
 
 
 def _load_json_required(root: Path, rel: str, errors: List[str]) -> Dict[str, Any]:
@@ -327,6 +349,124 @@ def _forbidden_lib_pattern(lib: str) -> re.Pattern[str]:
     )
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _verify_adapter_manifests(root: Path, c6_defs: Dict[str, Any], errors: List[str]) -> None:
+    manifest_def = c6_defs.get("AdapterManifest") if isinstance(c6_defs.get("AdapterManifest"), dict) else {}
+    props = manifest_def.get("properties") if isinstance(manifest_def.get("properties"), dict) else {}
+    required_keys = set(manifest_def.get("required", [])) if isinstance(manifest_def.get("required"), list) else set()
+    allowed_keys = set(props.keys())
+    disallow_additional = manifest_def.get("additionalProperties") is False
+
+    adapter_prop = props.get("adapter") if isinstance(props.get("adapter"), dict) else {}
+    adapter_min = adapter_prop.get("minLength", 1)
+    adapter_max = adapter_prop.get("maxLength", 64)
+    adapter_pat_raw = adapter_prop.get("pattern", r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    adapter_pat = re.compile(adapter_pat_raw) if isinstance(adapter_pat_raw, str) else re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    act_enum = c6_defs.get("ActivationPolicy", {}).get("enum", [])
+    iso_const = c6_defs.get("IsolationBoundary", {}).get("const", "separate_process")
+    auth_enum = c6_defs.get("AuthStrength", {}).get("enum", [])
+
+    int_fields = ("idle_timeout_ms", "heartbeat_interval_ms", "max_rss_mb", "max_fds")
+
+    manifest_paths: List[Path] = []
+    seen: set[Path] = set()
+
+    for rel in REQUIRED_CORE_ADAPTER_MANIFESTS + REQUIRED_REMOTE_ADAPTER_MANIFESTS:
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"Contract 6: missing required adapter manifest: {rel}")
+        elif p not in seen:
+            seen.add(p)
+            manifest_paths.append(p)
+
+    box_dir = root / "box"
+    if box_dir.is_dir():
+        for p in sorted(box_dir.glob("*/adapter-manifest.json")):
+            if p.is_file() and p not in seen:
+                seen.add(p)
+                manifest_paths.append(p)
+    remote_manifests_dir = root / "box/remote/manifests"
+    if remote_manifests_dir.is_dir():
+        for p in sorted(remote_manifests_dir.glob("*.json")):
+            if p.is_file() and p not in seen:
+                seen.add(p)
+                manifest_paths.append(p)
+
+    seen_adapters: Dict[str, str] = {}
+    for path in sorted(manifest_paths):
+        rel = path.relative_to(root).as_posix()
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"Contract 6: invalid JSON in adapter manifest {rel}: {exc}")
+            continue
+        if not isinstance(obj, dict):
+            errors.append(f"Contract 6: adapter manifest {rel} must be a top-level JSON object")
+            continue
+
+        obj_keys = set(obj.keys())
+        missing = sorted(required_keys - obj_keys)
+        if missing:
+            errors.append(f"Contract 6: adapter manifest {rel} missing required fields: {missing}")
+        if disallow_additional:
+            extra = sorted(obj_keys - allowed_keys)
+            if extra:
+                errors.append(f"Contract 6: adapter manifest {rel} has disallowed additionalProperties: {extra}")
+
+        if "adapter" in obj:
+            ad = obj["adapter"]
+            if (
+                not isinstance(ad, str)
+                or not (_is_strict_int(adapter_min) and len(ad) >= adapter_min)
+                or not (_is_strict_int(adapter_max) and len(ad) <= adapter_max)
+                or not adapter_pat.match(ad)
+            ):
+                errors.append(f"Contract 6: adapter manifest {rel} invalid adapter name {ad!r}")
+            else:
+                if ad in seen_adapters:
+                    errors.append(
+                        f"Contract 6: duplicate adapter id {ad!r} in {rel} and {seen_adapters[ad]}"
+                    )
+                else:
+                    seen_adapters[ad] = rel
+
+        if "activation" in obj:
+            if not isinstance(obj["activation"], str) or obj["activation"] not in act_enum:
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} invalid activation {obj['activation']!r} (expected one of {act_enum})"
+                )
+
+        if "isolation" in obj:
+            if obj["isolation"] != iso_const:
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} invalid isolation {obj['isolation']!r} (expected {iso_const!r})"
+                )
+
+        if "auth_strength" in obj:
+            if not isinstance(obj["auth_strength"], str) or obj["auth_strength"] not in auth_enum:
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} invalid auth_strength {obj['auth_strength']!r} (expected one of {auth_enum})"
+                )
+
+        for field in int_fields:
+            if field not in obj:
+                continue
+            val = obj[field]
+            fprop = props.get(field) if isinstance(props.get(field), dict) else {}
+            fmin = fprop.get("minimum")
+            fmax = fprop.get("maximum")
+            if not _is_strict_int(val):
+                errors.append(f"Contract 6: adapter manifest {rel} field {field} must be an integer, got {val!r}")
+            elif (_is_strict_int(fmin) and val < fmin) or (_is_strict_int(fmax) and val > fmax):
+                errors.append(
+                    f"Contract 6: adapter manifest {rel} field {field}={val} out of bounds [{fmin}, {fmax}]"
+                )
+
+
 def _scan_core_gpl_isolation(root: Path, errors: List[str]) -> None:
     targets: List[Path] = []
     seen: set[Path] = set()
@@ -340,11 +480,18 @@ def _scan_core_gpl_isolation(root: Path, errors: List[str]) -> None:
         "box/Cargo.toml",
         "box/linux/Cargo.toml",
         "box/audio/CMakeLists.txt",
-        "box/android/jni/CMakeLists.txt",
+        "box/android/scripts/stage_native.sh",
         "rtc/CMakeLists.txt",
-        "rtc/android/CMakeLists.txt",
+        "direct/CMakeLists.txt",
         "hub/go.mod",
+        "desktop/hubbridge/go.mod",
     ):
+        if not (root / rel).is_file():
+            errors.append(f"Contract 6: missing core build file for the GPL/APSL isolation scan: {rel}")
+        _add(root / rel)
+    # Not in the tree today (stage_native.sh and rtc/CMakeLists.txt build the Android
+    # libraries); scanned if they ever appear.
+    for rel in ("box/android/jni/CMakeLists.txt", "rtc/android/CMakeLists.txt"):
         _add(root / rel)
     crates_dir = root / "box/crates"
     if crates_dir.is_dir():
@@ -386,6 +533,22 @@ def verify_contracts(root: Path) -> List[str]:
     shell_abi_c = _read_required(root, "box/tools/check-shell-abi.c", errors)
     bus_go = _read_required(root, "hub/internal/bus/protocol.go", errors)
     admin_go = _read_required(root, "hub/internal/control/admin.go", errors)
+    events_go = _read_required(root, "hub/internal/control/events.go", errors)
+    kt_dir = "box/android/app/src/main/java/org/lumeworkspace/box/"
+    kt_box_input = _read_required(root, kt_dir + "BoxInputStateMachine.kt", errors)
+    kt_box_status = _read_required(root, kt_dir + "BoxStatus.kt", errors)
+    kt_consent = _read_required(root, kt_dir + "ConsentGate.kt", errors)
+    # Both sides of every wire/ABI parity check below. A renamed or deleted file must fail
+    # here, not turn its parity check into a silent pass.
+    c_ehid_text = _read_required(root, "hw/esp-hid/include/lume_ehid_frame.h", errors)
+    go_ehid_text = _read_required(root, "hub/internal/esphid/frame.go", errors)
+    c_mob_text = _read_required(root, "mobile/bridge/include/lume_mobile_touch.h", errors)
+    go_ev_text = _read_required(root, "hub/internal/mobile/event.go", errors)
+    go_touch_text = _read_required(root, "hub/internal/mobile/touch.go", errors)
+    box_h_text = _read_required(root, "box/include/lume_box_android.h", errors)
+    box_ffi_text = _read_required(root, "box/crates/runtime/src/ffi.rs", errors)
+    rtc_h_text = _read_required(root, "rtc/include/lume_rtc_android.h", errors)
+    rtc_map_text = _read_required(root, "rtc/android/liblume_rtc.map", errors)
 
     c1_schema = _load_json_required(root, "docs/contracts/frame-ingress.schema.json", errors)
     c3_schema = _load_json_required(root, "docs/contracts/tile-control-bus.schema.json", errors)
@@ -650,11 +813,9 @@ def verify_contracts(root: Path) -> List[str]:
         if "state_rev" not in owner_status_tags:
             errors.append(f"Contract 3: Go control.OwnerStatus missing state_rev field: {owner_status_tags}")
 
-        events_go = root / "hub/internal/control/events.go"
-        if events_go.is_file():
-            ev_tags = _extract_go_struct_json_tags(events_go.read_text(encoding="utf-8"), "Event")
-            if "state_rev" not in ev_tags:
-                errors.append(f"Contract 3: Go control.Event missing state_rev field: {ev_tags}")
+        ev_tags = _extract_go_struct_json_tags(events_go, "Event")
+        if "state_rev" not in ev_tags:
+            errors.append(f"Contract 3: Go control.Event missing state_rev field: {ev_tags}")
 
         sec_inv = c3_schema.get("security_invariants") if isinstance(c3_schema.get("security_invariants"), dict) else {}
         if (
@@ -666,51 +827,43 @@ def verify_contracts(root: Path) -> List[str]:
         ):
             errors.append(f"Contract 3: tile-control-bus.schema.json security_invariants drift: {sec_inv}")
 
-        # Check optional Kotlin Contract 3 v0.2/v0.3 enum & source kind parity on Android box app
-        kt_box_input = root / "box/android/app/src/main/java/org/lumeworkspace/box/BoxInputStateMachine.kt"
-        if kt_box_input.is_file():
-            doc_box_vals = sorted(str(doc_msgs["box.action"]["action"]).split("|"))
-            kt_box_vals = sorted(_extract_kotlin_enum_wire_names(kt_box_input.read_text(encoding="utf-8"), "BoxAction"))
-            if doc_box_vals != kt_box_vals:
-                errors.append(
-                    f"Contract 3: Kotlin BoxAction drift: docs={doc_box_vals} vs kotlin={kt_box_vals}"
-                )
-
-        kt_box_status = root / "box/android/app/src/main/java/org/lumeworkspace/box/BoxStatus.kt"
-        if kt_box_status.is_file():
-            kt_status_text = kt_box_status.read_text(encoding="utf-8")
-            doc_non_local_kinds = sorted(k for k in doc_kinds if k != "local")
-            kt_source_kinds = sorted(_extract_kotlin_string_set(kt_status_text, "HUB_SOURCE_KINDS"))
-            if doc_non_local_kinds != kt_source_kinds:
-                errors.append(
-                    f"Contract 3: Kotlin HUB_SOURCE_KINDS drift: docs={doc_non_local_kinds} vs kotlin={kt_source_kinds}"
-                )
-            doc_audio_modes = sorted(str(doc_msgs["audio.route"]["mode"]).split("|"))
-            kt_audio_modes = sorted(_extract_kotlin_enum_wire_names(kt_status_text, "AudioRouteMode"))
-            if doc_audio_modes != kt_audio_modes:
-                errors.append(
-                    f"Contract 3: Kotlin AudioRouteMode drift: docs={doc_audio_modes} vs kotlin={kt_audio_modes}"
-                )
-
-        kt_consent = root / "box/android/app/src/main/java/org/lumeworkspace/box/ConsentGate.kt"
-        if kt_consent.is_file():
-            kt_consent_text = kt_consent.read_text(encoding="utf-8")
-            doc_consent_actions = sorted(str(doc_msgs["source.decision"]["action"]).split("|"))
-            kt_consent_actions = sorted(
-                _extract_kotlin_enum_wire_names(kt_consent_text, "ConsentDecisionAction")
+        # Kotlin Contract 3 v0.2/v0.3 enum & source kind parity on Android box app
+        doc_box_vals = sorted(str(doc_msgs["box.action"]["action"]).split("|"))
+        kt_box_vals = sorted(_extract_kotlin_enum_wire_names(kt_box_input, "BoxAction"))
+        if doc_box_vals != kt_box_vals:
+            errors.append(
+                f"Contract 3: Kotlin BoxAction drift: docs={doc_box_vals} vs kotlin={kt_box_vals}"
             )
-            if doc_consent_actions != kt_consent_actions:
-                errors.append(
-                    f"Contract 3: Kotlin ConsentDecisionAction drift: docs={doc_consent_actions} vs kotlin={kt_consent_actions}"
-                )
-            doc_auth_strengths = sorted(str(doc_msgs["source.request"].get("auth_strength", "")).split("|"))
-            kt_auth_strengths = sorted(
-                _extract_kotlin_enum_wire_names(kt_consent_text, "AuthStrength")
+
+        doc_non_local_kinds = sorted(k for k in doc_kinds if k != "local")
+        kt_source_kinds = sorted(_extract_kotlin_string_set(kt_box_status, "HUB_SOURCE_KINDS"))
+        if doc_non_local_kinds != kt_source_kinds:
+            errors.append(
+                f"Contract 3: Kotlin HUB_SOURCE_KINDS drift: docs={doc_non_local_kinds} vs kotlin={kt_source_kinds}"
             )
-            if doc_auth_strengths != kt_auth_strengths:
-                errors.append(
-                    f"Contract 3: Kotlin AuthStrength drift: docs={doc_auth_strengths} vs kotlin={kt_auth_strengths}"
-                )
+        doc_audio_modes = sorted(str(doc_msgs["audio.route"]["mode"]).split("|"))
+        kt_audio_modes = sorted(_extract_kotlin_enum_wire_names(kt_box_status, "AudioRouteMode"))
+        if doc_audio_modes != kt_audio_modes:
+            errors.append(
+                f"Contract 3: Kotlin AudioRouteMode drift: docs={doc_audio_modes} vs kotlin={kt_audio_modes}"
+            )
+
+        doc_consent_actions = sorted(str(doc_msgs["source.decision"]["action"]).split("|"))
+        kt_consent_actions = sorted(
+            _extract_kotlin_enum_wire_names(kt_consent, "ConsentDecisionAction")
+        )
+        if doc_consent_actions != kt_consent_actions:
+            errors.append(
+                f"Contract 3: Kotlin ConsentDecisionAction drift: docs={doc_consent_actions} vs kotlin={kt_consent_actions}"
+            )
+        doc_auth_strengths = sorted(str(doc_msgs["source.request"].get("auth_strength", "")).split("|"))
+        kt_auth_strengths = sorted(
+            _extract_kotlin_enum_wire_names(kt_consent, "AuthStrength")
+        )
+        if doc_auth_strengths != kt_auth_strengths:
+            errors.append(
+                f"Contract 3: Kotlin AuthStrength drift: docs={doc_auth_strengths} vs kotlin={kt_auth_strengths}"
+            )
 
         # Check JSON keys of tile.upsert, tile.qos, input.event, and v0.2/v0.3 messages
         doc_upsert_keys = list(doc_msgs["tile.upsert"].keys())
@@ -866,124 +1019,123 @@ def verify_contracts(root: Path) -> List[str]:
         "box/linux/Cargo.toml",
         "box/audio/CMakeLists.txt",
         "box/android/jni/CMakeLists.txt",
+        "box/android/scripts/stage_native.sh",
         "box/**/build.rs",
         "rtc/CMakeLists.txt",
         "rtc/android/CMakeLists.txt",
+        "direct/CMakeLists.txt",
         "hub/go.mod",
+        "desktop/hubbridge/go.mod",
     }
     if not required_protected.issubset(protected_files):
         errors.append(
             f"Contract 6: adapter-lifecycle.schema.json protected_core_build_files missing {sorted(required_protected - protected_files)}"
         )
 
+    schema_forbidden_raw = c6_iso.get("forbidden_core_static_links")
+    schema_forbidden = (
+        set(schema_forbidden_raw)
+        if isinstance(schema_forbidden_raw, list) and all(isinstance(x, str) for x in schema_forbidden_raw)
+        else set()
+    )
+    expected_forbidden = set(FORBIDDEN_CORE_STATIC_LIBS)
+    if schema_forbidden != expected_forbidden:
+        errors.append(
+            f"Contract 6: forbidden_core_static_links drift: "
+            f"schema={sorted(schema_forbidden)} vs verifier={sorted(expected_forbidden)}"
+        )
+
+    _verify_adapter_manifests(root, c6_defs, errors)
     _scan_core_gpl_isolation(root, errors)
 
     # --- Physical HID Wire Parity (hw/esp-hid C11 vs hub/internal/esphid Go) ---
-    c_ehid = root / "hw/esp-hid/include/lume_ehid_frame.h"
-    go_ehid = root / "hub/internal/esphid/frame.go"
-    if c_ehid.is_file() and go_ehid.is_file():
-        c_text = c_ehid.read_text(encoding="utf-8")
-        go_text = go_ehid.read_text(encoding="utf-8")
-        opcode_pairs = [
-            ("LUME_EHID_CMD_KEYBOARD", "CmdKeyboard"),
-            ("LUME_EHID_CMD_HID_REPORT", "CmdHIDReport"),
-            ("LUME_EHID_CMD_RELEASE_ALL", "CmdReleaseAll"),
-            ("LUME_EHID_CMD_NAK", "CmdNAK"),
-        ]
-        for c_macro, go_const in opcode_pairs:
-            cm = re.search(rf"#define\s+{c_macro}\s+(0x[0-9A-Fa-f]+|\d+)u?", c_text)
-            gm = re.search(rf"\b{go_const}\s*=\s*(0x[0-9A-Fa-f]+|\d+)", go_text)
-            if not cm or not gm:
-                errors.append(f"ESP-HID wire parity: missing {c_macro} or {go_const}")
-            elif int(cm.group(1), 0) != int(gm.group(1), 0):
-                errors.append(
-                    f"ESP-HID wire parity drift: {c_macro}={cm.group(1)} vs {go_const}={gm.group(1)}"
-                )
+    opcode_pairs = [
+        ("LUME_EHID_CMD_KEYBOARD", "CmdKeyboard"),
+        ("LUME_EHID_CMD_HID_REPORT", "CmdHIDReport"),
+        ("LUME_EHID_CMD_RELEASE_ALL", "CmdReleaseAll"),
+        ("LUME_EHID_CMD_NAK", "CmdNAK"),
+    ]
+    for c_macro, go_const in opcode_pairs:
+        cm = re.search(rf"#define\s+{c_macro}\s+(0x[0-9A-Fa-f]+|\d+)u?", c_ehid_text)
+        gm = re.search(rf"\b{go_const}\s*=\s*(0x[0-9A-Fa-f]+|\d+)", go_ehid_text)
+        if not cm or not gm:
+            errors.append(f"ESP-HID wire parity: missing {c_macro} or {go_const}")
+        elif int(cm.group(1), 0) != int(gm.group(1), 0):
+            errors.append(
+                f"ESP-HID wire parity drift: {c_macro}={cm.group(1)} vs {go_const}={gm.group(1)}"
+            )
 
     # --- Mobile Touch Wire Parity (mobile/bridge C11 vs hub/internal/mobile Go) ---
-    c_mob = root / "mobile/bridge/include/lume_mobile_touch.h"
-    go_mob_ev = root / "hub/internal/mobile/event.go"
-    go_mob_touch = root / "hub/internal/mobile/touch.go"
-    if c_mob.is_file() and go_mob_ev.is_file() and go_mob_touch.is_file():
-        c_mob_text = c_mob.read_text(encoding="utf-8")
-        go_ev_text = go_mob_ev.read_text(encoding="utf-8")
-        go_touch_text = go_mob_touch.read_text(encoding="utf-8")
-        c_actions = _extract_c_enum(c_mob_text, "LumeMobileTouchAction")
-        c_sys = _extract_c_enum(c_mob_text, "LumeMobileSysAction")
-        iota_m = re.search(r"const\s*\(\s*([^)]*Action\s*=\s*iota[^)]*)\)", go_ev_text, flags=re.DOTALL)
-        go_actions: Dict[str, int] = {}
-        if iota_m:
-            idx = 0
-            for raw_line in iota_m.group(1).splitlines():
-                line = re.sub(r"//.*", "", raw_line).strip()
-                if not line:
-                    continue
-                name = line.split()[0]
-                go_actions[name] = idx
-                idx += 1
-        action_pairs = [
-            ("LUME_TOUCH_NONE", "TouchNone"),
-            ("LUME_TOUCH_DOWN", "TouchDown"),
-            ("LUME_TOUCH_MOVE", "TouchMove"),
-            ("LUME_TOUCH_UP", "TouchUp"),
-            ("LUME_TOUCH_CANCEL", "TouchCancel"),
-            ("LUME_TOUCH_SCROLL", "TouchScroll"),
-            ("LUME_TOUCH_SYS_ACTION", "TouchSystem"),
-        ]
-        for c_name, go_name in action_pairs:
-            if c_name not in c_actions or go_name not in go_actions:
-                errors.append(f"Mobile touch wire parity: missing {c_name} or {go_name}")
-            elif c_actions[c_name] != go_actions[go_name]:
-                errors.append(
-                    f"Mobile touch wire parity drift: {c_name}={c_actions[c_name]} vs {go_name}={go_actions[go_name]}"
-                )
-        sys_back_m = re.search(r"\bSystemBack\s+uint32\s*=\s*(\d+)", go_ev_text)
-        if not sys_back_m or c_sys.get("LUME_SYS_BACK") != int(sys_back_m.group(1), 0):
-            errors.append("Mobile touch wire parity drift: LUME_SYS_BACK vs Go SystemBack")
-        c_clamp_m = re.search(r"#define\s+LUME_MOBILE_SCROLL_CLAMP\s+([0-9]+(?:\.[0-9]+)?)", c_mob_text)
-        go_clamp_m = re.search(r"\bScrollClamp\s*=\s*([0-9]+(?:\.[0-9]+)?)", go_touch_text)
-        if not c_clamp_m or not go_clamp_m or float(c_clamp_m.group(1)) != float(go_clamp_m.group(1)):
-            errors.append("Mobile touch wire parity drift: LUME_MOBILE_SCROLL_CLAMP vs Go ScrollClamp")
+    c_actions = _extract_c_enum(c_mob_text, "LumeMobileTouchAction")
+    c_sys = _extract_c_enum(c_mob_text, "LumeMobileSysAction")
+    iota_m = re.search(r"const\s*\(\s*([^)]*Action\s*=\s*iota[^)]*)\)", go_ev_text, flags=re.DOTALL)
+    go_actions: Dict[str, int] = {}
+    if iota_m:
+        idx = 0
+        for raw_line in iota_m.group(1).splitlines():
+            line = re.sub(r"//.*", "", raw_line).strip()
+            if not line:
+                continue
+            name = line.split()[0]
+            go_actions[name] = idx
+            idx += 1
+    action_pairs = [
+        ("LUME_TOUCH_NONE", "TouchNone"),
+        ("LUME_TOUCH_DOWN", "TouchDown"),
+        ("LUME_TOUCH_MOVE", "TouchMove"),
+        ("LUME_TOUCH_UP", "TouchUp"),
+        ("LUME_TOUCH_CANCEL", "TouchCancel"),
+        ("LUME_TOUCH_SCROLL", "TouchScroll"),
+        ("LUME_TOUCH_SYS_ACTION", "TouchSystem"),
+    ]
+    for c_name, go_name in action_pairs:
+        if c_name not in c_actions or go_name not in go_actions:
+            errors.append(f"Mobile touch wire parity: missing {c_name} or {go_name}")
+        elif c_actions[c_name] != go_actions[go_name]:
+            errors.append(
+                f"Mobile touch wire parity drift: {c_name}={c_actions[c_name]} vs {go_name}={go_actions[go_name]}"
+            )
+    sys_back_m = re.search(r"\bSystemBack\s+uint32\s*=\s*(\d+)", go_ev_text)
+    if not sys_back_m or c_sys.get("LUME_SYS_BACK") != int(sys_back_m.group(1), 0):
+        errors.append("Mobile touch wire parity drift: LUME_SYS_BACK vs Go SystemBack")
+    c_clamp_m = re.search(r"#define\s+LUME_MOBILE_SCROLL_CLAMP\s+([0-9]+(?:\.[0-9]+)?)", c_mob_text)
+    go_clamp_m = re.search(r"\bScrollClamp\s*=\s*([0-9]+(?:\.[0-9]+)?)", go_touch_text)
+    if not c_clamp_m or not go_clamp_m or float(c_clamp_m.group(1)) != float(go_clamp_m.group(1)):
+        errors.append("Mobile touch wire parity drift: LUME_MOBILE_SCROLL_CLAMP vs Go ScrollClamp")
 
     # --- Android Shell C ABI Parity (box/include/lume_box_android.h vs box/crates/runtime/src/ffi.rs) ---
-    box_h = root / "box/include/lume_box_android.h"
-    box_ffi = root / "box/crates/runtime/src/ffi.rs"
-    if box_h.is_file() and box_ffi.is_file():
-        h_clean = _strip_c_comments(box_h.read_text(encoding="utf-8"))
-        rs_clean = _strip_c_comments(box_ffi.read_text(encoding="utf-8"))
-        h_consts = {
-            k: int(v, 0)
-            for k, v in re.findall(r"\b(LUME_BOX_(?:ABI_VERSION|[A-Z0-9_]+))\s*=\s*(-?\d+)\b", h_clean)
-            if not k.startswith("LUME_BOX_SAMPLE_")
-        }
-        rs_consts = {
-            k: int(v, 0)
-            for k, v in re.findall(r"pub\s+const\s+(LUME_BOX_[A-Z0-9_]+)\s*:\s*(?:u32|i32)\s*=\s*(-?\d+)\s*;", rs_clean)
-        }
-        if not h_consts or h_consts != rs_consts:
-            errors.append(f"Box Android C ABI drift: header constants={h_consts} vs rust={rs_consts}")
-        h_fns = sorted(re.findall(r"\bint32_t\s+(lume_box_[a-z0-9_]+)\s*\(", h_clean))
-        rs_fns = sorted(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(lume_box_[a-z0-9_]+)\s*\(', rs_clean))
-        if not h_fns or h_fns != rs_fns:
-            errors.append(f"Box Android C ABI drift: header fns={h_fns} vs rust={rs_fns}")
-        fs_fields = _extract_c_struct_fields(h_clean, "LumeBoxFrameSource")
-        joined_fs = " ".join(fs_fields)
-        for token in ("LumeFramePool*", "LumeFrameDescriptor*", "LumeFrameToken"):
-            if token not in joined_fs:
-                errors.append(f"Box Android C ABI drift: LumeBoxFrameSource missing Contract 1 type {token}")
+    h_clean = _strip_c_comments(box_h_text)
+    rs_clean = _strip_c_comments(box_ffi_text)
+    h_consts = {
+        k: int(v, 0)
+        for k, v in re.findall(r"\b(LUME_BOX_(?:ABI_VERSION|[A-Z0-9_]+))\s*=\s*(-?\d+)\b", h_clean)
+        if not k.startswith("LUME_BOX_SAMPLE_")
+    }
+    rs_consts = {
+        k: int(v, 0)
+        for k, v in re.findall(r"pub\s+const\s+(LUME_BOX_[A-Z0-9_]+)\s*:\s*(?:u32|i32)\s*=\s*(-?\d+)\s*;", rs_clean)
+    }
+    if not h_consts or h_consts != rs_consts:
+        errors.append(f"Box Android C ABI drift: header constants={h_consts} vs rust={rs_consts}")
+    h_fns = sorted(re.findall(r"\bint32_t\s+(lume_box_[a-z0-9_]+)\s*\(", h_clean))
+    rs_fns = sorted(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(lume_box_[a-z0-9_]+)\s*\(', rs_clean))
+    if not h_fns or h_fns != rs_fns:
+        errors.append(f"Box Android C ABI drift: header fns={h_fns} vs rust={rs_fns}")
+    fs_fields = _extract_c_struct_fields(h_clean, "LumeBoxFrameSource")
+    joined_fs = " ".join(fs_fields)
+    for token in ("LumeFramePool*", "LumeFrameDescriptor*", "LumeFrameToken"):
+        if token not in joined_fs:
+            errors.append(f"Box Android C ABI drift: LumeBoxFrameSource missing Contract 1 type {token}")
 
     # --- RTC Android C ABI Parity (rtc/include/lume_rtc_android.h vs rtc/android/liblume_rtc.map) ---
-    rtc_h = root / "rtc/include/lume_rtc_android.h"
-    rtc_map = root / "rtc/android/liblume_rtc.map"
-    if rtc_h.is_file() and rtc_map.is_file():
-        rh_clean = _strip_c_comments(rtc_h.read_text(encoding="utf-8"))
-        rmap_clean = _strip_c_comments(rtc_map.read_text(encoding="utf-8"))
-        rtc_exports = re.findall(r"LUME_RTC_EXPORT\s+[A-Za-z0-9_* ]+\s+(lume_rtc_tile_[a-z0-9_]+)\s*\(", rh_clean)
-        for req_fn in ("lume_rtc_tile_create", "lume_rtc_tile_consume_latest_ahb", "lume_rtc_tile_release_frame", "lume_rtc_tile_destroy"):
-            if req_fn not in rtc_exports:
-                errors.append(f"RTC Android C ABI drift: missing LUME_RTC_EXPORT {req_fn}")
-        if "lume_rtc_tile_*;" not in rmap_clean or "Java_org_lumeworkspace_rtc_LumeRtc_*;" not in rmap_clean:
-            errors.append("RTC Android C ABI drift: liblume_rtc.map missing lume_rtc_tile_* or JNI export pattern")
+    rh_clean = _strip_c_comments(rtc_h_text)
+    rmap_clean = _strip_c_comments(rtc_map_text)
+    rtc_exports = re.findall(r"LUME_RTC_EXPORT\s+[A-Za-z0-9_* ]+\s+(lume_rtc_tile_[a-z0-9_]+)\s*\(", rh_clean)
+    for req_fn in ("lume_rtc_tile_create", "lume_rtc_tile_consume_latest_ahb", "lume_rtc_tile_release_frame", "lume_rtc_tile_destroy"):
+        if req_fn not in rtc_exports:
+            errors.append(f"RTC Android C ABI drift: missing LUME_RTC_EXPORT {req_fn}")
+    if "lume_rtc_tile_*;" not in rmap_clean or "Java_org_lumeworkspace_rtc_LumeRtc_*;" not in rmap_clean:
+        errors.append("RTC Android C ABI drift: liblume_rtc.map missing lume_rtc_tile_* or JNI export pattern")
 
     return errors
 

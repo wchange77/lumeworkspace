@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from pathlib import Path
 from apply_branding import DEFAULT_CONFIG_PATH, apply_branding, load_config, verify_branding
 from desktop_extensions import apply_extensions
 from desktop_theme import apply_desktop_theme
-from desktop_release import HUBBRIDGE_NAME, normalize_version, write_checksums
+from desktop_release import HUBBRIDGE_NAME, normalize_version, validate_xmake_lock, write_checksums
 
 
 DESKTOP = DEFAULT_CONFIG_PATH.parent
@@ -78,11 +79,48 @@ def host_arch() -> tuple[str, str]:
     raise ValueError(f"Unsupported host architecture: {machine}")
 
 
+def prepare_xmake_repository(directory: Path, url: str, revision: str) -> None:
+    if not (directory / ".git").is_dir():
+        if directory.exists() and any(directory.iterdir()):
+            raise ValueError(f"Expected an empty Xmake repository directory: {directory}")
+        directory.mkdir(parents=True, exist_ok=True)
+        run("git", "init", cwd=directory)
+        run("git", "config", "--local", "core.autocrlf", "false", cwd=directory)
+    head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=directory, capture_output=True)
+    if head.returncode:
+        run("git", "fetch", "--depth=1", "--no-tags", url, revision, cwd=directory)
+        run("git", "switch", "--detach", "FETCH_HEAD", cwd=directory)
+    if (run("git", "rev-parse", "HEAD", cwd=directory, capture=True).decode().strip() != revision
+            or run("git", "status", "--porcelain", "--untracked-files=all", cwd=directory, capture=True)):
+        raise ValueError(f"Xmake repository is not the clean locked revision {revision}: {directory}")
+
+
+def locked_xmake_environment(work: Path, lock: dict, os_tag: str) -> dict:
+    repositories = [("XMAKE_MAIN_REPO", "https://github.com/xmake-io/xmake-repo.git",
+                     lock["xmake_repo_revision"])]
+    if os_tag == "windows":
+        repositories.append(("XMAKE_BINARY_REPO", "https://github.com/xmake-mirror/build-artifacts.git",
+                             lock["xmake_windows_artifacts_revision"]))
+    env = os.environ.copy()
+    if os_tag == "windows":
+        # Xmake 3.1.1 can treat a file-valued PATH entry as any requested tool.
+        env["PATH"] = os.pathsep.join(entry for entry in env.get("PATH", "").split(os.pathsep)
+                                      if entry and os.path.isdir(entry.strip('"')))
+    for variable, url, revision in repositories:
+        directory = work / "xmake-repos" / revision
+        prepare_xmake_repository(directory, url, revision)
+        env[variable] = str(directory)
+    state = work / ("xmake-" + "-".join([lock["xmake_version"], *(r[2][:12] for r in repositories)]))
+    env.update(XMAKE_GLOBALDIR=str(state), XMAKE_PKG_CACHEDIR=str(state / "cache"),
+               XMAKE_PKG_INSTALLDIR=str(state / "packages"))
+    return env
+
+
 DESK_XMAKE_CONFIGURE_ATTEMPTS = 3
 
 
-def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
-          mit_vdd: bool = False) -> Path:
+def build(source: Path, version: str, arch: str, jobs: int, wayland: bool, *,
+          lock: dict, mit_vdd: bool = True) -> Path:
     xmake = shutil.which("xmake")
     if not xmake:
         raise ValueError("Install the pinned Xmake version and add it to PATH")
@@ -92,11 +130,19 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
     if os_tag == "macosx":
         flags += ["--target_minver=14.0"]
     if os_tag == "windows":
-        flags += [f"--LUME_ENABLE_MIT_VDD={'true' if mit_vdd else 'false'}"]
+        if not mit_vdd:
+            raise ValueError("MIT Virtual-Display-Driver is the sole supported Windows virtual display provider")
+        flags += ["--LUME_ENABLE_MIT_VDD=true"]
+    # Query and build with the same isolated state, including when Xmake is invoked from install hooks.
+    env = locked_xmake_environment(source.parent, lock, os_tag)
+    banner = run(xmake, "--version", *root, cwd=source, capture=True, env=env).decode(errors="replace")
+    version_match = re.search(r"\bv([0-9]+\.[0-9]+\.[0-9]+)(?=[+,\s]|$)", banner)
+    if not version_match or version_match[1] != lock["xmake_version"]:
+        raise ValueError(f"Desktop packaging requires Xmake {lock['xmake_version']}")
     for attempt in range(1, DESK_XMAKE_CONFIGURE_ATTEMPTS + 1):
         try:
             run(xmake, "f", "-p", os_tag, "-m", "release", "-a", arch, "-vy", *root,
-                f"--CROSSDESK_VERSION={version}", *flags, cwd=source)
+                f"--CROSSDESK_VERSION={version}", *flags, cwd=source, env=env)
             break
         except subprocess.CalledProcessError:
             if attempt >= DESK_XMAKE_CONFIGURE_ATTEMPTS:
@@ -105,7 +151,7 @@ def build(source: Path, version: str, arch: str, jobs: int, wayland: bool,
             print(f"xmake configure failed (attempt {attempt}/{DESK_XMAKE_CONFIGURE_ATTEMPTS}); "
                   f"retrying in {delay}s...", file=sys.stderr, flush=True)
             time.sleep(delay)
-    run(xmake, "b", "-vy", "-j", str(jobs), *root, "crossdesk", cwd=source)
+    run(xmake, "b", "-vy", "-j", str(jobs), *root, "crossdesk", cwd=source, env=env)
     return source / "build" / os_tag / arch / "release"
 
 
@@ -158,8 +204,24 @@ def package_mac(source: Path, binaries: Path, output: Path, version: str, arch: 
         os.symlink("/Applications", stage / "Applications")
         flavor = ("-hubbridge" if hubbridge is not None else "") + ("-adhoc-test" if adhoc else "")
         artifact = output / f"{slug}-macos-{arch}-{version}{flavor}.dmg"
-        run("hdiutil", "create", "-ov", "-volname", product, "-format", "UDZO",
-            "-srcfolder", stage, artifact, cwd=source)
+        for attempt in range(1, 4):
+            try:
+                run("hdiutil", "create", "-ov", "-volname", product, "-format", "UDZO",
+                    "-srcfolder", stage, artifact, cwd=source, stderr=subprocess.PIPE)
+                break
+            except subprocess.CalledProcessError as exc:
+                diagnostic = (exc.stderr or b"").decode(errors="replace").strip()
+                if diagnostic:
+                    print(diagnostic, file=sys.stderr, flush=True)
+                if attempt == 3 or (
+                    "resource busy" not in diagnostic.casefold()
+                    and "resource temporarily unavailable" not in diagnostic.casefold()
+                ):
+                    raise
+                delay = 2 ** attempt
+                print(f"hdiutil create busy (attempt {attempt}/3); retrying in {delay}s",
+                      file=sys.stderr, flush=True)
+                time.sleep(delay)
     return artifact
 
 
@@ -200,7 +262,7 @@ def main() -> int:
     parser.add_argument("--wayland", action="store_true", help="Build PipeWire portal support on Linux")
     parser.add_argument("--adhoc-mac-test", action="store_true", help="Create a CI-only ad-hoc DMG")
     parser.add_argument("--mit-vdd", action="store_true",
-                        help="Compile the opt-in MIT virtual display provider (Windows only)")
+                        help="Compatibility flag (MIT Virtual-Display-Driver is always enabled by default on Windows)")
     parser.add_argument("--bundle-hubbridge", action="store_true",
                         help="Include the manual-start local lume-hubbridge CLI")
     args = parser.parse_args()
@@ -213,6 +275,7 @@ def main() -> int:
     output = (args.output or work / "dist").resolve()
     try:
         lock = json.loads((DESKTOP / "upstream.json").read_text(encoding="utf-8"))
+        validate_xmake_lock(lock)
         config = load_config(DEFAULT_CONFIG_PATH)
         prepare(source, lock, config)
         if args.prepare_only:
@@ -220,12 +283,11 @@ def main() -> int:
         arch, deb_arch = host_arch()
         if sys.platform == "win32" and arch != "x64":
             raise ValueError("Windows packaging currently requires an x64 build host")
-        os.environ.setdefault("XMAKE_GLOBALDIR", str(work / "xmake"))
         scratch = work / "scratch"
         scratch.mkdir(exist_ok=True)
         for variable in ("TMP", "TEMP") if sys.platform == "win32" else ("TMPDIR",):
             os.environ[variable] = str(scratch)
-        binaries = build(source, args.version, arch, args.jobs, args.wayland, mit_vdd=args.mit_vdd)
+        binaries = build(source, args.version, arch, args.jobs, args.wayland, lock=lock)
         output.mkdir(parents=True, exist_ok=True)
         from smoke_desktop import smoke
         with tempfile.TemporaryDirectory(prefix="release-stage-", dir=output) as temp:

@@ -55,6 +55,8 @@ typedef struct LumeLau1GopQueue {
 
 int lume_lau1_gop_queue_init(LumeLau1GopQueue *q, size_t max_frames, size_t max_bytes);
 void lume_lau1_gop_queue_clear(LumeLau1GopQueue *q);
+/* Drop frames that have not started sending without corrupting TCP framing. */
+void lume_lau1_gop_queue_pause(LumeLau1GopQueue *q);
 void lume_lau1_gop_queue_destroy(LumeLau1GopQueue *q);
 
 bool lume_lau1_gop_queue_is_empty(const LumeLau1GopQueue *q);

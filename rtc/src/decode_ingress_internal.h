@@ -23,4 +23,8 @@ int lume_decode_ingress_change_visibility(LumeDecodeIngress* in, LumeTileVisibil
 
 int lume_decode_ingress_set_codec(LumeDecodeIngress* in, uint32_t codec);
 
+/* Signals quit without waiting on in-flight input or joining output_main,
+ * allowing transport teardown to wake any bounded -EAGAIN retry immediately. */
+void lume_decode_ingress_request_stop(LumeDecodeIngress* in);
+
 #endif

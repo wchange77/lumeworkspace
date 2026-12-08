@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "devices": [
+    {
+      "id": "d66149cfd28772d83f5421c22934419c66b91e8885014f8295539e3fc76d4230",
+      "label": "Workstation v0.4",
+      "public_key": "Y9Px7LI9/LtmnUzdoj1e/eO8LksAL/tSvSYdqgfP5fg=",
+      "kind": "desktop",
+      "added_at": "2026-04-15T10:00:00Z",
+      "alias": "Studio Desktop",
+      "slot": 2
+    },
+    {
+      "id": "e7d3a538bd394553c6af4445e786b650147c9bb2bc1e1ecda14e93ef04bc4186",
+      "label": "Retired Laptop v0.4",
+      "public_key": "ScOAnYZBR+o7cdqjmf4GBPr1blTGoaSyE+rXNntjL5I=",
+      "kind": "desktop",
+      "added_at": "2026-04-15T10:00:00Z",
+      "revoked": true,
+      "revoked_at": "2026-04-20T12:30:00Z"
+    },
+    {
+      "id": "scene",
+      "label": "Local Scene v0.4",
+      "public_key": "zz4c3sAW+dsMWlBckGDkne5ZmbBPAPtHE6guI8b0G08=",
+      "added_at": "2026-04-15T10:00:00Z"
+    }
+  ]
+}

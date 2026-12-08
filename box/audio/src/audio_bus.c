@@ -428,6 +428,36 @@ int lume_audio_bus_detach_tile(LumeAudioBus *bus, uint32_t tile_id) {
     return rc;
 }
 
+int lume_audio_bus_flush_tile(LumeAudioBus *bus, uint32_t tile_id) {
+    if (bus == NULL || tile_id == 0u) {
+        return LUME_AUDIO_ERR_INVALID;
+    }
+
+    pthread_mutex_lock(&bus->ctrl_lock);
+    int rc = LUME_AUDIO_ERR_NOT_FOUND;
+    for (size_t i = 0u; i < LUME_AUDIO_MAX_TILES; i++) {
+        LumeAudioSlot *s = &bus->slots[i];
+        uint64_t m = atomic_load_explicit(&s->meta, memory_order_relaxed);
+        if (unpack_meta_tile(m) == tile_id) {
+            pthread_mutex_lock(&s->producer_lock);
+            uint32_t next_gen = unpack_meta_gen(m) + 1u;
+            if (next_gen == 0u) {
+                next_gen = 1u;
+            }
+            lume_audio_ring_mark_discard_up_to_write(&s->ring);
+            atomic_store_explicit(&s->has_received_audio, false, memory_order_relaxed);
+            atomic_store_explicit(&s->last_skew_us, 0, memory_order_relaxed);
+            atomic_store_explicit(&s->resample_ppm, 0, memory_order_relaxed);
+            atomic_store_explicit(&s->meta, pack_meta(next_gen, tile_id), memory_order_release);
+            pthread_mutex_unlock(&s->producer_lock);
+            rc = LUME_AUDIO_OK;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&bus->ctrl_lock);
+    return rc;
+}
+
 bool lume_audio_bus_has_tile(const LumeAudioBus *bus, uint32_t tile_id) {
     if (bus == NULL || tile_id == 0u) {
         return false;

@@ -11,6 +11,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.system.Os
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -26,7 +27,20 @@ import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
 /** [opened] is when this box asked for the window, used for the countdown bar. */
-internal data class Pairing(val code: String, val uri: Uri?, val expires: Instant, val opened: Instant = Instant.now())
+internal data class Pairing(
+    val code: String,
+    val uri: Uri?,
+    val expires: Instant,
+    val opened: Instant = Instant.now(),
+    val pinPrefix: String? = null,
+    val addresses: List<String> = emptyList(),
+)
+
+internal data class HubDecisionResult(
+    val ok: Boolean,
+    val errorCode: String? = null,
+    val stateRev: Long = 0L,
+)
 
 internal data class HubStatus(
     val phase: HubPhase,
@@ -39,6 +53,7 @@ internal data class HubStatus(
     val audioRoute: AudioRouteState = AudioRouteState(),
     val pendingRequests: List<ConsentRequest> = emptyList(),
     val lastEviction: EvictionNotice? = null,
+    val stateRev: Long = 0L,
 )
 
 internal class HubSession(context: Context, private val statusChanged: (HubStatus) -> Unit) {
@@ -87,6 +102,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     private var audioRoute = AudioRouteState()
     private var pendingRequests = emptyList<ConsentRequest>()
     private var lastEviction: EvictionNotice? = null
+    @Volatile private var stateRev = 0L
     private var ready = false
     private var everReady = false
     private var port = 0
@@ -140,11 +156,23 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             bindingUnsupported = false
             everReady = false
             Os.chmod(state.path, 448) // 0700, required by the Hub's owner socket.
-            daemon = ProcessBuilder(
+            val proc = ProcessBuilder(
                 executable.path, "--socket", socket.path,
                 "--trust-store", File(state, "trust.json").path,
                 "--identity", File(state, "hub.key").path, "--listen", address,
-            ).redirectOutput(File("/dev/null")).redirectError(File("/dev/null")).start()
+            ).redirectOutput(File("/dev/null")).start()
+            daemon = proc
+            // The Hub explains on stderr why it refuses to start (unreadable trust store,
+            // state directory it rejects). Forward it to logcat so that is diagnosable.
+            Thread({
+                try {
+                    proc.errorStream.bufferedReader().forEachLine { line ->
+                        if (line.isNotBlank()) Log.w(LOG_TAG, line)
+                    }
+                } catch (_: IOException) {
+                    // Process closed.
+                }
+            }, "LumeHub stderr").apply { isDaemon = true }.start()
             return true
         } catch (_: Exception) {
             return false
@@ -171,8 +199,16 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             val uri = buildPairingUri(hubPairingUri, code, pin, candidates)?.let(Uri::parse)
             val expires = parsePairingExpiry(info.getString("expires_at"))
                 ?: throw IOException("Invalid pairing expiry")
-            pairing = Pairing(code, uri, expires)
-            pairingPinPrefix = pin.trim().lowercase().takeIf { it.length >= 8 }?.substring(0, 8)
+            val pinPrefix = pin.trim().lowercase(Locale.US).takeIf { it.length >= 8 }?.substring(0, 8)
+            val uniqueCandidates = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            pairingPinPrefix = pinPrefix
+            pairing = Pairing(
+                code = code,
+                uri = uri,
+                expires = expires,
+                pinPrefix = pinPrefix,
+                addresses = uniqueCandidates,
+            )
             syncPairingNsdLocked()
             refresh()
         } catch (_: Exception) {
@@ -232,6 +268,10 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }
         try {
             val status = request("status").getJSONObject("status")
+            val parsedRev = status.optLong("state_rev", stateRev)
+            if (parsedRev > 0L) {
+                stateRev = parsedRev
+            }
             port = status.optString("listen_address").substringAfterLast(':').toIntOrNull() ?: 0
             if (pairing != null && status.has("pairing_active") && !status.optBoolean("pairing_active", false)) {
                 pairing = null
@@ -445,7 +485,11 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         }.distinct().take(MAX_PAIRING_URI_ADDRESSES).toList()
     }
 
-    private class OwnerRejection(val reason: String) : IOException("Hub rejected the owner request")
+    private class OwnerRejection(
+        val reason: String,
+        val errorCode: String? = null,
+        val stateRev: Long = 0L,
+    ) : IOException("Hub rejected the owner request")
 
     private fun enrollScene() {
         try {
@@ -468,29 +512,81 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         if (poll != null && !executor.isShutdown) refresh()
     }
 
-    fun sendSourceDecision(
+    fun submitSourceRequest(
         reqId: String,
-        action: ConsentDecisionAction,
-        onResult: (Boolean) -> Unit = {},
-    ) = post(onRejected = { onResult(false) }) {
+        protocol: String,
+        peerId: String,
+        label: String,
+        authStrength: AuthStrength,
+        onResult: (ok: Boolean, autoAllowed: Boolean) -> Unit = { _, _ -> },
+    ) = post(onRejected = { onResult(false, false) }) {
         val cleanId = reqId.trim()
-        if (!ready || cleanId.isEmpty()) {
-            onResult(false)
+        val cleanProto = protocol.trim().lowercase(Locale.US)
+        val cleanPeer = peerId.trim()
+        val cleanLabel = label.trim().ifEmpty { cleanPeer }
+        if (!ready || cleanId.isEmpty() || cleanProto.isEmpty() || cleanPeer.isEmpty()) {
+            onResult(false, false)
             return@post
         }
+        var autoAllowed = false
         val ok = try {
-            request(
-                "source-decision",
+            val resp = request(
+                "source-request",
                 JSONObject()
                     .put("req_id", cleanId)
-                    .put("decision", action.wireName),
+                    .put("protocol", cleanProto)
+                    .put("peer_id", cleanPeer)
+                    .put("label", cleanLabel)
+                    .put("auth_strength", authStrength.wireName),
             )
+            val nextRev = resp.optLong("state_rev", 0L)
+            if (nextRev > 0L) stateRev = nextRev
+            autoAllowed = resp.optBoolean("auto_allowed", false)
             true
+        } catch (rejected: OwnerRejection) {
+            if (rejected.stateRev > 0L) stateRev = rejected.stateRev
+            false
         } catch (_: Exception) {
             false
         }
         if (ok) refresh()
-        onResult(ok)
+        onResult(ok, autoAllowed)
+    }
+
+    fun sendSourceDecision(
+        reqId: String,
+        action: ConsentDecisionAction,
+        baseRev: Long = 0L,
+        onResult: (HubDecisionResult) -> Unit = {},
+    ) = post(onRejected = { onResult(HubDecisionResult(ok = false, stateRev = stateRev)) }) {
+        val cleanId = reqId.trim()
+        if (!ready || cleanId.isEmpty()) {
+            onResult(HubDecisionResult(ok = false, stateRev = stateRev))
+            return@post
+        }
+        val payload = JSONObject()
+            .put("req_id", cleanId)
+            .put("decision", action.wireName)
+        if (baseRev > 0L) {
+            payload.put("base_rev", baseRev)
+        }
+        val result = try {
+            val resp = request("source-decision", payload)
+            val nextRev = resp.optLong("state_rev", 0L)
+            if (nextRev > 0L) stateRev = nextRev
+            HubDecisionResult(ok = true, stateRev = stateRev)
+        } catch (rejected: OwnerRejection) {
+            if (rejected.stateRev > 0L) stateRev = rejected.stateRev
+            HubDecisionResult(
+                ok = false,
+                errorCode = rejected.errorCode ?: rejected.reason.ifBlank { null },
+                stateRev = stateRev,
+            )
+        } catch (_: Exception) {
+            HubDecisionResult(ok = false, stateRev = stateRev)
+        }
+        onResult(result)
+        refresh()
     }
 
     fun setAudioRoute(
@@ -609,6 +705,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     fun forgetRememberedPeer(
         protocol: String,
         peerId: String,
+        baseRev: Long = 0L,
         onResult: (Boolean) -> Unit = {},
     ) = post(onRejected = { onResult(false) }) {
         val cleanProto = protocol.trim().lowercase(Locale.US)
@@ -617,20 +714,25 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             onResult(false)
             return@post
         }
+        val payload = JSONObject()
+            .put("protocol", cleanProto)
+            .put("peer_id", cleanPeer)
+        if (baseRev > 0L) {
+            payload.put("base_rev", baseRev)
+        }
         val ok = try {
-            request(
-                "source-forget",
-                JSONObject()
-                    .put("protocol", cleanProto)
-                    .put("peer_id", cleanPeer),
-            )
+            val resp = request("source-forget", payload)
+            val nextRev = resp.optLong("state_rev", 0L)
+            if (nextRev > 0L) stateRev = nextRev
             true
         } catch (rejected: OwnerRejection) {
+            if (rejected.stateRev > 0L) stateRev = rejected.stateRev
             isUnsupportedOwnerAction(rejected.reason)
         } catch (_: Exception) {
             false
         }
         onResult(ok)
+        if (ok) refresh()
     }
 
     fun focusTile(
@@ -662,6 +764,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
         audioRoute = audioRoute,
         pendingRequests = pendingRequests,
         lastEviction = lastEviction,
+        stateRev = stateRev,
     )
 
     private fun isUnsupportedOwnerAction(reason: String): Boolean =
@@ -744,7 +847,11 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
             if (ch == '\n'.code) {
                 val response = JSONObject(line.toString(Charsets.UTF_8.name()))
                 if (!response.getBoolean("ok")) {
-                    throw OwnerRejection(response.optString("error"))
+                    throw OwnerRejection(
+                        reason = response.optString("error"),
+                        errorCode = response.optString("error_code").ifBlank { null },
+                        stateRev = response.optLong("state_rev", 0L),
+                    )
                 }
                 return@use response
             }
@@ -793,6 +900,7 @@ internal class HubSession(context: Context, private val statusChanged: (HubStatu
     }
 
     companion object {
+        private const val LOG_TAG = "LumeHub"
         private val SCENE_KEY_LOCK = Any()
         private val SOURCE_KINDS = HUB_SOURCE_KINDS
         private const val MAX_LABEL_CHARS = 64

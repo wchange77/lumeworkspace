@@ -39,6 +39,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import java.io.File
 import java.nio.ByteBuffer
 import java.time.Instant
 import java.util.Locale
@@ -49,6 +50,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var renderer: RenderHost
     private lateinit var hub: HubSession
     private lateinit var airplay: AirPlaySession
+    private lateinit var boxAudio: BoxAudio
     private lateinit var surfaceView: SurfaceView
     private lateinit var stereoOverlay: StereoOverlayFrame
     private lateinit var overlayColumn: LinearLayout
@@ -60,12 +62,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var pairingButton: Button
     private lateinit var pairingHint: TextView
     private lateinit var pairingCard: LinearLayout
+    private lateinit var showFullscreenCodeButton: Button
     private lateinit var qrView: PairingQrView
     private lateinit var qrNote: TextView
     private lateinit var codeText: TextView
     private lateinit var countdownBar: ProgressBar
     private lateinit var countdownText: TextView
     private lateinit var pairingFeedbackText: TextView
+    private lateinit var hubPairingOverlay: FrameLayout
+    private lateinit var hubPairingCard: LinearLayout
+    private lateinit var hubPairingCodeText: TextView
+    private lateinit var hubPairingMetaText: TextView
+    private lateinit var hubPairingCountdownBar: ProgressBar
+    private lateinit var hubPairingCountdownText: TextView
+    private lateinit var hubPairingHideButton: Button
+    private lateinit var hubPairingStopButton: Button
     private lateinit var screensList: LinearLayout
     private lateinit var slotLimitButton: Button
     private lateinit var renderText: TextView
@@ -92,6 +103,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var airplaySwitch: Switch
     private lateinit var airplayPinSwitch: Switch
     private lateinit var airplayText: TextView
+    private lateinit var airplayPinOverlay: FrameLayout
+    private lateinit var airplayPinCard: LinearLayout
+    private lateinit var airplayPinCodeText: TextView
+    private lateinit var airplayPinCountdownText: TextView
+    private lateinit var airplayPinDismissButton: Button
     private lateinit var licenseButton: Button
     private lateinit var consentOverlay: FrameLayout
     private lateinit var consentCard: LinearLayout
@@ -115,8 +131,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val dpadKeyboard = DpadKeyboardModel()
     private lateinit var streamFavorites: StreamFavoritesStore
     private val evictionTracker = FifoEvictionTracker()
+    private val airplayConsent = AirPlayHubConsentCoordinator()
+    private val rememberedPeers = LinkedHashMap<Pair<String, String>, RememberedPeer>()
     private var focusedSourceId: Int? = null
-    private var lastAirPlayPromptSeq = 0L
+        set(value) {
+            field = value
+            boxAudio.setFocusedTile(value)
+        }
+    private var latestAirPlayStatus = AirPlayStatus()
 
     private var buttonRowsStacked = false
     private var visible = false
@@ -129,6 +151,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var airplayPinRequired = false
     private var updatingAirPlaySwitches = false
     private var airplayPinActive = false
+    private var activeAirPlayPinSeq = 0L
+    private var airplayPinExpiresUptimeMs = 0L
+    private var airplayPinTickerRunning = false
+    private var dismissedAirPlayPinOnBackDown = false
     private var displayMode = BoxDisplayMode.MONO_2D
     private var hasExplicitDisplayModePref = false
     private var workspaceZoom = WorkspaceZoomController()
@@ -146,6 +172,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var hubRetryInFlight = false
     private var licenseLoading = false
     private var pairingTickerRunning = false
+    private var swallowPairingBackUp = false
     private var pairingRequestSeq = 0L
     private var hubRetrySeq = 0L
     private var profileRequestSeq = 0L
@@ -207,8 +234,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                window.isStatusBarContrastEnforced = false
+            }
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.R..Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Match Android 15 (SDK 35) enforced edge-to-edge on API 30..34 so the
+            // full-screen 3-screen Vulkan SurfaceView never shifts when system bars toggle.
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+        }
         window.attributes = window.attributes.apply {
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val savedDisplayMode = prefs.getString(PREF_DISPLAY_MODE, null)
@@ -218,10 +262,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             resources.displayMetrics.widthPixels,
             resources.displayMetrics.heightPixels,
         )
-        workspaceZoom = WorkspaceZoomController(WorkspaceZoomController.fromPref(prefs.getString(PREF_CANVAS_SCALE, null)))
+        val savedV4Scale = prefs.getString(PREF_CANVAS_SCALE, null)
+        val savedV3Scale = if (WorkspaceZoomController.fromPrefOrNull(savedV4Scale) == null) {
+            prefs.getString(PREF_CANVAS_SCALE_V3, null)
+        } else {
+            null
+        }
+        workspaceZoom = WorkspaceZoomController(
+            WorkspaceZoomController.migrateFromLegacyPref(savedV4Scale, savedV3Scale),
+        )
+        if (WorkspaceZoomController.fromPrefOrNull(savedV4Scale) == null &&
+            WorkspaceZoomController.fromPrefOrNull(savedV3Scale) != null
+        ) {
+            prefs.edit().putString(PREF_CANVAS_SCALE, workspaceZoom.prefValue()).apply()
+        }
         airplayEnabled = prefs.getBoolean(PREF_AIRPLAY_ENABLED, true)
         airplayPinRequired = prefs.getBoolean(PREF_AIRPLAY_PIN, false)
-        consentGate = ConsentGateController(decodeRememberedPeersJson(prefs.getString(PREF_REMEMBERED_PEERS, null)))
+        consentGate = ConsentGateController()
+        for (peer in decodeRememberedPeersJson(prefs.getString(PREF_REMEMBERED_PEERS, null))) {
+            rememberedPeers[peer.protocol.lowercase(Locale.US) to peer.peerId] = peer
+        }
         streamFavorites = StreamFavoritesStore(decodeStreamFavoritesJson(prefs.getString(PREF_STREAM_FAVORITES, null)))
         surfaceView = SurfaceView(this).apply {
             setOnGenericMotionListener { _, event ->
@@ -249,12 +309,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         renderRememberedDevices()
         updateSlotLimitButton()
         updateAudioRouteButton()
+        // Before the Hub: its updates move the focused source, which BoxAudio follows.
+        boxAudio = BoxAudio(File(getDir("audio", MODE_PRIVATE), "airplay.sock"))
         hub = HubSession(this) { update ->
             runOnUiThread {
                 if (visible && !isDestroyed) updateHub(update)
             }
         }
-        airplay = AirPlaySession(this, hub) { update ->
+        airplay = AirPlaySession(
+            context = this,
+            hub = hub,
+            onVideoUrl = { event ->
+                runOnUiThread {
+                    if (visible && !isDestroyed) handleAirPlayVideoUrl(event)
+                }
+            },
+        ) { update ->
             runOnUiThread {
                 if (visible && !isDestroyed) updateAirPlay(update)
             }
@@ -291,8 +361,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val initialProfile = buildCurrentDisplayProfile()
         stereoOverlay.stereoMode = initialProfile.overlayMode
         setProfileStatus(profileSummary(initialProfile), isError = false)
-        @Suppress("DEPRECATION")
-        val initialRotation = windowManager.defaultDisplay.rotation
+        val initialRotation = activeDisplay().rotation
         renderer.setInitialProfile(
             initialProfile.json,
             initialRotation,
@@ -318,11 +387,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         updateHub(HubStatus(HubPhase.STARTING))
         updateUsbImuStatus(renderer.usbImuState)
         renderer.resume()
+        // The receiver gets the socket only when there is an audio output behind it.
+        airplay.setAudioSocket(boxAudio.start())
         airplay.configure(airplayEnabled, airplayPinRequired)
     }
 
     override fun onResume() {
         super.onResume()
+        immerse()
+        if (currentFocus == null) {
+            window.decorView.requestFocus()
+        }
         val activePairing = hubStatus.pairing
         if (visible && activePairing != null) {
             renderPairingDetails(activePairing)
@@ -330,10 +405,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 startPairingTicker()
             }
         }
+        if (visible && airplayPinActive) {
+            syncAirPlayPinOverlay()
+        }
     }
 
     override fun onPause() {
         stopPairingTicker()
+        stopAirPlayPinTicker()
         releaseTransientInputFocus()
         super.onPause()
     }
@@ -341,11 +420,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         visible = false
         stopPairingTicker()
+        stopAirPlayPinTicker()
         mainHandler.removeCallbacks(autoCollapse)
         mainHandler.removeCallbacks(backLongPressRunnable)
         val resetEffects = inputStateMachine.reset()
         if (resetEffects.isNotEmpty()) applyInputEffects(resetEffects)
         hideOskOverlay(returnToHud = false)
+        hideAirPlayPinOverlay()
+        hideHubPairingOverlay(restoreFocus = false)
+        swallowPairingBackUp = false
         updateTileControlBanner(null)
         clearWorkspaceToast()
         clearPairingFeedback()
@@ -358,14 +441,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pairingInFlight = false
         hubRetryInFlight = false
         render = RenderReport(RenderState.PREVIEW, emptyMap())
+        applyAirPlayConsentEffects(airplayConsent.onActivityStopped(hubStatus.ready))
+        latestAirPlayStatus = AirPlayStatus()
         airplay.setMediaPort(0)
         airplay.stop()
+        boxAudio.stop()
         renderer.pause()
         super.onStop()
     }
 
     override fun onDestroy() {
         stopPairingTicker()
+        stopAirPlayPinTicker()
         mainHandler.removeCallbacksAndMessages(null)
         licenseDialog?.dismiss()
         licenseDialog = null
@@ -397,15 +484,106 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (licenseDialog?.isShowing == true) {
             return super.dispatchKeyEvent(event)
         }
+        if (inputStateMachine.layer != BoxInputLayer.CONSENT_CARD &&
+            inputStateMachine.layer != BoxInputLayer.ON_SCREEN_KEYBOARD
+        ) {
+            val isPinDismissKey = event.keyCode == KeyEvent.KEYCODE_BACK ||
+                event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                event.keyCode == KeyEvent.KEYCODE_ENTER
+            if (isPinDismissKey) {
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    event.repeatCount == 0 &&
+                    ::airplayPinOverlay.isInitialized &&
+                    airplayPinOverlay.visibility == View.VISIBLE
+                ) {
+                    dismissedAirPlayPinOnBackDown = true
+                    dismissAirPlayPinOverlay()
+                    return true
+                }
+                if ((event.action == KeyEvent.ACTION_UP || event.isCanceled) && dismissedAirPlayPinOnBackDown) {
+                    dismissedAirPlayPinOnBackDown = false
+                    return true
+                }
+                if (::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE) {
+                    return event.action != KeyEvent.ACTION_UP
+                }
+            } else if (::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE) {
+                // Only swallow presses while the PIN overlay is shown; let key-up pass through so
+                // any key held just before the overlay appeared cannot get stuck on a remote tile.
+                if (event.action != KeyEvent.ACTION_UP) {
+                    return true
+                }
+            }
+        }
         val layerBefore = inputStateMachine.layer
         val isModalLayer = layerBefore == BoxInputLayer.CONSENT_CARD ||
             layerBefore == BoxInputLayer.ON_SCREEN_KEYBOARD
+        val boxAction = mapHardwareKey(event.keyCode, event.scanCode)
+        if (swallowPairingBackUp && boxAction == BoxAction.BACK) {
+            when {
+                event.action == KeyEvent.ACTION_UP || event.isCanceled -> {
+                    swallowPairingBackUp = false
+                    return true
+                }
+                event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0 -> return true
+                else -> swallowPairingBackUp = false
+            }
+        }
+        val pairingOverlayTopmost = !isModalLayer &&
+            ::hubPairingOverlay.isInitialized &&
+            hubPairingOverlay.visibility == View.VISIBLE
+        if (pairingOverlayTopmost) {
+            when (boxAction) {
+                BoxAction.RECENTER_3DOF,
+                BoxAction.VOLUME_UP,
+                BoxAction.VOLUME_DOWN,
+                -> Unit // Fall through to inputStateMachine like CONSENT_CARD / OSK.
+                BoxAction.BACK -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        hideHubPairingOverlay(restoreFocus = true)
+                        swallowPairingBackUp = true
+                    }
+                    return true
+                }
+                BoxAction.HOME_WORKSPACE -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        hideHubPairingOverlay(restoreFocus = false)
+                    }
+                }
+                BoxAction.NAV_UP,
+                BoxAction.NAV_DOWN,
+                BoxAction.NAV_LEFT,
+                BoxAction.NAV_RIGHT,
+                BoxAction.CONFIRM,
+                -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && !hubPairingOverlay.hasFocus()) {
+                        hubPairingHideButton.requestFocus()
+                    }
+                    if (!isStandardAndroidNavKeyCode(event.keyCode)) {
+                        val standardKeyCode = toStandardAndroidNavKeyCode(boxAction)
+                        if (standardKeyCode != null) {
+                            val remapped = KeyEvent(
+                                event.downTime,
+                                event.eventTime,
+                                event.action,
+                                standardKeyCode,
+                                event.repeatCount,
+                                event.metaState,
+                            )
+                            return super.dispatchKeyEvent(remapped)
+                        }
+                    }
+                    return super.dispatchKeyEvent(event)
+                }
+                else -> return true
+            }
+        }
         if ((layerBefore == BoxInputLayer.BOX_NAV || layerBefore == BoxInputLayer.HUD_MENU) &&
             handleDesktopShortcutKey(event)
         ) {
             return true
         }
-        val boxAction = mapHardwareKey(event.keyCode, event.scanCode)
         if (boxAction != null) {
             val nowMs = SystemClock.uptimeMillis()
             val result = when (event.action) {
@@ -468,11 +646,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun activeDisplay() =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+
     override fun surfaceCreated(holder: SurfaceHolder) {}
 
-    @Suppress("DEPRECATION")
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val display = windowManager.defaultDisplay
+        val display = activeDisplay()
         surfaceWidth = width
         surfaceHeight = height
         surfaceRefreshHz = display.refreshRate
@@ -592,6 +777,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             isFocusable = false
             isClickable = false
         }
+        airplayPinOverlay = buildAirPlayPinOverlay()
+        hubPairingOverlay = buildHubPairingOverlay()
         consentOverlay = buildConsentOverlay()
         oskOverlay = buildOskOverlay()
         val overlayFrame = FrameLayout(this).apply {
@@ -621,6 +808,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 ).apply {
                     bottomMargin = dp(8)
                 },
+            )
+            addView(
+                hubPairingOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            addView(
+                airplayPinOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
             )
             addView(
                 oskOverlay,
@@ -846,16 +1047,107 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             gravity = Gravity.CENTER_HORIZONTAL
         }
         addView(countdownText, fullWidth(bottom = 4))
-        qrView = PairingQrView(this@MainActivity).apply {
-            contentDescription = getString(R.string.pairing_qr_description)
-            minimumWidth = dp(QR_SIDE_DP)
+        showFullscreenCodeButton = button(getString(R.string.pairing_show_fullscreen), emphasized = true) {
+            showHubPairingOverlay()
         }
-        addView(qrView, LinearLayout.LayoutParams(dp(QR_SIDE_DP), dp(QR_SIDE_DP)))
-        qrNote = label("", size = 13, color = Palette.TEXT_WARNING).apply {
+        addView(showFullscreenCodeButton, fullWidth(top = 4))
+    }
+
+    private fun buildHubPairingOverlay(): FrameLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+            background = roundedRect(Palette.MODAL_CARD_BG, Palette.ACCENT_BRIGHT, 2, 18)
+            isClickable = true
+        }
+        hubPairingCard = card
+        card.addView(
+            label(getString(R.string.pairing_overlay_title), size = 18, bold = true).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                isAccessibilityHeading = true
+            },
+            fullWidth(),
+        )
+        card.addView(
+            label(getString(R.string.pairing_scan_hint), size = 14, color = Palette.TEXT_SECONDARY).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            },
+            fullWidth(top = 2, bottom = 8),
+        )
+        hubPairingCodeText = TextView(this).apply {
+            textSize = 48f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            letterSpacing = 0.08f
+            setTextColor(Palette.TEXT_PRIMARY)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        card.addView(hubPairingCodeText, fullWidth())
+        hubPairingMetaText = TextView(this).apply {
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setTextColor(Palette.TEXT_SECONDARY)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
             visibility = View.GONE
         }
-        addView(qrNote, fullWidth())
+        card.addView(hubPairingMetaText, fullWidth())
+        hubPairingCountdownBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            isIndeterminate = false
+            progressDrawable = countdownDrawable()
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        card.addView(
+            hubPairingCountdownBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                topMargin = dp(4)
+            },
+        )
+        hubPairingCountdownText = label("", size = 13, color = Palette.TEXT_SECONDARY).apply {
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        card.addView(hubPairingCountdownText, fullWidth(top = 4, bottom = 10))
+
+        val hideId = View.generateViewId()
+        val stopId = View.generateViewId()
+        hubPairingHideButton = button(getString(R.string.pairing_overlay_hide), emphasized = true) {
+            hideHubPairingOverlay(restoreFocus = true)
+        }.apply {
+            id = hideId
+            nextFocusLeftId = stopId
+            nextFocusRightId = stopId
+            nextFocusUpId = stopId
+            nextFocusDownId = stopId
+        }
+        hubPairingStopButton = button(getString(R.string.pairing_close)) {
+            stopPairingFromOverlay()
+        }.apply {
+            id = stopId
+            nextFocusLeftId = hideId
+            nextFocusRightId = hideId
+            nextFocusUpId = hideId
+            nextFocusDownId = hideId
+        }
+        card.addView(buttonRow(hubPairingHideButton, hubPairingStopButton))
+
+        return FrameLayout(this).apply {
+            setBackgroundColor(Palette.MODAL_SCRIM)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            addView(
+                card,
+                FrameLayout.LayoutParams(dp(500), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                    marginStart = dp(20)
+                    marginEnd = dp(20)
+                },
+            )
+        }
     }
 
     private fun buildAdvancedContent(): LinearLayout = LinearLayout(this).apply {
@@ -880,6 +1172,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         addView(label(getString(R.string.pairing_link_title), size = 13, bold = true, color = Palette.TEXT_SECONDARY).apply {
             setPadding(0, dp(10), 0, dp(2))
         })
+        qrView = PairingQrView(this@MainActivity).apply {
+            contentDescription = getString(R.string.pairing_qr_description)
+            minimumWidth = dp(QR_SIDE_DP)
+            visibility = View.GONE
+        }
+        addView(
+            qrView,
+            LinearLayout.LayoutParams(dp(QR_SIDE_DP), dp(QR_SIDE_DP)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(6)
+                bottomMargin = dp(4)
+            },
+        )
+        qrNote = label("", size = 13, color = Palette.TEXT_WARNING).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+        }
+        addView(qrNote, fullWidth())
         pairingLinkText = label(getString(R.string.pairing_link_none), size = 13, color = Palette.TEXT_SECONDARY).apply {
             setTextIsSelectable(true)
         }
@@ -908,6 +1218,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 applyButtonRowOrientation(row, shouldStack)
             }
         }
+        if (::airplayPinCard.isInitialized && availableWidth > 0) {
+            val targetPinW = minOf(dp(440), (availableWidth - dp(24)).coerceAtLeast(dp(240)))
+            val lp = airplayPinCard.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != targetPinW) {
+                lp.width = targetPinW
+                airplayPinCard.layoutParams = lp
+            }
+        }
+        if (::hubPairingCard.isInitialized && availableWidth > 0) {
+            val targetPairingW = minOf(dp(500), (availableWidth - dp(24)).coerceAtLeast(dp(240)))
+            val lp = hubPairingCard.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != targetPairingW) {
+                lp.width = targetPairingW
+                hubPairingCard.layoutParams = lp
+            }
+        }
         if (::consentCard.isInitialized && availableWidth > 0) {
             val targetConsentW = minOf(dp(500), (availableWidth - dp(24)).coerceAtLeast(dp(240)))
             val lp = consentCard.layoutParams as FrameLayout.LayoutParams
@@ -928,7 +1254,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun updateHub(state: HubStatus) {
         val wasReady = hubStatus.ready
-        val pairingEnded = hubStatus.pairing != null && state.pairing == null
+        val prevPairing = hubStatus.pairing
+        val pairingStartedOrChanged = state.pairing != null &&
+            (prevPairing == null || prevPairing.code != state.pairing.code || prevPairing.opened != state.pairing.opened)
+        val pairingEnded = prevPairing != null && state.pairing == null
         val newlyFailed = state.failed && !hubStatus.failed
         hubStatus = state
         if (!state.ready && wasReady) {
@@ -956,8 +1285,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         reconcileFocusedSource(if (state.ready) state.sources else emptyList())
         updateSlotLimitButton()
         updateAudioRouteButton()
+        boxAudio.setRoute(state.audioRoute)
         updateRetryControls()
         updatePairingControls(clearFeedback = pairingEnded)
+        if (pairingEnded) {
+            hideHubPairingOverlay(restoreFocus = true)
+        } else if (pairingStartedOrChanged) {
+            showHubPairingOverlay()
+        }
         if (pairingFailure) showPairingFeedback(getString(hubPhaseText(state.phase)), isError = true)
         showSources()
         updateHudToggle()
@@ -969,6 +1304,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (eviction != null) {
                 val detachEffects = inputStateMachine.onTileDetached(eviction.tileId)
                 if (detachEffects.isNotEmpty()) applyInputEffects(detachEffects)
+                applyAirPlayConsentEffects(
+                    airplayConsent.onSourceEvicted(eviction.tileId, state.ready),
+                )
                 val toastMessage = if (eviction.label.isNotEmpty()) {
                     getString(R.string.fifo_eviction_toast, eviction.label)
                 } else {
@@ -978,15 +1316,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         val hadPendingConsent = consentGate.hasPending
-        val autoAllowed = consentGate.reconcileHubPending(if (state.ready) state.pendingRequests else emptyList())
-        for (req in autoAllowed) {
-            hub.sendSourceDecision(req.reqId, ConsentDecisionAction.ALLOW)
-        }
+        consentGate.reconcileHubPending(if (state.ready) state.pendingRequests else emptyList())
         syncConsentOverlay(hadPendingConsent)
         if (state.ready && !wasReady) {
             airplay.onHubReady()
+            applyAirPlayConsentEffects(
+                airplayConsent.onHubReadyChanged(
+                    hubReady = true,
+                    latestAirPlayStatus = latestAirPlayStatus,
+                    defaultLabel = getString(R.string.source_kind_ios),
+                ),
+            )
         } else if (!state.ready && wasReady) {
             airplay.onHubLost()
+            applyAirPlayConsentEffects(
+                airplayConsent.onHubReadyChanged(
+                    hubReady = false,
+                    latestAirPlayStatus = latestAirPlayStatus,
+                    defaultLabel = getString(R.string.source_kind_ios),
+                ),
+            )
         }
     }
 
@@ -1009,16 +1358,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateAirPlay(status: AirPlayStatus) {
+        latestAirPlayStatus = status
         val hadPin = airplayPinActive
-        airplayPinActive = !status.pinCode.isNullOrBlank()
-        if (airplayPinActive && !panelOpen) {
-            setPanelOpen(true)
-        } else if (hadPin && !airplayPinActive) {
-            lastInteractionMs = SystemClock.uptimeMillis()
+        val pinCode = status.pinCode?.trim()?.ifEmpty { null }
+        airplayPinActive = pinCode != null
+        if (airplayPinActive) {
+            if (!hadPin || status.pinSeq != activeAirPlayPinSeq) {
+                activeAirPlayPinSeq = status.pinSeq
+                airplayPinExpiresUptimeMs = SystemClock.uptimeMillis() + AIRPLAY_PIN_LIFETIME_MS
+            }
+        } else {
+            activeAirPlayPinSeq = 0L
+            airplayPinExpiresUptimeMs = 0L
+            if (hadPin) {
+                lastInteractionMs = SystemClock.uptimeMillis()
+            }
         }
         handleAirPlayConsent(status)
         updateAirPlayControls(status)
+        syncAirPlayPinOverlay()
         scheduleAutoCollapse()
+    }
+
+    private fun handleAirPlayVideoUrl(event: AirPlayEvent.VideoUrl) {
+        // v0.6.0: nothing plays an AirPlay video link, so say that instead of "Opening stream".
+        if (event.action == "play" && event.url.isNotBlank()) {
+            showWorkspaceToast(getString(R.string.airplay_video_url_not_enabled_toast))
+        }
     }
 
     private fun updateAirPlayControls(status: AirPlayStatus) {
@@ -1077,6 +1443,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             },
         )
         if (activePairing != null) {
+            hubPairingStopButton.isEnabled = hubStatus.ready && !pairingInFlight
+            hubPairingStopButton.text = getString(
+                if (pairingInFlight) R.string.pairing_closing else R.string.pairing_close,
+            )
             renderPairingDetails(activePairing)
             if (visible && pairingRemainingSeconds(activePairing.expires, Instant.now()) > 0L) {
                 startPairingTicker()
@@ -1087,6 +1457,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             stopPairingTicker()
             if (clearFeedback) clearPairingFeedback()
             pairingCard.visibility = View.GONE
+            qrView.code = null
+            qrView.visibility = View.GONE
+            qrNote.text = ""
+            qrNote.visibility = View.GONE
+            hideHubPairingOverlay(restoreFocus = false)
             pairingHint.text = getString(R.string.pairing_off_hint)
             copyPairingButton.isEnabled = false
             pairingLinkText.text = getString(R.string.pairing_link_none)
@@ -1113,19 +1488,75 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         qrNote.visibility = if (note == null) View.GONE else View.VISIBLE
 
         val grouped = groupPairingCode(pairing.code)
-        codeText.text = grouped
-        codeText.contentDescription = getString(R.string.pairing_code_description, pairing.code.toCharArray().joinToString(" "))
-        codeText.setTextColor(if (remaining > 0L) Palette.TEXT_PRIMARY else Palette.TEXT_DISABLED)
-        countdownBar.progress = pairingProgressPermille(pairing.opened, pairing.expires, now)
-        countdownText.text = if (remaining > 0L) {
+        val codeDescription = getString(R.string.pairing_code_description, pairing.code.toCharArray().joinToString(" "))
+        val codeColor = if (remaining > 0L) Palette.TEXT_PRIMARY else Palette.TEXT_DISABLED
+        val progress = pairingProgressPermille(pairing.opened, pairing.expires, now)
+        val countdownLabel = if (remaining > 0L) {
             getString(R.string.pairing_expires_in, formatCountdownClock(remaining))
         } else {
             getString(R.string.pairing_expired)
         }
-        countdownText.setTextColor(if (remaining > 0L) Palette.TEXT_SECONDARY else Palette.TEXT_WARNING)
+        val countdownColor = if (remaining > 0L) Palette.TEXT_SECONDARY else Palette.TEXT_WARNING
+
+        codeText.text = grouped
+        codeText.contentDescription = codeDescription
+        codeText.setTextColor(codeColor)
+        countdownBar.progress = progress
+        countdownText.text = countdownLabel
+        countdownText.setTextColor(countdownColor)
+
+        hubPairingCodeText.text = grouped
+        hubPairingCodeText.contentDescription = codeDescription
+        hubPairingCodeText.setTextColor(codeColor)
+        val metaText = formatPairingMetadata(pairing.pinPrefix, selectPrimaryPairingAddress(pairing.addresses))
+        hubPairingMetaText.text = metaText
+        hubPairingMetaText.visibility = if (metaText.isEmpty()) View.GONE else View.VISIBLE
+        hubPairingCountdownBar.progress = progress
+        hubPairingCountdownText.text = countdownLabel
+        hubPairingCountdownText.setTextColor(countdownColor)
 
         pairingLinkText.text = uri ?: getString(R.string.pairing_no_lan)
         copyPairingButton.isEnabled = uri != null && remaining > 0L && !pairingInFlight
+    }
+
+    private fun isConsentOrOskVisible(): Boolean =
+        (::consentOverlay.isInitialized && consentOverlay.visibility == View.VISIBLE) ||
+            (::oskOverlay.isInitialized && oskOverlay.visibility == View.VISIBLE)
+
+    private fun showHubPairingOverlay() {
+        val activePairing = hubStatus.pairing ?: return
+        if (!::hubPairingOverlay.isInitialized) return
+        renderPairingDetails(activePairing)
+        hubPairingOverlay.visibility = View.VISIBLE
+        updateModalFocusIsolation()
+        if (!isConsentOrOskVisible()) {
+            hubPairingHideButton.requestFocus()
+            hubPairingHideButton.post {
+                if (!isDestroyed && hubPairingOverlay.visibility == View.VISIBLE && !isConsentOrOskVisible()) {
+                    hubPairingHideButton.requestFocus()
+                }
+            }
+        }
+        scheduleAutoCollapse()
+    }
+
+    private fun hideHubPairingOverlay(restoreFocus: Boolean) {
+        if (!::hubPairingOverlay.isInitialized || hubPairingOverlay.visibility != View.VISIBLE) return
+        hubPairingOverlay.visibility = View.GONE
+        updateModalFocusIsolation()
+        if (restoreFocus && panelOpen && !isConsentOrOskVisible()) {
+            if (hubStatus.pairing != null && ::showFullscreenCodeButton.isInitialized && pairingCard.visibility == View.VISIBLE) {
+                showFullscreenCodeButton.requestFocus()
+            } else if (::pairingButton.isInitialized) {
+                pairingButton.requestFocus()
+            }
+        }
+        scheduleAutoCollapse()
+    }
+
+    private fun stopPairingFromOverlay() {
+        if (pairingInFlight || !hubStatus.ready || hubStatus.pairing == null) return
+        togglePairing()
     }
 
     /**
@@ -1333,6 +1764,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun isModalOverlayActive(): Boolean =
         (::consentGate.isInitialized && consentGate.hasPending) ||
+            (::hubPairingOverlay.isInitialized && hubPairingOverlay.visibility == View.VISIBLE) ||
             inputStateMachine.layer == BoxInputLayer.CONSENT_CARD ||
             inputStateMachine.layer == BoxInputLayer.ON_SCREEN_KEYBOARD ||
             inputStateMachine.layer == BoxInputLayer.TILE_CONTROL
@@ -1763,6 +2195,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun releaseTransientInputFocus() {
+        swallowPairingBackUp = false
         mainHandler.removeCallbacks(backLongPressRunnable)
         val effects = inputStateMachine.onFocusLost()
         if (effects.isNotEmpty()) {
@@ -1771,8 +2204,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateModalFocusIsolation() {
-        if (!::overlayColumn.isInitialized || !::consentOverlay.isInitialized || !::oskOverlay.isInitialized) return
-        val modalVisible = consentOverlay.visibility == View.VISIBLE || oskOverlay.visibility == View.VISIBLE
+        if (!::overlayColumn.isInitialized ||
+            !::hubPairingOverlay.isInitialized ||
+            !::consentOverlay.isInitialized ||
+            !::oskOverlay.isInitialized
+        ) return
+        val consentOrOskVisible = consentOverlay.visibility == View.VISIBLE || oskOverlay.visibility == View.VISIBLE
+        if (::airplayPinOverlay.isInitialized) {
+            syncAirPlayPinOverlay()
+        }
+        val pinVisible = ::airplayPinOverlay.isInitialized && airplayPinOverlay.visibility == View.VISIBLE
+        val pairingVisible = hubPairingOverlay.visibility == View.VISIBLE
+        val modalVisible = consentOrOskVisible || pairingVisible || pinVisible
         overlayColumn.descendantFocusability = if (modalVisible) {
             ViewGroup.FOCUS_BLOCK_DESCENDANTS
         } else {
@@ -1780,6 +2223,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         if (modalVisible && overlayColumn.hasFocus()) {
             overlayColumn.clearFocus()
+        }
+        val abovePairingVisible = consentOrOskVisible || pinVisible
+        hubPairingOverlay.descendantFocusability = if (abovePairingVisible) {
+            ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        } else {
+            ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        if (abovePairingVisible && hubPairingOverlay.hasFocus()) {
+            hubPairingOverlay.clearFocus()
+        } else if (!abovePairingVisible && pairingVisible && !hubPairingOverlay.hasFocus()) {
+            hubPairingHideButton.requestFocus()
         }
     }
 
@@ -1848,6 +2302,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     scheduleAutoCollapse()
                 }
                 BoxEffect.ReturnHomeWorkspace -> {
+                    hideHubPairingOverlay(restoreFocus = false)
                     if (oskOverlay.visibility == View.VISIBLE) {
                         hideOskOverlay(returnToHud = false)
                     }
@@ -1958,6 +2413,178 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private val airplayPinTicker = object : Runnable {
+        override fun run() {
+            if (!visible || isDestroyed || !airplayPinActive) {
+                stopAirPlayPinTicker()
+                return
+            }
+            val remainingMs = airplayPinExpiresUptimeMs - SystemClock.uptimeMillis()
+            if (remainingMs <= 0L) {
+                dismissAirPlayPinOverlay()
+                return
+            }
+            updateAirPlayPinCountdownText(remainingMs)
+            mainHandler.postDelayed(this, PAIRING_TICK_MS)
+        }
+    }
+
+    private fun startAirPlayPinTicker() {
+        if (airplayPinTickerRunning) return
+        airplayPinTickerRunning = true
+        mainHandler.postDelayed(airplayPinTicker, PAIRING_TICK_MS)
+    }
+
+    private fun stopAirPlayPinTicker() {
+        if (!airplayPinTickerRunning) return
+        airplayPinTickerRunning = false
+        mainHandler.removeCallbacks(airplayPinTicker)
+    }
+
+    private fun buildAirPlayPinOverlay(): FrameLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+            background = roundedRect(Palette.MODAL_CARD_BG, Palette.ACCENT_BRIGHT, 2, 16)
+        }
+        airplayPinCard = card
+        card.addView(
+            TextView(this).apply {
+                text = getString(R.string.consent_protocol_airplay).uppercase(Locale.US)
+                textSize = 12f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Palette.ACCENT_BRIGHT)
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(4))
+            },
+        )
+        card.addView(
+            label(getString(R.string.airplay_pin_overlay_title), size = 20, bold = true).apply {
+                gravity = Gravity.CENTER
+            },
+        )
+        airplayPinCodeText = TextView(this).apply {
+            textSize = 48f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundedRect(Palette.PANEL_SURFACE, Palette.PANEL_BORDER, 1, 12)
+            fontFeatureSettings = "tnum"
+        }
+        card.addView(airplayPinCodeText, fullWidth(top = 10, bottom = 10))
+        card.addView(
+            label(getString(R.string.airplay_pin_overlay_hint), size = 14, color = Palette.TEXT_SECONDARY).apply {
+                gravity = Gravity.CENTER
+            },
+            fullWidth(top = 2, bottom = 4),
+        )
+        airplayPinCountdownText = label("", size = 13, color = Palette.TEXT_WARNING).apply {
+            gravity = Gravity.CENTER
+            fontFeatureSettings = "tnum"
+        }
+        card.addView(airplayPinCountdownText, fullWidth(top = 0, bottom = 10))
+        airplayPinDismissButton = button(getString(R.string.airplay_pin_overlay_hide)) {
+            dismissAirPlayPinOverlay()
+        }.apply {
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+        }
+        card.addView(airplayPinDismissButton, fullWidth(top = 2))
+
+        return FrameLayout(this).apply {
+            setBackgroundColor(Palette.MODAL_SCRIM)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            addView(
+                card,
+                FrameLayout.LayoutParams(dp(440), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                    marginStart = dp(20)
+                    marginEnd = dp(20)
+                },
+            )
+        }
+    }
+
+    private fun updateAirPlayPinCountdownText(remainingMs: Long) {
+        if (!::airplayPinCountdownText.isInitialized) return
+        val remainingSec = ((remainingMs + 999L) / 1000L).coerceAtLeast(0L)
+        airplayPinCountdownText.text = getString(
+            R.string.airplay_pin_overlay_countdown,
+            formatCountdownClock(remainingSec),
+        )
+    }
+
+    private fun syncAirPlayPinOverlay() {
+        if (!::airplayPinOverlay.isInitialized) return
+        val pinCode = latestAirPlayStatus.pinCode?.trim()?.ifEmpty { null }
+        val higherModalVisible = (::consentOverlay.isInitialized && consentOverlay.visibility == View.VISIBLE) ||
+            (::oskOverlay.isInitialized && oskOverlay.visibility == View.VISIBLE)
+        if (!visible || !airplayPinActive || pinCode == null || higherModalVisible) {
+            if (airplayPinOverlay.visibility != View.GONE) {
+                airplayPinOverlay.visibility = View.GONE
+                val pairingVisible = ::hubPairingOverlay.isInitialized && hubPairingOverlay.visibility == View.VISIBLE
+                if (::overlayColumn.isInitialized && !higherModalVisible && !pairingVisible) {
+                    overlayColumn.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                }
+            }
+            if (!visible || !airplayPinActive || pinCode == null) {
+                stopAirPlayPinTicker()
+            }
+            return
+        }
+        val remainingMs = airplayPinExpiresUptimeMs - SystemClock.uptimeMillis()
+        if (remainingMs <= 0L) {
+            dismissAirPlayPinOverlay()
+            return
+        }
+        airplayPinCodeText.text = formatAirPlayPinDigits(pinCode)
+        airplayPinCodeText.contentDescription = getString(
+            R.string.airplay_pin_code_description,
+            pinCode.toCharArray().joinToString(" "),
+        )
+        updateAirPlayPinCountdownText(remainingMs)
+        val wasVisible = airplayPinOverlay.visibility == View.VISIBLE
+        airplayPinOverlay.visibility = View.VISIBLE
+        if (::overlayColumn.isInitialized) {
+            overlayColumn.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            if (overlayColumn.hasFocus()) overlayColumn.clearFocus()
+        }
+        if (!wasVisible) {
+            releaseTransientInputFocus()
+            airplayPinDismissButton.requestFocus()
+        }
+        startAirPlayPinTicker()
+    }
+
+    private fun hideAirPlayPinOverlay(clearBackLatch: Boolean = true) {
+        stopAirPlayPinTicker()
+        airplayPinActive = false
+        activeAirPlayPinSeq = 0L
+        airplayPinExpiresUptimeMs = 0L
+        if (clearBackLatch) {
+            dismissedAirPlayPinOnBackDown = false
+        }
+        if (::airplayPinOverlay.isInitialized) {
+            airplayPinOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun dismissAirPlayPinOverlay() {
+        val seq = activeAirPlayPinSeq
+        hideAirPlayPinOverlay(clearBackLatch = false)
+        if (latestAirPlayStatus.phase == AirPlayPhase.PIN_PROMPT) {
+            latestAirPlayStatus = latestAirPlayStatus.copy(pinCode = null)
+        }
+        airplay.dismissPinPrompt(expectedPinSeq = seq)
+        updateModalFocusIsolation()
+        if (visible && !isModalOverlayActive()) {
+            if (panelOpen) hideButton.requestFocus() else hudCapsule.requestFocus()
+        }
+    }
+
     private fun buildConsentOverlay(): FrameLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1982,19 +2609,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         card.addView(label(getString(R.string.consent_hint), size = 13, color = Palette.TEXT_SECONDARY), fullWidth(top = 4, bottom = 10))
 
         consentAcceptButton = button(getString(R.string.consent_accept), emphasized = true) {
-            consentGate.decide(ConsentDecisionAction.ALLOW)?.let(::applyConsentResolution)
+            submitWearerConsentDecision(ConsentDecisionAction.ALLOW)
         }.apply {
             minHeight = dp(52)
             minimumHeight = dp(52)
         }
         consentRememberButton = button(getString(R.string.consent_remember)) {
-            consentGate.decide(ConsentDecisionAction.ALLOW_REMEMBER)?.let(::applyConsentResolution)
+            submitWearerConsentDecision(ConsentDecisionAction.ALLOW_REMEMBER)
         }.apply {
             minHeight = dp(52)
             minimumHeight = dp(52)
         }
         consentRejectButton = button(getString(R.string.consent_reject)) {
-            consentGate.decide(ConsentDecisionAction.DENY)?.let(::applyConsentResolution)
+            submitWearerConsentDecision(ConsentDecisionAction.DENY)
         }.apply {
             minHeight = dp(52)
             minimumHeight = dp(52)
@@ -2033,52 +2660,108 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleAirPlayConsent(status: AirPlayStatus) {
-        val connectingOrActive = status.phase == AirPlayPhase.CONNECTING ||
-            status.phase == AirPlayPhase.CONNECTED ||
-            status.phase == AirPlayPhase.STREAMING
-        if (!connectingOrActive) {
-            val hadPending = consentGate.hasPending
-            if (consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)) {
-                syncConsentOverlay(hadPending)
+        val effects = airplayConsent.onAirPlayStatus(
+            status = status,
+            hubReady = hubStatus.ready,
+            defaultLabel = getString(R.string.source_kind_ios),
+        )
+        applyAirPlayConsentEffects(effects)
+    }
+
+    private fun applyAirPlayConsentEffects(effects: List<AirPlayConsentEffect>) {
+        for (effect in effects) {
+            when (effect) {
+                is AirPlayConsentEffect.SubmitSourceRequest -> {
+                    hub.submitSourceRequest(
+                        reqId = effect.reqId,
+                        protocol = effect.protocol,
+                        peerId = effect.peerId,
+                        label = effect.label,
+                        authStrength = effect.authStrength,
+                    ) { ok, autoAllowed ->
+                        runOnUiThread {
+                            if (visible && !isDestroyed) {
+                                applyAirPlayConsentEffects(
+                                    airplayConsent.onSourceRequestResult(effect.reqId, ok, autoAllowed),
+                                )
+                            }
+                        }
+                    }
+                }
+                is AirPlayConsentEffect.SendHubDecision -> {
+                    hub.sendSourceDecision(
+                        reqId = effect.reqId,
+                        action = effect.action,
+                        baseRev = effect.baseRev,
+                    ) { result ->
+                        runOnUiThread {
+                            if (!isDestroyed) {
+                                onHubConsentDecisionCompleted(effect.request, effect.action, result)
+                            }
+                        }
+                    }
+                }
+                is AirPlayConsentEffect.CancelHubPending -> {
+                    hub.sendSourceDecision(
+                        reqId = effect.reqId,
+                        action = ConsentDecisionAction.DENY,
+                        baseRev = effect.baseRev,
+                    )
+                }
+                is AirPlayConsentEffect.ApproveAirPlay -> {
+                    airplay.approveCurrentClient(effect.seq, effect.epoch, effect.remember)
+                }
+                is AirPlayConsentEffect.RejectAirPlay -> {
+                    airplay.rejectCurrentClient(effect.expectedSeq, effect.expectedEpoch)
+                }
+                AirPlayConsentEffect.RefreshHub -> {
+                    hub.refreshNow()
+                }
+            }
+        }
+    }
+
+    private fun submitWearerConsentDecision(action: ConsentDecisionAction) {
+        val req = consentGate.activeRequest ?: return
+        applyAirPlayConsentEffects(airplayConsent.onWearerDecision(req, action, hubStatus.stateRev))
+    }
+
+    private fun onHubConsentDecisionCompleted(
+        submittedRequest: ConsentRequest,
+        action: ConsentDecisionAction,
+        result: HubDecisionResult,
+    ) {
+        val reqId = submittedRequest.reqId
+        val effects = airplayConsent.onHubDecisionResult(reqId, action, result.ok, result.errorCode)
+        applyAirPlayConsentEffects(effects)
+        if (!result.ok) {
+            if (result.errorCode == AirPlayHubConsentCoordinator.ERR_REQUEST_NOT_FOUND) {
+                consentGate.resolveById(reqId, ConsentDecisionAction.DENY)
+                syncConsentOverlay(hadPendingBefore = true)
             }
             return
         }
-        if (status.pinRequired || status.clientSeq <= 0L || status.clientSeq == lastAirPlayPromptSeq) {
-            return
+        val resolved = consentGate.resolveById(reqId, action)
+        val req = resolved?.request ?: submittedRequest
+        if (action == ConsentDecisionAction.ALLOW_REMEMBER &&
+            req.authStrength == AuthStrength.CRYPTOGRAPHIC &&
+            ConsentGateController.isRememberablePeerId(req.peerId)
+        ) {
+            val key = req.protocol.lowercase(Locale.US) to req.peerId
+            if (!rememberedPeers.containsKey(key) && rememberedPeers.size >= ConsentGateController.MAX_REMEMBERED_PEERS) {
+                rememberedPeers.keys.firstOrNull()?.let(rememberedPeers::remove)
+            }
+            rememberedPeers[key] = RememberedPeer(peerId = req.peerId, protocol = req.protocol, label = req.label)
+            persistRememberedPeers()
+            renderRememberedDevices()
         }
-        lastAirPlayPromptSeq = status.clientSeq
-        val hadPending = consentGate.hasPending
-        // Replace any superseded local AirPlay fallback/earlier card on the same channel so a
-        // newly identified remembered peer never leaves an outdated prompt lingering on screen.
-        consentGate.cancelByPrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)
-        val (peerId, _) = ConsentGateController.airplayPeerIdentity(
-            deviceId = status.clientDeviceId,
-            clientName = status.clientName,
-            clientModel = status.clientModel,
-        )
-        val displayLabel = status.clientName?.ifBlank { null } ?: getString(R.string.source_kind_ios)
-        // Local AirPlay pairing does not provide hub-verified cryptographic peer identity;
-        // enforce fail-closed AuthStrength.NONE so unauthenticated senders cannot be remembered.
-        val request = ConsentRequest(
-            reqId = "${ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX}${status.clientSeq}",
-            protocol = "airplay",
-            peerId = peerId,
-            label = displayLabel,
-            rememberable = false,
-            authStrength = AuthStrength.NONE,
-        )
-        when (consentGate.enqueue(request)) {
-            is ConsentEnqueueResult.AutoAllowed -> {
-                airplay.approveCurrentClient(status.clientSeq)
-                syncConsentOverlay(hadPending)
-            }
-            is ConsentEnqueueResult.Queued -> {
-                syncConsentOverlay(hadPending)
-            }
-            ConsentEnqueueResult.Ignored -> {
-                syncConsentOverlay(hadPending)
-            }
+        val toastRes = when (action) {
+            ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
+            ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
+            ConsentDecisionAction.DENY -> R.string.consent_denied_toast
         }
+        showWorkspaceToast(getString(toastRes, req.label))
+        syncConsentOverlay(hadPendingBefore = true)
     }
 
     private fun syncConsentOverlay(hadPendingBefore: Boolean) {
@@ -2148,49 +2831,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 renderConsentCard()
             }
             BoxAction.CONFIRM -> {
-                consentGate.confirmSelected()?.let(::applyConsentResolution)
+                submitWearerConsentDecision(consentGate.selectedAction)
             }
             BoxAction.BACK -> {
-                consentGate.denyActive()?.let(::applyConsentResolution)
+                submitWearerConsentDecision(ConsentDecisionAction.DENY)
             }
             else -> Unit
         }
     }
 
-    private fun applyConsentResolution(resolution: ConsentResolution) {
-        if (resolution.rememberedChanged) {
-            persistRememberedPeers()
-            renderRememberedDevices()
-        }
-        val req = resolution.request
-        if (req.reqId.startsWith(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX)) {
-            val seq = req.reqId.removePrefix(ConsentGateController.LOCAL_AIRPLAY_REQ_PREFIX).toLongOrNull() ?: 0L
-            if (resolution.action == ConsentDecisionAction.DENY) {
-                airplay.rejectCurrentClient()
-            } else {
-                airplay.approveCurrentClient(seq)
-            }
-        } else {
-            hub.sendSourceDecision(req.reqId, resolution.action)
-        }
-        val toastRes = when (resolution.action) {
-            ConsentDecisionAction.ALLOW -> R.string.consent_allowed_toast
-            ConsentDecisionAction.ALLOW_REMEMBER -> R.string.consent_remembered_toast
-            ConsentDecisionAction.DENY -> R.string.consent_denied_toast
-        }
-        showWorkspaceToast(getString(toastRes, req.label))
-        syncConsentOverlay(hadPendingBefore = true)
-    }
-
     private fun persistRememberedPeers() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-            .putString(PREF_REMEMBERED_PEERS, consentGate.encodeRememberedJson())
+            .putString(PREF_REMEMBERED_PEERS, encodeRememberedPeersJson(rememberedPeers.values.toList()))
             .apply()
     }
 
     private fun renderRememberedDevices() {
         rememberedDevicesList.removeAllViews()
-        val peers = consentGate.rememberedPeers()
+        val peers = rememberedPeers.values.toList()
         if (peers.isEmpty()) {
             rememberedDevicesList.addView(label(getString(R.string.remembered_devices_empty), size = 13, color = Palette.TEXT_SECONDARY))
             return
@@ -2210,12 +2868,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) },
             )
-            val forgetBtn = button(getString(R.string.remembered_device_forget)) {
-                if (consentGate.forget(peer.protocol, peer.peerId)) {
-                    persistRememberedPeers()
-                    hub.forgetRememberedPeer(peer.protocol, peer.peerId)
-                    renderRememberedDevices()
-                    showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+            lateinit var forgetBtn: Button
+            forgetBtn = button(getString(R.string.remembered_device_forget)) {
+                forgetBtn.isEnabled = false
+                hub.forgetRememberedPeer(peer.protocol, peer.peerId, baseRev = 0L) { ok ->
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        if (ok) {
+                            val key = peer.protocol.lowercase(Locale.US) to peer.peerId
+                            rememberedPeers.remove(key)
+                            persistRememberedPeers()
+                            if (peer.protocol.equals(AirPlayHubConsentCoordinator.AIRPLAY_PROTOCOL, ignoreCase = true) &&
+                                peer.peerId.startsWith("ed25519:")
+                            ) {
+                                airplay.revokeTrustedClient(peer.peerId)
+                            }
+                            renderRememberedDevices()
+                            showWorkspaceToast(getString(R.string.remembered_device_forgotten_toast, peer.label))
+                        } else {
+                            forgetBtn.isEnabled = true
+                            hub.refreshNow()
+                        }
+                    }
                 }
             }
             row.addView(
@@ -2460,7 +3134,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 setPadding(0, dp(3), 0, dp(3))
             }
             val openBtn = button(fav.title) {
-                showWorkspaceToast(getString(R.string.stream_favorite_launched_toast, fav.title))
+                // v0.6.0: the package has no stream receiver, so nothing can open this address.
+                showWorkspaceToast(getString(R.string.stream_favorite_not_enabled_toast, fav.title))
             }.apply {
                 contentDescription = fav.url
             }
@@ -2848,7 +3523,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val QR_MAX_ADDRESSES = 3
         private const val PREFS_NAME = "lumebox_prefs"
         private const val PREF_DISPLAY_MODE = "display_mode_v2"
-        private const val PREF_CANVAS_SCALE = "workspace_zoom_v3"
+        private const val PREF_CANVAS_SCALE = "workspace_zoom_v4"
+        private const val PREF_CANVAS_SCALE_V3 = "workspace_zoom_v3"
         private const val PREF_AIRPLAY_ENABLED = "airplay_enabled"
         private const val PREF_AIRPLAY_PIN = "airplay_pin"
         private const val PREF_REMEMBERED_PEERS = "consent_remembered_peers_v1"

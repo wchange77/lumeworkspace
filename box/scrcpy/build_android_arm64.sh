@@ -10,21 +10,23 @@ ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 work=${LUME_SCRCPY_WORK:-"$script_dir/build-android-arm64"}
 out=${LUME_SCRCPY_OUT:-}
 api=${LUME_SCRCPY_ANDROID_API:-28}
+target=${LUME_SCRCPY_ANDROID_TARGET:-aarch64-linux-android}
 
 usage() {
-    echo 'Usage: build_android_arm64.sh [--ndk DIR] [--work DIR] [--out FILE] [--api LEVEL]'
+    echo 'Usage: build_android_arm64.sh [--ndk DIR] [--work DIR] [--out FILE] [--api LEVEL] [--target TRIPLE]'
 }
 die() { echo "build_android_arm64: $*" >&2; exit 1; }
 
 while (( $# )); do
     case $1 in
-        --ndk|--work|--out|--api)
+        --ndk|--work|--out|--api|--target)
             [[ ${2:-} != -* && -n ${2:-} ]] || die "missing value for $1"
             case $1 in
                 --ndk) ndk=$2 ;;
                 --work) work=$2 ;;
                 --out) out=$2 ;;
                 --api) api=$2 ;;
+                --target) target=$2 ;;
             esac
             shift 2 ;;
         --help|-h) usage; exit 0 ;;
@@ -34,6 +36,7 @@ done
 
 [[ -n $ndk ]] || die "set ANDROID_NDK_HOME / ANDROID_NDK_ROOT or pass --ndk"
 [[ $api =~ ^[0-9]+$ && $api -ge 28 ]] || die "--api must be an integer >= 28 (got: $api)"
+[[ $target == "aarch64-linux-android" || $target == "x86_64-linux-android" ]] || die "unsupported --target: $target"
 if [[ -z $out ]]; then
     out="$work/liblumescrcpy.so"
 fi
@@ -62,9 +65,9 @@ esac
 [[ -n $host ]] || die "Android NDK LLVM prebuilt toolchain not found under $ndk/toolchains/llvm/prebuilt"
 
 toolchain="$ndk/toolchains/llvm/prebuilt/$host"
-cc="$toolchain/bin/aarch64-linux-android${api}-clang"
+cc="$toolchain/bin/${target}${api}-clang"
 strip_bin="$toolchain/bin/llvm-strip"
-[[ -x $cc ]] || die "Android NDK API ${api} clang required at $cc"
+[[ -x $cc ]] || die "Android NDK ${target} API ${api} clang required at $cc"
 [[ -x $strip_bin ]] || die "Android NDK llvm-strip required at $strip_bin"
 
 mkdir -p -- "$work" "$(dirname -- "$out")"
@@ -96,4 +99,7 @@ done
     -o "$out"
 
 "$strip_bin" "$out"
+verifier="$script_dir/../android/scripts/verify_16kb_alignment.py"
+[[ -f $verifier ]] || die "missing 16 KB alignment verifier: $verifier"
+python3 "$verifier" --elf "$out"
 echo "build_android_arm64: built $out ($(du -h "$out" | awk '{print $1}'))"

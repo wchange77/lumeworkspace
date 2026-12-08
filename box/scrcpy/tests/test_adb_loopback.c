@@ -263,8 +263,8 @@ static void test_validators_and_command_builder(void) {
     const char *expected =
         "CLASSPATH=/data/local/tmp/scrcpy-server app_process / com.genymobile.scrcpy.Server 3.3.4 "
         "scid=1a2b3c4d log_level=info video=true audio=true control=true video_codec=h265 "
-        "audio_codec=opus new_display=1920x1080/320 start_app=org.example.notes "
-        "display_ime_policy=local vd_destroy_content=true tunnel_forward=true "
+        "audio_codec=opus new_display=1920x1080/320 "
+        "vd_destroy_content=true tunnel_forward=true "
         "send_device_meta=true send_codec_meta=true send_frame_meta=true raw_stream=false "
         "clipboard_autosync=false cleanup=false";
     CHECK(strcmp(cmd, expected) == 0);

@@ -85,7 +85,6 @@ final class LumeCastViewModel: ObservableObject {
         case .manual:
             return !manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !manualCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !manualPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
 
@@ -99,7 +98,7 @@ final class LumeCastViewModel: ObservableObject {
         case .uri:
             return "Paste a lume://pair link to enable Pair."
         case .manual:
-            return "Enter the box address, the 6-digit code and the 64-character fingerprint to enable Pair."
+            return "Enter the box address and the 6-digit code to enable Pair."
         }
     }
 
@@ -200,6 +199,14 @@ final class LumeCastViewModel: ObservableObject {
             return
         }
 
+        pairWithCode(host: hub.host, port: hub.port, code: code, clearManualFields: false)
+    }
+
+    private func pairWithCode(host: String, port: UInt16, code: String, clearManualFields: Bool) {
+        guard !isPairing, pairedConfig == nil else { return }
+        errorMessage = nil
+        statusBanner = nil
+
         let label = LumeControlProtocol.AttachMessage.sanitizeLabel(deviceLabel)
         let chosenCodec = codec
 
@@ -217,12 +224,15 @@ final class LumeCastViewModel: ObservableObject {
             defer {
                 // Wipe one-time 6-digit pairing code from UI memory immediately.
                 self.pakeCode = ""
+                if clearManualFields {
+                    self.manualCode = ""
+                }
                 self.isPairing = false
             }
             do {
                 let result = try await LumePairingClient.enrollWithCode(
-                    host: hub.host,
-                    port: hub.port,
+                    host: host,
+                    port: port,
                     code: code,
                     label: label,
                     clientIdentity: clientIdentity
@@ -247,6 +257,9 @@ final class LumeCastViewModel: ObservableObject {
                 self.deviceLabel = config.deviceLabel
                 self.auPortText = String(config.auPort)
                 self.mediaTransportMode = config.mediaTransportMode
+                if clearManualFields {
+                    self.manualPin = ""
+                }
                 self.statusBanner = String(localized: "Paired. You can start casting now.")
                 self.successHapticCount += 1
             } catch {
@@ -326,27 +339,31 @@ final class LumeCastViewModel: ObservableObject {
         errorMessage = nil
         statusBanner = nil
 
-        let parsedURI: LumePairURI
         do {
             switch inputMode {
             case .uri:
-                parsedURI = try LumePairURI.parse(uriInput)
+                let parsedURI = try LumePairURI.parse(uriInput)
+                pair(with: parsedURI)
             case .manual:
-                let addrs = manualAddress
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                parsedURI = try LumePairURI(
-                    code: manualCode.trimmingCharacters(in: .whitespacesAndNewlines),
-                    pin: manualPin.trimmingCharacters(in: .whitespacesAndNewlines),
-                    addresses: addrs
-                )
+                switch try LumePairURI.resolveManualPairing(
+                    addressInput: manualAddress,
+                    codeInput: manualCode,
+                    pinInput: manualPin
+                ) {
+                case .pinnedURI(let parsedURI):
+                    pair(with: parsedURI)
+                case .pake(let endpoint, let code):
+                    pairWithCode(
+                        host: endpoint.host,
+                        port: endpoint.port,
+                        code: code,
+                        clearManualFields: true
+                    )
+                }
             }
         } catch {
             errorMessage = Self.userFacingErrorMessage(for: error, context: .pairing)
-            return
         }
-        pair(with: parsedURI)
     }
 
     private func pair(with parsedURI: LumePairURI) {
@@ -919,7 +936,7 @@ struct ContentView: View {
                         .textContentType(.oneTimeCode)
                         .font(.body.monospaced())
                         .focused($focusedField, equals: .manualCode)
-                    TextField("Box fingerprint (64 hex characters)", text: $viewModel.manualPin, axis: .vertical)
+                    TextField("Box fingerprint (optional, 64 hex characters)", text: $viewModel.manualPin, axis: .vertical)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .font(.footnote.monospaced())

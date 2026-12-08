@@ -89,6 +89,23 @@ static void test_gop_overflow_and_latest_irap_jump(void) {
     CHECK(q.slots == NULL && q.count == 0u && q.total_bytes == 0u);
 }
 
+static void test_pause_preserves_partial_tcp_frame(void) {
+    LumeLau1GopQueue q;
+    const uint8_t frame[LUME_SCRCPY_LAU1_HEADER_SIZE + 1u] = {0};
+    CHECK(lume_lau1_gop_queue_init(&q, 4u, 4096u) == 0);
+    CHECK(lume_lau1_gop_queue_push(&q, frame, sizeof(frame), true, 1u) == 1);
+    CHECK(lume_lau1_gop_queue_push(&q, frame, sizeof(frame), false, 2u) == 1);
+    q.slots[q.head].sent_offset = 5u;
+    lume_lau1_gop_queue_pause(&q);
+    CHECK(q.count == 1u && q.slots[q.head].sent_offset == 5u);
+    CHECK(q.total_bytes == sizeof(frame) && q.awaiting_irap);
+    CHECK(lume_lau1_gop_queue_push(&q, frame, sizeof(frame), false, 3u) == 0);
+    lume_lau1_gop_queue_destroy(&q);
+    /* Null / destroyed guards must be safe no-ops matching other public functions. */
+    lume_lau1_gop_queue_pause(NULL);
+    lume_lau1_gop_queue_pause(&q);
+}
+
 static void test_sustained_overflow_bounded_memory(void) {
     LumeScrcpyLau1Bridge br;
     CHECK(lume_scrcpy_lau1_bridge_init(&br, 3u, 0xCAFE0001u, LUME_SCRCPY_CODEC_H264) == 0);
@@ -349,22 +366,21 @@ static void test_tcp_loopback_backpressure_nonblocking(void) {
 
 static void test_unix_seqpacket_support(void) {
 #if defined(__linux__) && defined(SOCK_SEQPACKET)
-    char sock_path[128];
-    int pn = snprintf(sock_path, sizeof(sock_path), "/tmp/lume-scrcpy-seqpkt-%ld.sock", (long)getpid());
-    CHECK(pn > 0 && (size_t)pn < sizeof(sock_path));
-    unlink(sock_path);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    const char *tmp = getenv("TMPDIR");
+    char sock_dir[sizeof(addr.sun_path) - 2u];
+    int pn = snprintf(sock_dir, sizeof(sock_dir), "%s/lume-seqpkt-XXXXXX", tmp && *tmp ? tmp : ".");
+    CHECK(pn > 0 && (size_t)pn < sizeof(sock_dir));
+    CHECK(mkdtemp(sock_dir) != NULL);
+    (void)snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/s", sock_dir);
 
     int lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     CHECK(lfd >= 0);
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1u);
     CHECK(bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == 0);
     CHECK(listen(lfd, 2) == 0);
 
     int cfd = -1;
-    CHECK(lume_scrcpy_unix_seqpacket_connect(sock_path, &cfd) == 0);
+    CHECK(lume_scrcpy_unix_seqpacket_connect(addr.sun_path, &cfd) == 0);
     int sfd = accept(lfd, NULL, NULL);
     CHECK(sfd >= 0);
 
@@ -389,21 +405,23 @@ static void test_unix_seqpacket_support(void) {
     close(sfd);
     close(cfd);
     close(lfd);
-    unlink(sock_path);
+    CHECK(unlink(addr.sun_path) == 0);
+    CHECK(rmdir(sock_dir) == 0);
 #else
     /* Non-Linux host (e.g. macOS): SOCK_SEQPACKET cleanly reports unsupported without crashing */
     int cfd = -1;
-    int rc = lume_scrcpy_unix_seqpacket_connect("/tmp/lume-scrcpy-nonexistent.sock", &cfd);
+    int rc = lume_scrcpy_unix_seqpacket_connect("lume-scrcpy-nonexistent.sock", &cfd);
     CHECK(rc < 0 && cfd == -1);
 #endif
 }
 
 int main(void) {
     test_gop_overflow_and_latest_irap_jump();
+    test_pause_preserves_partial_tcp_frame();
     test_nonblock_split_key_request();
     test_sustained_overflow_bounded_memory();
     test_tcp_loopback_backpressure_nonblocking();
     test_unix_seqpacket_support();
-    printf("[PASS] test_gop_queue (5 test suites: anti-HOL latest-GOP + split nonblock KEY_REQUEST + 10k stress + TCP EAGAIN + SEQPACKET)\n");
+    puts("[PASS] test_gop_queue");
     return 0;
 }

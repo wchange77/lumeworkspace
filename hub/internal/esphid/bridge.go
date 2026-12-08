@@ -45,12 +45,11 @@ func TCP(addr string) (Dialer, error) {
 }
 
 type Bridge struct {
-	dial       Dialer
-	mu         sync.Mutex
-	conn       Transport
-	connected  atomic.Bool
-	state      State
-	relButtons byte
+	dial      Dialer
+	mu        sync.Mutex
+	conn      Transport
+	connected atomic.Bool
+	state     State
 }
 
 func New(dial Dialer) *Bridge { return &Bridge{dial: dial} }
@@ -135,19 +134,6 @@ func (b *Bridge) Input(ctx context.Context, ev bus.InputEvent) error {
 		return errors.Join(bus.ErrPhysicalInputRejected, err)
 	}
 	err = write(ctx, b.conn, frame)
-	if err == nil && frame.Command == CmdHIDReport {
-		if frame.Payload[0] == reportRelative {
-			b.relButtons = frame.Payload[1]
-		} else if ev.Kind == bus.InputKindMouseBtn && !ev.Down {
-			// A scroll during an absolute drag can assert this same
-			// button on the dongle's separate relative report as well.
-			remaining := b.relButtons &^ byte(1<<ev.Code)
-			if remaining != b.relButtons {
-				err = write(ctx, b.conn, Frame{CmdHIDReport, []byte{reportRelative, remaining, 0, 0, 0}})
-				b.relButtons = remaining
-			}
-		}
-	}
 	if err != nil {
 		// A partial write can invalidate framing; don't append another frame
 		// on that connection. The first write after reconnect clears the peer.
@@ -160,7 +146,6 @@ func (b *Bridge) ReleaseAll(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	frame := b.state.ReleaseAll()
-	b.relButtons = 0
 	if b.conn == nil {
 		return ErrDisconnected
 	}
@@ -183,7 +168,6 @@ func (b *Bridge) disconnect() {
 
 func (b *Bridge) closeLocked() {
 	b.state.ReleaseAll()
-	b.relButtons = 0
 	b.connected.Store(false)
 	b.conn.Close()
 	b.conn = nil

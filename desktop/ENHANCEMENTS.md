@@ -14,7 +14,7 @@ To avoid merge pain across upstream `mcp` updates:
    - `brand:` — automated output of `desktop/scripts/apply_branding.py`
    - `feat(window-capture):` — Extension A (Windows WGC single-window capture)
    - `feat(input-coexist):` — Extension B (third-party KM sharing coexistence)
-   - `feat(vdisplay):` — Extension C.1 (`usbmmidd_v2` virtual multi-display toggle)
+   - `feat(vdisplay):` — Extension C.1 (MIT `VirtualDrivers/Virtual-Display-Driver` virtual multi-display toggle)
    - `feat(macos-signing):` — Extension C.2 (macOS stable local self-signing)
 
 ---
@@ -76,16 +76,17 @@ Multi-computer developers frequently run Input Leap, Deskflow, Barrier, Synergy,
 
 ---
 
-## 3. Integrated `usbmmidd_v2` Virtual Multi-Display Toggle & macOS Stable Self-Signing
+## 3. Integrated MIT Virtual Multi-Display Toggle & macOS Stable Self-Signing
 
-### 3.1 Windows Virtual Multi-Display Toggle (`usbmmidd_v2`)
+### 3.1 Windows Virtual Multi-Display Toggle (`VirtualDrivers/Virtual-Display-Driver`, MIT)
 
 #### Motivation
 Headless or single-monitor Windows hosts need 1–4 virtual displays to project multiple spatial screens into AR glasses without physical HDMI/DP dummy plugs.
 
 #### Licensing & Distribution Rule
-- **Do NOT commit third-party `usbmmidd_v2` binary driver payloads into the GPL-3.0 LumeWorkspace repository.**
-- The open-source wrapper accepts an administrator-provisioned package at `%ProgramFiles%\LumeWorkspace\usbmmidd_v2`. Before invoking its installer or control utility, it requires canonical paths, rejects reparse points, and checks the owner and DACL on the installation directories and each payload. Only SYSTEM, Administrators and TrustedInstaller may own these paths or have write access.
+- **Closed-source virtual display drivers are completely removed.** LumeWorkspace exclusively uses the MIT-licensed [`VirtualDrivers/Virtual-Display-Driver`](https://github.com/VirtualDrivers/Virtual-Display-Driver) (`MttVDD`, pinned in `desktop/extensions/VDD_MIT_PIN.txt`).
+- **Do NOT commit binary driver payloads (`.sys`/`.dll`/`.inf`/`.cat`) into the GPL-3.0 LumeWorkspace repository** or bundle them into standard installers (`smoke_desktop.py` rejects any bundled driver artifacts).
+- The session helper requires an administrator-managed device binding at `%ProgramFiles%\LumeWorkspace\vdd-mit-device.txt`. Before invoking the driver, it verifies canonical paths, rejects reparse points, and checks the owner and DACL on the installation directories and binding file via `windows_driver_acl.h`. Only SYSTEM, Administrators, and TrustedInstaller may own these paths or have write access.
 - Run the host policy tests from an x64 MSVC Developer Command Prompt at the repo root. The test uses in-memory security descriptors and requires no driver installation.
 
   ```bat
@@ -93,29 +94,20 @@ Headless or single-monitor Windows hosts need 1–4 virtual displays to project 
   "%TEMP%\lume_driver_acl_test.exe"
   ```
 
-#### Isolated Implementation (`apps/desktop/src/lume_ext/vdisplay_win.{h,cpp}`)
-- **Driver Detection**: Query installed Indirect Display Drivers via SetupAPI (`SetupDiGetClassDevs` on `GUID_DEVCLASS_DISPLAY`) or `pnputil /enum-drivers` to verify `usbmmidd` presence before enabling UI toggles.
-- **Privilege-Safe Toggle via `LumeWorkspaceService`**:
-  - Execute `deviceinstaller64 enableidd 1` (add virtual display, up to 4) and `deviceinstaller64 enableidd 0` (remove virtual display) through the installed `LumeWorkspaceService` IPC channel (`branding.json -> windows_service_name`) so toggling displays from the desktop UI or AR Box Hub does not spam UAC prompts.
-- **Display Profile & Lifecycle**:
-  - Apply requested resolution/refresh (e.g., `1920x1080@60`, `2560x1440@60`) using `EnumDisplayDevicesW` + `ChangeDisplaySettingsExW`.
-  - Map each active virtual `HMONITOR` deterministically to a `TileControlBus` `tile_id`.
-  - On graceful host shutdown, disable created virtual displays automatically unless `persist_virtual_displays = true` is configured, preventing orphaned off-screen windows when returning to a physical monitor.
+#### Sole Default Provider (`apps/desktop/src/lume_ext/vdisplay_win.h` + `vdd_mit_win.h`)
 
-#### MIT Virtual Display Driver migration
+`extensions/vdd_mit_win.h` and `extensions/vdisplay_win.h` implement the sole, default MIT backend for `--virtual-displays status|0..4`. Legacy closed-source fallback paths have been removed; missing, invalid, redirected, or user-writable device bindings fail closed (`mit_vdd_config_missing` / `mit_vdd_config_invalid_or_untrusted`) before work is queued.
 
-`extensions/vdd_mit_win.h` implements the MIT backend for `--virtual-displays status|0..4`. Standard builds use the existing provider. A build with MIT support selects it only when the session helper reads an administrator-managed device binding.
-
-1. Build on Windows with `python desktop/scripts/build_desktop.py --work-dir "$env:LUME_BUILD_DIR" --mit-vdd`. In a prepared source tree, the equivalent Xmake option is `--LUME_ENABLE_MIT_VDD=true`.
-2. Provision one signed MttVDD device for LumeWorkspace. Use `Get-PnpDevice -PresentOnly -Class Display` to find its instance ID and assign it to `$OwnedInstanceId`. From elevated PowerShell, write the ID followed by `require-pipe-dacl` on its own line to enable the production pipe check. The file and its parent directories must have privileged owners and DACLs that grant write access only to privileged identities.
+1. Build on Windows with `python desktop/scripts/build_desktop.py --work-dir "$env:LUME_BUILD_DIR"` (`--LUME_ENABLE_MIT_VDD=true` is enabled unconditionally by default).
+2. Provision one signed MttVDD device for LumeWorkspace. Use `Get-PnpDevice -PresentOnly -Class Display` to find its instance ID and assign it to `$OwnedInstanceId`. From elevated PowerShell, generate and lock down the binding file (enabling `require-pipe-dacl` by default):
 
    ```powershell
    $binding = Join-Path $env:ProgramFiles 'LumeWorkspace\vdd-mit-device.txt'
-   Set-Content -LiteralPath $binding -Value @($OwnedInstanceId, 'require-pipe-dacl') -Encoding Ascii
+   python desktop/scripts/vdd_mit_config.py --generate-binding $OwnedInstanceId --output $binding
    icacls $binding /setowner '*S-1-5-32-544'
    ```
 
-3. Restart the session helper through the service and run `lumeworkspace.exe --virtual-displays status`. Look for `"provider":"mit_vdd"` and `"require_pipe_dacl":true` for a production binding. Use `--virtual-displays 1..4` to set a count and `--virtual-displays 0` to drain the device before switching providers. An absent binding selects the existing provider. Invalid, redirected and writable bindings fail closed before work is queued. A one-line binding retains compatibility with independently provisioned upstream drivers.
+3. Restart the session helper through the service and run `lumeworkspace.exe --virtual-displays status`. Look for `"provider":"mit_vdd"` and `"require_pipe_dacl":true` for a production binding. Use `--virtual-displays 1..4` to set a count and `--virtual-displays 0` to disable the owned PnP device and clean up orphaned displays. A one-line binding (`--allow-legacy-pipe`) retains compatibility only for local development against independently provisioned upstream drivers.
 
 The provider requires a single present MttVDD instance matching that ID. It sends UTF-16LE `PING` and `SETDISPLAYCOUNT 1..4` to the fixed local pipe, verifies the Windows driver host and limits named-pipe impersonation to identification. SetupAPI monitor enumeration confirms the count for the owned device before the operation succeeds. [MIT license](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/master/LICENSE) · [Driver pipe implementation](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/d2ad2d565a740b47db2f890fdd31b3e65e6952e7/Virtual%20Display%20Driver%20%28HDR%29/MttVDD/Driver.cpp#L2220-L2253)
 
@@ -129,8 +121,9 @@ The upstream pipe grants Everyone full access. With `require-pipe-dacl` enabled,
 - [ ] Inspect the pipe owner and effective DACL on a connected handle via `GetSecurityInfo`. Confirm that ordinary user, Authenticated Users, Everyone and anonymous tokens lack connection, write, DACL change, ownership change and pipe-instance creation rights. `FILE_GENERIC_WRITE` includes `FILE_CREATE_PIPE_INSTANCE`. [Windows named-pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
 - [ ] On a clean release image, verify the approved helper can send `PING` and set a count. Verify a standard user and a remote client cannot open the vendor pipe. Check that a local process posing as the endpoint fails the helper's driver-host check. Repeat after driver restart and upgrade.
 - [ ] Protect the device binding and driver settings with administrator-owned ACLs. Record the verified driver package hash, approved pipe DACL and access test results for the release.
+- [ ] Run `lume-direct-win.exe --doctor --json` and `python3 desktop/scripts/bringup_check.py --doctor --json` on the target Windows host before shipping: confirm `mit_vdd_hardening` passes (`vdd-mit-device.txt` protected ACL + `require-pipe-dacl=true` + single present `Root\MttVDD` instance + restricted `MTTVirtualDisplayPipe` DACL with `PIPE_REJECT_REMOTE_CLIENTS` and `WUDFHost.exe` host verification), zero conflicting third-party IDD drivers, and no stale display topology crash journal.
 
-After preparing the pinned source, run the provider test from the repo root in an x64 MSVC Developer Command Prompt. Set `LUME_BUILD_DIR` to the build workspace. The test checks real named pipes with explicit DACLs and runs 128 switch and orphan cleanup cycles against a simulated display device.
+Cross-platform C++17 ASan/UBSan provider tests run directly in CI (`desktop-extensions-cpp`) on Linux/macOS, and full Win32 pipe DACL tests run in an x64 MSVC Developer Command Prompt after preparing the pinned source:
 
 ```bat
 cl /nologo /std:c++17 /EHsc /I"%LUME_BUILD_DIR%\source\apps\desktop\src" /Fo"%TEMP%\lume_vdd_mit_test.obj" /Fe"%TEMP%\lume_vdd_mit_test.exe" desktop\extensions\vdd_mit_test.cpp Setupapi.lib Cfgmgr32.lib Advapi32.lib Uuid.lib
@@ -139,11 +132,11 @@ cl /nologo /std:c++17 /EHsc /I"%LUME_BUILD_DIR%\source\apps\desktop\src" /Fo"%TE
 
 Commercial release checklist
 
-- [ ] Pin the upstream revision and include its MIT copyright and license in the release notices. Review licenses of the selected source and package contents, and record the release package hash for each supported architecture.
+- [x] Pin the upstream revision (`desktop/extensions/VDD_MIT_PIN.txt`) and include its MIT copyright and license in `THIRD_PARTY_NOTICES.md`. Remove closed-source virtual display wrappers and enforce zero residue in `tools/audit-public.sh`.
 - [ ] Build and stage a properly signed PnP package through the elevated installer. Verify the package catalog and expected publisher on the release image. Run HLK and submit through the Windows Hardware Compatibility Program for retail Windows Update distribution when applicable. [Microsoft driver signing options](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings)
 - [ ] Verify the install tree, settings and pipe permissions. Run on clean supported Windows images with Secure Boot and Memory Integrity enabled. Exercise standard-user status/set-count through the service and verify that unexpected paths, writable packages and invalid commands fail.
 - [ ] Verify `0 → 2 → 3 → 0`, repeated toggles, helper and OS restart, sleep/resume, physical monitor hot-plug, display capture through each change, upgrade, and uninstall. Confirm that Windows removes every owned display without touching unrelated monitors.
-- [ ] Drain owned legacy displays before switching providers. Leave user-managed devices to their administrator. Verify rollback to the previous signed release. Run the installer scan to reject USBMMIDD and MttVDD payloads. Provision the signed driver separately.
+- [ ] Run the installer scan (`smoke_desktop.py`) to reject bundled virtual display driver payloads. Provision the signed MIT driver separately.
 
 ### 3.2 macOS Stable Local Self-Signing Workflow
 
@@ -181,7 +174,8 @@ macOS TCC binds **Screen Recording** and **Accessibility** permissions to an app
 | Branding Layer | `apps/desktop/src/branding/lume_branding.h` (generated) | `apply_branding.py` automated touchpoints |
 | A. Single-Window Capture | `window_capture_win.{h,cpp}` | Capture config enum + Windows capture factory dispatch |
 | B. KM Sharing Coexistence | `input_coexist.{h,cpp}` | `config_center` mode field + hook/sink guard wrapper |
-| C.1 `usbmmidd_v2` Toggle | `vdisplay_win.{h,cpp}` | `LumeWorkspaceService` IPC handler + display settings panel |
+| C.1 MIT VDD Toggle | `vdisplay_win.h`, `vdd_mit_win.h`, `VDD_MIT_PIN.txt` | `LumeWorkspaceService` IPC handler + session helper MIT provider |
+| C.1b Topology Recovery, Window Rescue & Doctor | `display_topology_win.h`, `window_rescue_win.h`, `host_doctor_win.h` | `desktop/direct_win/main.cpp` (`--restore-displays`, `--doctor`) + `desktop/scripts/bringup_check.py` (`--doctor`) |
 | C.2 macOS Stable Signing | `xmake` post-build hook / CI release step | `Info.plist` bundle ID (handled by `apply_branding.py`) |
 | D. LumeBox Dark Theme | none: `desktop_theme.py` recolours the generated `.slint` copies from `branding.json` → `desktop_theme` | `--style fluent-light` → `fluent-dark` in `apps/desktop/xmake/rules/slint.lua` |
 
@@ -192,3 +186,28 @@ The opt-in [desktop Hub bridge](hubbridge/README.md) attaches a `desktop` tile t
 ## 6. Windows direct capture prototype
 
 The [WGC/D3D11 bridge](direct_win/README.md) publishes selected window or monitor surfaces as Contract 1 DXGI shared handles in a bounded FrameIngress tile.
+
+## 7. Windows Display-Topology Recovery, Window Rescue & Host `--doctor`
+
+### Crash-Safe Display Topology Recovery (`desktop/extensions/display_topology_win.h`)
+- **Pre-Session Atomic Journal**: Before activating MIT `Root\MttVDD` virtual displays, `SnapshotBeforeSession` records active physical monitors keyed by stable EDID/connector/device-path identifiers (surviving `AdapterLuid` drift across GPU resets or reboots) and writes `%LOCALAPPDATA%\LumeWorkspace\display-topology.journal` atomically (`write temp -> fsync/FlushFileBuffers -> atomic rename`, rejecting symlinks/reparse points and sealing with a 64-bit FNV-1a integrity checksum). An existing unrecovered crash journal is preserved by default so restart loops cannot clobber the original physical layout.
+- **Black-Screen & Clone-Mode Repair**:
+  - `ensure_primary_physical_active`: detects when zero physical monitors are active (e.g., only a virtual display remains active) and re-activates the saved or highest-resolution available physical display at `(0, 0)` as primary.
+  - `fix_vdd_clone`: detects accidental VDD clone-mode collapse (shared `(AdapterLuid, source_id)`, shared `clone_group_id`, or overlapping origin) and moves virtual displays to non-overlapping extended coordinates with distinct `source_id` values.
+  - `verify_restored`: re-queries live CCD paths after `SetDisplayConfig` to confirm active physical monitors, non-cloned state, and disabled VDD targets before clearing the journal; if verification fails, the journal is retained for diagnostics and retry.
+  - `RelayoutLimiter`: debounces rapid `WM_DISPLAYCHANGE` hotplug bursts and trips a bounded cooldown circuit breaker during oscillating dock/cable storms.
+- **CLI Recovery Hook**: `lume-direct-win.exe --restore-displays [--journal <path>]` performs a safe exit-0 no-op when no journal exists, and restores saved physical topology + evacuates stranded windows on unclean-shutdown startup or installer upgrade/uninstall.
+
+### Stranded Off-Screen Window Rescue (`desktop/extensions/window_rescue_win.h`)
+- `PlanWindowRescue` and `RescueStrandedWindows` evacuate visible top-level application windows stranded on detached or virtual displays (or dragged off-screen) back onto the primary physical work area while skipping minimized, cloaked, untitled, and tool windows.
+- Applies cross-monitor DPI scaling and work-area size clamping (preserving taskbar margins and cascading multiple windows), restores maximized windows prior to moving across monitors, and performs a post-move `GetWindowRect` settle re-check to correct `WM_DPICHANGED` drift.
+
+### Read-Only Host `--doctor` Diagnostics (`desktop/extensions/host_doctor_win.h`, `desktop/scripts/bringup_check.py`)
+- Both `lume-direct-win.exe --doctor [--json] [--journal <path>]` and `python3 desktop/scripts/bringup_check.py --doctor [--json] [--journal <path>]` run strictly read-only host checks covering:
+  1. Conflicting third-party IDD / virtual display drivers and duplicate `Root\MttVDD` instances;
+  2. RDP / remote session detection (`SM_REMOTESESSION` / `SESSIONNAME`);
+  3. Multi-GPU hybrid adapter output ownership mismatches (iGPU/dGPU DXGI shared-handle risk);
+  4. HDR / 10-bit output notes against Contract 1 8-bit `LUME_FMT_BGRA8` WGC capture;
+  5. Stale or corrupted display topology crash journal detection;
+  6. MIT `MttVDD` commercial hardening status (`VDD_MIT_PIN.txt` clearance, admin-protected `vdd-mit-device.txt` binding, `require-pipe-dacl`, single-instance binding parity, and read-only `MTTVirtualDisplayPipe` DACL / `PIPE_REJECT_REMOTE_CLIENTS` / `WUDFHost.exe` verification).
+- Cross-platform C++17 ASan/UBSan tests (`desktop/extensions/display_topology_test.cpp`, also executed inside CI job `desktop-extensions-cpp` via `vdd_mit_test.cpp`) and Python unit tests (`desktop/scripts/test_bringup_check.py`) validate the full recovery, window-rescue, and doctor matrices without mutating host displays.

@@ -22,6 +22,7 @@ import (
 
 const sourceProtocol = "lume-source-v1"
 const mediaProtocol = "lume-media-v1"
+const scrcpyPath = "/v1/scrcpy"
 
 type Gateway struct {
 	store    *pairing.TrustStore
@@ -30,6 +31,7 @@ type Gateway struct {
 	bus      *bus.Server
 	signaler http.Handler
 	events   *Events
+	scrcpy   *bus.ScrcpyConsent
 
 	mu     sync.Mutex
 	live   map[net.Conn]string
@@ -49,6 +51,13 @@ func NewGateway(store *pairing.TrustStore, pairs *pairing.Manager, hub *pairing.
 	return &Gateway{store: store, pairs: pairs, hub: hub, bus: b, signaler: signaler, events: events,
 		live: make(map[net.Conn]string), media: make(map[uint32]*mediaBinding),
 		pakeSessions: make(map[string]pakeSession)}
+}
+
+// WithScrcpyConsent enables the dedicated scrcpy route before the server starts.
+// The bus must use the same consent relay as its OnSourceDecision hook.
+func (g *Gateway) WithScrcpyConsent(consent *bus.ScrcpyConsent) *Gateway {
+	g.scrcpy = consent
+	return g
 }
 
 type connKey struct{}
@@ -103,6 +112,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/ready":
 		w.WriteHeader(http.StatusNoContent)
+	case dev.Kind == string(bus.TileKindScrcpy):
+		if g.scrcpy != nil && r.Method == http.MethodGet && r.URL.Path == scrcpyPath && wantsUpgrade(r, sourceProtocol) {
+			g.serveSource(w, dev)
+		} else {
+			http.NotFound(w, r)
+		}
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/source" && wantsUpgrade(r, sourceProtocol):
 		g.serveSource(w, dev)
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/media" && r.ProtoMinor == 1 && wantsUpgrade(r, mediaProtocol):
@@ -166,11 +181,12 @@ func (g *Gateway) serveSource(w http.ResponseWriter, dev pairing.Device) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
 	if !g.track(conn, dev.ID) {
+		_ = conn.Close()
 		return
 	}
 	defer g.untrack(conn)
+	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(time.Second))
 	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + sourceProtocol + "\r\n\r\n"); err != nil {
 		return
@@ -178,12 +194,17 @@ func (g *Gateway) serveSource(w http.ResponseWriter, dev pairing.Device) {
 	if err := rw.Flush(); err != nil {
 		return
 	}
-	g.bus.ServeSource(conn, rw, dev.ID, dev.Kind, func() bool {
+	allowed := func() bool {
 		g.mu.Lock()
 		running := !g.closed
 		g.mu.Unlock()
 		return running && g.store.IsAuthorized(dev.ID)
-	})
+	}
+	if dev.Kind == string(bus.TileKindScrcpy) {
+		g.scrcpy.Serve(g.bus, conn, rw, dev.ID, allowed)
+	} else {
+		g.bus.ServeSource(conn, rw, dev.ID, dev.Kind, allowed)
+	}
 }
 
 func (g *Gateway) track(conn net.Conn, id string) bool {

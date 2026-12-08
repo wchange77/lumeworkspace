@@ -73,11 +73,17 @@ internal class RenderHost(
     private var extCount = 0
     private var extDrainScheduled = false
     private var extStreamStartQueued = false
+    private var internalImuRunning = false
     @Volatile private var lastUsbHidSampleNs = 0L
     private val drainExternalImu = Runnable { drainExternalSamples() }
     private val usbHidImu = UsbHidImuReader(
         context = context,
-        onStateChange = onUsbImuState,
+        onStateChange = { state ->
+            val usbActive = state == UsbImuState.ACTIVE
+            imuArbiter.setExternalHardwareAttached(usbActive)
+            handler.post { syncInternalImuFeed(usbActive) }
+            onUsbImuState(state)
+        },
         onSample = ::enqueueUsbHidSample,
     )
     private val externalPose = ExternalPoseBridge(onSample = ::enqueueLoopbackPoseSample)
@@ -105,10 +111,25 @@ internal class RenderHost(
         if (!active) {
             hub.start()
             active = true
-            imu.start()
             externalPose.start()
             usbHidImu.start()
+            val usbActive = usbHidImu.currentState == UsbImuState.ACTIVE
+            imuArbiter.setExternalHardwareAttached(usbActive)
+            syncInternalImuFeed(usbActive)
             startSurface()
+        }
+    }
+
+    private fun syncInternalImuFeed(usbActive: Boolean) {
+        if (!active) return
+        if (usbActive) {
+            if (internalImuRunning) {
+                imu.stop()
+                internalImuRunning = false
+            }
+        } else if (!internalImuRunning) {
+            imu.start()
+            internalImuRunning = true
         }
     }
 
@@ -128,7 +149,10 @@ internal class RenderHost(
             lastUsbHidSampleNs = 0L
             clearExternalQueue()
             handler.removeCallbacks(drainExternalImu)
-            imu.stop()
+            if (internalImuRunning) {
+                imu.stop()
+                internalImuRunning = false
+            }
             imuArbiter.reset()
             externalAlignment.reset()
             pendingExternalStreamStart = false

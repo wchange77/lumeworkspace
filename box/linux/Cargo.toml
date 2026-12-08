@@ -17,6 +17,7 @@ path = "src/main.rs"
 [features]
 default = []
 native-vulkan = ["lume-box/native-vulkan", "lume-render/native-vulkan"]
+kms = []
 
 [dependencies]
 lume-box = { path = "../crates/runtime" }

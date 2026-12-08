@@ -4,7 +4,7 @@
 
 ## 构建安装包
 
-使用 Python 3.9+、Git 和 [upstream.json](upstream.json) 指定的 Xmake。`--work-dir` 指向数据盘上的专用构建目录。
+使用 Python 3.9+、Git 和 [upstream.json](upstream.json) 指定的 Xmake 版本。打包也按清单中的 Git 提交锁定 Xmake 依赖配方和 Windows 预编译索引；索引曾被改动或版本不匹配时停止构建，不回退到远端最新版本。`--work-dir` 指向数据盘上的专用构建目录。
 
 ```sh
 python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR" --version v0.3.0
@@ -18,7 +18,7 @@ python3 desktop/scripts/build_desktop.py --work-dir "$LUME_BUILD_DIR" --version 
 
 macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeWorkspace Local Development`。重建和升级沿用同一身份与应用 ID `io.lumeworkspace.desktop`。`APPLE_DEVELOPER_ID` 可选用 Developer ID，`--adhoc-mac-test` 生成带 `adhoc-test` 后缀的 CI 验证镜像。后者只用于载入和启动检查。
 
-两个写法 `--version 0.3.0` 和 `--version v0.3.0` 都会在程序、安装包和文件名中使用 `0.3.0`。打包脚本解包审计并运行包内程序，验收后把安装包和 `SHA256SUMS.txt` 写到 `dist/` 或 `--output` 指定的目录。清单按文件名排序，覆盖本次生成的全部安装包。
+版本可写作 `0.3.0` 或 `v0.3.0`，产物统一使用 `0.3.0`。次版本、补丁号都必须在 0–99，超出时在构建或发布预检时拒绝。打包脚本解包审计并运行包内程序，验收后把安装包和 `SHA256SUMS.txt` 写到 `dist/` 或 `--output` 指定的目录。清单按文件名排序，覆盖本次生成的全部安装包。
 
 加 `--bundle-hubbridge` 时用 Go 构建并随包附带 `lume-hubbridge`，文件名带 `-hubbridge`。普通包省略该程序。附带的程序需手动启动，并显式传入含 `"enabled": true` 的配置。[HubBridge 使用说明](hubbridge/README.md)
 
@@ -52,7 +52,9 @@ macOS 本地签名在 Keychain 中使用始终可信的代码签名身份 `LumeW
 
 在 Windows 交互会话中，从生成的 `source/` 目录运行 `xmake run lume_wgc_smoke`，测试窗口缩放、最小化、恢复和关闭。
 
-虚拟屏由已安装服务的会话助手处理。由管理员将正规驱动包放在 `%ProgramFiles%\LumeWorkspace\usbmmidd_v2`，保留安装目录的默认权限。用 `--virtual-displays 1..4` 设置数量。命令输出 JSON，发现已有虚拟屏时会保护现有布局。显式执行 `--virtual-displays 0` 可关闭本次添加的显示器，或在会话助手重启后清理遗留的 usbmmidd 显示器。自动显示任务运行期间会拒绝手动切换。模式与位置可在 Windows 显示设置中调整。
+虚拟屏由已安装服务的会话助手处理，唯一且默认采用开源 MIT [`VirtualDrivers/Virtual-Display-Driver`](https://github.com/VirtualDrivers/Virtual-Display-Driver)（`MttVDD`，版本锁定于 `desktop/extensions/VDD_MIT_PIN.txt`）。由管理员单独安装带受保护管道 DACL 的签名 `MttVDD` 驱动，并使用 `python3 desktop/scripts/vdd_mit_config.py --generate-binding "<INSTANCE_ID>"` 生成受管理员 ACL 保护的 `%ProgramFiles%\LumeWorkspace\vdd-mit-device.txt`（默认开启 `require-pipe-dacl`）。在本机控制台运行 `--virtual-displays 1..4` 时，只接管管理员绑定、尚未启用的唯一 MIT 设备；必须先保存物理显示布局。自动显示任务运行期间会拒绝手动切换。模式与位置仍可在 Windows 显示设置中调整。
+
+驱动掉线或会话助手重启后，只回收有受保护恢复记录的 Lume 虚拟屏。先恢复并核对物理布局，再停用绑定设备；不接管第三方虚拟屏，也不在无法确认物理屏可用时强制关闭。恢复未完成会留档，并在 `--virtual-displays status` 中提示。`--virtual-displays 0` 可显式清理绑定设备（包括旧版遗留的虚拟屏），仍需确认有本机物理屏。助手不提升权限：设备启停仍需 Windows 允许，权限不足时保留恢复记录供管理员处理。
 
 ## 跟进上游与验收
 

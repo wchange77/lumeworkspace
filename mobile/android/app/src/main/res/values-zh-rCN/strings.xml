@@ -54,7 +54,7 @@
     <string name="quick_connecting">正在连接…</string>
     <string name="quick_select_box_first">请先在上方选择一台盒子，或点击「重新搜索」。</string>
     <string name="quick_code_invalid">请输入盒子上显示的 6 位数字配对码。</string>
-    <string name="advanced_qr_hint">也可以用手机相机扫描盒子二维码，或在下方粘贴 lume://pair 配对链接。</string>
+    <string name="advanced_qr_hint">未自动发现盒子时，可在下方输入盒子 IP 和 6 位配对码直接连接（指纹留空），或粘贴 lume://pair 配对链接。</string>
     <string name="pair_paste">粘贴配对链接</string>
     <string name="pair_button">配对</string>
     <string name="pair_in_progress">正在配对…</string>
@@ -65,7 +65,7 @@
     <string name="hint_uri">lume://pair 配对链接</string>
     <string name="hint_host">盒子地址或 IP</string>
     <string name="hint_port">盒子 TLS 端口，例如 8443</string>
-    <string name="hint_pin">盒子指纹（64 位十六进制）</string>
+    <string name="hint_pin">盒子指纹（可选，64 位十六进制）</string>
     <string name="hint_code">6 位配对码</string>
     <string name="hint_label">这台手机的名称</string>
     <string name="hint_tile">画面编号（默认 1）</string>

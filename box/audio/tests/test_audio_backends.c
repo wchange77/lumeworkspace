@@ -331,9 +331,61 @@ static void test_null_backend_and_auto_fallback_cascade(void) {
     lume_audio_bus_destroy(bus);
 }
 
+static void test_aaudio_start_wait_timeout_and_disconnect_rejected(void) {
+    fake_aaudio_reset();
+
+    LumeAudioBus *bus = NULL;
+    CHECK(lume_audio_bus_create(NULL, &bus) == LUME_AUDIO_OK, "create bus wait-fail");
+    CHECK(lume_audio_bus_attach_tile(bus, 1u) == LUME_AUDIO_OK, "attach tile 1");
+
+    LumeAudioBackendConfig cfg;
+    lume_audio_backend_config_init(&cfg);
+    cfg.preferred_kind = LUME_AUDIO_BACKEND_AAUDIO;
+
+    LumeAudioBackend *backend = NULL;
+    CHECK(lume_audio_backend_create(bus, &cfg, &backend) == LUME_AUDIO_OK && backend != NULL,
+          "create AAudio backend for wait-fail");
+
+    /* 1. waitForStateChange times out while stream stays STARTING -> start must fail & flag restart. */
+    fake_aaudio_fail_next_start_wait(AAUDIO_ERROR_TIMEOUT, AAUDIO_STREAM_STATE_STARTING);
+    CHECK(lume_audio_backend_start(backend) == -ETIMEDOUT,
+          "AAudio start returns -ETIMEDOUT on waitForStateChange timeout");
+    LumeAudioBackendStats bstats;
+    lume_audio_backend_get_stats(backend, &bstats);
+    CHECK(bstats.state != LUME_AUDIO_BACKEND_RUNNING,
+          "state is NOT RUNNING after wait timeout");
+    CHECK(lume_audio_backend_needs_restart(backend),
+          "needs_restart flagged true after start wait timeout");
+
+    /* 2. Restart whose start wait returns OK but final state is DISCONNECTED -> must fail closed. */
+    fake_aaudio_fail_next_start_wait(AAUDIO_OK, AAUDIO_STREAM_STATE_DISCONNECTED);
+    CHECK(lume_audio_backend_restart(backend) == LUME_AUDIO_ERR_DISCONNECTED,
+          "AAudio restart fails with DISCONNECTED when stream never reaches STARTED");
+    lume_audio_backend_get_stats(backend, &bstats);
+    CHECK(bstats.state == LUME_AUDIO_BACKEND_DISCONNECTED,
+          "state reflects DISCONNECTED when final wait state is DISCONNECTED");
+    CHECK(lume_audio_backend_needs_restart(backend),
+          "needs_restart remains true after failed restart");
+
+    /* 3. Subsequent clean restart reaches STARTED and enters RUNNING. */
+    CHECK(lume_audio_backend_restart(backend) == LUME_AUDIO_OK,
+          "subsequent clean restart succeeds");
+    lume_audio_backend_get_stats(backend, &bstats);
+    CHECK(bstats.state == LUME_AUDIO_BACKEND_RUNNING && !lume_audio_backend_needs_restart(backend),
+          "backend RUNNING after clean restart");
+
+    lume_audio_backend_destroy(backend);
+    FakeAAudioStats fstats;
+    fake_aaudio_get_stats(&fstats);
+    CHECK(fstats.streams_live == 0 && fstats.builders_live == 0 && fstats.bad_calls == 0,
+          "zero leaks or bad AAudio calls after start-wait failures");
+    lume_audio_bus_destroy(bus);
+}
+
 int main(void) {
     test_aaudio_full_lifecycle_and_disconnect_recovery();
     test_aaudio_s16_fallback_format();
+    test_aaudio_start_wait_timeout_and_disconnect_rejected();
     test_null_backend_and_auto_fallback_cascade();
 
     if (g_failures != 0) {

@@ -263,6 +263,7 @@ if [[ -n "$CC_BIN" ]]; then
       -I"$ROOT/box/airplay" -I"$ROOT/box/audio/include" \
       "$ROOT/box/airplay/test_airplay_audio.c" "$ROOT/box/airplay/airplay_audio.c" \
       "$ROOT/box/audio/src/audio_bus.c" "$ROOT/box/audio/src/ring_buffer.c" "$ROOT/box/audio/src/audio_route_json.c" \
+      "$ROOT/box/audio/src/laf1_ingress.c" \
       -lm -ldl -lpthread -o "$out_dir/test_airplay_audio" && \
       "$out_dir/test_airplay_audio" && \
     "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer \

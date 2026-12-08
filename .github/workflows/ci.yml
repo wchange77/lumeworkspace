@@ -704,6 +704,7 @@ jobs:
             -Ibox/airplay -Ibox/audio/include \
             box/airplay/test_airplay_audio.c box/airplay/airplay_audio.c \
             box/audio/src/audio_bus.c box/audio/src/ring_buffer.c box/audio/src/audio_route_json.c \
+            box/audio/src/laf1_ingress.c \
             -lm -ldl -lpthread -o "$RUNNER_TEMP/test_airplay_audio"
           "$RUNNER_TEMP/test_airplay_audio"
 

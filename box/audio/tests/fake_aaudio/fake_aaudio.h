@@ -39,6 +39,7 @@ void fake_aaudio_get_stats(FakeAAudioStats *out);
 
 /* Fault / behavior controls. */
 void fake_aaudio_fail_next_open(aaudio_result_t err);
+void fake_aaudio_fail_next_start_wait(aaudio_result_t wait_rc, aaudio_stream_state_t state_after_start);
 void fake_aaudio_set_forced_format(aaudio_format_t fmt); /* AAUDIO_FORMAT_UNSPECIFIED = honor builder */
 void fake_aaudio_set_xrun_count(int32_t xruns);
 /*

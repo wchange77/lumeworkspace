@@ -13,6 +13,7 @@ Zero-install iPhone / iPad / macOS Screen Mirroring receiver for **LumeBox** (`G
 - Exports `_airplay._tcp` and `_raop._tcp` TXT records over `stdout` JSON so Android `LumeBox` registers them cleanly through native `NsdManager` (avoiding port 5353 contention with Android's system `mdnsd`).
 - Enrolls as a local owner-trusted source on `lumehub`'s `TileControlBus` Unix socket (`bus.sock`) using OpenSSL `EVP_PKEY_ED25519` (`kind: "ios"`, dynamic portrait/landscape resize via `source.ping`, view-only input boundary unless ESP-HID is bound).
 - Wraps decrypted Annex-B H.264/H.265 frames in standard 44-byte big-endian `LAU1` TCP headers and forwards them to `LumeRtc`'s loopback hardware `MediaCodec` → `AHardwareBuffer` → Vulkan pipeline.
+- Decodes RAOP audio (PCM, ALAC, AAC through the platform decoder) to 48 kHz stereo and, only once the client is admitted, sends it as `LAF1` packets to the socket given by `--audio-socket` (or `AUDIO_SOCK` on stdin). The Android app listens there with `box/audio` and plays it through AAudio ([`box/android`](../android/README.md)).
 
 ## Host Unit Tests (C11 ASan/UBSan)
 ```bash

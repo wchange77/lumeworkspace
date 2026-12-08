@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "lume_audio_bus.h"
+#include "lume_audio_laf1.h"
 #include "airplay_audio.h"
 
 #ifndef M_PI
@@ -673,6 +674,93 @@ static void test_consent_aac_and_contract5_audio_bus_interop(void) {
     (void)unlink(sock_path);
 }
 
+static void wait_ingress(LumeAudioLaf1Ingress *in, uint64_t pushed, uint64_t rejected,
+                         LumeAudioLaf1IngressStats *st) {
+    for (int i = 0; i < 400; i++) {
+        lume_audio_laf1_ingress_get_stats(in, st);
+        if (st->packets_pushed >= pushed && st->packets_rejected >= rejected) return;
+        struct timespec ts = {0, 5000000L};
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* The receiver's audio module talks to the box's LAF1 ingress (box/audio) as in the APK. */
+static void test_receiver_to_box_audio_ingress(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] == '\0' || strlen(tmp) > 48u) tmp = "/tmp"; /* sun_path: 104 bytes on macOS */
+    char dir[96];
+    snprintf(dir, sizeof(dir), "%s/lume-ap-ingress-XXXXXX", tmp);
+    assert(mkdtemp(dir) != NULL);
+    char sock_path[128];
+    snprintf(sock_path, sizeof(sock_path), "%s/airplay.sock", dir);
+
+    LumeAudioBus *bus = NULL;
+    assert(lume_audio_bus_create(NULL, &bus) == LUME_AUDIO_OK);
+    assert(lume_audio_bus_attach_tile(bus, 9001u) == LUME_AUDIO_OK);
+    assert(lume_audio_bus_set_focused_tile(bus, 9001u) == LUME_AUDIO_OK);
+    LumeAudioLaf1Ingress *in = NULL;
+    assert(lume_audio_laf1_ingress_create(bus, sock_path, 9001u, &in) == LUME_AUDIO_OK);
+
+    lume_airplay_audio_t *audio = (lume_airplay_audio_t *)calloc(1u, sizeof(*audio));
+    assert(audio != NULL);
+    lume_airplay_audio_init(audio, 9001u);
+    assert(lume_airplay_audio_set_socket(audio, sock_path));
+    lume_airplay_audio_on_format(audio, LUME_RAOP_CT_PCM, 352u, 0x40000ull);
+
+    uint8_t pcm_be[352u * 4u];
+    for (size_t i = 0u; i < 352u; i++) {
+        uint16_t u = (uint16_t)(int16_t)(18000.0 * sin(2.0 * M_PI * 500.0 * (double)i / 44100.0));
+        pcm_be[i * 4u + 0u] = pcm_be[i * 4u + 2u] = (uint8_t)(u >> 8);
+        pcm_be[i * 4u + 1u] = pcm_be[i * 4u + 3u] = (uint8_t)(u & 0xffu);
+    }
+
+    /* Before consent nothing reaches the box. */
+    LumeAudioLaf1IngressStats st;
+    assert(!lume_airplay_audio_process(audio, LUME_RAOP_CT_PCM, pcm_be, sizeof(pcm_be), 0ull, false));
+    struct timespec settle = {0, 50000000L};
+    nanosleep(&settle, NULL);
+    lume_audio_laf1_ingress_get_stats(in, &st);
+    assert(st.connections_accepted == 0u && st.packets_pushed == 0u);
+
+    /* Admitted: four RAOP packets, resampled to 48 kHz, arrive on the bus and play. */
+    for (int i = 0; i < 4; i++) {
+        assert(lume_airplay_audio_process(audio, LUME_RAOP_CT_PCM, pcm_be, sizeof(pcm_be), 0ull, true));
+    }
+    wait_ingress(in, 4u, 0u, &st);
+    assert(st.connections_accepted == 1u && st.packets_pushed == 4u && st.packets_rejected == 0u);
+    assert(st.frames_pushed > 4u * 352u && st.frames_dropped == 0u);
+    assert(audio->packets_forwarded == 4u && audio->packets_send_dropped == 0u);
+    LumeAudioTileStats ts;
+    assert(lume_audio_bus_get_tile_stats(bus, 9001u, &ts) == LUME_AUDIO_OK);
+    assert(ts.pushed_frames == st.frames_pushed);
+    int16_t rendered[1024 * 2];
+    assert(lume_audio_bus_render_s16(bus, rendered, 1024u) == 1024u);
+    int peak = 0;
+    for (size_t i = 0u; i < 1024u * 2u; i++) {
+        int a = abs((int)rendered[i]);
+        if (a > peak) peak = a;
+    }
+    assert(peak > 1000);
+
+    /* A receiver started with another tile id is refused (fail-closed), not mixed in. */
+    lume_airplay_audio_t *other = (lume_airplay_audio_t *)calloc(1u, sizeof(*other));
+    assert(other != NULL);
+    lume_airplay_audio_init(other, 9002u);
+    assert(lume_airplay_audio_set_socket(other, sock_path));
+    lume_airplay_audio_on_format(other, LUME_RAOP_CT_PCM, 352u, 0x40000ull);
+    (void)lume_airplay_audio_process(other, LUME_RAOP_CT_PCM, pcm_be, sizeof(pcm_be), 0ull, true);
+    wait_ingress(in, 4u, 1u, &st);
+    assert(st.packets_rejected == 1u && st.packets_pushed == 4u);
+
+    lume_airplay_audio_destroy(other);
+    free(other);
+    lume_airplay_audio_destroy(audio);
+    free(audio);
+    lume_audio_laf1_ingress_destroy(in);
+    lume_audio_bus_destroy(bus);
+    assert(rmdir(dir) == 0);
+}
+
 static int mock_aac_overflow_decode(void *vctx, uint8_t ct, const uint8_t *in, size_t in_len,
                                     int16_t *out, size_t max_out, uint32_t *out_sr) {
     (void)vctx; (void)ct; (void)in; (void)in_len; (void)out; (void)max_out; (void)out_sr;
@@ -704,6 +792,7 @@ int main(void) {
     test_alac_decoder_and_fuzz();
     test_resampler_phase_continuity();
     test_consent_aac_and_contract5_audio_bus_interop();
+    test_receiver_to_box_audio_ingress();
     test_aac_decoded_frames_upper_bound();
     printf("[PASS] box/airplay airplay_audio + Contract 5 LumeAudioBus interop tests\n");
     return 0;

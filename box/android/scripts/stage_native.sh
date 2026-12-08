@@ -184,20 +184,26 @@ fi
 if [[ ! $rtc_so -ef "$out/liblume_rtc.so" ]]; then
     install -m 0644 -- "$rtc_so" "$out/liblume_rtc.so"
 fi
+# box/audio (AAudio output and the AirPlay audio socket) is linked statically into the JNI library.
+bash "$repo/box/audio/build_android_arm64.sh" --ndk "$ndk" --work "$work/audio"
 "$cc" -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wpedantic -fvisibility=hidden \
-    -ffile-prefix-map="$repo"=. -I"$work" -I"$repo/box/include" -I"$repo/rtc/include" \
+    -ffile-prefix-map="$repo"=. -I"$work" -I"$repo/box/include" -I"$repo/rtc/include" -I"$repo/box/audio/include" \
     "$android/jni/lume_box_jni.c" "$android/jni/vulkan_window.c" "$android/jni/vulkan_scene.c" \
-    -L"$work" -llume_box -L"$out" -llume_rtc -landroid -lvulkan -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+    "$android/jni/box_audio_jni.c" -L"$work/audio" -llumeaudio \
+    -L"$work" -llume_box -L"$out" -llume_rtc -landroid -lvulkan -laaudio -lm \
+    -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
     -Wl,-soname,liblume_box_jni.so \
     -Wl,--version-script="$android/jni/liblume_box_jni.map" -o "$work/liblume_box_jni.so"
 java="$android/java/org/lumeworkspace/box/LumeBox.java"
 hud_kt="$android/app/src/main/java/org/lumeworkspace/box/RustHudBridge.kt"
+audio_kt="$android/app/src/main/java/org/lumeworkspace/box/BoxAudio.kt"
 {
     sed -nE 's/.*private static native [a-z]+ (native[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_LumeBox_\1/p' "$java"
     sed -nE 's/.*external fun (nativeHud[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_RustHudBridge_\1/p' "$hud_kt"
+    sed -nE 's/.*external fun (nativeAudio[A-Za-z]+)\(.*/Java_org_lumeworkspace_box_BoxAudio_\1/p' "$audio_kt"
 } | sort -u > "$work/jni-java.exports"
 exports "$work/liblume_box_jni.so" > "$work/jni.exports"
-diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ from LumeBox.java / RustHudBridge.kt"
+diff -u "$work/jni-java.exports" "$work/jni.exports" || die "JNI exports differ from LumeBox.java / RustHudBridge.kt / BoxAudio.kt"
 
 install -m 0644 -- "$work/liblume_box.so" "$work/liblume_box_jni.so" "$out/"
 if [[ ! $hub_bin -ef "$out/liblumehub.so" ]]; then

@@ -3,5 +3,6 @@
     global:
         Java_org_lumeworkspace_box_LumeBox_native*;
         Java_org_lumeworkspace_box_RustHudBridge_native*;
+        Java_org_lumeworkspace_box_BoxAudio_native*;
     local: *;
 };

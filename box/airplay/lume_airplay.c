@@ -138,6 +138,7 @@ typedef struct {
     atomic_bool stop;
     atomic_bool tile_hidden;
     atomic_bool media_admitted;
+    bool audio_teardown_flush_pending; /* guarded by audio_mu */
     atomic_uint_least64_t active_epoch;
 } airplay_app_t;
 
@@ -1179,11 +1180,18 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
 
     pthread_mutex_lock(&app->state_mu);
     bool evicted = app->session_evicted;
+    uint64_t expected_epoch = app->conn_epoch;
     pthread_mutex_unlock(&app->state_mu);
     if (evicted) return;
 
-    bool admitted = atomic_load(&app->media_admitted);
     pthread_mutex_lock(&app->audio_mu);
+    /* Re-verify consent and session epoch inside audio_mu (the send lock) so a concurrent
+     * revoke/evict/session-switch flush cannot be raced by a pre-lock admission snapshot. */
+    if (atomic_load(&app->stop) || atomic_load(&app->active_epoch) != expected_epoch) {
+        pthread_mutex_unlock(&app->audio_mu);
+        return;
+    }
+    bool admitted = atomic_load(&app->media_admitted);
     (void)lume_airplay_audio_process(
         &app->audio, data->ct, data->data, (size_t)data->data_len,
         data->ntp_time_local, admitted);
@@ -1329,7 +1337,7 @@ static void set_mirror_state(airplay_app_t *app, bool active, int w, int h) {
     wake_bus(app);
 }
 
-static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
+static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted, bool allow_open_admit) {
     pthread_mutex_lock(&app->state_mu);
     app->conn_epoch++;
     uint64_t ep = app->conn_epoch;
@@ -1341,9 +1349,16 @@ static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
     app->verified_pk_fp[0] = '\0';
     app->client_event_emitted = false;
     lume_airplay_staged_trust_clear(&app->staged_trust);
-    app->client_admitted = !app->cfg.consent_required;
+    /* On disconnect/teardown (allow_open_admit == false), ALWAYS revoke media admission —
+     * even in open mode — because UxPlay invokes conn_destroy BEFORE raop_rtp_destroy stops
+     * the old audio RTP thread (raop.c:552-572). */
+    app->client_admitted = allow_open_admit && !app->cfg.consent_required;
+    pthread_mutex_lock(&app->audio_mu);
     atomic_store(&app->media_admitted, app->client_admitted);
-    if (app->cfg.consent_required) {
+    app->audio_teardown_flush_pending = !allow_open_admit;
+    lume_airplay_audio_on_flush(&app->audio);
+    pthread_mutex_unlock(&app->audio_mu);
+    if (app->cfg.consent_required || !allow_open_admit) {
         pthread_mutex_lock(&app->media_mu);
         close_media_locked(app);
         lume_gop_cache_clear(&app->gop_cache);
@@ -1352,10 +1367,7 @@ static uint64_t reset_client_consent(airplay_app_t *app, bool clear_evicted) {
         pthread_mutex_unlock(&app->media_mu);
     }
     pthread_mutex_unlock(&app->state_mu);
-    if (app->cfg.consent_required) {
-        pthread_mutex_lock(&app->audio_mu);
-        lume_airplay_audio_on_flush(&app->audio);
-        pthread_mutex_unlock(&app->audio_mu);
+    if (app->cfg.consent_required || !allow_open_admit) {
         pthread_mutex_lock(&app->video_url_mu);
         lume_airplay_video_url_reset(&app->video_url);
         pthread_mutex_unlock(&app->video_url_mu);
@@ -1380,7 +1392,7 @@ static void cb_conn_init(void *cls) {
     if (mirror_busy || vurl_busy) {
         return;
     }
-    uint64_t ep = reset_client_consent(app, true);
+    uint64_t ep = reset_client_consent(app, true, true);
     char msg[96];
     snprintf(msg, sizeof(msg), "{\"event\":\"connected\",\"epoch\":%llu}", (unsigned long long)ep);
     emit_json_line(app, msg);
@@ -1389,14 +1401,10 @@ static void cb_conn_init(void *cls) {
 static void cb_conn_destroy(void *cls) {
     airplay_app_t *app = (airplay_app_t *)cls;
     if (!app || atomic_load(&app->stop)) return;
-    (void)reset_client_consent(app, false);
+    /* Block media sending BEFORE UxPlay stops the old RTP threads in raop.c:562-572;
+     * final post-stop flush runs in cb_video_flush (raop.c:575). */
+    (void)reset_client_consent(app, false, false);
     set_mirror_state(app, false, 0, 0);
-    pthread_mutex_lock(&app->audio_mu);
-    lume_airplay_audio_on_flush(&app->audio);
-    pthread_mutex_unlock(&app->audio_mu);
-    pthread_mutex_lock(&app->video_url_mu);
-    lume_airplay_video_url_reset(&app->video_url);
-    pthread_mutex_unlock(&app->video_url_mu);
     emit_json_line(app, "{\"event\":\"disconnected\"}");
 }
 
@@ -1404,14 +1412,8 @@ static void cb_video_reset(void *cls, reset_type_t rt) {
     airplay_app_t *app = (airplay_app_t *)cls;
     if (!app || atomic_load(&app->stop)) return;
     if (rt == RESET_TYPE_RTP_SHUTDOWN || rt == RESET_TYPE_NOHOLD) {
-        (void)reset_client_consent(app, false);
+        (void)reset_client_consent(app, false, false);
         set_mirror_state(app, false, 0, 0);
-        pthread_mutex_lock(&app->audio_mu);
-        lume_airplay_audio_on_flush(&app->audio);
-        pthread_mutex_unlock(&app->audio_mu);
-        pthread_mutex_lock(&app->video_url_mu);
-        lume_airplay_video_url_reset(&app->video_url);
-        pthread_mutex_unlock(&app->video_url_mu);
         emit_json_line(app, "{\"event\":\"disconnected\"}");
     }
 }
@@ -1463,7 +1465,7 @@ static void cb_report_client(void *cls, char *did, char *model, char *name, bool
     /* Unverified open-LAN client (pin_mode == 0): always emit auth_strength = "none".
      * PIN-verified clients arrive exclusively via cb_register_client after UxPlay verifies
      * pair-verify step 2 (STATUS_FINISHED). */
-    uint64_t ep = reset_client_consent(app, true);
+    uint64_t ep = reset_client_consent(app, true, true);
     pthread_mutex_lock(&app->state_mu);
     app->client_event_emitted = true;
     pthread_mutex_unlock(&app->state_mu);
@@ -1504,7 +1506,19 @@ static void cb_audio_flush(void *cls) {
     lume_airplay_audio_on_flush(&app->audio);
     pthread_mutex_unlock(&app->audio_mu);
 }
-static void cb_video_flush(void *cls) { (void)cls; }
+static void cb_video_flush(void *cls) {
+    airplay_app_t *app = (airplay_app_t *)cls;
+    if (!app || atomic_load(&app->stop)) return;
+    /* UxPlay invokes video_flush on every conn_destroy — including unnotified bystander
+     * connections where patch 0002 suppressed cb_conn_destroy (raop.c:552-576). Flush
+     * audio ONLY when a real session teardown requested the post-join cleanup. */
+    pthread_mutex_lock(&app->audio_mu);
+    if (app->audio_teardown_flush_pending && !atomic_load(&app->media_admitted)) {
+        app->audio_teardown_flush_pending = false;
+        lume_airplay_audio_on_flush(&app->audio);
+    }
+    pthread_mutex_unlock(&app->audio_mu);
+}
 static double cb_audio_set_client_volume(void *cls) { (void)cls; return 0.0; }
 static void cb_audio_set_volume(void *cls, float vol) {
     airplay_app_t *app = (airplay_app_t *)cls;
@@ -1522,9 +1536,19 @@ static void cb_audio_format(void *cls, unsigned char *ct, unsigned short *spf, b
     (void)u; (void)m;
     airplay_app_t *app = (airplay_app_t *)cls;
     if (!app || atomic_load(&app->stop)) return;
+    pthread_mutex_lock(&app->state_mu);
+    bool open_readmit = !app->session_evicted && !app->cfg.consent_required;
+    if (open_readmit && !app->client_admitted) {
+        app->client_admitted = true;
+    }
     pthread_mutex_lock(&app->audio_mu);
+    if (open_readmit) {
+        app->audio_teardown_flush_pending = false;
+        atomic_store(&app->media_admitted, true);
+    }
     lume_airplay_audio_on_format(&app->audio, ct ? *ct : 0u, spf ? *spf : 0u, af ? *af : 0ull);
     pthread_mutex_unlock(&app->audio_mu);
+    pthread_mutex_unlock(&app->state_mu);
 }
 static void cb_register_client(void *cls, const char *did, const char *pk_str, const char *name) {
     airplay_app_t *app = (airplay_app_t *)cls;
@@ -1538,7 +1562,7 @@ static void cb_register_client(void *cls, const char *did, const char *pk_str, c
         return;
     }
 
-    uint64_t ep = reset_client_consent(app, true);
+    uint64_t ep = reset_client_consent(app, true, true);
     pthread_mutex_lock(&app->state_mu);
     app->client_pk_verified = true;
     app->client_event_emitted = true;

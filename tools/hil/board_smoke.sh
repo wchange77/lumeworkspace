@@ -673,21 +673,24 @@ printf '[board_smoke] First-frame check PASS: %s\n' "$FRAME_JSON"
 
 # Step 5: Inspect AAudio output stream & latency/timestamp baseline via temp files (avoids E2BIG)
 AF_FILE="${TMP_DIR}/audio_flinger.txt"
+AAUDIO_FILE="${TMP_DIR}/media_aaudio.txt"
 LOG_FILE="${TMP_DIR}/logcat.txt"
 adb -s "$SERIAL" shell dumpsys media.audio_flinger | tr -d '\r' > "$AF_FILE" || true
+adb -s "$SERIAL" shell dumpsys media.aaudio 2>/dev/null | tr -d '\r' > "$AAUDIO_FILE" || true
 adb -s "$SERIAL" logcat -d -t 200 2>/dev/null | tr -d '\r' > "$LOG_FILE" || true
-AUDIO_JSON="$(python3 - "$AF_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" "$EMULATOR_MODE" "$AUDIO_MODE" <<'PY'
+AUDIO_JSON="$(python3 - "$AF_FILE" "$AAUDIO_FILE" "$LOG_FILE" "$APP_PID" "$PACKAGE" "$EMULATOR_MODE" "$AUDIO_MODE" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 
 af = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
-app_pid = sys.argv[3].strip()
-package = sys.argv[4].strip()
-emulator_mode = sys.argv[5].strip() == "1"
-requested_mode = sys.argv[6].strip() or "platform"
+aaudio = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+log = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace")
+app_pid = sys.argv[4].strip()
+package = sys.argv[5].strip()
+emulator_mode = sys.argv[6].strip() == "1"
+requested_mode = sys.argv[7].strip() or "platform"
 
 # Split AudioFlinger dump by thread/stream sections so strict mode requires an
 # ACTIVE playback track/stream owned by the target PID with its own non-zero
@@ -702,13 +705,41 @@ lat_re = re.compile(
     re.IGNORECASE,
 )
 ts_re = re.compile(r"(?:timestamp|framePosition|framesWritten|Presentation)[^\n0-9]*([1-9][0-9]*)", re.IGNORECASE)
-# Android 11 AudioFlinger Tracks.cpp row:
-#   [FastIdx] [Type] <Id> <Active:yes|no> <ClientPID> ... <Server:8hex> <FrmCnt[r]> <FrmRdy[r]> [F] <Underruns[*]> <Flushed> [Bit] [Smpl]
-# Examples: "F1 S 52 yes 4242 ... 0004A200 960r 960 A 0* 0", "F0 52 yes 4242 ...", "   52 yes 4242 ..."
+# Android 11 AudioFlinger Tracks.cpp#708 row:
+#   [FastIdx] [Type] <Id> <Active:yes|no> <ClientPID> ... <Server:8hex> <FrmCnt[r]> <FrmRdy[r]> [F] <Underruns[*|<]> <Flushed> [Bit] [Smpl]
+# Examples: "F1 S 52 yes 4242 ... 0004A200 960r 960 A 0* 0", "F1 S 52 yes 4242 ... 0004A200 960r 960r A 0< 0"
 track_row_re = re.compile(r"^\s*(?:[A-Za-z][A-Za-z0-9]*\s+){0,2}(\d+)\s+(yes|no)\s+(\d+)\b(.*)$", re.IGNORECASE)
 track_progress_re = re.compile(
-    r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+[A-Za-z]?\s+(\d+)[A-Za-z]?\s+(?:[A-Za-z]\s+)?\d+\*?\s+\d+(?:\s+\S+){0,2}\s*$"
+    r"\b(?:0x)?([0-9a-fA-F]{8})\s+\d+[A-Za-z]?\s+(\d+)[A-Za-z]?\s+(?:[A-Za-z]\s+)?\d+[*<]?\s+\d+(?:\s+\S+){0,2}\s*$"
 )
+# Android 11 AudioFlinger MmapTrack::appendDump (Tracks.cpp#2790):
+#   Client Session Port Id  Format Chn mask  SRate Flags Usg CT
+#     4242     105      41 00000001 00000003  48000 0x000   1  2
+mmap_track_row_re = re.compile(
+    r"^\s*(\d+)\s+\d+\s+(\d+)\s+[0-9A-Fa-f]{8}\s+[0-9A-Fa-f]{8}\s+[1-9]\d*\s+0x[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s*$"
+)
+# Android 11 AAudioService dump (dumpsys media.aaudio):
+# - Shared MMAP stream (AAudioServiceStreamShared::dump):
+#     0x00000001 10132     41 yes     4      1    96    2      384     48000     47904      96       0
+# - Exclusive MMAP endpoint (AAudioServiceEndpointMMAP::dump):
+#     MMAP: framesTransferred = 48000, HW nanos = ..., port handle = 41, audio data FD = 15
+aaudio_shared_re = re.compile(
+    r"^\s*(?:[A-Za-z]\s+)?0x[0-9a-fA-F]+\s+\d+\s+(\d+)\s+(yes|no)\s+\S+\s+\S+\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\d+)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+aaudio_mmap_ep_re = re.compile(
+    r"MMAP:\s*framesTransferred\s*=\s*(\d+)\b[^\n]*\bport handle\s*=\s*(\d+)\b",
+    re.IGNORECASE,
+)
+aaudio_active_ports = set()
+for m_sh in aaudio_shared_re.finditer(aaudio):
+    port_id, running, write_cnt, read_cnt = m_sh.groups()
+    if running.lower() == "yes" and (int(write_cnt) > 0 or int(read_cnt) > 0):
+        aaudio_active_ports.add(port_id)
+for m_ep in aaudio_mmap_ep_re.finditer(aaudio):
+    frames_xfer, port_id = m_ep.groups()
+    if int(frames_xfer) > 0:
+        aaudio_active_ports.add(port_id)
 inactive_re = re.compile(
     r"\b(?:active\s*[:=]\s*(?:no|false|0)|inactive|paused|stopped|disconnected|closed|idle)\b",
     re.IGNORECASE,
@@ -740,7 +771,9 @@ for sec in sections:
     header_line = sec.splitlines()[0]
     if re.match(r"^(?:Input thread\s+0x|RecordThread|MmapCaptureThread)", header_line, re.IGNORECASE):
         continue
-    sec_has_zero_active_clients = bool(re.search(r"Active clients:\s*0\b", sec, re.IGNORECASE))
+    sec_is_mmap = bool(re.search(r"(?:\(\s*MMAP\s*\)|\bMmapPlaybackThread\b)", header_line, re.IGNORECASE))
+    sec_has_zero_active_clients = bool(re.search(r"(?:Active clients:\s*0\b|\bNo active clients\b)", sec, re.IGNORECASE))
+    sec_in_standby = bool(re.search(r"\bStandby:\s*yes\b", sec, re.IGNORECASE))
     sec_lats = lat_re.findall(sec)
     sec_valid = False
     sec_line_lats = []
@@ -757,6 +790,16 @@ for sec in sections:
                     if row_lats:
                         sec_line_lats.append(float(row_lats[0]))
             continue
+
+        if sec_is_mmap:
+            m_mmap = mmap_track_row_re.match(ln)
+            if m_mmap:
+                client_pid, port_id = m_mmap.groups()
+                if app_pid and client_pid == app_pid:
+                    has_app_audio_client = True
+                    if not sec_has_zero_active_clients and not sec_in_standby and port_id in aaudio_active_ports:
+                        sec_valid = True
+                continue
 
         owns_line = (bool(package) and package in ln) or (pid_line_re is not None and bool(pid_line_re.search(ln)))
         if not owns_line:

@@ -9,11 +9,34 @@ import sys
 import time
 
 
-def verify(adb: str, serial: str, package: str) -> str:
+def _validate_target(serial: str, package: str) -> None:
     if not re.fullmatch(r"emulator-55(?:5[468]|[67][02468]|8[024])", serial):
         raise ValueError("an emulator serial on a supported console port is required")
     if not re.fullmatch(r"[A-Za-z0-9._]+", package):
         raise ValueError("invalid package name")
+
+
+def dump_diagnostics(adb: str, serial: str, package: str) -> None:
+    """Best-effort process/package/logcat dump when native Hub verification fails."""
+    try:
+        _validate_target(serial, package)
+    except ValueError:
+        return
+    probes = [
+        ("package-abi", f"dumpsys package {package} | grep -E 'primaryCpuAbi|nativeLibraryDir|legacyNativeLibraryDir|codePath'"),
+        ("processes", f"ps -Af | grep -E '{package}|lumehub' | grep -v grep || true"),
+        ("logcat", "logcat -d -v time -s LumeHub:V DEBUG:V AndroidRuntime:E | tail -n 60"),
+    ]
+    for label, cmd in probes:
+        try:
+            out = subprocess.check_output([adb, "-s", serial, "shell", cmd], text=True, timeout=10).strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            out = f"<error: {exc}>"
+        print(f"[emu-hub] diag[{label}]:\n{out or '<empty>'}", file=sys.stderr)
+
+
+def verify(adb: str, serial: str, package: str) -> str:
+    _validate_target(serial, package)
 
     def shell(command: str) -> str:
         return subprocess.check_output([adb, "-s", serial, "shell", command], text=True, timeout=10).strip()
@@ -52,6 +75,7 @@ def main() -> int:
         pid = verify(args.adb, args.serial, args.package)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"[emu-hub] FAIL: {exc}", file=sys.stderr)
+        dump_diagnostics(args.adb, args.serial, args.package)
         return 1
     print(f"[emu-hub] PASS: native x86_64 Hub stayed alive as the Box app's child (PID {pid})")
     return 0

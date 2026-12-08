@@ -7,7 +7,9 @@
 #include "display_topology_test.cpp"
 
 #include <cstdlib>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #ifdef _WIN32
@@ -81,6 +83,7 @@ struct TestDevice {
     set_enabled.push_back(enabled);
     if (!enabled && !disable_allowed) return false;
     status = {enabled, enabled ? preset : 0};
+    if (!enabled && on_disable) on_disable();
     return true;
   }
   bool ConfirmPipe(Clock::time_point deadline) {
@@ -108,6 +111,7 @@ struct TestDevice {
   bool applies = true;
   std::vector<bool> set_enabled;
   std::vector<std::wstring> commands;
+  std::function<void()> on_disable;
 };
 
 void TestStrictDevicePolicy() {
@@ -194,6 +198,123 @@ void TestManagedDisplayRecovery() {
   std::cout << "Durable VDD claim, disconnect and restart recovery passed\n";
 }
 
+void TestRecoveryBackoffAndPhysicalActiveFallback() {
+  using namespace lume::display_topology;
+  using namespace lume::display_topology_tests;
+
+  // 1. Bounded retry count + exponential backoff (30s -> 60s -> 120s -> 240s -> stop at 5).
+  {
+    RecoveryRetryState retry;
+    Require(retry.CanAttempt(0) && !retry.Exhausted(), "initial retry state should allow attempt");
+    Require(retry.RecordFailure(1000) == 30000 && retry.consecutive_failures == 1,
+            "first failure must back off 30s");
+    Require(!retry.CanAttempt(30999) && retry.CanAttempt(31000),
+            "first backoff window mismatch");
+    Require(retry.RecordFailure(31000) == 60000 && retry.consecutive_failures == 2,
+            "second failure must back off 60s");
+    Require(!retry.CanAttempt(90999) && retry.CanAttempt(91000),
+            "second backoff window mismatch");
+    Require(retry.RecordFailure(91000) == 120000 && retry.consecutive_failures == 3,
+            "third failure must back off 120s");
+    Require(retry.RecordFailure(211000) == 240000 && retry.consecutive_failures == 4,
+            "fourth failure must back off 240s");
+    Require(!retry.CanAttempt(450999) && retry.CanAttempt(451000) && !retry.Exhausted(),
+            "fourth backoff window mismatch");
+    Require(retry.RecordFailure(451000) == 0 && retry.Exhausted() &&
+                retry.consecutive_failures == RecoveryRetryState::kDefaultMaxAttempts,
+            "fifth failure must exhaust automatic retries");
+    Require(!retry.CanAttempt(std::numeric_limits<uint64_t>::max()),
+            "exhausted retry state must never schedule another attempt");
+    retry.Reset();
+    Require(retry.CanAttempt(0) && !retry.Exhausted() && retry.consecutive_failures == 0,
+            "Reset must clear failure count and backoff");
+
+    // Overflow guard near UINT64_MAX.
+    RecoveryRetryState sat;
+    Require(sat.RecordFailure(std::numeric_limits<uint64_t>::max() - 10) == 30000 &&
+                sat.next_retry_ms == std::numeric_limits<uint64_t>::max(),
+            "backoff timestamp calculation overflowed");
+  }
+
+  // 2. Physical display active while VDD stays active until PnP disable -> proceeds to disable VDD and finishes cleanly.
+  {
+    ScopedTempDir dir("lume-vdd-stage1-fallback");
+    const auto journal = dir.path / RecoveryJournalName(L"ROOT\\DISPLAY\\0001");
+    TestDevice device;
+    Backend driver(device, std::chrono::milliseconds(0));
+    MockTopologyBackend topology;
+    auto panel = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA201, "\\\\?\\DISPLAY#MAIN#201");
+    panel.refresh_num = 60000;
+    panel.refresh_den = 1000;
+    topology.state.targets = {panel};
+    const auto persist = [](const auto& path, const auto& snapshot, auto* err) {
+      return SaveJournalAtomic(path, snapshot, err);
+    };
+    int owned = 0;
+    std::string error;
+    Require(SetManagedDisplayCount(driver, topology, journal, 1, owned, &error, false, persist) &&
+                owned == 1 && device.status.enabled,
+            "failed to claim VDD for fallback test");
+
+    auto inactive = panel;
+    inactive.active = false;
+    inactive.primary = false;
+    auto vdd = MakeVdd(1, 0, true, 0);
+    vdd.primary = true;
+    topology.state.targets = {inactive, vdd};
+    // Stage 1: Windows keeps MttVDD path active until PnP disable AND rounds 60Hz -> 59.94Hz.
+    topology.keep_vdd_active_on_apply = true;
+    topology.override_physical_refresh_num = 59940;
+    topology.override_physical_refresh_den = 1000;
+    device.on_disable = [&]() {
+      topology.keep_vdd_active_on_apply = false;
+      for (auto& t : topology.state.targets) {
+        if (t.is_virtual_vdd) t.active = false;
+      }
+    };
+
+    owned = 0;
+    Require(SetManagedDisplayCount(driver, topology, journal, 0, owned, &error, false, persist) &&
+                !device.status.enabled && !std::filesystem::exists(journal) &&
+                topology.state.targets[0].active && topology.state.targets[0].primary &&
+                !topology.state.targets[1].active,
+            "safe physical-primary fallback must disable VDD and complete recovery");
+  }
+
+  // 3. Safety invariant: never disable VDD if NO physical display is active after Stage 1 / rescue.
+  {
+    ScopedTempDir dir("lume-vdd-no-phys-guard");
+    const auto journal = dir.path / RecoveryJournalName(L"ROOT\\DISPLAY\\0002");
+    TestDevice device;
+    Backend driver(device, std::chrono::milliseconds(0));
+    MockTopologyBackend topology;
+    auto panel = MakePhysical(16, 0, true, 0, 2560, 1440, 0x10AC, 0xA202, "\\\\?\\DISPLAY#MAIN#202");
+    topology.state.targets = {panel};
+    const auto persist = [](const auto& path, const auto& snapshot, auto* err) {
+      return SaveJournalAtomic(path, snapshot, err);
+    };
+    int owned = 0;
+    std::string error;
+    Require(SetManagedDisplayCount(driver, topology, journal, 1, owned, &error, false, persist),
+            "failed to claim VDD for no-physical guard test");
+
+    auto inactive = panel;
+    inactive.active = false;
+    inactive.primary = false;
+    auto vdd = MakeVdd(1, 0, true, 0);
+    vdd.primary = true;
+    topology.state.targets = {inactive, vdd};
+    topology.drop_physical_on_apply = true;
+
+    owned = 0;
+    Require(!SetManagedDisplayCount(driver, topology, journal, 0, owned, &error, false, persist) &&
+                device.status.enabled && std::filesystem::exists(journal),
+            "VDD must NEVER be disabled when no physical display is active");
+  }
+
+  std::cout << "Recovery retry backoff and physical-active VDD fallback tests passed\n";
+}
+
 void TestDisplayCycles() {
   constexpr int cycles = 128;
   int owned = 0;
@@ -250,6 +371,7 @@ int main() {
           !IsMttVddHardwareId(std::string_view("Virtual Display")),
           "MIT hardware ID matching used display labels or partial matches");
   TestManagedDisplayRecovery();
+  TestRecoveryBackoffAndPhysicalActiveFallback();
   TestDisplayCycles();
   TestStrictDevicePolicy();
   const auto strict = ParseDeviceBinding("ROOT\\DISPLAY\\0000\r\nrequire-pipe-dacl\r\n");
